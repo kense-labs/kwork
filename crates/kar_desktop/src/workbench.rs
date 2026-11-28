@@ -212,6 +212,8 @@ pub enum Menu {
     ChatMore,
     DocAdd,
     DocMore,
+    BrowserViewport,
+    BrowserMore,
 }
 
 impl Menu {
@@ -238,6 +240,8 @@ impl Menu {
             Self::ChatMore => "menu-chat-more",
             Self::DocAdd => "menu-doc-add",
             Self::DocMore => "menu-doc-more",
+            Self::BrowserViewport => "menu-browser-viewport",
+            Self::BrowserMore => "menu-browser-more",
         }
     }
 }
@@ -4347,6 +4351,7 @@ impl KarWorkbench {
             self.main_stage_view = MainStageView::Conversation;
         }
         self.close_all_overlays(cx);
+        self.browser.full_stage = false;
         if f32::from(window.viewport_size().width) < COMPACT_WORKSPACE_WIDTH {
             self.dismiss_compact_sidebar(cx);
             self.set_layout_mode(WorkspaceLayoutMode::ChatFocus, cx);
@@ -5815,6 +5820,24 @@ impl KarWorkbench {
                     && self.layout_mode != WorkspaceLayoutMode::ChatFocus =>
                 {
                     self.reload_active_browser(window, cx);
+                    true
+                }
+                "r" if shift
+                    && self.right_surface == RightPaneSurface::Browser
+                    && self.layout_mode != WorkspaceLayoutMode::ChatFocus =>
+                {
+                    self.hard_reload_active_browser(window, cx);
+                    true
+                }
+                "f" if !shift
+                    && self.right_surface == RightPaneSurface::Browser
+                    && self.layout_mode != WorkspaceLayoutMode::ChatFocus =>
+                {
+                    self.open_browser_find_bar(window, cx);
+                    true
+                }
+                "b" if shift => {
+                    self.toggle_browser_dock_tab(cx);
                     true
                 }
                 "[" if !shift
@@ -7355,7 +7378,9 @@ impl Render for KarWorkbench {
         let show_doc = in_conversation_stage
             && (self.layout_mode != WorkspaceLayoutMode::ChatFocus
                 || (!compact && dock_reveal > 0.001));
-        let single_dock = compact && show_doc;
+        let full_stage_browser = self.browser.full_stage
+            && self.right_surface == RightPaneSurface::Browser;
+        let single_dock = (compact || full_stage_browser) && show_doc;
         let browser_mounted = show_doc
             && self.right_surface == RightPaneSurface::Browser
             && (single_dock || dock_reveal > 0.96);

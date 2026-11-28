@@ -68,6 +68,10 @@ pub enum BrowserIpcEvent {
         can_go_back: bool,
         #[serde(default)]
         can_go_forward: bool,
+        #[serde(default)]
+        content_width: u32,
+        #[serde(default)]
+        inner_width: u32,
     },
     Console {
         level: ConsoleLevel,
@@ -77,11 +81,26 @@ pub enum BrowserIpcEvent {
         #[serde(default)]
         timestamp_ms: u64,
     },
+    Network {
+        method: String,
+        url: String,
+        status: u16,
+        ok: bool,
+        duration_ms: u32,
+        #[serde(default)]
+        initiator: String,
+        #[serde(default)]
+        error: String,
+        #[serde(default)]
+        timestamp_ms: u64,
+    },
     ElementPicked {
         url: String,
         title: String,
         selector: String,
         tag_name: String,
+        #[serde(default)]
+        component_name: String,
         #[serde(default)]
         text_excerpt: String,
         #[serde(default)]
@@ -90,6 +109,18 @@ pub enum BrowserIpcEvent {
         bounds_summary: String,
         #[serde(default)]
         computed_styles: String,
+    },
+    FindResult {
+        query: String,
+        current: usize,
+        total: usize,
+    },
+    Shortcut {
+        key: String,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        alt: bool,
     },
     InspectCancelled,
     CloseRequested,
@@ -716,28 +747,96 @@ pub const BRIDGE_INIT_JS: &str = r#"
     emitConsole('error', 'Unhandled Promise Rejection: ' + reason, 'Promise');
   });
 
+  let netWindowStart = Date.now();
+  let netSentInWindow = 0;
+  const emitNetwork = (method, url, status, ok, durationMs, initiator, errorMsg) => {
+    const now = Date.now();
+    if (now - netWindowStart > 1000) {
+      netWindowStart = now;
+      netSentInWindow = 0;
+    }
+    if (netSentInWindow >= 60) return;
+    netSentInWindow += 1;
+    post({
+      kind: 'network',
+      method: clampStr((method || 'GET').toUpperCase(), 16),
+      url: clampStr(url || '', 600),
+      status: Number.isFinite(status) ? Math.max(0, Math.min(999, Math.round(status))) : 0,
+      ok: !!ok,
+      duration_ms: Number.isFinite(durationMs) ? Math.max(0, Math.round(durationMs)) : 0,
+      initiator: initiator || 'fetch',
+      error: clampStr(errorMsg || '', 360),
+      timestamp_ms: now
+    });
+  };
+
   if (typeof window.fetch === 'function') {
     const origFetch = window.fetch;
     window.fetch = function(...args) {
-      const reqUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+      const first = args[0];
+      const initObj = args[1];
+      const reqUrl = typeof first === 'string'
+        ? first
+        : ((first && (first.url || (typeof URL !== 'undefined' && first instanceof URL && first.href))) || String(first || ''));
+      const method = (initObj && initObj.method) || (first && first.method) || 'GET';
+      const t0 = Date.now();
       let p;
       try {
         p = origFetch.apply(this, args);
       } catch (syncErr) {
         lastBridgeCaughtAt.ts = Date.now();
-        emitConsole('error', `Fetch error (${reqUrl}): ${formatError(syncErr)}`, 'fetch');
+        const errTxt = formatError(syncErr);
+        emitNetwork(method, reqUrl, 0, false, Date.now() - t0, 'fetch', errTxt);
+        emitConsole('error', `Fetch error (${reqUrl}): ${errTxt}`, 'fetch');
         throw syncErr;
       }
       return p.then((res) => {
-        if (res && res.status >= 400) {
-          emitConsole(res.status >= 500 ? 'error' : 'warn', `HTTP ${res.status} ${res.statusText || ''} — ${reqUrl}`, 'fetch');
+        const dt = Date.now() - t0;
+        const st = res ? res.status : 0;
+        emitNetwork(method, reqUrl, st, !!(res && res.ok), dt, 'fetch', '');
+        if (res && st >= 400) {
+          emitConsole(st >= 500 ? 'error' : 'warn', `HTTP ${st} ${res.statusText || ''} — ${reqUrl} (${dt}ms)`, 'fetch');
         }
         return res;
       }).catch((err) => {
-        emitConsole('error', `Fetch failed (${reqUrl}): ${formatArg(err)}`, 'fetch');
+        const dt = Date.now() - t0;
+        const errTxt = formatArg(err);
+        emitNetwork(method, reqUrl, 0, false, dt, 'fetch', errTxt);
+        emitConsole('error', `Fetch failed (${reqUrl}): ${errTxt}`, 'fetch');
         throw err;
       });
     };
+  }
+
+  if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    if (typeof origOpen === 'function' && typeof origSend === 'function') {
+      XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+        try {
+          this.__kwrokXhrMeta = { method: String(method || 'GET').toUpperCase(), url: String(url || '') };
+        } catch (_) {}
+        return origOpen.call(this, method, url, ...rest);
+      };
+      XMLHttpRequest.prototype.send = function(...args) {
+        try {
+          const meta = this.__kwrokXhrMeta || { method: 'GET', url: '' };
+          const t0 = Date.now();
+          this.addEventListener('loadend', () => {
+            try {
+              const dt = Date.now() - t0;
+              const st = Number(this.status) || 0;
+              const ok = st >= 200 && st < 400;
+              emitNetwork(meta.method, meta.url, st, ok, dt, 'xhr', st === 0 ? 'Network / CORS error' : '');
+              if (st >= 400 || st === 0) {
+                emitConsole(st >= 500 || st === 0 ? 'error' : 'warn', `XHR ${meta.method} ${st || 'ERR'} — ${meta.url} (${dt}ms)`, 'xhr');
+              }
+            } catch (_) {}
+          }, { once: true });
+        } catch (_) {}
+        return origSend.apply(this, args);
+      };
+    }
   }
 
   const origWinClose = typeof window.close === 'function' ? window.close.bind(window) : null;
@@ -748,10 +847,64 @@ pub const BRIDGE_INIT_JS: &str = r#"
     }
   };
 
-  // 2. Coalesced Page State, SPA Router & BFCache (`pageshow`) Observer
+  // Forward workbench & browser Command/Ctrl shortcuts when WKWebView holds firstResponder,
+  // while leaving native editing chords (Cmd+C/V/X/A/Z) 100% untouched for WebKit.
+  window.addEventListener('keydown', (ev) => {
+    const cmd = ev.metaKey || (!navigator.platform.includes('Mac') && ev.ctrlKey);
+    if (!cmd || ev.isComposing) return;
+    const rawKey = String(ev.key || '');
+    const k = rawKey.toLowerCase();
+    const shift = !!ev.shiftKey;
+    const alt = !!ev.altKey;
+    const intercept =
+      (!alt && ['l', 'r', '[', ']', '=', '+', '-', '_', '0', 'f', 't', 'w', 'j', '.', 'k'].includes(k))
+      || (!alt && shift && k === 'b');
+    if (!intercept) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    post({ kind: 'shortcut', key: k === '_' ? '-' : k, shift, alt });
+  }, true);
+
+  // 2. Coalesced Page State, Content-Width Probe, SPA Router & BFCache (`pageshow`) Observer
   let stateScheduled = false;
+  let pageUnloading = false;
+  window.addEventListener('beforeunload', () => { pageUnloading = true; });
+  window.addEventListener('pagehide', () => { pageUnloading = true; });
+  const hasResponsiveViewportMeta = () => {
+    try {
+      const metas = document.querySelectorAll('meta[name="viewport"], meta[name="Viewport"]');
+      for (const m of metas) {
+        const c = String(m.getAttribute('content') || '').toLowerCase();
+        if (c.includes('width=device-width')) return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+
+  const measureDesktopOverflowWidth = () => {
+    try {
+      const iw = Math.round(window.innerWidth || 0);
+      const de = document.documentElement;
+      const body = document.body;
+      const sw = Math.max(
+        de ? (de.scrollWidth || 0) : 0,
+        body ? (body.scrollWidth || 0) : 0
+      );
+      if (!hasResponsiveViewportMeta()) {
+        return Math.min(1920, Math.max(1280, Math.ceil(sw)));
+      }
+      if (iw > 0 && sw > iw + 6) {
+        return Math.min(1920, Math.ceil(sw));
+      }
+      return 0;
+    } catch (_) {
+      return 0;
+    }
+  };
+
   const reportStateNow = () => {
     stateScheduled = false;
+    if (pageUnloading) return;
     const navApi = window.navigation;
     post({
       kind: 'state',
@@ -759,13 +912,15 @@ pub const BRIDGE_INIT_JS: &str = r#"
       title: safeWellFormed(document.title || ''),
       ready_state: safeWellFormed(document.readyState || ''),
       can_go_back: !!(navApi && navApi.canGoBack),
-      can_go_forward: !!(navApi && navApi.canGoForward)
+      can_go_forward: !!(navApi && navApi.canGoForward),
+      content_width: measureDesktopOverflowWidth(),
+      inner_width: Math.max(0, Math.round(window.innerWidth || 0))
     });
   };
   const scheduleReportState = () => {
     if (stateScheduled) return;
     stateScheduled = true;
-    setTimeout(reportStateNow, 12);
+    setTimeout(reportStateNow, 16);
   };
 
   ['pushState', 'replaceState'].forEach((fn) => {
@@ -786,7 +941,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
   });
   window.addEventListener('popstate', scheduleReportState);
   window.addEventListener('hashchange', scheduleReportState);
-  window.addEventListener('pageshow', reportStateNow);
+  window.addEventListener('pageshow', () => { pageUnloading = false; reportStateNow(); });
   window.addEventListener('DOMContentLoaded', () => {
     reportStateNow();
     const titleEl = document.querySelector('title') || document.head;
@@ -794,7 +949,10 @@ pub const BRIDGE_INIT_JS: &str = r#"
       new MutationObserver(scheduleReportState).observe(titleEl, { subtree: true, childList: true, characterData: true });
     }
   });
-  window.addEventListener('load', reportStateNow);
+  window.addEventListener('load', () => {
+    reportStateNow();
+    setTimeout(reportStateNow, 260);
+  });
   if (document.readyState === 'interactive' || document.readyState === 'complete') {
     scheduleReportState();
   }
@@ -807,6 +965,36 @@ pub const BRIDGE_INIT_JS: &str = r#"
     } catch (_) {
       return [];
     }
+  };
+
+  // Helper: Detect React Fiber / Vue 3 / data-component user component name for Codex-grade code mapping
+  const componentNameFor = (el) => {
+    if (!el || el.nodeType !== 1) return '';
+    try {
+      const explicit = el.getAttribute && (el.getAttribute('data-component') || el.getAttribute('data-sentry-component'));
+      if (explicit) return clampStr(explicit, 64);
+      const vueComp = el.__vueParentComponent;
+      if (vueComp && vueComp.type) {
+        const vn = vueComp.type.name || vueComp.type.__name;
+        if (vn && typeof vn === 'string') return `Vue <${clampStr(vn, 56)}>`;
+      }
+      const keys = Object.keys(el);
+      const fiberKey = keys.find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+      if (fiberKey) {
+        let cur = el[fiberKey];
+        let hops = 0;
+        while (cur && hops < 14) {
+          const t = cur.elementType || cur.type;
+          const fnName = t && (t.displayName || t.name || (t.render && (t.render.displayName || t.render.name)));
+          if (typeof fnName === 'string' && fnName.length > 1 && /^[A-Z]/.test(fnName) && !['Fragment', 'Suspense', 'StrictMode', 'Provider', 'Consumer'].includes(fnName)) {
+            return `React <${clampStr(fnName, 56)}>`;
+          }
+          cur = cur.return;
+          hops += 1;
+        }
+      }
+    } catch (_) {}
+    return '';
   };
 
   // Helper: Shortest reliable CSS selector for an element (exception-safe)
@@ -862,12 +1050,21 @@ pub const BRIDGE_INIT_JS: &str = r#"
     return parts.join(' > ') || el.tagName.toLowerCase();
   };
 
-  // 3. Codex-Style Interactive Visual Element Picker
+  // 3. Codex-Style Interactive Visual Element Picker + Numbered Multi-Pin Overlay (Zoom-Compensated!)
+  let hostZoom = 1.0;
   let inspectActive = false;
   let overlayHost = null;
   let boxEl = null;
   let badgeEl = null;
   let hoveredEl = null;
+  let pinsHost = null;
+  let activePins = [];
+  let pinsRaf = 0;
+
+  const uiInverseScale = () => {
+    const z = Number(hostZoom) || 1.0;
+    return z < 0.98 ? Math.min(2.8, 1.0 / Math.max(0.25, z)) : 1.0;
+  };
 
   const ensureOverlay = () => {
     if (overlayHost && overlayHost.isConnected) return;
@@ -877,9 +1074,9 @@ pub const BRIDGE_INIT_JS: &str = r#"
     overlayHost.id = '__kwrok_inspect_host__';
     overlayHost.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
     boxEl = document.createElement('div');
-    boxEl.style.cssText = 'position:fixed;border:2px solid #3b82f6;background:rgba(59,130,246,0.12);border-radius:4px;box-sizing:border-box;pointer-events:none;transition:all 45ms ease-out;display:none;box-shadow:0 0 0 1px rgba(255,255,255,0.35);';
+    boxEl.style.cssText = 'position:fixed;border:2px solid #2563eb;background:rgba(37,99,235,0.11);border-radius:5px;box-sizing:border-box;pointer-events:none;transition:all 38ms ease-out;display:none;box-shadow:0 0 0 1px rgba(255,255,255,0.5);';
     badgeEl = document.createElement('div');
-    badgeEl.style.cssText = 'position:fixed;padding:3px 7px;border-radius:5px;background:#0f172a;color:#f8fafc;font:600 11px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.28);border:1px solid rgba(96,165,250,0.45);display:none;';
+    badgeEl.style.cssText = 'position:fixed;padding:4px 8px;border-radius:6px;background:rgba(15,23,42,0.95);color:#f8fafc;font:600 11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap;box-shadow:0 6px 18px rgba(0,0,0,0.32);border:1px solid rgba(96,165,250,0.55);display:none;transform-origin:top left;';
     overlayHost.appendChild(boxEl);
     overlayHost.appendChild(badgeEl);
     mountRoot.appendChild(overlayHost);
@@ -898,27 +1095,99 @@ pub const BRIDGE_INIT_JS: &str = r#"
     }
   };
 
+  const renderPinsNow = () => {
+    pinsRaf = 0;
+    if (!activePins.length) {
+      if (pinsHost && pinsHost.parentNode) pinsHost.parentNode.removeChild(pinsHost);
+      pinsHost = null;
+      return;
+    }
+    const mountRoot = document.documentElement || document.body;
+    if (!mountRoot) return;
+    if (!pinsHost || !pinsHost.isConnected) {
+      pinsHost = document.createElement('div');
+      pinsHost.id = '__kwrok_pins_host__';
+      pinsHost.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;';
+      mountRoot.appendChild(pinsHost);
+    }
+    pinsHost.textContent = '';
+    const inv = uiInverseScale();
+    for (const pin of activePins) {
+      let el = null;
+      try { el = document.querySelector(pin.selector); } catch (_) {}
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+      const ring = document.createElement('div');
+      const bw = Math.max(1.5, 2 * inv);
+      ring.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${Math.max(r.width, 4)}px;height:${Math.max(r.height, 4)}px;border:${bw}px dashed rgba(37,99,235,0.85);background:rgba(37,99,235,0.06);border-radius:4px;box-sizing:border-box;pointer-events:none;`;
+      const chip = document.createElement('div');
+      chip.textContent = pin.note ? `${pin.index} · ${clampStr(pin.note, 22)}` : String(pin.index);
+      const topPos = Math.max(4, r.top - 12 * inv);
+      const leftPos = Math.max(4, Math.min(window.innerWidth - 40 * inv, r.left - 4 * inv));
+      chip.style.cssText = `position:fixed;left:${leftPos}px;top:${topPos}px;padding:2px 7px;border-radius:999px;background:#2563eb;color:#ffffff;font:700 11px/1.35 -apple-system,BlinkMacSystemFont,sans-serif;box-shadow:0 3px 10px rgba(37,99,235,0.45);border:1.5px solid #ffffff;white-space:nowrap;pointer-events:none;transform-origin:top left;transform:scale(${inv});`;
+      pinsHost.appendChild(ring);
+      pinsHost.appendChild(chip);
+    }
+  };
+
+  const schedulePinsRepaint = () => {
+    if (!activePins.length || pinsRaf) return;
+    pinsRaf = requestAnimationFrame(renderPinsNow);
+  };
+  window.addEventListener('scroll', schedulePinsRepaint, true);
+  window.addEventListener('resize', schedulePinsRepaint);
+
+  const syncPins = function(pinsList) {
+    activePins = Array.isArray(pinsList) ? pinsList : [];
+    renderPinsNow();
+    return activePins.length;
+  };
+
+  const setHostZoom = function(z) {
+    const n = Number(z);
+    if (Number.isFinite(n) && n > 0.1) {
+      hostZoom = n;
+      if (hoveredEl && inspectActive) updateHover(hoveredEl);
+      if (activePins.length) renderPinsNow();
+    }
+  };
+
+  const isInternalNode = (node) => {
+    if (!node) return false;
+    return node === overlayHost
+      || (overlayHost && overlayHost.contains(node))
+      || node === pinsHost
+      || (pinsHost && pinsHost.contains(node));
+  };
+
   const updateHover = (target) => {
-    if (!inspectActive || !target || target.nodeType !== 1 || target === overlayHost || (overlayHost && overlayHost.contains(target))) return;
+    if (!inspectActive || !target || target.nodeType !== 1 || isInternalNode(target)) return;
     hoveredEl = target;
     ensureOverlay();
     if (!boxEl || !badgeEl) return;
+    const inv = uiInverseScale();
     const r = target.getBoundingClientRect();
     boxEl.style.display = 'block';
+    boxEl.style.borderWidth = `${Math.max(1.5, 2 * inv)}px`;
     boxEl.style.left = r.left + 'px';
     boxEl.style.top = r.top + 'px';
     boxEl.style.width = Math.max(r.width, 2) + 'px';
     boxEl.style.height = Math.max(r.height, 2) + 'px';
 
+    const comp = componentNameFor(target);
     const tag = target.tagName.toLowerCase();
     const tid = target.getAttribute ? target.getAttribute('id') : '';
     const idPart = tid ? ('#' + tid) : '';
     const classes = safeClassesOf(target).slice(0, 2);
     const clsPart = classes.length ? ('.' + classes.join('.')) : '';
-    badgeEl.textContent = `${tag}${idPart}${clsPart}  ${Math.round(r.width)}×${Math.round(r.height)}`;
+    const prefix = comp ? `[${comp}] ` : '';
+    badgeEl.textContent = `${prefix}${tag}${idPart}${clsPart}  ${Math.round(r.width)}×${Math.round(r.height)}`;
     badgeEl.style.display = 'block';
-    const badgeTop = r.top >= 28 ? (r.top - 26) : Math.min(window.innerHeight - 26, r.bottom + 6);
-    const badgeLeft = Math.max(6, Math.min(window.innerWidth - 220, r.left));
+    badgeEl.style.transform = `scale(${inv})`;
+    const badgeH = 26 * inv;
+    const badgeTop = r.top >= badgeH + 4 ? (r.top - badgeH) : Math.min(window.innerHeight - badgeH, r.bottom + 6 * inv);
+    const badgeLeft = Math.max(6, Math.min(window.innerWidth - 240 * inv, r.left));
     badgeEl.style.top = badgeTop + 'px';
     badgeEl.style.left = badgeLeft + 'px';
   };
@@ -927,7 +1196,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     if (typeof ev.composedPath === 'function') {
       const path = ev.composedPath();
       for (const n of path) {
-        if (n && n.nodeType === 1 && n !== overlayHost && !(overlayHost && overlayHost.contains(n))) {
+        if (n && n.nodeType === 1 && !isInternalNode(n)) {
           return n;
         }
       }
@@ -982,6 +1251,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
       title: safeWellFormed(document.title || ''),
       selector: cssSelectorFor(el),
       tag_name: tagLabel,
+      component_name: componentNameFor(el),
       text_excerpt: text,
       html_snippet: html,
       bounds_summary: `x=${Math.round(r.left)}, y=${Math.round(r.top)}, w=${Math.round(r.width)}px, h=${Math.round(r.height)}px`,
@@ -1016,6 +1286,105 @@ pub const BRIDGE_INIT_JS: &str = r#"
     return inspectActive;
   };
 
+  // 3b. Zero-DOM-Mutation In-Page Find (`CSS.highlights` API)
+  let findQuery = '';
+  let findRanges = [];
+  let findIndex = -1;
+  const ensureFindStyle = () => {
+    if (document.getElementById('__kwrok_find_css__')) return;
+    const st = document.createElement('style');
+    st.id = '__kwrok_find_css__';
+    st.textContent = '::highlight(__kwrok-find-all){background-color:rgba(250,204,21,0.42);color:inherit;}::highlight(__kwrok-find-active){background-color:#f97316;color:#ffffff;}';
+    (document.head || document.documentElement).appendChild(st);
+  };
+
+  const clearFindHighlights = () => {
+    findQuery = '';
+    findRanges = [];
+    findIndex = -1;
+    try {
+      if (typeof CSS !== 'undefined' && CSS.highlights) {
+        CSS.highlights.delete('__kwrok-find-all');
+        CSS.highlights.delete('__kwrok-find-active');
+      }
+    } catch (_) {}
+  };
+
+  const findInPage = function(rawQuery, backwards, reset) {
+    const q = String(rawQuery || '').trim();
+    if (!q) {
+      clearFindHighlights();
+      post({ kind: 'find_result', query: '', current: 0, total: 0 });
+      return { current: 0, total: 0 };
+    }
+    const lowerQ = q.toLowerCase();
+    if (reset || lowerQ !== findQuery) {
+      findQuery = lowerQ;
+      findRanges = [];
+      findIndex = -1;
+      const root = document.body || document.documentElement;
+      if (root && typeof document.createTreeWalker === 'function') {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            const p = node.parentElement;
+            if (!p || isInternalNode(p)) return NodeFilter.FILTER_REJECT;
+            const tag = p.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') {
+              return NodeFilter.FILTER_REJECT;
+            }
+            const cs = window.getComputedStyle(p);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+            return NodeFilter.FILTER_ACCEPT;
+          }
+        });
+        let textNode;
+        while ((textNode = walker.nextNode()) && findRanges.length < 1000) {
+          const val = String(textNode.nodeValue || '').toLowerCase();
+          let start = 0;
+          let pos;
+          while ((pos = val.indexOf(lowerQ, start)) !== -1 && findRanges.length < 1000) {
+            const range = document.createRange();
+            range.setStart(textNode, pos);
+            range.setEnd(textNode, pos + lowerQ.length);
+            findRanges.push(range);
+            start = pos + Math.max(1, lowerQ.length);
+          }
+        }
+      }
+    }
+    const total = findRanges.length;
+    if (total === 0) {
+      try {
+        if (typeof CSS !== 'undefined' && CSS.highlights) {
+          CSS.highlights.delete('__kwrok-find-all');
+          CSS.highlights.delete('__kwrok-find-active');
+        }
+      } catch (_) {}
+      post({ kind: 'find_result', query: q, current: 0, total: 0 });
+      return { current: 0, total: 0 };
+    }
+    if (findIndex < 0) {
+      findIndex = backwards ? total - 1 : 0;
+    } else {
+      findIndex = backwards ? (findIndex - 1 + total) % total : (findIndex + 1) % total;
+    }
+    const activeRange = findRanges[findIndex];
+    try {
+      ensureFindStyle();
+      if (typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight === 'function') {
+        CSS.highlights.set('__kwrok-find-all', new Highlight(...findRanges));
+        CSS.highlights.set('__kwrok-find-active', new Highlight(activeRange));
+      }
+      const anchor = activeRange.startContainer && activeRange.startContainer.parentElement;
+      if (anchor && typeof anchor.scrollIntoView === 'function') {
+        anchor.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
+      }
+    } catch (_) {}
+    const current = findIndex + 1;
+    post({ kind: 'find_result', query: q, current, total });
+    return { current, total };
+  };
+
   // 4. Agent DOM Snapshot, Resilient Action Executor & Safe JS Evaluator
   const snapshotDom = function(maxItems) {
     const limit = typeof maxItems === 'number' && maxItems > 0 ? Math.min(maxItems, 250) : 80;
@@ -1023,7 +1392,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     const interactive = [];
     for (const el of nodes) {
       if (interactive.length >= limit) break;
-      if (overlayHost && overlayHost.contains(el)) continue;
+      if (isInternalNode(el)) continue;
       const r = el.getBoundingClientRect();
       const cs = window.getComputedStyle(el);
       if (cs.display === 'none' || cs.visibility === 'hidden' || (r.width === 0 && r.height === 0)) continue;
@@ -1033,6 +1402,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
         tag: el.tagName.toLowerCase(),
         type: el.getAttribute('type') || undefined,
         role: el.getAttribute('role') || undefined,
+        component: componentNameFor(el) || undefined,
         selector: cssSelectorFor(el),
         text: clampStr(String(rawTxt).replace(/\s+/g, ' ').trim(), 120),
         placeholder: el.getAttribute('placeholder') || undefined,
@@ -1218,6 +1588,10 @@ pub const BRIDGE_INIT_JS: &str = r#"
 
   for (const [name, fn] of [
     ['__kwrokSetInspectMode', setInspectMode],
+    ['__kwrokSetHostZoom', setHostZoom],
+    ['__kwrokSyncPins', syncPins],
+    ['__kwrokFind', findInPage],
+    ['__kwrokClearFind', clearFindHighlights],
     ['__kwrokSnapshotDom', snapshotDom],
     ['__kwrokSnapshotDomJson', (maxItems) => _stringify(snapshotDom(maxItems))],
     ['__kwrokAct', actOnDom],
@@ -1314,7 +1688,7 @@ mod native {
                 .with_user_agent(SAFARI_DESKTOP_USER_AGENT)
                 .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
                 .with_devtools(true)
-                .with_hotkeys_zoom(true)
+                .with_hotkeys_zoom(false)
                 .with_clipboard(true)
                 .with_accept_first_mouse(true)
                 .with_back_forward_navigation_gestures(true)
@@ -1424,6 +1798,22 @@ mod native {
             self.inner.reload().map_err(|e| e.to_string())
         }
 
+        pub fn reload_bypassing_cache(&self) -> Result<(), String> {
+            #[cfg(target_os = "macos")]
+            {
+                use wry::WebViewExtMacOS;
+                unsafe {
+                    self.inner.webview().reloadFromOrigin();
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = self.eval_fire_and_forget("location.reload();");
+                Ok(())
+            }
+        }
+
         pub fn stop_loading(&self) {
             #[cfg(target_os = "macos")]
             {
@@ -1518,7 +1908,7 @@ mod native {
         pub fn sync_bounds_and_visibility(&self, rect: LogicalRect, visible: bool) {
             #[cfg(target_os = "macos")]
             {
-                macos_delegates::sync_bounds_and_visibility(&self.inner, rect, visible);
+                macos_delegates::sync_bounds_and_visibility(&self.inner, rect, visible, None);
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -1527,8 +1917,34 @@ mod native {
             }
         }
 
+        /// Atomic single-pass reconciler for bounds, visibility, AND vector `pageZoom` (plus JS HUD zoom compensation).
+        pub fn sync_viewport(&self, rect: LogicalRect, visible: bool, effective_zoom: f64) {
+            let clamped = effective_zoom.clamp(0.15, 3.5);
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::sync_bounds_and_visibility(&self.inner, rect, visible, Some(clamped));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = self.inner.set_bounds(to_wry_rect(rect));
+                let _ = self.inner.set_visible(visible);
+                let _ = self.inner.zoom(clamped);
+            }
+        }
+
+        pub fn effective_zoom(&self) -> f64 {
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::read_page_zoom(&self.inner)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                1.0
+            }
+        }
+
         pub fn set_zoom(&self, factor: f64) {
-            let clamped = factor.clamp(0.25, 3.0);
+            let clamped = factor.clamp(0.15, 3.5);
             #[cfg(target_os = "macos")]
             {
                 macos_delegates::safe_set_zoom(&self.inner, clamped);
@@ -1625,6 +2041,27 @@ mod native {
                 if active { "true" } else { "false" }
             );
             let _ = self.eval_fire_and_forget(&script);
+        }
+
+        pub fn sync_pins(&self, pins_json: &str) {
+            let script = format!(
+                "if (window.__kwrokSyncPins) {{ window.__kwrokSyncPins({pins_json}); }}"
+            );
+            let _ = self.eval_fire_and_forget(&script);
+        }
+
+        pub fn find_in_page(&self, query: &str, backwards: bool, reset: bool) {
+            let q_json = serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into());
+            let script = format!(
+                "if (window.__kwrokFind) {{ window.__kwrokFind({q_json}, {}, {}); }}",
+                if backwards { "true" } else { "false" },
+                if reset { "true" } else { "false" },
+            );
+            let _ = self.eval_fire_and_forget(&script);
+        }
+
+        pub fn clear_find(&self) {
+            let _ = self.eval_fire_and_forget("if (window.__kwrokClearFind) { window.__kwrokClearFind(); }");
         }
 
         pub fn capture_snapshot_png<F>(&self, callback: F)
@@ -2259,6 +2696,9 @@ mod native {
             // 100% deterministic pixel-exact positioning across live window stretching & zoom.
             wk.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
             unsafe {
+                // Keep trackpad pinch magnification disabled so `pageZoom` is the sole crisp vector
+                // scaling factor and never leaves shrunk/cropped margins inside the pane.
+                wk.setAllowsMagnification(false);
                 // Allow local `file://` bundles (e.g. `dist/index.html` with `<script type="module">` or
                 // `fetch('./data.json')`) to read sibling assets inside the directory granted to
                 // `loadFileURL_allowingReadAccessToURL`.
@@ -2391,7 +2831,12 @@ mod native {
             })
         }
 
-        pub fn sync_bounds_and_visibility(webview: &WebView, rect: LogicalRect, visible: bool) {
+        pub fn sync_bounds_and_visibility(
+            webview: &WebView,
+            rect: LogicalRect,
+            visible: bool,
+            target_zoom: Option<f64>,
+        ) {
             let wk = webview.webview();
             if !visible {
                 if !wk.isHidden() {
@@ -2419,16 +2864,31 @@ mod native {
             } else if frame_changed {
                 wk.setFrame(target);
             }
+            if let Some(z) = target_zoom {
+                let cur_z = unsafe { wk.pageZoom() };
+                if (cur_z - z).abs() > 0.002 {
+                    unsafe {
+                        wk.setPageZoom(z);
+                    }
+                    let js = format!("if (window.__kwrokSetHostZoom) {{ window.__kwrokSetHostZoom({z:.4}); }}");
+                    safe_eval_fire_and_forget(webview, &js);
+                }
+            }
+        }
+
+        pub fn read_page_zoom(webview: &WebView) -> f64 {
+            let wk = webview.webview();
+            unsafe { wk.pageZoom() }
         }
 
         pub fn safe_set_zoom(webview: &WebView, factor: f64) {
             let wk = webview.webview();
             unsafe {
                 wk.setPageZoom(factor);
-                if (factor - 1.0).abs() < 0.01 {
-                    wk.setMagnification(1.0);
-                }
+                wk.setMagnification(1.0);
             }
+            let js = format!("if (window.__kwrokSetHostZoom) {{ window.__kwrokSetHostZoom({factor:.4}); }}");
+            safe_eval_fire_and_forget(webview, &js);
         }
 
         pub fn is_webview_focused(webview: &WebView) -> bool {
@@ -2642,6 +3102,10 @@ mod native {
             Ok(())
         }
 
+        pub fn reload_bypassing_cache(&self) -> Result<(), String> {
+            Ok(())
+        }
+
         pub fn stop_loading(&self) {}
 
         pub fn go_back(&self) -> Result<(), String> {
@@ -2677,6 +3141,10 @@ mod native {
             None
         }
         pub fn sync_bounds_and_visibility(&self, _rect: LogicalRect, _visible: bool) {}
+        pub fn sync_viewport(&self, _rect: LogicalRect, _visible: bool, _effective_zoom: f64) {}
+        pub fn effective_zoom(&self) -> f64 {
+            1.0
+        }
         pub fn set_zoom(&self, _factor: f64) {}
         pub fn is_focused(&self) -> bool {
             false
@@ -2702,6 +3170,9 @@ mod native {
             Ok(())
         }
         pub fn set_inspect_mode(&self, _active: bool) {}
+        pub fn sync_pins(&self, _pins_json: &str) {}
+        pub fn find_in_page(&self, _query: &str, _backwards: bool, _reset: bool) {}
+        pub fn clear_find(&self) {}
         pub fn capture_snapshot_png<F>(&self, callback: F)
         where
             F: FnOnce(Result<CapturedSnapshot, String>) + Send + 'static,

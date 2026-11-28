@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use axum::{
     Router,
-    http::header,
+    http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect},
     routing::get,
 };
@@ -22,6 +22,7 @@ use kar_desktop::{
     kar_bridge::{KarBridgeEvent, KarCommand},
     mcp_office::{resolve_stdio_bridge_exe, start_office_mcp_server},
     studio_window_options,
+    ui_browser::BrowserViewportPreset,
     workbench::{KarWorkbench, RightPaneSurface, WorkbenchConfig, WorkspaceLayoutMode},
 };
 use serde_json::{Value, json};
@@ -134,6 +135,26 @@ const FLOOD_HTML: &str = r#"<!doctype html>
 const HISTORY_PAGE1_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>HistOne</title></head><body><h1>Step One</h1><a id="to-two" href="/hist-2">Two</a></body></html>"#;
 const HISTORY_PAGE2_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>HistTwo</title></head><body><h1>Step Two</h1><button id="push-three" onclick="history.pushState({}, '', '/hist-3'); document.title='HistThree';">Three</button></body></html>"#;
 const POPUP_CHILD_HTML: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>PopupChild</title></head><body><button id="self-close" onclick="window.close()">Close</button></body></html>"#;
+
+const WIDE_DESKTOP_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Wide Desktop 1250px Portal</title>
+  <style>
+    html, body { margin: 0; padding: 0; }
+    #desktop-wrap { min-width: 1250px; width: 100%; box-sizing: border-box; padding: 24px; display: flex; justify-content: space-between; }
+  </style>
+</head>
+<body>
+  <div id="desktop-wrap">
+    <h1 id="hero-title">边缘节点控制台</h1>
+    <p>亚太边缘节点 · 北美边缘节点</p>
+    <button id="hero-cta" data-component="HeroDeployBtn">立即部署</button>
+  </div>
+</body>
+</html>
+"#;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -256,6 +277,12 @@ fn run_macos_adversarial_suite() {
                 .route("/flood", get(|| async { Html(FLOOD_HTML) }))
                 .route("/hist-1", get(|| async { Html(HISTORY_PAGE1_HTML) }))
                 .route("/hist-2", get(|| async { Html(HISTORY_PAGE2_HTML) }))
+                .route("/wide-desktop", get(|| async { Html(WIDE_DESKTOP_HTML) }))
+                .route("/api/ok", get(|| async { (StatusCode::OK, "ok") }))
+                .route(
+                    "/api/fail",
+                    get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+                )
                 .route(
                     "/clean-download",
                     get(move || {
@@ -525,7 +552,79 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
                 "Browser WebView failed to stay 100% full-bleed after window resize to ({vp_w}x{vp_h}): native_bounds={nb:?}, right_gap={right_edge_gap}, bottom_gap={bottom_edge_gap}"
             ));
         }
+        let expected_fit = tab
+            .viewport
+            .compute_fit_layout(
+                nb.width,
+                nb.height,
+                tab.detected_content_width,
+                tab.device_landscape,
+            )
+            .1
+            * tab.zoom;
+        let actual_zoom = wv.effective_zoom();
+        if (actual_zoom - expected_fit).abs() > 0.025 {
+            return Err(format!(
+                "AutoFit zoom desync at ({vp_w}x{vp_h}): expected {expected_fit:.3}, got {actual_zoom:.3} (nb={nb:?})"
+            ));
+        }
     }
+
+    // 3c. Proportional Mobile `390×844` inside cramped stage (with Console open) + Full-Stage toggle
+    win.resize(size(px(1080.0), px(640.0)));
+    wb_ent.update(cx, |wb, cx| {
+        wb.browser.console_open = true;
+        wb.set_browser_viewport(BrowserViewportPreset::Mobile, cx);
+    });
+    win.refresh();
+    win.draw(cx).clear(cx);
+    // Second draw settles stage_probe -> device card layout
+    win.refresh();
+    win.draw(cx).clear(cx);
+    {
+        let vp_h = f32::from(win.viewport_size().height);
+        let wb = wb_ent.read(cx);
+        let tab = wb.browser.active_tab().ok_or("missing active tab in mobile mode")?;
+        let wv = tab.webview.as_ref().ok_or("missing webview in mobile mode")?;
+        let nb = wv.native_bounds().ok_or("missing native_bounds in mobile mode")?;
+        let z = wv.effective_zoom() as f32;
+        let virtual_w = nb.width / z;
+        let virtual_h = nb.height / z;
+        if nb.y + nb.height > vp_h - 150.0 || (virtual_w - 390.0).abs() > 6.0 || (virtual_h - 844.0).abs() > 6.0 {
+            return Err(format!(
+                "Proportional Mobile 390×844 failed: nb={nb:?}, zoom={z}, virtual=({virtual_w:.1}x{virtual_h:.1}), vp_h={vp_h}"
+            ));
+        }
+    }
+    wb_ent.update(cx, |wb, cx| {
+        wb.browser.console_open = false;
+        wb.set_browser_viewport(BrowserViewportPreset::AutoFit, cx);
+        wb.browser.full_stage = true;
+        cx.notify();
+    });
+    win.refresh();
+    win.draw(cx).clear(cx);
+    {
+        let vp_w = f32::from(win.viewport_size().width);
+        let wb = wb_ent.read(cx);
+        let nb = wb
+            .browser
+            .active_tab()
+            .and_then(|t| t.webview.as_ref())
+            .and_then(|wv| wv.native_bounds())
+            .ok_or("missing native_bounds in full_stage")?;
+        if nb.width < vp_w * 0.70 {
+            return Err(format!(
+                "Full-stage browser did not expand across workspace: vp_w={vp_w}, nb={nb:?}"
+            ));
+        }
+    }
+    wb_ent.update(cx, |wb, cx| {
+        wb.browser.full_stage = false;
+        cx.notify();
+    });
+    win.refresh();
+    win.draw(cx).clear(cx);
 
     // 4. Rapid Subtab Stress: try creating 35 subtabs -> must cap cleanly at MAX_BROWSER_TABS (24)
     wb_ent.update(cx, |wb, cx| {
@@ -1025,7 +1124,92 @@ async fn run_adversarial_mcp_attacks(
         return Err(format!("Vector 11b body mismatch: {evil_body}"));
     }
 
-    // ── Vector 12: Codex-Style Interactive Element Picker (`__kwrokSetInspectMode(true)` -> Click -> Chat Pin) ──
+    // ── Vector 13: 100% Full-Content AutoFit on 1250px Wide Desktop Page in Split Pane ──
+    let _ = call_tool(
+        "browser_open",
+        json!({ "url": format!("http://{http_addr}/wide-desktop") }),
+    )?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (_, metrics_raw) = call_tool(
+        "browser_eval",
+        json!({
+            "expression": "({ innerW: window.innerWidth, scrollW: document.documentElement.scrollWidth })"
+        }),
+    )?;
+    let metrics_v: Value = serde_json::from_str(&metrics_raw).map_err(|e| e.to_string())?;
+    let inner_w = metrics_v["result"]["innerW"].as_f64().unwrap_or(0.0);
+    let scroll_w = metrics_v["result"]["scrollW"].as_f64().unwrap_or(99999.0);
+    if inner_w < 1250.0 || scroll_w > inner_w + 4.0 {
+        return Err(format!(
+            "Vector 13 FAILED 100% AutoFit content display: expected innerW >= 1250 and scrollW <= innerW, got innerW={inner_w}, scrollW={scroll_w} ({metrics_raw})"
+        ));
+    }
+
+    // ── Vector 14: Codex Multi-Element Annotations + Component Detection + Live Pins ──
+    let (_, multi_pick) = call_tool(
+        "browser_eval",
+        json!({
+            "expression": "window.__kwrokSetInspectMode(true); document.getElementById('hero-cta').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); window.__kwrokSetInspectMode(true); document.getElementById('hero-title').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); 'two_pins'"
+        }),
+    )?;
+    if !multi_pick.contains("two_pins") {
+        return Err(format!("Vector 14 FAILED multi-pick: {multi_pick}"));
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (_, st_pins) = call_tool("browser_status", json!({}))?;
+    if !st_pins.contains("\"annotations_count\": 2") {
+        return Err(format!(
+            "Vector 14 FAILED expected annotations_count == 2 in browser_status: {st_pins}"
+        ));
+    }
+    let (_, dom_pins) = call_tool(
+        "browser_eval",
+        json!({
+            "expression": "document.getElementById('__kwrok_pins_host__') ? document.getElementById('__kwrok_pins_host__').children.length : 0"
+        }),
+    )?;
+    let dom_pins_v: Value = serde_json::from_str(&dom_pins).map_err(|e| e.to_string())?;
+    if dom_pins_v["result"].as_u64().unwrap_or(0) < 4 {
+        return Err(format!(
+            "Vector 14 FAILED live visual pin badges not rendered on page: {dom_pins}"
+        ));
+    }
+
+    // ── Vector 15: Zero-DOM-Mutation In-Page Find (`__kwrokFind`) ──
+    let (_, find1) = call_tool(
+        "browser_eval",
+        json!({ "expression": "window.__kwrokFind('边缘节点', false, true)" }),
+    )?;
+    let f1_v: Value = serde_json::from_str(&find1).map_err(|e| e.to_string())?;
+    if f1_v["result"]["total"].as_u64() != Some(3) || f1_v["result"]["current"].as_u64() != Some(1)
+    {
+        return Err(format!("Vector 15 FAILED initial find match count: {find1}"));
+    }
+    let (_, find2) = call_tool(
+        "browser_eval",
+        json!({ "expression": "window.__kwrokFind('边缘节点', false, false)" }),
+    )?;
+    let f2_v: Value = serde_json::from_str(&find2).map_err(|e| e.to_string())?;
+    if f2_v["result"]["current"].as_u64() != Some(2) {
+        return Err(format!("Vector 15 FAILED stepping to next match: {find2}"));
+    }
+
+    // ── Vector 16: Live `fetch` + `XMLHttpRequest` Network Inspector ──
+    let _ = call_tool(
+        "browser_eval",
+        json!({
+            "expression": "fetch('/api/ok'); fetch('/api/fail'); const x = new XMLHttpRequest(); x.open('POST', '/api/fail'); x.send('payload'); 'sent'"
+        }),
+    )?;
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let (_, net_con) = call_tool("browser_console", json!({ "errors_only": true }))?;
+    if !net_con.contains("\"failed_network_count\": 2") || !net_con.contains("\"xhr\"") {
+        return Err(format!(
+            "Vector 16 FAILED capturing fetch + XHR failures in Network Inspector: {net_con}"
+        ));
+    }
+
+    // ── Vector 12: Codex-Style Interactive Element Picker (`__kwrokSetInspectMode(true)` -> Click -> Chat Pin + Focus) ──
     let _ = call_tool(
         "browser_open",
         json!({ "url": format!("http://{http_addr}/hostile-js") }),

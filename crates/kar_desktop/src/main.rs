@@ -701,22 +701,41 @@ fn main() {
                                 .browser
                                 .active_tab()
                                 .map_or_else(String::new, |t| t.title.clone());
-                            wb.pinned_target = Some(kar_desktop::types::SelectionTarget {
-                                tab_id: 1,
-                                file_path: None,
-                                doc_name: kar_desktop::ui_browser::compact_url_display(&url),
-                                kind: kar_desktop::types::OfficeKind::Word,
-                                base_revision: None,
-                                locator: kar_desktop::types::SelectionLocator::WebElement {
-                                    url,
-                                    page_title: title,
-                                    selector: "button#cta-deploy".into(),
-                                    tag_name: "button#cta-deploy.primary-cta".into(),
-                                    bounds_summary: "x=24, y=218, w=164px, h=40px".into(),
-                                    computed_styles: "display: inline-flex; background: rgb(37, 99, 235); radius: 10px".into(),
-                                    html_snippet: "<button id=\"cta-deploy\" class=\"primary-cta\">立即发布 v0.1.0</button>".into(),
-                                },
-                                excerpt: "立即发布 v0.1.0".into(),
+                            if let Some(tab) = wb.browser.active_tab_mut() {
+                                tab.annotations = vec![
+                                    kar_desktop::ui_browser::BrowserAnnotation {
+                                        index: 1,
+                                        url: url.clone(),
+                                        page_title: title.clone(),
+                                        selector: "#cta-deploy".into(),
+                                        tag_name: "button#cta-deploy.primary-cta".into(),
+                                        component_name: "React <DeployButton>".into(),
+                                        text_excerpt: "立即发布 v0.1.0".into(),
+                                        html_snippet: "<button id=\"cta-deploy\" class=\"primary-cta\">立即发布 v0.1.0</button>".into(),
+                                        bounds_summary: "x=24, y=218, w=164px, h=40px".into(),
+                                        computed_styles: "display: inline-flex; background: rgb(37, 99, 235); radius: 10px".into(),
+                                        note: "改成渐变深蓝并加阴影".into(),
+                                    },
+                                    kar_desktop::ui_browser::BrowserAnnotation {
+                                        index: 2,
+                                        url: url.clone(),
+                                        page_title: title.clone(),
+                                        selector: "h1".into(),
+                                        tag_name: "h1".into(),
+                                        component_name: String::new(),
+                                        text_excerpt: title.clone(),
+                                        html_snippet: format!("<h1>{title}</h1>"),
+                                        bounds_summary: "x=24, y=24, w=320px, h=32px".into(),
+                                        computed_styles: "font-weight: 700".into(),
+                                        note: "字号微调更紧凑".into(),
+                                    },
+                                ];
+                                tab.selected_annotation_idx = Some(0);
+                                tab.sync_pins_to_webview();
+                                wb.pinned_target = tab.compose_annotations_target();
+                            }
+                            wb.browser.annotation_editor.update(cx, |ed, cx| {
+                                ed.set_value("改成渐变深蓝并加阴影", window, cx);
                             });
                             cx.notify();
                         }
@@ -748,8 +767,26 @@ fn schedule_screenshot(
     #[cfg(target_os = "macos")]
     if let Some(out) = screenshot_out {
         cx.spawn(async move |cx| {
-            let settle_ms = 520u64.min(delay_ms / 2);
-            let warmup_ms = delay_ms.saturating_sub(settle_ms);
+            let start_ms = 30u64;
+            let mount_ms = 420u64.min(delay_ms / 4);
+            let settle_ms = 620u64.min(delay_ms / 3);
+            let warmup_ms = delay_ms.saturating_sub(start_ms + mount_ms + settle_ms);
+            cx.background_executor()
+                .timer(Duration::from_millis(start_ms))
+                .await;
+            // Kick analytic dock spring (`dock_anim`) on frame 0 in offscreen `--screenshot` mode.
+            let _ = window.update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(mount_ms))
+                .await;
+            // Once `dock_reveal > 0.96`, mount child WKWebView so pages load throughout `warmup_ms`.
+            let _ = window.update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
             cx.background_executor()
                 .timer(Duration::from_millis(warmup_ms))
                 .await;
@@ -759,8 +796,10 @@ fn schedule_screenshot(
             let _ = window.update(cx, |_, window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);
+                window.refresh();
+                window.draw(cx).clear(cx);
                 if let Some(ref wb) = workbench {
-                    wb.read(cx).refresh_active_browser_snapshot();
+                    wb.update(cx, |wb, _| wb.prepare_for_offscreen_screenshot());
                 }
                 let _ = window.render_to_image();
             });

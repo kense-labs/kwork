@@ -231,13 +231,15 @@ impl KarWorkbench {
         );
 
         let has_more = is_office_surface && active_tab.is_some() && !active_is_demo;
-        let left_pad = if single_dock {
+        let browser_full =
+            self.right_surface == RightPaneSurface::Browser && self.browser.full_stage;
+        let left_pad = if single_dock && self.inline_sidebar_reveal < 0.05 {
             macos_traffic_pad(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP
         } else {
             10.
         };
         let right_pad = TITLEBAR_EDGE_INSET + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
-        let header_content = if single_dock && self.thread_details_open {
+        let header_content = if single_dock && !browser_full && self.thread_details_open {
             // Leave the document's Save and More actions in their usual slots.
             let mut controls_w = pane_w - left_pad - right_pad - CTRL_SM_H - 8.;
             if has_more {
@@ -299,7 +301,22 @@ impl KarWorkbench {
                                 }),
                         )
                     })
-                    .when(single_dock, |d| d.child(self.thread_details_toggle(&s, cx)))
+                    .when(browser_full, |d| {
+                        d.child(
+                            soft_button_sm(
+                                "browser-restore-split-header",
+                                loc.pick("恢复并排对话", "Split with chat"),
+                                &s,
+                            )
+                            .on_press(cx, |this, _, cx| {
+                                this.browser.full_stage = false;
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .when(single_dock && !browser_full, |d| {
+                        d.child(self.thread_details_toggle(&s, cx))
+                    })
                     .when(!single_dock, |d| {
                         d.child(icon_button_sm(
                             "office-wide-toggle",
@@ -313,6 +330,20 @@ impl KarWorkbench {
                         )
                         .lit(wide_canvas)
                         .on_press(cx, |this, _, cx| this.toggle_wide_document(cx)))
+                    })
+                    .when(self.right_surface == RightPaneSurface::Browser && !browser_full && !single_dock, |d| {
+                        d.child(
+                            soft_button_sm(
+                                "browser-full-stage-header",
+                                loc.pick("全宽浏览", "Full width"),
+                                &s,
+                            )
+                            .tip(loc.pick("展开浏览器铺满工作区宽度", "Expand browser across full workspace"))
+                            .on_press(cx, |this, _, cx| {
+                                this.browser.full_stage = true;
+                                cx.notify();
+                            }),
+                        )
                     })
                     .when(has_more, |d| {
                         d.child(more_doc_menu)

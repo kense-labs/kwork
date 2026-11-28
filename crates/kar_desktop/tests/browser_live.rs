@@ -502,6 +502,20 @@ fn verify_over_stdio_bridge(
         {
             return Err(format!("external HTTPS load failed: {ext_txt}"));
         }
+        if let Some(out_path) = std::env::var_os("KWROK_SAVE_BAIDU_SHOT") {
+            std::thread::sleep(Duration::from_millis(650));
+            let baidu_shot = rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": { "name": "browser_screenshot", "arguments": {} }
+            }))?;
+            if let Some(b64) = baidu_shot["result"]["content"][1]["data"].as_str()
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+            {
+                let _ = std::fs::write(out_path, bytes);
+            }
+        }
     }
 
     drop(stdin);

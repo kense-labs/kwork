@@ -1348,7 +1348,10 @@ impl KarWorkbench {
                                     .ok();
                                 } else if tab.webview.is_none() && !tab.page_load_failed {
                                     needs_draw = true;
-                                } else if !tab.loading && (step >= 2 || tab.page_load_failed) {
+                                } else if !tab.loading
+                                    && tab.pending_navigation_url.is_none()
+                                    && (step >= 2 || tab.page_load_failed)
+                                {
                                     ready_payload = serde_json::to_string_pretty(&json!({
                                         "status": if tab.page_load_failed { "load_failed" } else { "opened" },
                                         "tab_id": tab.id,
@@ -1423,9 +1426,13 @@ impl KarWorkbench {
                             "can_go_back": t.can_go_back,
                             "can_go_forward": t.can_go_forward,
                             "zoom": t.zoom,
+                            "fit_scale": t.last_fit_scale,
+                            "effective_zoom": t.effective_zoom(),
                             "viewport": t.viewport.label_en(),
+                            "annotations_count": t.annotations.len(),
                             "error_count": t.error_count,
                             "warn_count": t.warn_count,
+                            "failed_network_count": t.failed_network_count,
                             "webview_mounted": t.webview.is_some(),
                         })
                     })
@@ -1584,17 +1591,39 @@ impl KarWorkbench {
                         })
                     })
                     .collect();
+                let failed_requests: Vec<Value> = tab
+                    .network
+                    .iter()
+                    .filter(|n| !errors_only || !n.ok || n.status >= 400 || n.status == 0)
+                    .rev()
+                    .take(limit.min(30))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|n| {
+                        json!({
+                            "method": n.method,
+                            "url": n.url,
+                            "status": n.status,
+                            "ok": n.ok,
+                            "duration_ms": n.duration_ms,
+                            "initiator": n.initiator,
+                            "error": n.error,
+                        })
+                    })
+                    .collect();
                 let payload = json!({
                     "tab_id": tab.id,
                     "url": tab.url,
                     "error_count": tab.error_count,
                     "warn_count": tab.warn_count,
+                    "failed_network_count": tab.failed_network_count,
                     "messages": messages,
+                    "network_requests": failed_requests,
                 });
                 if clear {
-                    tab.console.clear();
-                    tab.error_count = 0;
-                    tab.warn_count = 0;
+                    tab.clear_console();
+                    tab.clear_network();
                 }
                 call.respond(serde_json::to_string_pretty(&payload).map_err(|e| e.to_string()));
                 true
