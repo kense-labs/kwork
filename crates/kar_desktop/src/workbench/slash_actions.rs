@@ -27,6 +27,7 @@ pub(super) enum LocalSlash {
     Search,
     Tasks,
     Share,
+    Issue,
     Delete,
 }
 
@@ -66,7 +67,7 @@ impl KarWorkbench {
         };
         match action {
             New => writer || remote,
-            Search | Tasks => draft || writer || remote,
+            Search | Tasks | Issue => draft || writer || remote,
             Model => {
                 (draft && self.providers.iter().any(ProviderStatusInfo::is_ready))
                     || ((writer || remote) && self.current_chat_info().is_some())
@@ -239,6 +240,11 @@ impl KarWorkbench {
             }
             Tasks => self.open_tasks_inbox_stage(cx),
             Share => self.open_settings(SettingsTab::Remote, cx),
+            Issue => self.open_github_issue_sheet(
+                crate::ui_github_issue::IssueTargetMode::KworkProduct,
+                window,
+                cx,
+            ),
         }
         cx.notify();
     }

@@ -1051,6 +1051,14 @@ pub const KEYBINDING_COMMANDS: &[KeybindingDef] = &[
         label_en: "Settings · Maintenance & logs",
         default_chord: "cmd+shift+l",
     },
+    KeybindingDef {
+        id: "app.github_issue",
+        category_zh: "设置直达",
+        category_en: "Settings Pages",
+        label_zh: "一键提交 GitHub Issue / 反馈问题",
+        label_en: "Submit GitHub Issue / Feedback",
+        default_chord: "cmd+alt+b",
+    },
 ];
 
 /// Convert a normalized chord string (e.g. `"cmd+shift+g"`) into compact macOS glyph notation (`"⌘⇧G"`).

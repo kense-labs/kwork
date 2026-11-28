@@ -1864,16 +1864,36 @@ impl KarWorkbench {
                             )),
                     )
                     .child(
-                        crate::ui_motion::soft_button_sm(
-                            "git-issues-refresh",
-                            loc.pick("刷新议题", "Refresh"),
-                            s,
-                        )
-                        .on_press(cx, move |wb, _, _| {
-                            wb.bridge.send(KarCommand::RefreshForgeData {
-                                workspace: ws_refresh.clone(),
-                            });
-                        }),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                crate::ui_motion::soft_button_sm(
+                                    "git-issues-refresh",
+                                    loc.pick("刷新议题", "Refresh"),
+                                    s,
+                                )
+                                .on_press(cx, move |wb, _, _| {
+                                    wb.bridge.send(KarCommand::RefreshForgeData {
+                                        workspace: ws_refresh.clone(),
+                                    });
+                                }),
+                            )
+                            .child(
+                                crate::ui_motion::primary_button_sm(
+                                    "git-issues-create",
+                                    loc.pick("+ 新建 Issue", "+ New Issue"),
+                                    s,
+                                )
+                                .on_press(cx, |wb, win, cx| {
+                                    wb.open_github_issue_sheet(
+                                        crate::ui_github_issue::IssueTargetMode::WorkspaceRepo,
+                                        win,
+                                        cx,
+                                    );
+                                }),
+                            ),
                     ),
             );
 

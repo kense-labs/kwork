@@ -2351,7 +2351,24 @@ impl KarWorkbench {
             .flex()
             .items_center()
             .justify_between()
-            .child(nav_strip);
+            .gap(px(12.))
+            .child(nav_strip)
+            .child(
+                soft_button(
+                    "maint-submit-gh-issue",
+                    loc.pick("提交 GitHub Issue…", "Submit GitHub Issue…"),
+                    s,
+                )
+                .child(pro_icon(ProIcon::GitBranch, 13., s.text))
+                .on_press(cx, |wb, win, cx| {
+                    wb.settings_open = false;
+                    wb.open_github_issue_sheet(
+                        crate::ui_github_issue::IssueTargetMode::KworkProduct,
+                        win,
+                        cx,
+                    );
+                }),
+            );
 
         if sub_tab == 0 {
             self.sync_log_stream_widget(window, cx);

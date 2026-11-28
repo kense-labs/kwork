@@ -409,6 +409,14 @@ pub enum KarCommand {
         channel: String,
         install: Option<Uuid>,
     },
+    SubmitGitHubIssue {
+        request_id: Uuid,
+        workspace: PathBuf,
+        repo: String,
+        title: String,
+        body: String,
+        labels: Vec<String>,
+    },
     Shutdown,
 }
 
@@ -626,6 +634,11 @@ pub enum KarBridgeEvent {
     StorageInspected(crate::forge_devices_voice::StorageUsageSummary),
     EditorsLoaded(Vec<crate::forge_devices_voice::InstalledEditor>),
     DesktopUpdateChecked(crate::forge_devices_voice::DesktopAppUpdateReport),
+    GitHubIssueSubmitted {
+        request_id: Uuid,
+        workspace: PathBuf,
+        result: Result<crate::ui_github_issue::GitHubIssueSubmitOutcome, String>,
+    },
 }
 
 #[derive(Clone)]
@@ -894,6 +907,7 @@ struct WorkerState {
     prompt_suggestions: kar::PromptSuggestions,
     suggestion_watcher: Option<tokio::task::JoinHandle<()>>,
     planner: Option<planner::PlannerTask>,
+    cached_github_token: Option<String>,
     cmd_tx: async_channel::Sender<KarCommand>,
     evt_tx: async_channel::Sender<KarBridgeEvent>,
 }
@@ -2706,6 +2720,7 @@ async fn worker_loop(
         prompt_suggestions,
         suggestion_watcher: None,
         planner: None,
+        cached_github_token: None,
         cmd_tx,
         evt_tx,
     };
@@ -2909,6 +2924,9 @@ async fn worker_loop(
                 });
             }
             KarCommand::StoreForgeCredentials(credentials) => {
+                if let Some(gh_tok) = credentials.0.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    state.cached_github_token = Some(gh_tok.to_owned());
+                }
                 let engine = state.engine.clone();
                 let events = state.evt_tx.clone();
                 tokio::spawn(async move {
@@ -5832,6 +5850,34 @@ async fn worker_loop(
                 tokio::spawn(async move {
                     let report = crate::forge_devices_voice::check_desktop_app_update(engine, channel, install).await;
                     let _ = evt_tx.send(KarBridgeEvent::DesktopUpdateChecked(report)).await;
+                });
+            }
+            KarCommand::SubmitGitHubIssue {
+                request_id,
+                workspace,
+                repo,
+                title,
+                body,
+                labels,
+            } => {
+                let evt_tx = state.evt_tx.clone();
+                let cached = state.cached_github_token.clone();
+                tokio::spawn(async move {
+                    let result = crate::ui_github_issue::submit_github_issue_async(
+                        repo,
+                        title,
+                        body,
+                        labels,
+                        cached,
+                    )
+                    .await;
+                    let _ = evt_tx
+                        .send(KarBridgeEvent::GitHubIssueSubmitted {
+                            request_id,
+                            workspace,
+                            result,
+                        })
+                        .await;
                 });
             }
             KarCommand::Shutdown => {

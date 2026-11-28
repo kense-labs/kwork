@@ -1618,6 +1618,21 @@ impl KarWorkbench {
                 this.open_settings(SettingsTab::Archived, cx);
             })
             .into_any_element(),
+            menu_icon_item(
+                "side-more-github-issue",
+                ProIcon::GitBranch,
+                loc.pick("提交 GitHub Issue…", "Submit GitHub Issue…"),
+                s,
+            )
+            .child(menu_hint("⌥⌘B", s))
+            .on_press(cx, |this, window, cx| {
+                this.open_github_issue_sheet(
+                    crate::ui_github_issue::IssueTargetMode::KworkProduct,
+                    window,
+                    cx,
+                );
+            })
+            .into_any_element(),
             menu_divider(s).into_any_element(),
             menu_icon_item(
                 "side-more-remote",

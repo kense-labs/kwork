@@ -359,6 +359,17 @@ const LOCAL: &[LocalEntry] = &[
         &[],
     ),
     LocalEntry::new(
+        LocalSlash::Issue,
+        "/issue",
+        ("提交 Issue", "Submit GitHub Issue"),
+        (
+            "一键提交 GitHub Issue 或附带脱敏日志反馈 Kwork 问题",
+            "Submit a GitHub Issue or report a Kwork bug with redacted diagnostics",
+        ),
+        ProIcon::GitBranch,
+        &["/bug", "/feedback"],
+    ),
+    LocalEntry::new(
         LocalSlash::Delete,
         "/delete",
         ("删除对话", "Delete chat"),
@@ -702,6 +713,19 @@ impl KarWorkbench {
                     self.open_url_in_browser(&target, false, window, cx);
                 }
                 cx.notify();
+                true
+            }
+            Some(Command::Local(LocalSlash::Issue)) => {
+                let draft_title = text[token.len()..].trim().to_owned();
+                self.slash.close();
+                self.composer_editor
+                    .update(cx, |ed, cx| ed.set_value("", window, cx));
+                self.open_github_issue_sheet_with_draft(
+                    crate::ui_github_issue::IssueTargetMode::KworkProduct,
+                    (!draft_title.is_empty()).then_some(draft_title),
+                    window,
+                    cx,
+                );
                 true
             }
             Some(cmd @ Command::Local(_)) => {

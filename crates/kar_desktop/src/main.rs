@@ -58,6 +58,7 @@ OPTIONS:
   --open-handoff-sheet         Open the Cross-Runtime Session Handoff modal
   --open-side-question         Open the Ephemeral Side Question sheet
   --open-logs-sheet            Open Settings -> Diagnostics LogStream tab
+  --open-issue-sheet           Open the one-click GitHub Issue composer sheet
   --sidebar-files              Open the Workspace Repo Files TreeView in the right dock
   --open-dropzone              Expand the Start Stage KUI FileDropzone tray
   --brief-rev <REV>            Switch the active Brief showcase card to revision <REV> (e.g. 1 or 2)
@@ -307,6 +308,9 @@ fn parse_cli() -> CliOptions {
             }
             "--open-logs-sheet" => {
                 wb.open_logs_sheet = true;
+            }
+            "--open-issue-sheet" => {
+                wb.open_issue_sheet = true;
             }
             "--sidebar-files" => {
                 wb.sidebar_repo_files = true;

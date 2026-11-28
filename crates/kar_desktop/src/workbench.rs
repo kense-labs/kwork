@@ -413,6 +413,7 @@ pub struct WorkbenchConfig {
     pub open_office_gallery: bool,
     pub open_browser_tab: bool,
     pub initial_browser_url: Option<String>,
+    pub open_issue_sheet: bool,
 }
 
 impl Default for WorkbenchConfig {
@@ -481,6 +482,7 @@ impl Default for WorkbenchConfig {
             open_office_gallery: false,
             open_browser_tab: false,
             initial_browser_url: None,
+            open_issue_sheet: false,
         }
     }
 }
@@ -729,6 +731,7 @@ pub struct KarWorkbench {
     pub side_question_pending: bool,
     pub side_question_last_reply: Option<(String, String)>,
     pub(crate) side_question_capability: Option<(Uuid,String)>,
+    pub github_issue_sheet: crate::ui_github_issue::GitHubIssueSheetState,
     pub logs_sheet_open: bool,
     pub diag_logs: DiagLogRing,
     pub(crate) log_stream_revision: Option<u64>,
@@ -1356,6 +1359,17 @@ impl KarWorkbench {
             )
         });
 
+        let mut github_issue_sheet = crate::ui_github_issue::GitHubIssueSheetState::new(
+            config.open_issue_sheet,
+            ui_locale,
+            window,
+            cx,
+        );
+        if config.open_issue_sheet {
+            github_issue_sheet.detected_workspace_repo =
+                crate::ui_github_issue::detect_workspace_github_repo(&config.workspace_dir);
+        }
+
         let (label, description) = attachment_tray_labels(ui_locale);
         let file_dropzone = cx.new(|cx| {
             FileDropzone::new(label, 32 * 1024 * 1024, 8, cx).with_description(description)
@@ -1720,6 +1734,7 @@ impl KarWorkbench {
             side_question_last_reply: None,
             side_question_capability: None,
             side_question_request: None,
+            github_issue_sheet,
             logs_sheet_open: config.open_logs_sheet,
             diag_logs: DiagLogRing::default(),
             log_stream_widget: None,
@@ -2143,6 +2158,19 @@ impl KarWorkbench {
                     "What should the next agent do first?",
                 ),
             ),
+            (
+                &self.github_issue_sheet.title_input,
+                loc.pick("问题标题", "Issue title"),
+                loc.pick(
+                    "简要概括遇到的问题现象或功能建议…",
+                    "Summarize the bug or feature request…",
+                ),
+            ),
+            (
+                &self.github_issue_sheet.repo_input,
+                loc.pick("目标 GitHub 仓库", "Target GitHub repository"),
+                "owner/repo",
+            ),
         ] {
             input.update(cx, |field, cx| field.set_label_and_hint(label, hint, cx));
         }
@@ -2390,7 +2418,10 @@ impl KarWorkbench {
         if self.command_palette_open {
             self.close_command_palette(window, cx);
         } else {
-            let origin = if self.settings_open || self.handoff_sheet_open || self.side_question_open
+            let origin = if self.settings_open
+                || self.handoff_sheet_open
+                || self.side_question_open
+                || self.github_issue_sheet.open
             {
                 self.overlay_return_focus.clone()
             } else {
@@ -2523,6 +2554,11 @@ impl KarWorkbench {
             "handoff_chat" => self.toggle_handoff_sheet(cx),
             "side_question" => self.toggle_side_question_sheet(cx),
             "logs_stream" => self.open_settings(SettingsTab::Logs, cx),
+            "github_issue" => self.open_github_issue_sheet(
+                crate::ui_github_issue::IssueTargetMode::KworkProduct,
+                window,
+                cx,
+            ),
             "insert_brief" => self.insert_showcase_brief(cx),
             "context_inspector" => {
                 self.toggle_menu(Menu::ContextUsage, cx);
@@ -3608,6 +3644,71 @@ impl KarWorkbench {
             KarBridgeEvent::DesktopUpdateChecked(report) => {
                 self.notify_toast(report.status_message.clone(), cx);
                 self.desktop_update_report = Some(report);
+            }
+            KarBridgeEvent::GitHubIssueSubmitted {
+                request_id,
+                workspace,
+                result,
+            } => {
+                if self.github_issue_sheet.pending_request == Some(request_id) {
+                    self.github_issue_sheet.pending_request = None;
+                    match result {
+                        Ok(crate::ui_github_issue::GitHubIssueSubmitOutcome::CreatedViaApi {
+                            repo,
+                            number,
+                            url,
+                        }) => {
+                            let label = if number > 0 {
+                                format!("{repo}#{number}")
+                            } else {
+                                repo.clone()
+                            };
+                            self.github_issue_sheet.last_created = Some((label.clone(), url));
+                            self.github_issue_sheet
+                                .title_input
+                                .update(cx, |inp, cx| inp.set_value("", window, cx));
+                            self.github_issue_sheet
+                                .body_editor
+                                .update(cx, |ed, cx| ed.set_value("", window, cx));
+                            if self.github_issue_sheet.detected_workspace_repo.as_deref()
+                                == Some(repo.as_str())
+                            {
+                                self.bridge.send(KarCommand::RefreshForgeData { workspace });
+                            }
+                            self.notify_toast(
+                                format!(
+                                    "{} {label}",
+                                    self.ui_locale.pick(
+                                        "已成功提交 GitHub Issue：",
+                                        "Created GitHub Issue:",
+                                    )
+                                ),
+                                cx,
+                            );
+                        }
+                        Ok(crate::ui_github_issue::GitHubIssueSubmitOutcome::FallbackWebUrl {
+                            url,
+                            full_markdown,
+                            ..
+                        }) => {
+                            if !full_markdown.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(full_markdown));
+                            }
+                            cx.open_url(&url);
+                            self.github_issue_sheet.open = false;
+                            self.notify_toast(
+                                self.ui_locale.pick(
+                                    "已打开预填好的 GitHub Issue 页面（完整描述已复制到剪贴板）",
+                                    "Opened pre-filled GitHub Issue page (body copied to clipboard)",
+                                ),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            self.notify_warning(format!("提交 Issue 失败：{err}"), cx);
+                        }
+                    }
+                }
             }
         }
         cx.notify();
@@ -5593,7 +5694,11 @@ impl KarWorkbench {
         let cmd = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
         let shift = ev.keystroke.modifiers.shift;
         let key = ev.keystroke.key.as_str();
-        if self.settings_open || self.handoff_sheet_open || self.side_question_open {
+        if self.settings_open
+            || self.handoff_sheet_open
+            || self.side_question_open
+            || self.github_issue_sheet.open
+        {
             if key == "escape" && self.open_menu.take().is_some() {
                 cx.notify();
                 cx.stop_propagation();
@@ -5604,6 +5709,9 @@ impl KarWorkbench {
                 cx.stop_propagation();
             } else if cmd && key == "k" {
                 self.toggle_command_palette(window, cx);
+                cx.stop_propagation();
+            } else if self.github_issue_sheet.open && cmd && key == "enter" {
+                self.submit_github_issue_now(false, cx);
                 cx.stop_propagation();
             }
             return;
@@ -5691,6 +5799,7 @@ impl KarWorkbench {
                     cx.notify();
                 }
                 "chat.side_question" => self.toggle_side_question_sheet(cx),
+                "app.github_issue" => self.toggle_github_issue_sheet(window, cx),
                 "chat.voice_dictate" => {
                     if !ev.is_held {
                         if self.prefs.voice_dictation_mode == crate::prefs::DictationTriggerMode::Hold {
@@ -5939,6 +6048,7 @@ impl KarWorkbench {
                 || self.usage_sheet_open
                 || self.handoff_sheet_open
                 || self.side_question_open
+                || self.github_issue_sheet.open
                 || self.logs_sheet_open
                 || self.open_menu.is_some())
         {
@@ -7013,6 +7123,7 @@ impl KarWorkbench {
         self.usage_sheet_open = false;
         self.handoff_sheet_open = false;
         self.side_question_open = false;
+        self.github_issue_sheet.open = false;
         self.logs_sheet_open = false;
         self.open_menu = None;
         cx.notify();
@@ -7288,7 +7399,10 @@ impl Render for KarWorkbench {
             self.hide_all_browser_webviews();
             return screen;
         }
-        let overlay_open = self.settings_open || self.handoff_sheet_open || self.side_question_open;
+        let overlay_open = self.settings_open
+            || self.handoff_sheet_open
+            || self.side_question_open
+            || self.github_issue_sheet.open;
         if overlay_open && self.overlay_return_focus.is_none() {
             self.overlay_return_focus = Some(
                 window
@@ -7591,6 +7705,7 @@ impl Render for KarWorkbench {
         let settings_sheet = self.render_settings_modal(&s, window, cx);
         let handoff_sheet = self.render_handoff_modal(&s, window, cx);
         let side_question_sheet = self.render_side_question_modal(&s, window, cx);
+        let issue_sheet = self.render_github_issue_modal(&s, window, cx);
         let toast_layer = render_toast(self.toast.as_ref(), &s, window, cx);
         let delete_undo = if self.sidebar_open { None } else { self.render_delete_undo(&s, cx) };
 
@@ -7618,6 +7733,7 @@ impl Render for KarWorkbench {
                         && !this.settings_open
                         && !this.handoff_sheet_open
                         && !this.side_question_open
+                        && !this.github_issue_sheet.open
                     {
                         this.set_sidebar_open(false, cx);
                         cx.stop_propagation();
@@ -7712,6 +7828,7 @@ impl Render for KarWorkbench {
             .child(settings_sheet)
             .child(handoff_sheet)
             .child(side_question_sheet)
+            .child(issue_sheet)
             .child(self.http_dialog.clone())
             .child(self.goal_dialog.clone())
             .child(self.rename_dialog.clone())
@@ -8040,6 +8157,15 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: "⇧⌘L",
         icon: ProIcon::Memory,
         keywords: "logs diagnostics stream trace 日志 诊断 事件",
+    },
+    PaletteItem {
+        id: "github_issue",
+        label: "一键提交 GitHub Issue / 反馈问题…",
+        label_en: "Submit GitHub Issue / Feedback…",
+        section: "系统与设置",
+        shortcut: "⌥⌘B",
+        icon: ProIcon::GitBranch,
+        keywords: "github issue bug report feedback 提交 问题 反馈 议题 缺陷",
     },
     PaletteItem {
         id: "start_http",
