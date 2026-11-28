@@ -41,8 +41,8 @@ pub fn primary_pair<A: gpui_kit::Action + Clone>(
     ]
 }
 
-/// A shortcut label written for Linux ("Ctrl+Shift+B", "Ctrl K") as shown on
-/// this platform: "⌘⇧B", "⌘K" on macOS.
+/// A shortcut label written for Linux ("Ctrl+Shift+B", "Ctrl K", "ctrl-z", "ctrl--")
+/// as shown on this platform: "⇧⌘B", "⌘K", "⌘Z", "⌘-" on macOS.
 pub fn label(keys: &str) -> String {
     if cfg!(target_os = "macos") {
         mac_label(keys)
@@ -51,9 +51,50 @@ pub fn label(keys: &str) -> String {
     }
 }
 
+/// Convert embedded `" · Ctrl+..."` shortcut suffixes inside already-translated
+/// tooltip/menu strings (`"加粗 · Ctrl+B"` -> `"加粗 · ⌘B"`) on macOS.
+pub fn localize_embedded_shortcut(text: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return text.to_owned();
+    }
+    if let Some((head, tail)) = text.rsplit_once(" · ")
+        && (tail.contains("Ctrl") || tail.contains("Alt") || tail.contains("Shift"))
+    {
+        // Keep trailing parenthetical notes untouched when present, e.g. "Tab / Shift+Tab..."
+        if !tail.contains(' ') || tail.contains(" / ") {
+            return format!("{head} · {}", mac_label(tail));
+        }
+    }
+    text.to_owned()
+}
+
+fn split_shortcut_tokens(part: &str) -> Vec<String> {
+    let trimmed = part.trim();
+    if let Some(prefix) = trimmed.strip_suffix("--") {
+        let mut out = split_shortcut_tokens(prefix.trim_end_matches(['+', '-']));
+        out.push("-".to_owned());
+        return out;
+    }
+    if let Some(prefix) = trimmed.strip_suffix("+-") {
+        let mut out = split_shortcut_tokens(prefix);
+        out.push("-".to_owned());
+        return out;
+    }
+    let sep: &[char] = if trimmed.contains('-') && trimmed != "-" {
+        &['+', '-', ' ']
+    } else {
+        &['+', ' ']
+    };
+    trimmed
+        .split(sep)
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn mac_label(keys: &str) -> String {
-    if keys.contains("Tab") {
-        return keys.replace("Ctrl", "⌃");
+    if keys.contains("Tab") || keys.contains("tab") {
+        return keys.replace("Ctrl", "⌃").replace("ctrl-", "⌃+");
     }
     let mut out = String::new();
     // Labels list several shortcuts as "Ctrl+Z / Ctrl+Y"; keep separators.
@@ -61,15 +102,26 @@ fn mac_label(keys: &str) -> String {
         if i > 0 {
             out.push_str(" / ");
         }
-        let words: Vec<&str> = part.split(['+', ' ']).filter(|w| !w.is_empty()).collect();
+        let words = split_shortcut_tokens(part);
         let mut mods = String::new();
         let mut rest = Vec::new();
         for w in words {
-            match w {
-                "Ctrl" | "Super" | "Cmd" => mods.push('⌘'),
-                "Shift" => mods.push('⇧'),
-                "Alt" => mods.push('⌥'),
-                other => rest.push(other),
+            match w.to_ascii_lowercase().as_str() {
+                "ctrl" | "super" | "cmd" => mods.push('⌘'),
+                "shift" => mods.push('⇧'),
+                "alt" | "opt" | "option" => mods.push('⌥'),
+                _ => {
+                    let key_disp = if w.len() == 1 {
+                        w.to_ascii_uppercase()
+                    } else if w.starts_with('f')
+                        && w[1..].chars().all(|c| c.is_ascii_digit())
+                    {
+                        w.to_ascii_uppercase()
+                    } else {
+                        w
+                    };
+                    rest.push(key_disp);
+                }
             }
         }
         // Order modifiers as macOS does: ⌃⌥⇧⌘.
@@ -119,6 +171,19 @@ mod tests {
         assert_eq!(mac_label("Ctrl+Alt+N"), "⌥⌘N");
         assert_eq!(mac_label("Ctrl+Z / Ctrl+Y"), "⌘Z / ⌘Y");
         assert_eq!(mac_label("F4"), "F4");
+        assert_eq!(mac_label("f4"), "F4");
+        assert_eq!(mac_label("ctrl-z"), "⌘Z");
+        assert_eq!(mac_label("ctrl-="), "⌘=");
+        assert_eq!(mac_label("ctrl--"), "⌘-");
+        assert_eq!(mac_label("Ctrl+-"), "⌘-");
+        assert_eq!(mac_label("ctrl-shift-o"), "⇧⌘O");
         assert_eq!(mac_label("Ctrl+Tab"), "⌃+Tab");
+        if cfg!(target_os = "macos") {
+            assert_eq!(localize_embedded_shortcut("加粗 · Ctrl+B"), "加粗 · ⌘B");
+            assert_eq!(
+                localize_embedded_shortcut("标题 1 · Ctrl+Alt+1"),
+                "标题 1 · ⌥⌘1"
+            );
+        }
     }
 }

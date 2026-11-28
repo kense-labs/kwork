@@ -2591,47 +2591,56 @@ impl SlidesView {
                         },
                     )
                     .size_full();
-                    // The thumbnail is a small page: shadow and hairline
-                    // border; the current one gets an accent ring and row.
+                    // The thumbnail sits inside a subtle inset pill row: quiet surface fill
+                    // on selection, crisp rounded thumbnail card, and an accent ring.
                     h_flex()
                         .id(("slide-thumb", i))
                         .h(row_height)
                         .w_full()
-                        .px(SPACE_4)
-                        .gap(SPACE_3)
+                        .px(SPACE_3)
                         .items_center()
-                        .when(current, |d| d.bg(t.selected))
-                        .when(!current, |d| d.hover(|d| d.bg(t.hover)))
                         .when(drop_here, |d| d.border_t_2().border_color(t.accent))
                         .child(
-                            div()
-                                .w(SPACE_7)
-                                .flex_none()
-                                .text_size(FONT_CAPTION)
-                                .text_color(if current { t.accent } else { t.fg_dim })
-                                .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                .child(format!("{}", i + 1)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(thumb.width)
-                                .h(thumb.height)
-                                .rounded(RADIUS_SM)
-                                .border_2()
-                                .border_color(if current {
-                                    t.accent
-                                } else {
-                                    transparent_black()
-                                })
+                            h_flex()
+                                .size_full()
+                                .px(SPACE_2)
+                                .gap(SPACE_3)
+                                .rounded(RADIUS_MD)
+                                .items_center()
+                                .cursor_pointer()
+                                .when(current, |d| d.bg(t.surface))
+                                .when(!current, |d| d.hover(|d| d.bg(t.hover)))
                                 .child(
                                     div()
-                                        .size_full()
-                                        .border_1()
-                                        .border_color(t.border_strong)
-                                        .shadow(t.shadow(Elevation::Raised))
-                                        .overflow_hidden()
-                                        .child(thumb_canvas),
+                                        .w(SPACE_6)
+                                        .flex_none()
+                                        .text_size(FONT_CAPTION)
+                                        .text_color(if current { t.fg } else { t.fg_dim })
+                                        .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                        .child(format!("{}", i + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(thumb.width)
+                                        .h(thumb.height)
+                                        .rounded(RADIUS_SM)
+                                        .border_2()
+                                        .border_color(if current {
+                                            t.accent
+                                        } else {
+                                            transparent_black()
+                                        })
+                                        .child(
+                                            div()
+                                                .size_full()
+                                                .rounded(px(2.))
+                                                .border_1()
+                                                .border_color(t.border_strong)
+                                                .shadow(t.shadow(Elevation::Raised))
+                                                .overflow_hidden()
+                                                .child(thumb_canvas),
+                                        ),
                                 ),
                         )
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {

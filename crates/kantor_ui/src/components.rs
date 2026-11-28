@@ -72,11 +72,11 @@ pub fn icon_button(
 }
 
 /// Tooltip text for a control: the action, then its shortcut if it has one
-/// (`Bold · Ctrl+B`).
+/// (`Bold · Ctrl+B` -> `Bold · ⌘B` on macOS).
 pub fn tip_text(label: &str, shortcut: Option<&str>) -> String {
     match shortcut {
         Some(keys) if !keys.is_empty() => format!("{label} · {}", crate::keys::label(keys)),
-        _ => label.to_owned(),
+        _ => crate::keys::localize_embedded_shortcut(label),
     }
 }
 

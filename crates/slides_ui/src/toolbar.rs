@@ -5,7 +5,8 @@
 use docs_engine::Toggle;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{
-    button::Button,
+    Sizable as _,
+    button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
 };
@@ -32,7 +33,7 @@ fn tool(
 ) -> Button {
     let view = cx.entity().downgrade();
     icon_button(id, icon, active, cx)
-        .tooltip(tip)
+        .tooltip(kantor_ui::keys::localize_embedded_shortcut(tip))
         .on_click(move |_, window, cx| {
             let _ = view.update(cx, |v, cx| {
                 run(v, window, cx);
@@ -50,10 +51,33 @@ fn separator(cx: &App) -> Div {
         .bg(tokens(cx).border)
 }
 
-pub(crate) fn render(view: &SlidesView, cx: &mut Context<SlidesView>) -> Div {
+pub(crate) fn render(view: &SlidesView, cx: &mut Context<SlidesView>) -> Stateful<Div> {
     let t = tokens(cx);
+    let zoom_label = format!("{:.0}%", view.zoom() * 100.0);
+    let reset_zoom = {
+        let weak = cx.entity().downgrade();
+        Button::new("slides-zoom-fit")
+            .ghost()
+            .xsmall()
+            .tab_stop(false)
+            .h(CONTROL_SM)
+            .px(SPACE_3)
+            .text_size(FONT_SMALL)
+            .text_color(t.fg_muted)
+            .tooltip(kantor_ui::keys::localize_embedded_shortcut(i18n::t("Fit Page")))
+            .label(zoom_label)
+            .on_click(move |_, window, cx| {
+                let _ = weak.update(cx, |v, cx| {
+                    v.zoom_to_fit(cx);
+                    v.focus(window, cx);
+                });
+            })
+    };
     h_flex()
+        .id("slides-toolbar-strip")
         .flex_none()
+        .w_full()
+        .overflow_x_scroll()
         .h(CONTROL_LG + SPACE_3)
         .px(SPACE_4)
         .gap(SPACE_1)
@@ -180,7 +204,7 @@ pub(crate) fn render(view: &SlidesView, cx: &mut Context<SlidesView>) -> Div {
                             let editor = editor.clone();
                             let run = *run;
                             menu = menu.item(
-                                PopupMenuItem::new(*label)
+                                PopupMenuItem::new(kantor_ui::keys::localize_embedded_shortcut(label))
                                     .icon(icon.clone())
                                     .checked(*active)
                                     .on_click(move |_, window, cx| {
@@ -204,6 +228,24 @@ pub(crate) fn render(view: &SlidesView, cx: &mut Context<SlidesView>) -> Div {
             }
         })
         .child(div().flex_1())
+        .child(tool(
+            "slides-zoom-out",
+            Lucide::ZoomOut,
+            i18n::t("Zoom out · Ctrl+-"),
+            false,
+            |v, _, cx| v.zoom_by(1.0 / ZOOM_STEP, cx),
+            cx,
+        ))
+        .child(reset_zoom)
+        .child(tool(
+            "slides-zoom-in",
+            Lucide::ZoomIn,
+            i18n::t("Zoom in · Ctrl+="),
+            false,
+            |v, _, cx| v.zoom_by(ZOOM_STEP, cx),
+            cx,
+        ))
+        .child(separator(cx))
         .child(tool(
             "slides-notes",
             Lucide::NotepadText,

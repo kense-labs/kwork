@@ -392,7 +392,7 @@ pub(crate) fn swatch_popover(
 }
 
 /// The toolbar row for the active cell.
-pub(crate) fn render(active: &Active, compact: bool, cx: &mut Context<SheetsView>) -> Div {
+pub(crate) fn render(active: &Active, compact: bool, cx: &mut Context<SheetsView>) -> Stateful<Div> {
     let t = tokens(cx);
     let style = active.style;
     let current = style.number_format();
@@ -404,7 +404,10 @@ pub(crate) fn render(active: &Active, compact: bool, cx: &mut Context<SheetsView
     };
 
     let mut row = h_flex()
+        .id("sheets-toolbar-strip")
         .flex_none()
+        .w_full()
+        .overflow_x_scroll()
         .h(CONTROL_LG)
         .gap(SPACE_1)
         .px(SPACE_4)
@@ -711,7 +714,7 @@ fn view_items(mut menu: PopupMenu, view: &WeakEntity<SheetsView>, pbp: bool) -> 
         let text = if keys.is_empty() {
             i18n::t(label).to_owned()
         } else {
-            format!("{}  ({keys})", i18n::t(label))
+            format!("{}  ({})", i18n::t(label), kantor_ui::keys::label(keys))
         };
         menu = menu.item(PopupMenuItem::new(text).on_click(move |_, window, cx| {
             let _ = view.update(cx, |v, cx| v.grid_command(command, window, cx));
@@ -743,7 +746,7 @@ fn table_items(mut menu: PopupMenu, view: &WeakEntity<SheetsView>) -> PopupMenu 
         let text = if keys.is_empty() {
             i18n::t(label).to_owned()
         } else {
-            format!("{}  ({keys})", i18n::t(label))
+            format!("{}  ({})", i18n::t(label), kantor_ui::keys::label(keys))
         };
         menu = menu.item(PopupMenuItem::new(text).on_click(move |_, window, cx| {
             let _ = view.update(cx, |v, cx| run(v, window, cx));
@@ -792,7 +795,7 @@ fn pivot_items(mut menu: PopupMenu, view: &WeakEntity<SheetsView>) -> PopupMenu 
         let text = if keys.is_empty() {
             i18n::t(label).to_owned()
         } else {
-            format!("{}  ({keys})", i18n::t(label))
+            format!("{}  ({})", i18n::t(label), kantor_ui::keys::label(keys))
         };
         menu = menu.item(PopupMenuItem::new(text).on_click(move |_, window, cx| {
             let _ = view.update(cx, |v, cx| run(v, window, cx));

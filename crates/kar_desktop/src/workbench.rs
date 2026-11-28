@@ -7650,6 +7650,16 @@ impl Render for KarWorkbench {
                     this.bottom_terminal_anim.reset(next_h);
                     cx.notify();
                 }
+                if this.browser.dragging_devtools
+                    && let Some((start_y, start_h)) = this.browser.devtools_drag_anchor
+                {
+                    let dy = start_y - f32::from(ev.position.y);
+                    let max_h = (f32::from(window.viewport_size().height) - 220.)
+                        .clamp(crate::ui_browser::DEVTOOLS_MIN_H, crate::ui_browser::DEVTOOLS_MAX_H);
+                    this.browser.devtools_height =
+                        (start_h + dy).clamp(crate::ui_browser::DEVTOOLS_MIN_H, max_h);
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -7659,6 +7669,11 @@ impl Render for KarWorkbench {
                         this.terminal_drag_anchor = None;
                         this.prefs.bottom_terminal_h = this.bottom_terminal_h;
                         this.save_prefs();
+                        cx.notify();
+                    }
+                    if this.browser.dragging_devtools {
+                        this.browser.dragging_devtools = false;
+                        this.browser.devtools_drag_anchor = None;
                         cx.notify();
                     }
                 }),

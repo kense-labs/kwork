@@ -236,6 +236,31 @@ impl OfficeTab {
         }
     }
 
+    /// Live structural telemetry for the document context bar (pages/words for Word,
+    /// Sum/Avg/Count for multi-cell Excel selections, slide count for PPT, page ratio for PDF).
+    pub fn live_telemetry(&self, cx: &App) -> Option<String> {
+        match &self.view {
+            OfficeEditorView::Word(e) => {
+                let loc = e.read(cx).location();
+                (!loc.trim().is_empty()).then_some(loc)
+            }
+            OfficeEditorView::Excel(e) => {
+                let v = e.read(cx);
+                v.selection_summary(cx)
+                    .or_else(|| v.pivot_status(cx))
+                    .or_else(|| v.calc_status(cx))
+            }
+            OfficeEditorView::Ppt(e) => {
+                let loc = e.read(cx).location();
+                (!loc.trim().is_empty()).then_some(loc)
+            }
+            OfficeEditorView::Pdf(e) => {
+                let loc = e.read(cx).location();
+                (!loc.trim().is_empty()).then_some(loc)
+            }
+        }
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         match &self.view {
             OfficeEditorView::Word(e) => e.update(cx, |v, cx| v.focus(window, cx)),
@@ -762,7 +787,7 @@ pub fn materialize_coedit_demo_files(demo_dir: &Path) -> Result<(PathBuf, PathBu
     // 1. Word demo: release schedule with date + owner in the same paragraph.
     let word_path = demo_dir.join("demo_coedit_schedule.docx");
     let mut doc = Document::from_paragraphs(vec![
-        Paragraph::new("Kwrok 发布排期纪要（演示数据）"),
+        Paragraph::new("Kwork 发布排期纪要（演示数据）"),
         Paragraph::new("发布排期：日期 2026-11-24，负责人：待定，状态：评审中"),
         Paragraph::new("回归范围：聊天时间线、Office 本地保存重开、人机双写裁决。"),
     ]);

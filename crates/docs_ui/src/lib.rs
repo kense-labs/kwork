@@ -539,6 +539,8 @@ pub struct DocsView {
     comment_edit: Option<review::CommentEdit>,
     /// The markup column with comment cards.
     comments_visible: bool,
+    /// True once the user explicitly toggled comment visibility in the Review menu.
+    user_toggled_comments: bool,
     /// A margin, indent or tab stop being dragged on the ruler.
     ruler_drag: Option<ruler::Drag>,
     /// The kind of tab stop a click on the ruler sets (the selector at
@@ -679,6 +681,7 @@ impl DocsView {
             hf_menu: None,
             comment_edit: None,
             comments_visible: true,
+            user_toggled_comments: false,
             ruler_drag: None,
             ruler_tab: docs_engine::TabKind::Left,
             tab_menu: None,
@@ -2395,6 +2398,7 @@ fn paint_frame(f: &Frame, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut 
             let pb = rect(page, [0., 0., page_w, page_h]);
             window.paint_drop_shadows(pb, Corners::default(), &shadow);
             window.paint_quad(fill(pb, f.t.paper));
+            window.paint_quad(outline(pb, f.t.border, BorderStyle::Solid));
             let mut text_box =
                 |window: &mut Window, l: &docs_pdf::StoryLayout, (x, y): (f32, f32)| {
                     let mut bridge = f.bridge.borrow_mut();

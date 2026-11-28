@@ -163,9 +163,18 @@ impl DocsView {
     /// Whether the markup column shows (the document has comments or
     /// changes shown in balloons).
     pub(crate) fn markup_visible(&self) -> bool {
-        self.comments_visible
+        if self.comment_edit.is_some() {
+            return true;
+        }
+        let vw = f32::from(self.viewport.get().size.width);
+        let narrow_split = vw > 0.0 && vw < 750.0;
+        let show = if narrow_split && !self.user_toggled_comments {
+            false
+        } else {
+            self.comments_visible
+        };
+        show
             && (!self.main_doc().comments().is_empty()
-                || self.comment_edit.is_some()
                 || self.main_doc().changes().iter().any(|c| {
                     c.kind == docs_engine::RevKind::Format
                         || (c.kind == docs_engine::RevKind::Insert
@@ -174,7 +183,9 @@ impl DocsView {
     }
 
     pub fn toggle_comments_doc(&mut self, cx: &mut Context<Self>) {
-        self.comments_visible = !self.comments_visible;
+        let currently_shown = self.markup_visible();
+        self.user_toggled_comments = true;
+        self.comments_visible = !currently_shown;
         self.clamp_scroll();
         cx.notify();
     }

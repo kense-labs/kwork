@@ -13,9 +13,15 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{prelude::*, *};
-use kui::primitives::{
-    editor::{EditEvent, Editor, InputMode},
-    pro_icons::{ProIcon, pro_icon, pro_symbol},
+use kui::{
+    components::pro_chrome::{
+        pro_ease, pro_fold, pro_mix_color, pro_presence, pro_spring_f32, pro_view_transition_fill,
+    },
+    primitives::{
+        editor::{EditEvent, Editor, InputMode},
+        family::disabled_motion,
+        pro_icons::{ProIcon, pro_icon, pro_symbol},
+    },
 };
 use kwrok_webview::{
     BrowserIpcEvent, BrowserWebView, CapturedSnapshot, ConsoleLevel, LogicalRect, WebViewEvent,
@@ -27,14 +33,18 @@ use crate::{
     ui_motion::{
         MenuPlacement, Tactile, close_button, icon_button_sm, menu_caption, menu_check,
         menu_divider, menu_hint, menu_host, menu_icon_item, menu_item, primary_button_sm,
+        selection::{Group, Item, SelectionStrip},
         soft_button_sm, spinner, text_button_sm,
     },
     ui_primitives::{
-        CTRL_H, CTRL_SM_H, FS_CONTROL, FS_META, FS_SECTION, FS_TAG, FS_UI, ICON_SM, R_CARD,
-        R_CTRL, R_PILL, R_SM, StudioPalette, card_box, mono_font, sub_card_box, tnum_features,
+        CTRL_H, CTRL_SM_H, FS_CONTROL, FS_META, FS_SECTION, FS_TAG, FS_TITLE, FS_UI, ICON_SM,
+        ICON_XS, R_CARD, R_CTRL, R_PILL, R_SM, StudioPalette, card_box, mono_font, tnum_features,
     },
     workbench::{KarWorkbench, MainStageView, Menu, RightPaneSurface, WorkspaceLayoutMode},
 };
+
+pub(crate) const DEVTOOLS_MIN_H: f32 = 136.0;
+pub(crate) const DEVTOOLS_MAX_H: f32 = 460.0;
 
 const MAX_CONSOLE_ITEMS: usize = 200;
 const MAX_NETWORK_ITEMS: usize = 200;
@@ -542,6 +552,9 @@ pub struct BrowserHost {
     pub find_editor: Entity<Editor>,
     pub console_open: bool,
     pub console_tall: bool,
+    pub devtools_height: f32,
+    pub(crate) dragging_devtools: bool,
+    pub(crate) devtools_drag_anchor: Option<(f32, f32)>,
     pub devtools_tab: BrowserDevToolsTab,
     pub console_errors_only: bool,
     pub network_failures_only: bool,
@@ -567,26 +580,26 @@ impl BrowserHost {
 
         let address_editor = cx.new(|cx| {
             let mut ed = Editor::new(
-                "输入网址、:端口号 或搜索词…",
+                "输入网址、端口或搜索…",
                 InputMode::Single,
                 window,
                 cx,
             );
-            ed.set_placeholder("输入网址、localhost:5173 或搜索词…");
+            ed.set_placeholder("输入网址、端口或搜索…");
             ed.font_size = FS_CONTROL;
             ed
         });
 
         let eval_editor = cx.new(|cx| {
             let mut ed = Editor::new("执行 JavaScript 表达式…", InputMode::Single, window, cx);
-            ed.set_placeholder("输入 JS 表达式回车执行，例如 document.title");
+            ed.set_placeholder("输入 JS 表达式回车执行，如 document.title");
             ed.font_size = FS_META;
             ed
         });
 
         let annotation_editor = cx.new(|cx| {
             let mut ed = Editor::new("输入对该元素的修改批注…", InputMode::Single, window, cx);
-            ed.set_placeholder("输入对该元素的修改意见（如：改成圆角深蓝、居中对齐），回车保存批注…");
+            ed.set_placeholder("补充修改批注（如：改为圆角深蓝、调整间距），回车保存…");
             ed.font_size = FS_META;
             ed
         });
@@ -713,6 +726,9 @@ impl BrowserHost {
             find_editor,
             console_open: false,
             console_tall: false,
+            devtools_height: 204.0,
+            dragging_devtools: false,
+            devtools_drag_anchor: None,
             devtools_tab: BrowserDevToolsTab::Console,
             console_errors_only: false,
             network_failures_only: false,
@@ -2903,73 +2919,42 @@ impl KarWorkbench {
         let has_live_page = !active_url.is_empty();
         let compact_toolbar = pane_w < 580.;
 
-        // ── 1. Multi-Tab Strip (shown when 2+ browser tabs exist) ─────────────
-        let subtab_bar = (tab_count > 1).then(|| {
-            let mut row = div()
-                .id("browser-subtabs-scroll")
-                .h(px(33.))
-                .px(px(8.))
-                .border_b_1()
-                .border_color(s.line_soft)
-                .bg(s.tray.opacity(0.65))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .overflow_x_scroll();
-
+        // ── 1. Multi-Tab Strip (smooth spring pill indicator + fold disclosure) ─
+        let show_subtabs = tab_count > 1;
+        let subtab_strip_el = show_subtabs.then(|| {
+            let mut items = Vec::with_capacity(tab_count);
             for (idx, t) in self.browser.tabs.iter().enumerate() {
                 let selected = idx == active_idx;
                 let tid = t.id;
                 let title = t.display_title(zh);
                 let loading = t.loading;
-                let pill = div()
-                    .h(px(25.))
-                    .pl(px(8.))
-                    .pr(px(4.))
-                    .rounded(px(R_SM))
-                    .bg(if selected {
-                        s.card
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        s.line_strong
-                    } else {
-                        gpui::transparent_black()
-                    })
+                let icon_el = if loading {
+                    spinner(11., s.pro.accent_info, window, cx).into_any_element()
+                } else {
+                    pro_icon(ProIcon::Globe, 12., if selected { s.ink } else { s.muted })
+                };
+                let label_node = div()
                     .flex()
                     .items_center()
                     .gap(px(5.))
+                    .child(icon_el)
                     .child(
-                        Tactile::ghost(("browser-subtab", tid as usize), s)
-                            .h(px(22.))
-                            .px(px(2.))
-                            .gap(px(5.))
-                            .child(if loading {
-                                spinner(11., s.pro.accent_info, window, cx).into_any_element()
-                            } else {
-                                pro_icon(ProIcon::Globe, 12., if selected { s.ink } else { s.muted })
-                            })
-                            .child(
-                                div()
-                                    .max_w(px(140.))
-                                    .truncate()
-                                    .text_size(s.font_size(FS_META))
-                                    .font_weight(if selected {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if selected { s.ink } else { s.muted })
-                                    .child(title.clone()),
-                            )
-                            .on_press(cx, move |wb, win, cx| {
-                                wb.select_browser_subtab(idx, win, cx);
-                            }),
+                        div()
+                            .max_w(px(148.))
+                            .truncate()
+                            .text_size(s.font_size(FS_META))
+                            .child(title.clone()),
+                    );
+                items.push(
+                    Item::new(
+                        format!("browser-subtab-{tid}"),
+                        title.clone(),
+                        selected,
+                        cx,
+                        move |wb, win, cx| wb.select_browser_subtab(idx, win, cx),
                     )
-                    .child(
+                    .content(label_node)
+                    .close(
                         close_button(
                             SharedString::from(format!("browser-subtab-close-{tid}")),
                             format!("{} {title}", loc.pick("关闭", "Close")),
@@ -2978,24 +2963,64 @@ impl KarWorkbench {
                         .on_press(cx, move |wb, win, cx| {
                             wb.close_browser_subtab(tid, win, cx);
                         }),
-                    );
-                row = row.child(pill);
+                    ),
+                );
             }
-
-            row.child(
-                icon_button_sm(
-                    "browser-new-subtab-strip",
-                    ProIcon::Plus,
-                    loc.pick("新建浏览器标签页 (⌘T)", "New browser tab (⌘T)"),
-                    s,
+            div()
+                .h(px(34.))
+                .px(px(8.))
+                .border_b_1()
+                .border_color(s.line_soft)
+                .bg(s.tray.opacity(0.55))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    div().flex_1().min_w_0().child(SelectionStrip::new(
+                        "browser-subtabs-strip",
+                        loc.pick("浏览器标签页", "Browser tabs"),
+                        Group::Documents,
+                        items,
+                        s,
+                    )),
                 )
-                .on_press(cx, |wb, win, cx| wb.new_browser_subtab(win, cx)),
-            )
+                .child(
+                    icon_button_sm(
+                        "browser-new-subtab-strip",
+                        ProIcon::Plus,
+                        loc.pick("新建浏览器标签页 (⌘T)", "New browser tab (⌘T)"),
+                        s,
+                    )
+                    .on_press(cx, |wb, win, cx| wb.new_browser_subtab(win, cx)),
+                )
+                .into_any_element()
         });
+        let live_native_wv = has_live_page && !active_failed;
+        let subtab_fold = if live_native_wv {
+            subtab_strip_el.unwrap_or_else(|| div().into_any_element())
+        } else {
+            pro_fold(
+                "browser-subtabs-fold",
+                show_subtabs,
+                34.,
+                0.,
+                move || subtab_strip_el.unwrap_or_else(|| div().into_any_element()),
+            )
+            .into_any_element()
+        };
 
         // ── 2. Navigation, Omnibox, Codex Annotate, Viewport & DevTools Bar ───
         let addr_ent = self.browser.address_editor.clone();
         let addr_focused = addr_ent.read(cx).focus.is_focused(window);
+        let addr_focus_t = pro_spring_f32(
+            "browser-omnibox-focus-spring",
+            f32::from(addr_focused),
+            0.18,
+            window,
+            cx,
+        )
+        .clamp(0., 1.);
         let addr_val = addr_ent.read(cx).value().trim().to_owned();
         let is_local_url = active_url.starts_with("http://localhost")
             || active_url.starts_with("http://127.0.0.1")
@@ -3004,20 +3029,27 @@ impl KarWorkbench {
         let is_file = active_url.starts_with("file://");
         let show_go_btn = addr_focused && !addr_val.is_empty() && addr_val != active_url;
 
+        let omnibox_bg = pro_mix_color(
+            if s.dark { s.soft } else { s.tray },
+            s.card,
+            addr_focus_t,
+        );
+        let omnibox_border = pro_mix_color(
+            s.line_soft,
+            s.pro.accent_info.opacity(0.85),
+            addr_focus_t,
+        );
+
         let omnibox = div()
             .id("browser-omnibox")
             .flex_1()
             .min_w_0()
             .h(px(30.))
-            .px(px(9.))
+            .px(px(10.))
             .rounded(px(R_CTRL))
-            .bg(if addr_focused { s.card } else { s.tray })
+            .bg(omnibox_bg)
             .border_1()
-            .border_color(if addr_focused {
-                s.pro.accent_info
-            } else {
-                s.line
-            })
+            .border_color(omnibox_border)
             .flex()
             .items_center()
             .gap(px(6.))
@@ -3385,19 +3417,19 @@ impl KarWorkbench {
             .child(console_btn)
             .child(more_menu);
 
-        // ── 2b. Omnibox Live Quick-Jump Strip (zero Z-order conflict!) ────────
-        let omnibox_quick_strip = (addr_focused
+        // ── 2b. Omnibox Live Quick-Jump Strip (smooth spring disclosure) ──────
+        let show_quick_strip = addr_focused
             && has_live_page
-            && (!self.detected_dev_ports.is_empty() || !self.browser.recent_urls.is_empty()))
-        .then(|| {
+            && (!self.detected_dev_ports.is_empty() || !self.browser.recent_urls.is_empty());
+        let omnibox_quick_strip = show_quick_strip.then(|| {
             let filter_q = addr_val.to_ascii_lowercase();
             let mut strip = div()
                 .id("browser-omnibox-quick-strip")
-                .h(px(30.))
+                .h(px(31.))
                 .px(px(10.))
                 .border_b_1()
                 .border_color(s.line_soft)
-                .bg(s.tray.opacity(0.75))
+                .bg(s.tray.opacity(0.65))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -3460,11 +3492,24 @@ impl KarWorkbench {
                         }),
                 );
             }
-            strip
+            strip.into_any_element()
         });
+        let quick_strip_fold = if live_native_wv {
+            omnibox_quick_strip.unwrap_or_else(|| div().into_any_element())
+        } else {
+            pro_fold(
+                "browser-quick-strip-fold",
+                show_quick_strip,
+                31.,
+                0.,
+                move || omnibox_quick_strip.unwrap_or_else(|| div().into_any_element()),
+            )
+            .into_any_element()
+        };
 
-        // ── 2c. In-Page Find Bar (`⌘F`) ───────────────────────────────────────
-        let find_bar = (self.browser.find_open && has_live_page).then(|| {
+        // ── 2c. In-Page Find Bar (`⌘F`, smooth spring disclosure) ──────────────
+        let show_find_bar = self.browser.find_open && has_live_page;
+        let find_bar = show_find_bar.then(|| {
             let find_ent = self.browser.find_editor.clone();
             let q_str = find_ent.read(cx).value().to_owned();
             let cur = self.browser.find_current;
@@ -3478,7 +3523,7 @@ impl KarWorkbench {
             };
 
             div()
-                .h(px(33.))
+                .h(px(35.))
                 .px(px(10.))
                 .border_b_1()
                 .border_color(s.line_soft)
@@ -3487,17 +3532,15 @@ impl KarWorkbench {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(pro_icon(ProIcon::Search, 12.5, s.pro.accent_info))
+                .child(pro_icon(ProIcon::Search, 12.5, s.muted))
                 .child(
                     div()
                         .flex_1()
                         .max_w(px(280.))
-                        .h(px(24.))
+                        .h(px(25.))
                         .px(px(8.))
                         .rounded(px(R_SM))
-                        .bg(s.card)
-                        .border_1()
-                        .border_color(s.line)
+                        .bg(if s.dark { s.soft } else { s.tray })
                         .flex()
                         .items_center()
                         .cursor_text()
@@ -3518,6 +3561,10 @@ impl KarWorkbench {
                 .when(!count_label.is_empty(), |row| {
                     row.child(
                         div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(R_PILL))
+                            .bg(if tot == 0 { s.pro.red_soft } else { s.soft })
                             .font_features(tnum_features())
                             .text_size(px(FS_TAG))
                             .text_color(if tot == 0 { s.pro.red_ink } else { s.muted })
@@ -3559,29 +3606,41 @@ impl KarWorkbench {
                     )
                     .on_press(cx, |wb, win, cx| wb.close_browser_find_bar(win, cx)),
                 )
+                .into_any_element()
         });
+        let find_bar_fold = if live_native_wv {
+            find_bar.unwrap_or_else(|| div().into_any_element())
+        } else {
+            pro_fold(
+                "browser-find-bar-fold",
+                show_find_bar,
+                35.,
+                0.,
+                move || find_bar.unwrap_or_else(|| div().into_any_element()),
+            )
+            .into_any_element()
+        };
 
-        // ── 3. Codex-Style Visual Element Annotation Workbench Strip ──────────
-        let annotation_workbench = (inspect_on || !annotations.is_empty()).then(|| {
-            let mut panel = div()
+        // ── 3. Kwork Monochrome Visual Element Annotation Workbench ───────────
+        let show_annotate = inspect_on || !annotations.is_empty();
+        let annotation_workbench = show_annotate.then(|| {
+            let mut inner = div()
+                .flex_1()
+                .min_w_0()
                 .px(px(10.))
                 .py(px(7.))
-                .border_b_1()
-                .border_color(s.pro.accent_info.opacity(0.28))
-                .bg(s.pro.accent_info.opacity(0.08))
-                .flex_none()
                 .flex()
                 .flex_col()
                 .gap(px(6.));
 
             let top_row = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.))
+                .gap(px(6.))
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
                         .flex()
                         .items_center()
@@ -3595,49 +3654,54 @@ impl KarWorkbench {
                         .child(
                             div()
                                 .truncate()
+                                .font_features(tnum_features())
                                 .text_size(s.font_size(FS_META))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(s.ink)
                                 .child(if inspect_on && annotations.is_empty() {
                                     loc.pick(
-                                        "在网页上悬停查看组件与样式，点击任意元素添加修改批注（Esc 退出）",
-                                        "Hover elements to inspect React/Vue components & click to annotate (Esc to cancel)",
+                                        "悬停预览组件，点击任意元素添加批注（Esc 退出）",
+                                        "Hover to inspect & click an element to annotate (Esc to exit)",
                                     )
                                     .to_owned()
                                 } else if inspect_on {
                                     loc.pick(
-                                        "继续点击网页中的下一处元素添加多点批注…",
-                                        "Click another element on the page to add a pin…",
+                                        "继续点击网页中的下一处元素…",
+                                        "Click another element on the page…",
                                     )
                                     .to_owned()
                                 } else if zh {
-                                    format!("已标注 {} 处页面元素 · 可补充批注后一键让智能体修改", annotations.len())
+                                    format!("已标注 {} 处元素", annotations.len())
                                 } else {
-                                    format!("{} element(s) annotated · ready for Ask for Changes", annotations.len())
+                                    format!("{} pinned", annotations.len())
                                 }),
-                        ),
+                        )
+                        .when(!inspect_on && annotations.len() < MAX_ANNOTATIONS_PER_TAB, |r| {
+                            r.child(
+                                Tactile::ghost("browser-ann-pick-more", s)
+                                    .h(px(24.))
+                                    .px(px(7.))
+                                    .radius(R_SM)
+                                    .gap(px(3.))
+                                    .text_size(s.font_size(FS_META))
+                                    .ink(s.muted, s.ink)
+                                    .child(pro_icon(ProIcon::Plus, 11., s.muted))
+                                    .child(loc.pick("继续点选", "Add pin"))
+                                    .on_press(cx, |wb, _, cx| wb.toggle_browser_inspect_mode(cx)),
+                            )
+                        }),
                 )
                 .child(
                     div()
                         .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(5.))
-                        .when(!inspect_on && annotations.len() < MAX_ANNOTATIONS_PER_TAB, |r| {
-                            r.child(
-                                soft_button_sm(
-                                    "browser-ann-pick-more",
-                                    loc.pick("+ 继续点选", "+ Pick more"),
-                                    s,
-                                )
-                                .on_press(cx, |wb, _, cx| wb.toggle_browser_inspect_mode(cx)),
-                            )
-                        })
+                        .gap(px(4.))
                         .when(!annotations.is_empty(), |r| {
                             r.child(
                                 soft_button_sm(
                                     "browser-ann-attach-chat",
-                                    loc.pick("填入对话", "To composer"),
+                                    loc.pick("填入对话", "To draft"),
                                     s,
                                 )
                                 .on_press(cx, |wb, win, cx| {
@@ -3647,21 +3711,23 @@ impl KarWorkbench {
                             .child(
                                 primary_button_sm(
                                     "browser-ann-submit-now",
-                                    loc.pick("立即发送修改", "Ask for changes"),
+                                    loc.pick("发送修改", "Ask AI"),
                                     s,
                                 )
+                                .child(pro_icon(ProIcon::ArrowRight, 11., s.on_primary))
                                 .on_press(cx, |wb, win, cx| {
                                     wb.send_browser_annotations_to_chat(true, win, cx);
                                 }),
                             )
                         })
                         .child(
-                            text_button_sm(
+                            icon_button_sm(
                                 "browser-ann-dismiss",
+                                ProIcon::Close,
                                 if inspect_on && annotations.is_empty() {
-                                    loc.pick("退出点选", "Cancel")
+                                    loc.pick("退出点选模式 (Esc)", "Exit inspect mode")
                                 } else {
-                                    loc.pick("清空标注", "Clear")
+                                    loc.pick("清空全部标注并关闭", "Clear all annotations")
                                 },
                                 s,
                             )
@@ -3687,7 +3753,7 @@ impl KarWorkbench {
                             }),
                         ),
                 );
-            panel = panel.child(top_row);
+            inner = inner.child(top_row);
 
             if !annotations.is_empty() {
                 let mut chips_row = div()
@@ -3698,6 +3764,7 @@ impl KarWorkbench {
                     .overflow_x_scroll();
                 for (ix, ann) in annotations.iter().enumerate() {
                     let is_sel = selected_ann_idx == Some(ix);
+                    let has_note = !ann.note.trim().is_empty();
                     let note_to_load = ann.note.clone();
                     let sel_str = ann.selector.clone();
                     let url_str = ann.url.clone();
@@ -3706,18 +3773,18 @@ impl KarWorkbench {
                     } else {
                         format!("#{} <{}>", ann.index, ann.tag_name)
                     };
+                    let pill_group = SharedString::from(format!("browser-ann-grp-{ix}"));
                     chips_row = chips_row.child(
                         div()
-                            .h(px(23.))
-                            .pl(px(7.))
+                            .group(pill_group.clone())
+                            .h(px(24.))
+                            .pl(px(8.))
                             .pr(px(3.))
-                            .rounded(px(R_PILL))
-                            .bg(if is_sel { s.card } else { s.tray.opacity(0.8) })
-                            .border_1()
-                            .border_color(if is_sel {
-                                s.pro.accent_info
+                            .rounded(px(R_SM))
+                            .bg(if is_sel {
+                                s.pro.accent_info.opacity(if s.dark { 0.16 } else { 0.10 })
                             } else {
-                                s.line
+                                s.soft
                             })
                             .flex()
                             .items_center()
@@ -3726,6 +3793,7 @@ impl KarWorkbench {
                                 Tactile::ghost(("browser-ann-chip", ix), s)
                                     .h(px(20.))
                                     .px(px(2.))
+                                    .gap(px(4.))
                                     .font_family(mono_font(cx))
                                     .text_size(px(10.5))
                                     .text_color(if is_sel {
@@ -3733,9 +3801,17 @@ impl KarWorkbench {
                                     } else {
                                         s.ink
                                     })
+                                    .when(has_note, |b| {
+                                        b.child(
+                                            div()
+                                                .size(px(5.))
+                                                .rounded_full()
+                                                .bg(s.pro.accent_info),
+                                        )
+                                    })
                                     .child(
                                         div()
-                                            .max_w(px(180.))
+                                            .max_w(px(184.))
                                             .truncate()
                                             .child(chip_text.clone()),
                                     )
@@ -3764,17 +3840,15 @@ impl KarWorkbench {
                             ),
                     );
                 }
-                panel = panel.child(chips_row);
+                inner = inner.child(chips_row);
 
                 let ann_ent = self.browser.annotation_editor.clone();
                 let sel_num = selected_ann_idx.map_or(1, |i| i + 1);
                 let note_input_row = div()
-                    .h(px(27.))
+                    .h(px(28.))
                     .px(px(8.))
                     .rounded(px(R_SM))
-                    .bg(s.card)
-                    .border_1()
-                    .border_color(s.line)
+                    .bg(if s.dark { s.soft } else { s.tray })
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -3784,8 +3858,8 @@ impl KarWorkbench {
                     })
                     .child(
                         div()
-                            .px(px(5.))
-                            .py(px(0.5))
+                            .px(px(5.5))
+                            .py(px(1.))
                             .rounded(px(R_PILL))
                             .bg(s.pro.accent_info.opacity(0.14))
                             .font_features(tnum_features())
@@ -3801,20 +3875,43 @@ impl KarWorkbench {
                             .h(px(19.))
                             .child(self.browser.annotation_editor.clone()),
                     );
-                panel = panel.child(note_input_row);
+                inner = inner.child(note_input_row);
             }
 
-            panel
+            div()
+                .w_full()
+                .border_b_1()
+                .border_color(s.line_soft)
+                .bg(s.surface)
+                .flex_none()
+                .flex()
+                .items_stretch()
+                .child(div().w(px(2.5)).flex_none().bg(s.pro.accent_info))
+                .child(inner)
+                .into_any_element()
         });
+        let annotate_fold = if live_native_wv {
+            annotation_workbench.unwrap_or_else(|| div().into_any_element())
+        } else {
+            pro_fold(
+                "browser-annotate-fold",
+                show_annotate,
+                88.,
+                0.,
+                move || annotation_workbench.unwrap_or_else(|| div().into_any_element()),
+            )
+            .into_any_element()
+        };
 
-        let error_strip = (err_banner.is_some() && !active_failed).then(|| {
+        let show_err_strip = err_banner.is_some() && !active_failed;
+        let error_strip = show_err_strip.then(|| {
             let msg = err_banner.clone().unwrap_or_default();
             div()
                 .px(px(12.))
                 .py(px(6.))
                 .border_b_1()
-                .border_color(s.pro.red_ink.opacity(0.22))
-                .bg(s.pro.red_soft.opacity(0.65))
+                .border_color(s.pro.red_ink.opacity(0.18))
+                .bg(s.pro.red_soft.opacity(0.55))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -3840,21 +3937,81 @@ impl KarWorkbench {
                         },
                     ),
                 )
+                .into_any_element()
         });
+        let error_strip_fold = if live_native_wv {
+            error_strip.unwrap_or_else(|| div().into_any_element())
+        } else {
+            pro_fold(
+                "browser-error-strip-fold",
+                show_err_strip,
+                32.,
+                0.,
+                move || error_strip.unwrap_or_else(|| div().into_any_element()),
+            )
+            .into_any_element()
+        };
 
-        // Smooth 2px top progress bar during active page loads
-        let loading_bar = active_loading.then(|| {
-            div()
-                .h(px(2.))
-                .w_full()
-                .flex_none()
-                .bg(s.pro.accent_info.opacity(0.18))
-                .child(div().h_full().w_2_3().bg(s.pro.accent_info))
-        });
+        // Smooth animated 2px top progress glider during active page loads
+        let accent_bar = s.pro.accent_info;
+        let loading_bar = pro_presence(
+            "browser-loading-bar-pres",
+            active_loading,
+            0.14,
+            0.22,
+            move |amt| {
+                BrowserLoadingBar {
+                    opacity: amt,
+                    color: accent_bar,
+                }
+                .into_any_element()
+            },
+        );
 
-        // ── 4. Main Stage: Start Page OR Error Card OR 100%-Fit Live WebView ──
+        // ── 4. Spring-Animated & Drag-Resizable DevTools Inspector Height ─────
+        let desired_dt_h = if self.browser.console_open {
+            if self.browser.dragging_devtools {
+                self.browser.devtools_height
+            } else if self.browser.console_tall {
+                self.browser.devtools_height.max(316.0)
+            } else {
+                self.browser.devtools_height
+            }
+        } else {
+            0.0
+        };
+        let spring_dt_h = pro_spring_f32(
+            "browser-devtools-drawer-h",
+            desired_dt_h,
+            0.22,
+            window,
+            cx,
+        )
+        .max(0.0);
+        let dt_open_alpha = pro_spring_f32(
+            "browser-devtools-alpha",
+            f32::from(self.browser.console_open),
+            0.16,
+            window,
+            cx,
+        )
+        .clamp(0.35, 1.0);
+        // When a native AppKit WKWebView is mounted, commit drawer height atomically so
+        // WKWebView resizes once (`0` cross-process WebKit IPC stutter / seam flashes),
+        // while animating interior presence; on pure-GPUI pages, spring height smoothly.
+        let live_dt_h = if self.browser.dragging_devtools || live_native_wv {
+            desired_dt_h
+        } else {
+            spring_dt_h
+        };
+
+        // ── 5. Main Stage: Start Page OR Error Card OR 100%-Fit Live WebView ──
         let stage_area = if !has_live_page {
-            self.render_browser_start_page(s, cx)
+            pro_view_transition_fill(
+                "browser-empty-stage-vtx",
+                SharedString::from(format!("start-{active_tab_id}")),
+                self.render_browser_start_page(pane_w, s, cx),
+            )
         } else if active_failed {
             let detail = err_banner.unwrap_or_else(|| {
                 loc.pick(
@@ -3864,7 +4021,7 @@ impl KarWorkbench {
                 .into()
             });
             let retry_url = active_url.clone();
-            div()
+            let err_card = div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -3947,8 +4104,12 @@ impl KarWorkbench {
                                     }),
                                 ),
                         ),
-                )
-                .into_any_element()
+                );
+            pro_view_transition_fill(
+                "browser-empty-stage-vtx",
+                SharedString::from(format!("failed-{active_tab_id}")),
+                err_card,
+            )
         } else {
             let bench = cx.weak_entity();
             let stage_bench = cx.weak_entity();
@@ -3957,9 +4118,12 @@ impl KarWorkbench {
             let user_zoom = zoom;
             let existing_wv = self.browser.tabs[active_idx].webview.clone();
 
-            let fallback_h = (f32::from(window.viewport_size().height) - 110.).max(240.);
-            let (est_stage_w, est_stage_h) =
+            let win_h = f32::from(window.viewport_size().height);
+            let max_avail_h = (win_h - 92. - live_dt_h).max(160.);
+            let fallback_h = (win_h - 110. - live_dt_h).max(180.);
+            let (est_stage_w, raw_stage_h) =
                 known_stage.unwrap_or((pane_w.max(180.), fallback_h));
+            let est_stage_h = raw_stage_h.min(max_avail_h);
             let (constrained_box, device_fit_scale) = viewport.compute_fit_layout(
                 est_stage_w,
                 est_stage_h,
@@ -4266,24 +4430,22 @@ impl KarWorkbench {
             }
         };
 
-        // ── 5. Collapsible Console & Network Inspector Drawer ─────────────────
-        let console_drawer = self
-            .browser
-            .console_open
-            .then(|| self.render_browser_devtools_drawer(s, cx));
+        // ── 6. Spring-Animated & Drag-Resizable DevTools Inspector Drawer ─────
+        let console_drawer = (self.browser.console_open || live_dt_h > 1.0)
+            .then(|| self.render_browser_devtools_drawer(live_dt_h, dt_open_alpha, s, cx));
 
         div()
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when_some(subtab_bar, |d, bar| d.child(bar))
+            .child(subtab_fold)
             .child(toolbar)
-            .when_some(omnibox_quick_strip, |d, strip| d.child(strip))
-            .when_some(find_bar, |d, fb| d.child(fb))
-            .when_some(annotation_workbench, |d, b| d.child(b))
-            .when_some(error_strip, |d, b| d.child(b))
-            .when_some(loading_bar, |d, b| d.child(b))
+            .child(quick_strip_fold)
+            .child(find_bar_fold)
+            .child(annotate_fold)
+            .child(error_strip_fold)
+            .child(loading_bar)
             .child(stage_area)
             .when_some(console_drawer, |d, drawer| d.child(drawer))
             .into_any_element()
@@ -4291,15 +4453,136 @@ impl KarWorkbench {
 
     fn render_browser_start_page(
         &self,
+        pane_w: f32,
         s: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loc = self.ui_locale;
         let workspace = self.effective_workspace_dir();
         let html_files = discover_workspace_html_files(&workspace, 6);
+        let compact_grid = pane_w < 640.;
 
-        let mut ports_section = card_box(s)
+        // 1. Editorial Hero + Interactive Omnibox Launch Trigger
+        let hero_omnibox = Tactile::soft("browser-hero-omnibox-launch", s)
+            .fills(s.card, pro_mix_color(s.card, s.ink, 0.035))
+            .outlined(s.line_soft, s.line_strong)
+            .w_full()
+            .h(px(42.))
+            .px(px(14.))
+            .radius(R_CARD)
+            .gap(px(10.))
+            .child(pro_icon(ProIcon::Search, 14., s.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(s.font_size(FS_UI))
+                    .text_color(s.muted)
+                    .child(loc.pick(
+                        "输入网址、localhost 端口，或直接搜索网页…",
+                        "Enter a URL, localhost port, or search query…",
+                    )),
+            )
+            .child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.5))
+                    .rounded(px(R_SM))
+                    .bg(s.soft)
+                    .font_family(mono_font(cx))
+                    .text_size(px(FS_TAG))
+                    .text_color(s.faint)
+                    .child("⌘L"),
+            )
+            .on_press(cx, |wb, win, cx| {
+                wb.focus_browser_address_bar(win, cx);
+            });
+
+        // 2. Quick Access Responsive Tile Grid
+        let sites = [
+            (
+                loc.pick("必应搜索", "Bing"),
+                "cn.bing.com",
+                "https://cn.bing.com",
+            ),
+            (
+                loc.pick("百度", "Baidu"),
+                "baidu.com",
+                "https://www.baidu.com",
+            ),
+            ("GitHub", "github.com", "https://github.com"),
+            (
+                loc.pick("MDN 文档", "MDN Docs"),
+                "developer.mozilla.org",
+                "https://developer.mozilla.org/zh-CN/",
+            ),
+        ];
+        let mut quick_grid = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(10.));
+        for (ix, (label, host, site_url)) in sites.into_iter().enumerate() {
+            quick_grid = quick_grid.child(
+                Tactile::soft(("browser-quick-site", ix), s)
+                    .fills(s.card, pro_mix_color(s.card, s.ink, 0.04))
+                    .outlined(s.line_soft, s.line_strong)
+                    .flex_1()
+                    .min_w(px(if compact_grid { 180. } else { 128. }))
+                    .h(px(58.))
+                    .px(px(12.))
+                    .radius(R_CARD)
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .size(px(30.))
+                            .flex_none()
+                            .rounded(px(8.))
+                            .bg(s.soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(pro_icon(ProIcon::Globe, 14., s.ink)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(s.font_size(FS_META))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(s.ink)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(mono_font(cx))
+                                    .text_size(px(10.))
+                                    .text_color(s.muted)
+                                    .child(host),
+                            ),
+                    )
+                    .on_press(cx, move |wb, win, cx| {
+                        wb.open_url_in_browser(site_url, false, win, cx);
+                    }),
+            );
+        }
+
+        // 3. Local Dev Servers Card
+        let has_ports = !self.detected_dev_ports.is_empty();
+        let mut ports_section = div()
             .p(px(16.))
+            .rounded(px(R_CARD))
+            .bg(s.card)
+            .border_1()
+            .border_color(s.line_soft)
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -4314,27 +4597,40 @@ impl KarWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .child(div().size(px(7.)).rounded_full().bg(
-                                if self.detected_dev_ports.is_empty() {
-                                    s.faint
-                                } else {
-                                    s.pro.green
-                                },
-                            ))
+                            .child(div().size(px(7.)).rounded_full().bg(if has_ports {
+                                s.pro.green
+                            } else {
+                                s.faint
+                            }))
                             .child(
                                 div()
                                     .text_size(s.font_size(FS_UI))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(s.ink)
-                                    .child(loc.pick("本地开发预览服务", "Local Dev Servers")),
-                            ),
+                                    .child(loc.pick("本地开发服务", "Local Dev Servers")),
+                            )
+                            .when(has_ports, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(R_PILL))
+                                        .bg(s.pro.green_soft)
+                                        .font_features(tnum_features())
+                                        .text_size(px(FS_TAG))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(s.pro.green_ink)
+                                        .child(format!("{} 在线", self.detected_dev_ports.len())),
+                                )
+                            }),
                     )
                     .child(
                         soft_button_sm(
                             "browser-scan-ports",
-                            loc.pick("重新扫描端口", "Rescan ports"),
+                            loc.pick("扫描端口", "Scan ports"),
                             s,
                         )
+                        .child(pro_icon(ProIcon::Refresh, ICON_XS, s.muted))
                         .on_press(cx, |wb, _, cx| {
                             wb.detected_dev_ports =
                                 crate::forge_devices_voice::probe_local_dev_ports(&[]);
@@ -4343,28 +4639,33 @@ impl KarWorkbench {
                     ),
             );
 
-        if self.detected_dev_ports.is_empty() {
+        if !has_ports {
             ports_section = ports_section.child(
                 div()
                     .text_size(s.font_size(FS_META))
+                    .line_height(px(19.))
                     .text_color(s.muted)
                     .child(loc.pick(
-                        "在终端启动 npm run dev / vite / cargo run 后，监听中的 localhost 端口会自动显示在这里，点击即可并排预览并点选元素让智能体修改。",
-                        "Start a local dev server (Vite, Next.js, Cargo, Python) to preview it side-by-side and annotate DOM elements for the agent.",
+                        "启动 Vite / Next.js / Cargo 等本地服务后端口将自动浮现，也可直接点击常用端口预览：",
+                        "Listening localhost ports appear automatically once your dev server starts:",
                     )),
             );
             let mut presets = div().flex().flex_wrap().gap(px(6.));
             for port in [3000u16, 5173, 8080, 4173] {
                 let url = format!("http://localhost:{port}");
                 presets = presets.child(
-                    soft_button_sm(
-                        ("browser-preset-port", port as usize),
-                        format!(":{port}"),
-                        s,
-                    )
-                    .on_press(cx, move |wb, win, cx| {
-                        wb.open_url_in_browser(&url, false, win, cx);
-                    }),
+                    Tactile::soft(("browser-preset-port", port as usize), s)
+                        .h(px(28.))
+                        .px(px(10.))
+                        .radius(R_SM)
+                        .font_family(mono_font(cx))
+                        .font_features(tnum_features())
+                        .text_size(px(FS_META))
+                        .text_color(s.ink)
+                        .child(format!("localhost:{port}"))
+                        .on_press(cx, move |wb, win, cx| {
+                            wb.open_url_in_browser(&url, false, win, cx);
+                        }),
                 );
             }
             ports_section = ports_section.child(presets);
@@ -4374,19 +4675,19 @@ impl KarWorkbench {
                 let url = format!("http://localhost:{port}");
                 grid = grid.child(
                     Tactile::soft(("browser-live-port", port as usize), s)
-                        .h(px(36.))
+                        .h(px(34.))
                         .px(px(12.))
                         .radius(R_CTRL)
                         .gap(px(7.))
                         .fills(s.pro.green_soft, s.pro.green_soft)
                         .font_family(mono_font(cx))
                         .font_features(tnum_features())
-                        .text_size(s.font_size(FS_UI))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(s.font_size(FS_META))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(s.pro.green_ink)
                         .child(div().size(px(6.)).rounded_full().bg(s.pro.green))
                         .child(format!("localhost:{port}"))
-                        .child(pro_icon(ProIcon::ArrowRight, 12., s.pro.green_ink))
+                        .child(pro_icon(ProIcon::ArrowRight, 11.5, s.pro.green_ink))
                         .on_press(cx, move |wb, win, cx| {
                             wb.open_url_in_browser(&url, false, win, cx);
                         }),
@@ -4396,16 +4697,20 @@ impl KarWorkbench {
         }
 
         let html_section = (!html_files.is_empty()).then(|| {
-            let list = card_box(s)
-                .p(px(16.))
+            let mut list = div()
+                .p(px(14.))
+                .rounded(px(R_CARD))
+                .bg(s.card)
+                .border_1()
+                .border_color(s.line_soft)
                 .flex()
                 .flex_col()
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(s.font_size(FS_UI))
+                        .text_size(s.font_size(FS_META))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(s.ink)
+                        .text_color(s.muted)
                         .child(loc.pick("工作区网页文件", "Workspace HTML Files")),
                 );
             let mut chips = div().flex().flex_wrap().gap(px(6.));
@@ -4421,23 +4726,29 @@ impl KarWorkbench {
                     ),
                 );
             }
-            list.child(chips)
+            list = list.child(chips);
+            list
         });
 
         let recent_section = (!self.browser.recent_urls.is_empty()).then(|| {
-            let mut card = card_box(s)
-                .p(px(16.))
+            let mut card = div()
+                .p(px(14.))
+                .rounded(px(R_CARD))
+                .bg(s.card)
+                .border_1()
+                .border_color(s.line_soft)
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(4.))
                 .child(
                     div()
-                        .text_size(s.font_size(FS_UI))
+                        .pb(px(2.))
+                        .text_size(s.font_size(FS_META))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(s.ink)
-                        .child(loc.pick("最近访问", "Recent Pages")),
+                        .text_color(s.muted)
+                        .child(loc.pick("最近访问", "Recent")),
                 );
-            for (ix, url) in self.browser.recent_urls.iter().cloned().enumerate() {
+            for (ix, url) in self.browser.recent_urls.iter().take(5).cloned().enumerate() {
                 let go = url.clone();
                 card = card.child(
                     Tactile::ghost(("browser-recent-url", ix), s)
@@ -4446,7 +4757,7 @@ impl KarWorkbench {
                         .px(px(8.))
                         .radius(R_SM)
                         .gap(px(8.))
-                        .child(pro_icon(ProIcon::Globe, 13., s.muted))
+                        .child(pro_icon(ProIcon::Globe, 12.5, s.muted))
                         .child(
                             div()
                                 .flex_1()
@@ -4454,9 +4765,10 @@ impl KarWorkbench {
                                 .truncate()
                                 .font_family(mono_font(cx))
                                 .text_size(s.font_size(FS_META))
-                                .text_color(s.text)
+                                .text_color(s.ink)
                                 .child(compact_url_display(&url)),
                         )
+                        .child(pro_icon(ProIcon::ChevronRight, 12., s.faint))
                         .on_press(cx, move |wb, win, cx| {
                             wb.open_url_in_browser(&go, false, win, cx);
                         }),
@@ -4465,83 +4777,52 @@ impl KarWorkbench {
             card
         });
 
-        let tips_card = sub_card_box(s)
-            .p(px(14.))
+        // 4. Scannable 3-Pillar Capability Strip (replaces dense bullet-point prose)
+        let mut feature_pills = div()
+            .w_full()
             .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
+            .flex_wrap()
+            .gap(px(8.));
+        for (title, sub) in [
+            (
+                loc.pick("100% 满屏自适应", "100% Auto-Fit"),
+                loc.pick("任意分栏宽度完整呈现网页", "Zero horizontal clipping"),
+            ),
+            (
+                loc.pick("组件级点选批注", "Visual Annotate"),
+                loc.pick("识别 React/Vue 一键改界面", "Ask AI with DOM & Retina shot"),
+            ),
+            (
+                loc.pick("控制台与网络诊断", "Console & Network"),
+                loc.pick("实时捕获报错并送入对话", "One-click error debugging"),
+            ),
+        ] {
+            feature_pills = feature_pills.child(
                 div()
+                    .flex_1()
+                    .min_w(px(148.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(R_CARD))
+                    .bg(s.tray.opacity(if s.dark { 0.72 } else { 0.65 }))
                     .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(s.font_size(FS_META))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(s.ink)
-                    .child(pro_symbol(
-                        "0 0 24 24",
-                        SVG_CROSSHAIR_PICKER,
-                        13.5,
-                        s.pro.accent_info,
-                    ))
-                    .child(loc.pick(
-                        "智能满屏自适应 · 多元素点选批注协同",
-                        "100% Auto-Fit Viewport · Visual Multi-Element Annotations",
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(s.font_size(FS_META))
-                    .line_height(px(19.))
-                    .text_color(s.muted)
-                    .child(loc.pick(
-                        "• 默认开启「智能满屏 100%」：无论将窗口或分栏拉宽还是缩小，网页内容始终按比例完整呈现、绝不裁切。\n• 点击「点选批注」自动识别 React / Vue 组件名，支持在页面多处打标写批注，一键附高清截图交给智能体修改。\n• 内置双栏「控制台 + 网络请求」监控与 ⌘F 页内查找，快捷键 ⌘⇧B 可随时开关浏览器。",
-                        "• Auto-Fit 100% scales desktop pages proportionally so 100% of content stays visible at any pane width.\n• Annotate multiple DOM elements with React/Vue component detection & send with Retina screenshot in one click.\n• Live Console + Fetch/XHR Network inspector, ⌘F find-in-page, and ⌘⇧B global toggle.",
-                    )),
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(s.font_size(FS_META))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(s.ink)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FS_TAG))
+                            .text_color(s.muted)
+                            .child(sub),
+                    ),
             );
-
-        let quick_sites_section = {
-            let sites = [
-                (loc.pick("必应搜索", "Bing"), "https://cn.bing.com"),
-                (loc.pick("百度", "Baidu"), "https://www.baidu.com"),
-                ("GitHub", "https://github.com"),
-                ("MDN Docs", "https://developer.mozilla.org/zh-CN/"),
-            ];
-            let mut chips = div().flex().flex_wrap().gap(px(8.));
-            for (ix, (label, site_url)) in sites.into_iter().enumerate() {
-                chips = chips.child(
-                    Tactile::soft(("browser-quick-site", ix), s)
-                        .h(px(32.))
-                        .px(px(11.))
-                        .radius(R_CTRL)
-                        .gap(px(6.))
-                        .child(pro_icon(ProIcon::Globe, 12.5, s.pro.accent_info))
-                        .child(
-                            div()
-                                .text_size(s.font_size(FS_META))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(s.ink)
-                                .child(label),
-                        )
-                        .on_press(cx, move |wb, win, cx| {
-                            wb.open_url_in_browser(site_url, false, win, cx);
-                        }),
-                );
-            }
-            card_box(s)
-                .p(px(16.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_size(s.font_size(FS_UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(s.ink)
-                        .child(loc.pick("常用网站快速访问", "Quick Access")),
-                )
-                .child(chips)
-        };
+        }
 
         div()
             .id("browser-start-scroll")
@@ -4549,58 +4830,80 @@ impl KarWorkbench {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .p(px(20.))
+            .px(px(if compact_grid { 16. } else { 24. }))
+            .py(px(26.))
             .child(
                 div()
                     .w_full()
-                    .max_w(px(640.))
+                    .max_w(px(620.))
                     .mx_auto()
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(16.))
                     .child(
                         div()
-                            .pb(px(2.))
                             .flex()
-                            .items_center()
+                            .items_start()
                             .justify_between()
-                            .gap(px(8.))
+                            .gap(px(12.))
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(pro_icon(ProIcon::Globe, 18., s.pro.accent_info))
+                                    .flex_col()
+                                    .gap(px(3.))
                                     .child(
                                         div()
-                                            .text_size(s.font_size(FS_SECTION))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(s.ink)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(pro_icon(ProIcon::Globe, 17., s.ink))
+                                            .child(
+                                                div()
+                                                    .text_size(s.font_size(FS_TITLE))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(s.ink)
+                                                    .child(loc.pick(
+                                                        "浏览与实时预览",
+                                                        "Browser & Live Preview",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(s.font_size(FS_META))
+                                            .text_color(s.muted)
                                             .child(loc.pick(
-                                                "内置浏览器与实时预览",
-                                                "Browser & Live Preview",
+                                                "与智能体并排预览真实网页、调试本地服务并点选元素直接修改代码。",
+                                                "Preview live apps beside chat, inspect components, and send visual changes.",
                                             )),
                                     ),
                             )
                             .child(
                                 div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(R_SM))
+                                    .bg(s.soft)
                                     .font_family(mono_font(cx))
                                     .text_size(px(FS_TAG))
-                                    .text_color(s.faint)
+                                    .text_color(s.muted)
                                     .child("⌘⇧B"),
                             ),
                     )
-                    .child(quick_sites_section)
+                    .child(hero_omnibox)
+                    .child(quick_grid)
                     .child(ports_section)
                     .when_some(html_section, |d, c| d.child(c))
                     .when_some(recent_section, |d, c| d.child(c))
-                    .child(tips_card),
+                    .child(feature_pills),
             )
             .into_any_element()
     }
 
     fn render_browser_devtools_drawer(
         &self,
+        drawer_h: f32,
+        open_alpha: f32,
         s: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -4622,23 +4925,10 @@ impl KarWorkbench {
                 )
             });
 
-        let tab_console = Tactile::ghost("browser-dt-tab-console", s)
-            .h(px(23.))
-            .px(px(8.))
-            .radius(R_SM)
+        let console_tab_content = div()
+            .flex()
+            .items_center()
             .gap(px(5.))
-            .lit(active_dt == BrowserDevToolsTab::Console)
-            .text_size(s.font_size(FS_META))
-            .font_weight(if active_dt == BrowserDevToolsTab::Console {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if active_dt == BrowserDevToolsTab::Console {
-                s.ink
-            } else {
-                s.muted
-            })
             .child(loc.pick("控制台", "Console"))
             .when(err_cnt + warn_cnt > 0, |b| {
                 b.child(
@@ -4660,29 +4950,12 @@ impl KarWorkbench {
                         })
                         .child((err_cnt + warn_cnt).to_string()),
                 )
-            })
-            .on_press(cx, |wb, _, cx| {
-                wb.browser.devtools_tab = BrowserDevToolsTab::Console;
-                cx.notify();
             });
 
-        let tab_network = Tactile::ghost("browser-dt-tab-network", s)
-            .h(px(23.))
-            .px(px(8.))
-            .radius(R_SM)
+        let network_tab_content = div()
+            .flex()
+            .items_center()
             .gap(px(5.))
-            .lit(active_dt == BrowserDevToolsTab::Network)
-            .text_size(s.font_size(FS_META))
-            .font_weight(if active_dt == BrowserDevToolsTab::Network {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if active_dt == BrowserDevToolsTab::Network {
-                s.ink
-            } else {
-                s.muted
-            })
             .child(loc.pick("网络请求", "Network"))
             .when(total_net_cnt > 0, |b| {
                 b.child(
@@ -4692,7 +4965,7 @@ impl KarWorkbench {
                         .bg(if fail_net_cnt > 0 {
                             s.pro.red_soft
                         } else {
-                            s.card
+                            s.soft
                         })
                         .font_features(tnum_features())
                         .text_size(px(9.5))
@@ -4708,14 +4981,65 @@ impl KarWorkbench {
                             total_net_cnt.to_string()
                         }),
                 )
-            })
-            .on_press(cx, |wb, _, cx| {
-                wb.browser.devtools_tab = BrowserDevToolsTab::Network;
-                cx.notify();
             });
 
+        let dt_tabs = SelectionStrip::new(
+            "browser-devtools-tabs",
+            loc.pick("开发者工具面板", "DevTools tabs"),
+            Group::Choices,
+            vec![
+                Item::new(
+                    "dt-console",
+                    loc.pick("控制台", "Console"),
+                    active_dt == BrowserDevToolsTab::Console,
+                    cx,
+                    |wb, _, cx| {
+                        wb.browser.devtools_tab = BrowserDevToolsTab::Console;
+                        cx.notify();
+                    },
+                )
+                .content(console_tab_content),
+                Item::new(
+                    "dt-network",
+                    loc.pick("网络请求", "Network"),
+                    active_dt == BrowserDevToolsTab::Network,
+                    cx,
+                    |wb, _, cx| {
+                        wb.browser.devtools_tab = BrowserDevToolsTab::Network;
+                        cx.notify();
+                    },
+                )
+                .content(network_tab_content),
+            ],
+            s,
+        );
+
+        let resize_handle = div()
+            .id("browser-devtools-resize-handle")
+            .h(px(4.))
+            .w_full()
+            .flex_none()
+            .cursor_row_resize()
+            .hover(|st| st.bg(s.pro.accent_info.opacity(0.28)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|wb, ev: &MouseDownEvent, _, cx| {
+                    let start_h = if wb.browser.console_tall {
+                        wb.browser.devtools_height.max(316.0)
+                    } else {
+                        wb.browser.devtools_height
+                    };
+                    wb.browser.devtools_height = start_h;
+                    wb.browser.console_tall = false;
+                    wb.browser.dragging_devtools = true;
+                    wb.browser.devtools_drag_anchor = Some((f32::from(ev.position.y), start_h));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+
         let header = div()
-            .h(px(31.))
+            .h(px(32.))
             .px(px(8.))
             .border_b_1()
             .border_color(s.line_soft)
@@ -4729,9 +5053,8 @@ impl KarWorkbench {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .child(tab_console)
-                    .child(tab_network)
+                    .gap(px(6.))
+                    .child(dt_tabs)
                     .child(if active_dt == BrowserDevToolsTab::Console {
                         text_button_sm(
                             "browser-console-filter",
@@ -4742,6 +5065,7 @@ impl KarWorkbench {
                             },
                             s,
                         )
+                        .lit(errors_only)
                         .on_press(cx, |wb, _, cx| {
                             wb.browser.console_errors_only = !wb.browser.console_errors_only;
                             cx.notify();
@@ -4757,6 +5081,7 @@ impl KarWorkbench {
                             },
                             s,
                         )
+                        .lit(net_fails_only)
                         .on_press(cx, |wb, _, cx| {
                             wb.browser.network_failures_only = !wb.browser.network_failures_only;
                             cx.notify();
@@ -4819,14 +5144,17 @@ impl KarWorkbench {
                                 ProIcon::ChevronUp
                             },
                             if tall {
-                                loc.pick("恢复紧凑高度", "Compact height")
+                                loc.pick("恢复默认高度", "Compact height")
                             } else {
-                                loc.pick("增高面板", "Expand drawer height")
+                                loc.pick("增高面板（也可拖动顶边调节）", "Expand drawer height")
                             },
                             s,
                         )
                         .on_press(cx, |wb, _, cx| {
                             wb.browser.console_tall = !wb.browser.console_tall;
+                            if !wb.browser.console_tall && wb.browser.devtools_height > 260.0 {
+                                wb.browser.devtools_height = 204.0;
+                            }
                             cx.notify();
                         }),
                     )
@@ -4844,7 +5172,7 @@ impl KarWorkbench {
                     ),
             );
 
-        let drawer_h = if tall { 312. } else { 196. };
+        let body_alpha = (drawer_h / 48.0).clamp(0.0, 1.0) * open_alpha;
 
         if active_dt == BrowserDevToolsTab::Network {
             let net_items: Vec<_> = self
@@ -4909,6 +5237,7 @@ impl KarWorkbench {
                             } else {
                                 gpui::transparent_black()
                             })
+                            .hover(|st| st.bg(s.hover))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -4964,13 +5293,20 @@ impl KarWorkbench {
                 .h(px(drawer_h))
                 .w_full()
                 .flex_none()
+                .overflow_hidden()
+                .opacity(body_alpha)
                 .border_t_1()
                 .border_color(s.line)
                 .bg(s.surface)
                 .flex()
                 .flex_col()
+                .child(resize_handle)
                 .child(header)
-                .child(net_list);
+                .child(pro_view_transition_fill(
+                    "browser-dt-body-vtx",
+                    "dt-net",
+                    net_list,
+                ));
         }
 
         let items: Vec<_> = self
@@ -5007,11 +5343,11 @@ impl KarWorkbench {
             );
         } else {
             for (ix, item) in items.into_iter().enumerate() {
-                let (fg, bg) = match item.level {
-                    ConsoleLevel::Error => (s.pro.red_ink, s.pro.red_soft.opacity(0.45)),
-                    ConsoleLevel::Warn => (s.pro.amber_ink, s.pro.amber_soft.opacity(0.45)),
-                    ConsoleLevel::Info => (s.pro.accent_info, gpui::transparent_black()),
-                    ConsoleLevel::Log => (s.text, gpui::transparent_black()),
+                let (fg, bg, badge) = match item.level {
+                    ConsoleLevel::Error => (s.pro.red_ink, s.pro.red_soft.opacity(0.42), Some("ERR")),
+                    ConsoleLevel::Warn => (s.pro.amber_ink, s.pro.amber_soft.opacity(0.42), Some("WARN")),
+                    ConsoleLevel::Info => (s.pro.accent_info, gpui::transparent_black(), Some("INFO")),
+                    ConsoleLevel::Log => (s.text, gpui::transparent_black(), None),
                 };
                 let copy_txt = item.message.clone();
                 log_list = log_list.child(
@@ -5022,6 +5358,7 @@ impl KarWorkbench {
                         .py(px(2.5))
                         .rounded(px(4.))
                         .bg(bg)
+                        .hover(|st| st.bg(s.hover))
                         .flex()
                         .items_start()
                         .justify_between()
@@ -5039,8 +5376,23 @@ impl KarWorkbench {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_color(fg)
-                                .child(item.message),
+                                .flex()
+                                .items_start()
+                                .gap(px(6.))
+                                .when_some(badge, |r, b| {
+                                    r.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(4.))
+                                            .rounded(px(3.))
+                                            .bg(s.soft)
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(9.))
+                                            .text_color(fg)
+                                            .child(b),
+                                    )
+                                })
+                                .child(div().flex_1().min_w_0().text_color(fg).child(item.message)),
                         )
                         .when(!item.source.is_empty(), |r| {
                             r.child(
@@ -5058,7 +5410,7 @@ impl KarWorkbench {
 
         let eval_ent = self.browser.eval_editor.clone();
         let eval_bar = div()
-            .h(px(28.))
+            .h(px(29.))
             .px(px(10.))
             .border_t_1()
             .border_color(s.line_soft)
@@ -5077,7 +5429,7 @@ impl KarWorkbench {
                     .text_size(px(11.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(s.pro.accent_info)
-                    .child(">"),
+                    .child("›"),
             )
             .child(
                 div()
@@ -5091,14 +5443,89 @@ impl KarWorkbench {
             .h(px(drawer_h))
             .w_full()
             .flex_none()
+            .overflow_hidden()
+            .opacity(body_alpha)
             .border_t_1()
             .border_color(s.line)
             .bg(s.surface)
             .flex()
             .flex_col()
+            .child(resize_handle)
             .child(header)
-            .child(log_list)
-            .child(eval_bar)
+            .child(pro_view_transition_fill(
+                "browser-dt-body-vtx",
+                "dt-con",
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(log_list)
+                    .child(eval_bar),
+            ))
+    }
+}
+
+#[derive(IntoElement)]
+struct BrowserLoadingBar {
+    opacity: f32,
+    color: Hsla,
+}
+
+impl RenderOnce for BrowserLoadingBar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let reduced = disabled_motion(cx);
+        if !reduced && self.opacity > 0.01 {
+            window.request_animation_frame();
+        }
+        let started = window.use_keyed_state("browser-loading-glider-clock", cx, |_, _| {
+            std::time::Instant::now()
+        });
+        let phase = if reduced {
+            0.35
+        } else {
+            let elapsed = started.read(cx).elapsed().as_secs_f32();
+            (elapsed / 1.25).fract()
+        };
+        let eased = pro_ease(phase);
+        let color = self.color;
+        let alpha = self.opacity.clamp(0., 1.);
+
+        div()
+            .h(px(2.))
+            .w_full()
+            .flex_none()
+            .opacity(alpha)
+            .bg(color.opacity(0.16))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, win, _| {
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        if w <= 1.0 || h <= 0.5 {
+                            return;
+                        }
+                        let seg_w = (w * 0.36).max(48.0).min(w);
+                        let travel = w + seg_w;
+                        let start_x = -seg_w + travel * eased;
+                        let x0 = start_x.clamp(0.0, w);
+                        let x1 = (start_x + seg_w).clamp(0.0, w);
+                        if x1 > x0 + 0.5 {
+                            win.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(bounds.origin.x + px(x0), bounds.origin.y),
+                                        size(px(x1 - x0), bounds.size.height),
+                                    ),
+                                    color,
+                                )
+                                .corner_radii(px(1.)),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            )
     }
 }
 

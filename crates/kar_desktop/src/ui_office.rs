@@ -4,23 +4,25 @@
 use crate::ui_motion::selection::{Group, Item, SelectionStrip};
 use gpui::{prelude::*, *};
 use kui::{
-    components::pro_chrome::pro_fold,
+    components::pro_chrome::{pro_fold, pro_presence, pro_view_transition_fill},
     primitives::pro_icons::{ProIcon, pro_icon},
 };
 
 use crate::{
     coedit::{CoEditProposal, CoEditStatus, ScenarioKey, UserResolutionChoice},
     kar_bridge::KarCommand,
+    types::OfficeKind,
     ui_motion::{
         MenuPlacement, Tactile, close_button, icon_button_sm, menu_divider, menu_hint, menu_host,
         menu_icon_item, primary_button, primary_button_sm, soft_button, soft_button_sm,
         text_button_sm,
     },
     ui_primitives::{
-        CTRL_H, CTRL_SM_H, DotTone, FS_META, FS_TAG, FS_UI, ICON_SM, ICON_XS, LH_META, R_CARD,
-        R_CTRL, R_PILL, ROW_H, StudioPalette, TITLEBAR_BUTTON_GAP, TITLEBAR_EDGE_INSET,
-        clean_display_doc_name, macos_traffic_pad, mono_font, render_file_diff_icon,
-        render_folder_icon, render_office_chip, render_sample_tag, tnum_features,
+        CTRL_H, CTRL_SM_H, DotTone, FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS, LH_META,
+        LH_UI, R_CARD, R_CTRL, R_PILL, R_SM, ROW_H, StudioPalette, TITLEBAR_BUTTON_GAP,
+        TITLEBAR_EDGE_INSET, clean_display_doc_name, macos_traffic_pad, mono_font,
+        render_doc_outline_icon, render_file_diff_icon, render_folder_icon, render_office_chip,
+        render_sample_tag, tnum_features,
     },
     workbench::{KarWorkbench, Menu, RightPaneSurface, WorkspaceLayoutMode},
 };
@@ -291,23 +293,35 @@ impl KarWorkbench {
                             }),
                         )
                     })
-                    .when(active_dirty && !active_is_demo, |d| {
-                        d.child(
-                            primary_button_sm("office-save", "保存", &s)
-                                .mr(px(2.))
-                                .tip("保存修改  ⌘S")
-                                .on_press(cx, |this, window, cx| {
-                                    this.save_active_document(window, cx)
-                                }),
+                    .child({
+                        let save_btn = primary_button_sm("office-save", "保存", &s)
+                            .tip("保存修改  ⌘S")
+                            .on_press(cx, |this, window, cx| {
+                                this.save_active_document(window, cx)
+                            });
+                        pro_presence(
+                            "office-save-presence",
+                            active_dirty && !active_is_demo,
+                            0.18,
+                            0.14,
+                            move |amt| {
+                                div()
+                                    .opacity(amt)
+                                    .mr(px(2.))
+                                    .child(save_btn)
+                                    .into_any_element()
+                            },
                         )
                     })
                     .when(browser_full, |d| {
                         d.child(
                             soft_button_sm(
                                 "browser-restore-split-header",
-                                loc.pick("恢复并排对话", "Split with chat"),
+                                loc.pick("恢复分栏", "Split view"),
                                 &s,
                             )
+                            .child(pro_icon(ProIcon::SidebarLeft, ICON_XS, s.muted))
+                            .tip(loc.pick("恢复与左侧对话并排分栏", "Restore side-by-side split with chat"))
                             .on_press(cx, |this, _, cx| {
                                 this.browser.full_stage = false;
                                 cx.notify();
@@ -317,34 +331,44 @@ impl KarWorkbench {
                     .when(single_dock && !browser_full, |d| {
                         d.child(self.thread_details_toggle(&s, cx))
                     })
-                    .when(!single_dock, |d| {
-                        d.child(icon_button_sm(
-                            "office-wide-toggle",
-                            ProIcon::Expand,
-                            if wide_canvas {
-                                "恢复均衡分栏"
-                            } else {
-                                "加宽右侧面板"
-                            },
-                            &s,
-                        )
-                        .lit(wide_canvas)
-                        .on_press(cx, |this, _, cx| this.toggle_wide_document(cx)))
-                    })
-                    .when(self.right_surface == RightPaneSurface::Browser && !browser_full && !single_dock, |d| {
+                    .when(!single_dock && !browser_full, |d| {
                         d.child(
-                            soft_button_sm(
-                                "browser-full-stage-header",
-                                loc.pick("全宽浏览", "Full width"),
+                            icon_button_sm(
+                                "office-wide-toggle",
+                                ProIcon::Expand,
+                                if wide_canvas {
+                                    loc.pick("恢复均衡分栏", "Balanced split")
+                                } else {
+                                    loc.pick("加宽右侧画布", "Widen right stage")
+                                },
                                 &s,
                             )
-                            .tip(loc.pick("展开浏览器铺满工作区宽度", "Expand browser across full workspace"))
-                            .on_press(cx, |this, _, cx| {
-                                this.browser.full_stage = true;
-                                cx.notify();
-                            }),
+                            .lit(wide_canvas)
+                            .on_press(cx, |this, _, cx| this.toggle_wide_document(cx)),
                         )
                     })
+                    .when(
+                        self.right_surface == RightPaneSurface::Browser
+                            && !browser_full
+                            && !single_dock,
+                        |d| {
+                            d.child(
+                                icon_button_sm(
+                                    "browser-full-stage-header",
+                                    ProIcon::SidebarLeft,
+                                    loc.pick(
+                                        "全宽沉浸浏览（暂时收起对话分栏）",
+                                        "Full-width browser stage",
+                                    ),
+                                    &s,
+                                )
+                                .on_press(cx, |this, _, cx| {
+                                    this.browser.full_stage = true;
+                                    cx.notify();
+                                }),
+                            )
+                        },
+                    )
                     .when(has_more, |d| {
                         d.child(more_doc_menu)
                     }),
@@ -352,32 +376,131 @@ impl KarWorkbench {
 
         let body = match self.right_surface.clone() {
             RightPaneSurface::Browser => self.render_browser_dock_body(pane_w, &s, window, cx),
-            RightPaneSurface::GitWorkbench => self.render_git_workbench_body(pane_w, &s, window, cx),
-            RightPaneSurface::Files => self.render_files_dock_body(&s, cx),
-            RightPaneSurface::Terminal => self.render_terminal_dock_body(&s, window, cx),
-            RightPaneSurface::CodeFile(rel) => self.render_workspace_code_tab_body(&rel, pane_w, &s, window, cx),
+            RightPaneSurface::GitWorkbench => pro_view_transition_fill(
+                "dock-surface-vtx",
+                "surface-git",
+                self.render_git_workbench_body(pane_w, &s, window, cx),
+            ),
+            RightPaneSurface::Files => pro_view_transition_fill(
+                "dock-surface-vtx",
+                "surface-files",
+                self.render_files_dock_body(&s, cx),
+            ),
+            RightPaneSurface::Terminal => pro_view_transition_fill(
+                "dock-surface-vtx",
+                "surface-terminal",
+                self.render_terminal_dock_body(&s, window, cx),
+            ),
+            RightPaneSurface::CodeFile(rel) => {
+                let code_key = SharedString::from(format!("surface-code-{}", rel.display()));
+                pro_view_transition_fill(
+                    "dock-surface-vtx",
+                    code_key,
+                    self.render_workspace_code_tab_body(&rel, pane_w, &s, window, cx),
+                )
+            }
             RightPaneSurface::Office => match active_tab {
-                None => self.render_office_launcher(&s, cx),
+                None => pro_view_transition_fill(
+                    "dock-surface-vtx",
+                    "surface-office-launcher",
+                    self.render_office_launcher(pane_w, &s, cx),
+                ),
                 Some(tab) => {
                     let selection = tab.capture_selection(cx);
                     let already_pinned = self.pinned_target.as_ref().is_some_and(|p| {
                         p.locator == selection.locator && tab.matches_target(p, cx)
                     });
                     let place = selection.locator.target_label();
-                    let excerpt = selection.excerpt.replace('\n', " ");
-                    let view_status = tab.status(cx);
+                    let excerpt = selection.excerpt.replace('\n', " ").trim().to_owned();
+                    let raw_status = tab.status(cx);
+                    // Suppress redundant initial file-open status ("已打开 xxx.docx" / "Opened xxx")
+                    // since the tab bar immediately above already displays the document name.
+                    let meaningful_status = {
+                        let st = raw_status.trim();
+                        if st.is_empty()
+                            || st == "就绪"
+                            || st == "Ready"
+                            || st.starts_with("已打开 ")
+                            || st.starts_with("Opened ")
+                        {
+                            None
+                        } else {
+                            Some(st.to_owned())
+                        }
+                    };
+                    let telemetry = tab.live_telemetry(cx);
+                    let tab_kind = tab.kind;
+                    let (ai_label, ai_prompt) = match tab_kind {
+                        OfficeKind::Word => (
+                            loc.pick("AI 润色", "AI Polish"),
+                            loc.pick(
+                                "请结合当前引用的文档段落进行专业润色，保持原意更凝练流畅：",
+                                "Polish the attached document selection for clarity and tone:",
+                            ),
+                        ),
+                        OfficeKind::Excel => (
+                            loc.pick("AI 分析", "AI Analyze"),
+                            loc.pick(
+                                "请核对并分析当前引用的电子表格数据与公式，指出关键结论或异常项：",
+                                "Analyze the attached spreadsheet cells/formulas and summarize key insights:",
+                            ),
+                        ),
+                        OfficeKind::Ppt => (
+                            loc.pick("AI 优化", "AI Refine"),
+                            loc.pick(
+                                "请针对当前引用的幻灯片页面给出结构精简与视觉排版优化建议：",
+                                "Suggest concise copy and layout improvements for this slide:",
+                            ),
+                        ),
+                        OfficeKind::Pdf => (
+                            loc.pick("AI 提炼", "AI Summarize"),
+                            loc.pick(
+                                "请提炼当前引用的 PDF 页面核心要点与关键结论：",
+                                "Summarize the key points on this PDF page:",
+                            ),
+                        ),
+                    };
 
-                    let quote_btn = if already_pinned {
-                        Tactile::ghost("office-quote", &s)
+                    let ai_btn = (pane_w >= 470.).then(|| {
+                        Tactile::ghost("office-ai-assist", &s)
                             .flex_none()
                             .h(px(CTRL_SM_H))
-                            .px(px(10.))
+                            .px(px(8.))
+                            .radius(R_SM)
+                            .gap(px(4.))
+                            .text_size(s.font_size(FS_META))
+                            .ink(s.text, s.ink)
+                            .tip(loc.pick(
+                                "自动附带当前文档选区并在对话中起草智能体指令",
+                                "Attach selection and draft an AI prompt in chat",
+                            ))
+                            .child(pro_icon(ProIcon::Bolt, ICON_XS, s.pro.accent_info))
+                            .child(ai_label)
+                            .on_press(cx, move |this, window, cx| {
+                                this.bind_active_selection_to_chat(window, cx);
+                                this.fill_starter_prompt(ai_prompt, window, cx);
+                                this.composer_editor
+                                    .update(cx, |ed, cx| ed.focus(window, cx));
+                            })
+                    });
+
+                    let quote_btn = if already_pinned {
+                        Tactile::soft("office-quote", &s)
+                            .fills(s.pro.green_soft, s.pro.green_soft)
+                            .flex_none()
+                            .h(px(CTRL_SM_H))
+                            .px(px(9.))
+                            .radius(R_SM)
                             .gap(px(5.))
                             .text_size(s.font_size(FS_META))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(s.pro.green_ink)
-                            .tip(loc.pick("已引用到对话，点击更新选区", "Update the selection attached to the chat draft"))
+                            .tip(loc.pick(
+                                "已引用到对话草稿，点击可同步最新选区",
+                                "Selection attached to chat; click to update",
+                            ))
                             .child(pro_icon(ProIcon::Check, ICON_XS, s.pro.green_ink))
-                            .child(loc.pick("已引用", "Added to chat"))
+                            .child(loc.pick("已引用", "Pinned"))
                             .on_press(cx, |this, window, cx| {
                                 this.bind_active_selection_to_chat(window, cx)
                             })
@@ -387,11 +510,15 @@ impl KarWorkbench {
                             .h(px(CTRL_SM_H))
                             .pl(px(8.))
                             .pr(px(10.))
+                            .radius(R_SM)
                             .gap(px(5.))
                             .text_size(s.font_size(FS_META))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(s.ink)
-                            .tip(loc.pick("将选中的文字、单元格、幻灯片对象或 PDF 页放入对话", "Add selected text, cells, a slide object, or a PDF page to the chat draft"))
+                            .tip(loc.pick(
+                                "将选中的段落、单元格、幻灯片对象或 PDF 页附带到对话",
+                                "Attach selected paragraph, cells, slide object, or PDF page to chat",
+                            ))
                             .child(pro_icon(ProIcon::Pin, ICON_XS, s.muted))
                             .child(loc.pick("引用到对话", "Add to chat"))
                             .on_press(cx, |this, window, cx| {
@@ -409,35 +536,57 @@ impl KarWorkbench {
                         .cloned()
                         .collect();
 
+                    let secondary_meta = if let Some(st) = meaningful_status {
+                        st
+                    } else if let Some(ref tele) = telemetry {
+                        if !excerpt.is_empty() && tab_kind != OfficeKind::Pdf {
+                            format!("{tele}  ·  {excerpt}")
+                        } else {
+                            tele.clone()
+                        }
+                    } else if !excerpt.is_empty() {
+                        excerpt
+                    } else {
+                        loc.pick("选中内容后可一键引用到对话", "Select content to attach to chat")
+                            .to_owned()
+                    };
+
                     let strip = div()
                         .h(px(ROW_H))
-                        .pl(px(12.))
+                        .pl(px(10.))
                         .pr(px(8.))
                         .border_b_1()
                         .border_color(s.line_soft)
-                        .bg(s.stage.opacity(0.55))
+                        .bg(s.stage.opacity(0.45))
                         .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .when(active_is_demo || !live_conflicts.is_empty(), |row| row.child(
-                            div()
-                                .flex_none()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(R_PILL))
-                                .bg(s.soft)
-                                .font_family(mono_font(cx))
-                                .font_features(tnum_features())
-                                .text_size(px(FS_TAG))
-                                .text_color(s.muted)
-                                .child(format!("rev #{live_rev}")),
-                        ))
+                        .when(active_is_demo || !live_conflicts.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(1.5))
+                                    .rounded(px(R_PILL))
+                                    .bg(s.soft)
+                                    .font_family(mono_font(cx))
+                                    .font_features(tnum_features())
+                                    .text_size(px(FS_TAG))
+                                    .text_color(s.muted)
+                                    .child(format!("rev #{live_rev}")),
+                            )
+                        })
                         .child(
                             div()
-                                .min_w_0()
-                                .max_w(px((pane_w * 0.46).min(320.)))
+                                .flex_none()
+                                .max_w(px((pane_w * 0.36).clamp(96., 220.)))
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(R_SM))
+                                .bg(s.soft)
                                 .truncate()
+                                .font_features(tnum_features())
                                 .text_size(s.font_size(FS_META))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(s.ink)
@@ -448,22 +597,27 @@ impl KarWorkbench {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
+                                .font_features(tnum_features())
                                 .text_size(s.font_size(FS_META))
                                 .text_color(s.muted)
-                                .child(if !view_status.is_empty() && view_status.as_ref() != "就绪" {
-                                    format!("{view_status} · {excerpt}")
-                                } else if excerpt.trim().is_empty() {
-                                    "选中内容后可一键引用到对话".to_owned()
-                                } else {
-                                    excerpt
-                                }),
+                                .child(secondary_meta),
                         )
-                        .child(quote_btn);
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .when_some(ai_btn, |r, b| r.child(b))
+                                .child(quote_btn),
+                        );
 
-                    let fence_banner = (!live_conflicts.is_empty())
-                        .then(|| self.render_live_fence_conflicts(&live_conflicts, &s, cx));
+                    let has_fence = !live_conflicts.is_empty();
+                    let fence_banner =
+                        has_fence.then(|| self.render_live_fence_conflicts(&live_conflicts, &s, cx));
                     let inspector = active_is_demo.then(|| self.render_coedit_inspector(&s, cx));
                     let inspector_open = self.coedit_panel_open && active_is_demo;
+                    let tab_vtx_key = SharedString::from(format!("office-doc-{}", tab.id));
 
                     div()
                         .size_full()
@@ -471,7 +625,13 @@ impl KarWorkbench {
                         .flex_col()
                         .overflow_hidden()
                         .child(strip)
-                        .when_some(fence_banner, |d, fb| d.child(fb))
+                        .child(pro_fold(
+                            "kar-fence-conflict-fold",
+                            has_fence,
+                            76.,
+                            0.,
+                            move || fence_banner.unwrap_or_else(|| div().into_any_element()),
+                        ))
                         .child(pro_fold(
                             "kar-coedit-fold",
                             inspector_open,
@@ -480,11 +640,13 @@ impl KarWorkbench {
                             move || inspector.unwrap_or_else(|| div().into_any_element()),
                         ))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(tab.any_view()),
+                            div().flex_1().min_h_0().overflow_hidden().child(
+                                pro_view_transition_fill(
+                                    "office-active-tab-vtx",
+                                    tab_vtx_key,
+                                    div().size_full().child(tab.any_view()),
+                                ),
+                            ),
                         )
                         .into_any_element()
                 }
@@ -752,9 +914,187 @@ impl KarWorkbench {
         rows
     }
 
-    fn render_office_launcher(&self, s: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_office_launcher(
+        &self,
+        pane_w: f32,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        let compact = pane_w < 460.;
+
+        let mut blank_row = div()
+            .w_full()
+            .flex()
+            .gap(px(8.))
+            .when(compact, |d| d.flex_col());
+        for (i, (kind, title, tag)) in [
+            (
+                OfficeKind::Word,
+                loc.pick("文本文档", "Document"),
+                "DOCX",
+            ),
+            (
+                OfficeKind::Excel,
+                loc.pick("电子表格", "Spreadsheet"),
+                "XLSX",
+            ),
+            (
+                OfficeKind::Ppt,
+                loc.pick("演示文稿", "Presentation"),
+                "PPTX",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            blank_row = blank_row.child(
+                Tactile::soft(("dock-new-office", i), s)
+                    .fills(s.card, s.hover)
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(if compact { 44. } else { 68. }))
+                    .px(px(12.))
+                    .radius(R_CARD)
+                    .gap(px(8.))
+                    .when(!compact, |b| b.flex_col().items_start().justify_center().py(px(10.)))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(render_doc_outline_icon(kind, 16., s.ink))
+                            .child(
+                                div()
+                                    .font_family(mono_font(cx))
+                                    .text_size(px(9.5))
+                                    .text_color(s.faint)
+                                    .child(tag),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(s.font_size(FS_META))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(s.ink)
+                            .child(title),
+                    )
+                    .on_press(cx, move |this, win, cx| {
+                        this.open_blank_office_tab(kind, win, cx);
+                    }),
+            );
+        }
+
+        let mut surface_list = div().w_full().flex().flex_col().gap(px(4.));
+        for (i, (surface, icon, label, hint)) in [
+            (
+                RightPaneSurface::Browser,
+                ProIcon::Globe,
+                loc.pick("内置浏览器与实时预览", "Browser & Live Preview"),
+                "⌘⇧B",
+            ),
+            (
+                RightPaneSurface::Terminal,
+                ProIcon::Terminal,
+                loc.pick("交互终端与命令流", "Interactive Terminal"),
+                "⌘J",
+            ),
+            (
+                RightPaneSurface::Files,
+                ProIcon::Folder,
+                loc.pick("工作区文件树", "Workspace Files"),
+                "",
+            ),
+            (
+                RightPaneSurface::GitWorkbench,
+                ProIcon::GitBranch,
+                loc.pick("Git 变更审查", "Git Diff & Review"),
+                "",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            surface_list = surface_list.child(
+                Tactile::ghost(("dock-launch-surface", i), s)
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(10.))
+                    .radius(R_CTRL)
+                    .gap(px(10.))
+                    .child(pro_icon(icon, ICON_SM, s.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(s.font_size(FS_UI))
+                            .text_color(s.ink)
+                            .child(label),
+                    )
+                    .when(!hint.is_empty(), |r| {
+                        r.child(
+                            div()
+                                .font_family(mono_font(cx))
+                                .text_size(px(FS_TAG))
+                                .text_color(s.faint)
+                                .child(hint),
+                        )
+                    })
+                    .on_press(cx, move |this, _, cx| this.open_surface(&surface, cx)),
+            );
+        }
+
+        surface_list = surface_list
+            .child(
+                Tactile::ghost("dock-launch-open-file", s)
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(10.))
+                    .radius(R_CTRL)
+                    .gap(px(10.))
+                    .child(pro_icon(ProIcon::PageDoc, ICON_SM, s.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(s.font_size(FS_UI))
+                            .text_color(s.ink)
+                            .child(loc.pick("打开本地文档或 PDF…", "Open local document or PDF…")),
+                    )
+                    .on_press(cx, |this, win, cx| this.pick_documents(win, cx)),
+            )
+            .child(
+                Tactile::ghost("dock-launch-gallery", s)
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(10.))
+                    .radius(R_CTRL)
+                    .gap(px(10.))
+                    .child(pro_icon(ProIcon::ArrowRight, ICON_SM, s.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(s.font_size(FS_UI))
+                            .text_color(s.text)
+                            .child(loc.pick("浏览全部文档与精选示例", "Browse document library & samples")),
+                    )
+                    .on_press(cx, |this, _, cx| this.open_office_gallery_stage(cx)),
+            );
+
         div()
+            .id("office-dock-launcher-scroll")
             .size_full()
+            .overflow_y_scroll()
+            .px(px(20.))
+            .py(px(28.))
             .flex()
             .flex_col()
             .items_center()
@@ -762,19 +1102,36 @@ impl KarWorkbench {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(328.))
-                    .px(px(20.))
+                    .max_w(px(380.))
                     .flex()
                     .flex_col()
+                    .gap(px(18.))
                     .child(
                         div()
-                            .pb(px(12.))
-                            .text_center()
-                            .text_size(px(FS_UI))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(self.ui_locale.pick("打开面板", "Open a surface")),
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(s.font_size(FS_TITLE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(s.ink)
+                                    .child(loc.pick("并排工作台", "Side-by-Side Stage")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(s.font_size(FS_META))
+                                    .line_height(s.line_height(LH_UI))
+                                    .text_color(s.muted)
+                                    .child(loc.pick(
+                                        "新建原生办公文档，或打开浏览器与对话并排协同。",
+                                        "Create a native document or open Browser & Terminal beside chat.",
+                                    )),
+                            ),
                     )
-                    .children(self.surface_choices(s, cx)),
+                    .child(blank_row)
+                    .child(div().h(px(1.)).w_full().bg(s.line_soft))
+                    .child(surface_list),
             )
             .into_any_element()
     }

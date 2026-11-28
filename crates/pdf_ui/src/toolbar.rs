@@ -48,7 +48,7 @@ fn separator(cx: &App) -> Div {
         .bg(tokens(cx).border)
 }
 
-pub(crate) fn render(view: &PdfView, cx: &mut Context<PdfView>) -> Div {
+pub(crate) fn render(view: &PdfView, cx: &mut Context<PdfView>) -> Stateful<Div> {
     let t = tokens(cx);
     let n = view.page_count();
     let zoom_label = match view.zoom() {
@@ -58,7 +58,10 @@ pub(crate) fn render(view: &PdfView, cx: &mut Context<PdfView>) -> Div {
     };
     let weak = cx.entity().downgrade();
     h_flex()
+        .id("pdf-toolbar-strip")
         .flex_none()
+        .w_full()
+        .overflow_x_scroll()
         .h(CONTROL_LG + SPACE_3)
         .px(SPACE_4)
         .gap(SPACE_1)
@@ -244,6 +247,7 @@ pub(crate) fn render(view: &PdfView, cx: &mut Context<PdfView>) -> Div {
                 .xsmall()
                 .icon(Lucide::Wrench)
                 .label(i18n::t("Tools"))
+                .tooltip(i18n::t("Page tools"))
                 .dropdown_caret(true)
                 .dropdown_menu(move |menu, window, cx| tool_items(menu, &weak, window, cx))
         })
@@ -345,7 +349,7 @@ fn tool_btn(
     let active = view.markup.tool == which;
     let v = cx.entity().downgrade();
     icon_button(id, icon, active, cx)
-        .tip(tip, None)
+        .tip(i18n::t(tip), None)
         .on_click(move |_, window, cx| {
             let which = which.clone();
             let _ = v.update(cx, |v, cx| {
@@ -358,11 +362,14 @@ fn tool_btn(
 /// The second row in Comment and Fill & Sign modes: the tools, then the
 /// colour, line width, font and size, opacity, and what the selected
 /// annotation offers.
-pub(crate) fn render_markup(view: &PdfView, cx: &mut Context<PdfView>) -> Div {
+pub(crate) fn render_markup(view: &PdfView, cx: &mut Context<PdfView>) -> Stateful<Div> {
     let t = tokens(cx);
     let weak = cx.entity().downgrade();
     let mut row = h_flex()
+        .id("pdf-markup-strip")
         .flex_none()
+        .w_full()
+        .overflow_x_scroll()
         .h(CONTROL_LG + SPACE_2)
         .px(SPACE_4)
         .gap(SPACE_1)

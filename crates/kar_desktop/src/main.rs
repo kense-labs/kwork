@@ -740,6 +740,15 @@ fn main() {
                             cx.notify();
                         }
                     });
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(320))
+                    .await;
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
                 });
             })
             .detach();
@@ -801,10 +810,18 @@ fn schedule_screenshot(
                 if let Some(ref wb) = workbench {
                     wb.update(cx, |wb, _| wb.prepare_for_offscreen_screenshot());
                 }
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(settle_ms.max(420)))
+                .await;
+            // Kick GPUI's async `ImgResourceLoader` decode for the newly captured WKWebView PNG
+            let _ = window.update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
                 let _ = window.render_to_image();
             });
             cx.background_executor()
-                .timer(Duration::from_millis(settle_ms))
+                .timer(Duration::from_millis(220))
                 .await;
             let _ = window.update(cx, |_, window, cx| {
                 window.refresh();

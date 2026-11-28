@@ -475,7 +475,7 @@ fn run_wps_assertions(
             "paper": "A4",
             "orientation": "portrait",
             "margin_preset": "official_zh",
-            "header_text": "Kwrok 内置文档 · 精品排版示例",
+            "header_text": "Kwork 内置文档 · 精品排版示例",
             "header_align": "center",
             "page_numbers": true
         }),

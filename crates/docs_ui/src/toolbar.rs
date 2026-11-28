@@ -30,7 +30,7 @@ fn tool(
 ) -> Button {
     let view = cx.entity().downgrade();
     icon_button(id, icon, active, cx)
-        .tooltip(tip)
+        .tooltip(kantor_ui::keys::localize_embedded_shortcut(tip))
         .on_click(move |_, window, cx| {
             let _ = view.update(cx, |v, cx| {
                 run(v, window, cx);
@@ -81,7 +81,7 @@ pub(crate) fn render(view: &DocsView, cx: &mut Context<DocsView>) -> Stateful<Di
                 if very_compact {
                     let v = weak.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(i18n::t("Heading 2 · Ctrl+Alt+2"))
+                        PopupMenuItem::new(kantor_ui::keys::localize_embedded_shortcut(i18n::t("Heading 2 · Ctrl+Alt+2")))
                             .icon(Lucide::Heading2)
                             .checked(cur_h2)
                             .on_click(move |_, w, cx| {
@@ -95,7 +95,7 @@ pub(crate) fn render(view: &DocsView, cx: &mut Context<DocsView>) -> Stateful<Di
                 let v_out = weak.clone();
                 let v_in = weak.clone();
                 menu.item(
-                    PopupMenuItem::new(i18n::t("Heading 3 · Ctrl+Alt+3"))
+                    PopupMenuItem::new(kantor_ui::keys::localize_embedded_shortcut(i18n::t("Heading 3 · Ctrl+Alt+3")))
                         .icon(Lucide::Heading3)
                         .checked(cur_h3)
                         .on_click(move |_, w, cx| {
@@ -104,7 +104,7 @@ pub(crate) fn render(view: &DocsView, cx: &mut Context<DocsView>) -> Stateful<Di
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new(i18n::t("Align right · Ctrl+R"))
+                    PopupMenuItem::new(kantor_ui::keys::localize_embedded_shortcut(i18n::t("Align right · Ctrl+R")))
                         .icon(Lucide::TextAlignEnd)
                         .checked(cur_right)
                         .on_click(move |_, w, cx| {
@@ -112,7 +112,7 @@ pub(crate) fn render(view: &DocsView, cx: &mut Context<DocsView>) -> Stateful<Di
                         }),
                 )
                 .item(
-                    PopupMenuItem::new(i18n::t("Justify · Ctrl+J"))
+                    PopupMenuItem::new(kantor_ui::keys::localize_embedded_shortcut(i18n::t("Justify · Ctrl+J")))
                         .icon(Lucide::TextAlignJustify)
                         .checked(cur_justify)
                         .on_click(move |_, w, cx| {
@@ -121,14 +121,14 @@ pub(crate) fn render(view: &DocsView, cx: &mut Context<DocsView>) -> Stateful<Di
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new(i18n::t("Decrease list level · Shift+Tab"))
+                    PopupMenuItem::new(kantor_ui::keys::localize_embedded_shortcut(i18n::t("Decrease list level · Shift+Tab")))
                         .icon(Lucide::ListIndentDecrease)
                         .on_click(move |_, w, cx| {
                             let _ = v_out.update(cx, |v, cx| v.list_level_doc(-1, w, cx));
                         }),
                 )
                 .item(
-                    PopupMenuItem::new(i18n::t("Increase list level · Tab"))
+                    PopupMenuItem::new(kantor_ui::keys::localize_embedded_shortcut(i18n::t("Increase list level · Tab")))
                         .icon(Lucide::ListIndentIncrease)
                         .on_click(move |_, w, cx| {
                             let _ = v_in.update(cx, |v, cx| v.list_level_doc(1, w, cx));
@@ -146,7 +146,7 @@ pub(crate) fn render(view: &DocsView, cx: &mut Context<DocsView>) -> Stateful<Di
             .px(SPACE_3)
             .text_size(FONT_SMALL)
             .text_color(t.fg_muted)
-            .tooltip(i18n::t("Actual size · Ctrl+0"))
+            .tooltip(kantor_ui::keys::localize_embedded_shortcut(i18n::t("Actual size · Ctrl+0")))
             .label(zoom_label)
             .on_click(move |_, window, cx| {
                 let _ = view.update(cx, |v, cx| {
@@ -414,8 +414,8 @@ pub(crate) fn render(view: &DocsView, cx: &mut Context<DocsView>) -> Stateful<Di
         })
         .when(!compact, |bar| {
             bar.child(crate::mailings::mailings_button(view, cx))
-                .child(crate::review::review_button(view, cx))
         })
+        .child(crate::review::review_button(view, cx))
         .child(print_button(cx))
 }
 
