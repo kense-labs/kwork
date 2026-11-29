@@ -110,10 +110,12 @@ impl KarWorkbench {
                 continue;
             }
             let closed = surface.clone();
-            let icon = if surface == RightPaneSurface::GitWorkbench {
-                render_file_diff_icon(13., s.text)
+            let icon = if surface == RightPaneSurface::Browser {
+                None
+            } else if surface == RightPaneSurface::GitWorkbench {
+                Some(render_file_diff_icon(13., s.text).into_any_element())
             } else {
-                pro_icon(glyph, 13., s.text)
+                Some(pro_icon(glyph, 13., s.text).into_any_element())
             };
             let close_label = format!("{} {label}", loc.pick("关闭", "Close"));
             tabs.push(
@@ -125,7 +127,7 @@ impl KarWorkbench {
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .child(icon)
+                        .when_some(icon, |d, ic| d.child(ic))
                         .child(
                             div()
                                 .when(uniform_multi, |d| d.w(px(name_max_w)).text_left())

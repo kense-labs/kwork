@@ -840,15 +840,43 @@ fn main() {
                         }
                         if br_multi {
                             if let Some(first) = wb.browser.tabs.first_mut() {
-                                first.title = "你好_百度搜索".into();
+                                first.url = "https://www.baidu.com".into();
+                                first.title = "百度一下，你就知道".into();
                                 first.custom_title_pinned = true;
                             }
                             wb.new_browser_subtab(window, cx);
                             if let Some(second) = wb.browser.active_tab_mut() {
-                                second.title = "搜索 - Microsoft 必应".into();
+                                second.url = "https://www.apple.com.cn".into();
+                                second.title = "Apple (中国大陆) - 官方网站".into();
                                 second.custom_title_pinned = true;
                             }
                             wb.new_browser_subtab(window, cx);
+                            if let Some(third) = wb.browser.active_tab_mut() {
+                                third.url = "https://cn.bing.com".into();
+                                third.title = "搜索 - Microsoft 必应".into();
+                                third.custom_title_pinned = true;
+                            }
+                            wb.new_browser_subtab(window, cx);
+                            wb.browser.recent_urls = vec![
+                                "https://www.apple.com.cn".into(),
+                                "https://www.baidu.com/s?wd=%E5%9B%BD%E8%80%83%E7%AC%94%E8%AF%95%E9%9A%BE%E5%BA%A6".into(),
+                                "https://github.com/kense-labs/kwork".into(),
+                                "https://www.youtube.com/watch?v=demo".into(),
+                            ];
+                            wb.browser.recent_titles.insert(
+                                "https://www.apple.com.cn".into(),
+                                "Apple (中国大陆) - 官方网站".into(),
+                            );
+                            wb.browser.recent_titles.insert(
+                                "https://github.com/kense-labs/kwork".into(),
+                                "kense-labs/kwork · Built-in Office & Browser".into(),
+                            );
+                            wb.focus_browser_start_bar(window, cx);
+                            if open_doc_tab_menu
+                                && let Some(second_tab) = wb.browser.tabs.get(1)
+                            {
+                                wb.open_menu = Some(Menu::BrowserTabActions(second_tab.id));
+                            }
                             cx.notify();
                         }
                         if doc_add_menu {

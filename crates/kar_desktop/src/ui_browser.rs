@@ -6,7 +6,7 @@
 //! - Zero-DOM-Mutation In-Page Find (`⌘F`) & Focused-WebView Shortcut Bridge
 //! - Sub-4ms Retina Snapshot Compositing for Zero Z-Order Bleed under GPUI Overlays
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,8 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::{prelude::*, *};
 use kui::{
     components::pro_chrome::{
-        pro_fold, pro_mark_selected, pro_mix_color, pro_pill_indicator, pro_selection_sensor,
-        pro_spring_f32, pro_view_transition_fill,
+        pro_fold, pro_mix_color, pro_spring_f32, pro_view_transition_fill,
     },
     primitives::{
         editor::{EditEvent, Editor, InputMode},
@@ -39,7 +38,7 @@ use crate::{
     },
     ui_primitives::{
         CTRL_H, CTRL_SM_H, FS_CONTROL, FS_META, FS_SECTION, FS_TAG, FS_TITLE, FS_UI, ICON_SM,
-        ICON_XS, R_CARD, R_CTRL, R_PILL, R_SM, StudioPalette, card_box, mono_font, tnum_features,
+        R_CARD, R_CTRL, R_PILL, R_SM, StudioPalette, card_box, mono_font, tnum_features,
     },
     workbench::{KarWorkbench, MainStageView, Menu, RightPaneSurface, WorkspaceLayoutMode},
 };
@@ -62,6 +61,163 @@ const SVG_DEVICE_DESKTOP: &str = r#"<rect x="2.5" y="3.5" width="19" height="13"
 const SVG_DEVICE_AUTOFIT: &str = r#"<rect x="2.5" y="4" width="19" height="16" rx="2.2" stroke="currentColor" stroke-width="1.7"/><path d="M6.5 10.5V7.5h3M17.5 10.5V7.5h-3M6.5 13.5v3h3M17.5 13.5v3h-3" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65"/>"#;
 const SVG_DEVICE_FLUID: &str = r#"<rect x="2.5" y="4" width="15.5" height="11.5" rx="1.8" stroke="currentColor" stroke-width="1.7"/><path d="M7.5 19h5.5M10.25 15.5V19" stroke="currentColor" stroke-linecap="round" stroke-width="1.7"/><rect x="15.5" y="9" width="6" height="10.5" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.6"/>"#;
 const SVG_ROTATE_DEVICE: &str = r#"<path d="M16.5 4.5h3v3M19.2 4.8A8.5 8.5 0 1 0 20.5 12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/>"#;
+const SVG_TAB_START_PAGE: &str = r#"<circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.65"/><path d="M14.9 9.1l-1.7 4.1-4.1 1.7 1.7-4.1 4.1-1.7Z" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5"/>"#;
+const SVG_BRAND_BAIDU: &str = r#"<circle cx="7.4" cy="8.2" r="1.85" fill="currentColor"/><circle cx="10.5" cy="5.7" r="1.85" fill="currentColor"/><circle cx="14.2" cy="5.9" r="1.85" fill="currentColor"/><circle cx="16.9" cy="8.7" r="1.85" fill="currentColor"/><path d="M12.1 10.2c-2.6 0-5.1 2.2-5.1 4.8 0 2 1.4 3.4 3.4 3.4 1.1 0 1.8-.4 2.5-.4.7 0 1.3.4 2.3.4 1.9 0 3.2-1.3 3.2-3.2 0-2.7-3.4-5-6.3-5Z" fill="currentColor"/>"#;
+const SVG_BRAND_BING: &str = r#"<path d="M6.5 3.8l4.1 1.45v9.8l5.15-2.95-2.55-1.2 1.6-3.55 5.2 2.45v4.35L10.6 19.8 6.5 17.5V3.8Z" fill="currentColor"/>"#;
+const SVG_BRAND_GITHUB: &str = r#"<path fill-rule="evenodd" clip-rule="evenodd" d="M12 2.2a9.8 9.8 0 0 0-3.1 19.1c.5.09.68-.21.68-.48v-1.7c-2.78.6-3.37-1.18-3.37-1.18-.45-1.15-1.11-1.46-1.11-1.46-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.58 9.58 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A9.8 9.8 0 0 0 12 2.2Z" fill="currentColor"/>"#;
+const SVG_BRAND_MDN: &str = r#"<path d="M3.2 16.5L6.1 7.5h2.2l-2.9 9H3.2Zm5.1 0V7.5h2.1l2.4 5.6 2.4-5.6h2.1v9h-1.9v-5.7l-2 4.6h-1.2l-2-4.6v5.7H8.3Zm10.8 1h2.7v-1.6h-2.7v1.6Z" fill="currentColor"/>"#;
+const SVG_BRAND_APPLE: &str = r#"<path d="M16.36 12.68c.02 2.18 1.91 2.9 1.93 2.91-.02.05-.3 1.03-.99 2.04-.6.88-1.22 1.75-2.2 1.77-.96.02-1.27-.57-2.37-.57-1.1 0-1.45.55-2.36.59-.95.04-1.67-.95-2.27-1.82-1.24-1.79-2.19-5.06-.91-7.28.63-1.1 1.77-1.8 3-1.82.94-.02 1.82.63 2.39.63.57 0 1.64-.78 2.77-.67.47.02 1.8.19 2.65 1.44-.07.04-1.58.92-1.64 2.78ZM14.55 6.8c.5-.61.84-1.45.75-2.3-.72.03-1.6.48-2.12 1.09-.46.53-.87 1.4-.76 2.22.81.06 1.63-.41 2.13-1.01Z" fill="currentColor"/>"#;
+const SVG_BRAND_YOUTUBE: &str = r#"<path d="M9.8 8.2l6.2 3.8-6.2 3.8V8.2Z" fill="currentColor"/>"#;
+const SVG_BRAND_GOOGLE: &str = r#"<path d="M19.6 12.2c0-.6-.05-1.18-.16-1.74H12v3.3h4.28a3.66 3.66 0 0 1-1.59 2.4v2h2.57c1.5-1.38 2.34-3.42 2.34-5.96Z" fill="currentColor"/><path d="M12 20c2.14 0 3.94-.7 5.25-1.92l-2.57-2c-.71.48-1.62.76-2.68.76-2.06 0-3.8-1.39-4.43-3.26H4.92v2.05A8 8 0 0 0 12 20Z" fill="currentColor" opacity="0.82"/><path d="M7.57 13.58a4.8 4.8 0 0 1 0-3.16V8.37H4.92a8 8 0 0 0 0 7.26l2.65-2.05Z" fill="currentColor" opacity="0.65"/><path d="M12 7.16c1.16 0 2.21.4 3.03 1.18l2.27-2.27A7.96 7.96 0 0 0 12 4a8 8 0 0 0-7.08 4.37l2.65 2.05c.63-1.87 2.37-3.26 4.43-3.26Z" fill="currentColor" opacity="0.9"/>"#;
+const SVG_BRAND_BILIBILI: &str = r#"<path d="M8.2 4.2l2.1 2.3h3.4l2.1-2.3M5.5 6.5h13A2.3 2.3 0 0 1 20.8 8.8v7.6a2.3 2.3 0 0 1-2.3 2.3h-13a2.3 2.3 0 0 1-2.3-2.3V8.8a2.3 2.3 0 0 1 2.3-2.3Zm3.3 4.3v2.4m6.4-2.4v2.4" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" fill="none"/>"#;
+const SVG_DUPLICATE_TAB: &str = r#"<rect x="8" y="8" width="11.5" height="11.5" rx="2.2" stroke="currentColor" stroke-width="1.75"/><path d="M5.5 15.5H5a2 2 0 0 1-2-2V5.5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v.5" stroke="currentColor" stroke-linecap="round" stroke-width="1.75"/>"#;
+
+/// Pre-rasterize Browser & Start-Page vector icons AND Retina CJK/symbol glyph bitmaps into
+/// GPUI's GPU `sprite_atlas` on Window Startup Frame 1 (`opacity: 0.0`) so clicking `浏览器`
+/// (`⌘⇧B`) for the very first time has `0` `usvg` or CoreGraphics `CTFontDrawGlyphs` misses
+/// and stays well below the `8.33ms` 120fps single-frame budget even on cold first open!
+pub(crate) fn render_browser_svg_atlas_prewarm(s: &StudioPalette, cx: &App) -> AnyElement {
+    let c = gpui::transparent_black();
+    let warm_chars = "浏览器输入网址、localhost端口，或直接搜索网页…必应百度GitHubMDN文档最近访问全宽恢复分栏点选批注满屏自适应新标签页Apple中国大陆官方网站Microsoft变更文件终端保存关闭100%⌘⇧BLT↵/";
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .opacity(0.)
+        .flex()
+        .items_center()
+        .child(pro_symbol("0 0 24 24", SVG_TAB_START_PAGE, 14., c))
+        .child(pro_symbol("0 0 24 24", SVG_CROSSHAIR_PICKER, 14., c))
+        .child(pro_symbol("0 0 24 24", SVG_CAMERA_SHOT, 14., c))
+        .child(pro_symbol("0 0 24 24", SVG_DEVICE_AUTOFIT, 13.5, c))
+        .child(pro_symbol("0 0 24 24", SVG_DEVICE_MOBILE, 13.5, c))
+        .child(pro_symbol(
+            "0 0 24 24",
+            "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7",
+            12.5,
+            c,
+        ))
+        .child(pro_symbol(
+            "0 0 24 24",
+            "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7",
+            12.5,
+            c,
+        ))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_BING, 28. * 0.76, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_BING, 16. * 0.76, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_BING, 14. * 0.76, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_BAIDU, 28. * 0.76, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_BAIDU, 16. * 0.76, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_BAIDU, 14. * 0.76, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_GITHUB, 28. * 0.78, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_GITHUB, 16. * 0.78, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_GITHUB, 14. * 0.78, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_MDN, 28. * 0.80, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_APPLE, 16. * 0.78, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_APPLE, 14. * 0.78, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_YOUTUBE, 16. * 0.78, c))
+        .child(pro_symbol("0 0 24 24", SVG_BRAND_YOUTUBE, 14. * 0.78, c))
+        .child(pro_icon(ProIcon::ArrowLeft, ICON_SM, c))
+        .child(pro_icon(ProIcon::ArrowRight, ICON_SM, c))
+        .child(pro_icon(ProIcon::Refresh, ICON_SM, c))
+        .child(pro_icon(ProIcon::Home, ICON_SM, c))
+        .child(pro_icon(ProIcon::Plus, ICON_SM, c))
+        .child(pro_icon(ProIcon::MoreHorizontal, ICON_SM, c))
+        .child(pro_icon(ProIcon::Close, ICON_SM, c))
+        .child(pro_icon(ProIcon::Search, 12.5, c))
+        .child(pro_icon(ProIcon::Search, 14.5, c))
+        .child(pro_icon(ProIcon::ChevronRight, 12., c))
+        .child(
+            div()
+                .text_size(s.font_size(FS_TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c)
+                .child("浏览器"),
+        )
+        .child(
+            div()
+                .text_size(s.font_size(FS_UI))
+                .text_color(c)
+                .child(warm_chars),
+        )
+        .child(
+            div()
+                .text_size(s.font_size(FS_CONTROL))
+                .text_color(c)
+                .child(warm_chars),
+        )
+        .child(
+            div()
+                .text_size(s.font_size(FS_META))
+                .text_color(c)
+                .child(warm_chars),
+        )
+        .child(
+            div()
+                .text_size(s.font_size(FS_META))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c)
+                .child(warm_chars),
+        )
+        .child(
+            div()
+                .text_size(s.font_size(FS_META))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c)
+                .child("必应搜索百度GitHubMDN文档最近访问浏览器"),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .font_features(tnum_features())
+                .text_color(c)
+                .child("满屏自适应 100% 手机 390"),
+        )
+        .child(
+            div()
+                .font_family(mono_font(cx))
+                .text_size(px(FS_TAG))
+                .text_color(c)
+                .child("⌘⇧B ⌘L ⌘T ↵ cn.bing.com baidu.com github.com developer.mozilla.org apple.com.cn youtube.com"),
+        )
+        .child(
+            div()
+                .font_family(mono_font(cx))
+                .text_size(px(10.))
+                .text_color(c)
+                .child("cn.bing.com baidu.com github.com developer.mozilla.org www.apple.com.cn www.youtube.com"),
+        )
+        .child(
+            div()
+                .font_family(mono_font(cx))
+                .text_size(px(10.5))
+                .text_color(c)
+                .child("apple.com.cn baidu.com github.com youtube.com"),
+        )
+        .into_any_element()
+}
+
+#[derive(Clone)]
+pub enum FaviconSlot {
+    Loading,
+    Ready {
+        image: Arc<RenderImage>,
+        dark_on_transparent: bool,
+    },
+    Failed(Instant),
+}
+
+#[derive(Clone, Debug)]
+pub struct BrowserTabDrag {
+    pub tab_id: u64,
+    pub press_mouse_x: f32,
+    pub current_mouse_x: f32,
+    pub origin_slot_x: f32,
+    pub tab_stride: f32,
+    pub max_x: f32,
+    pub active: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BrowserViewportPreset {
@@ -254,6 +410,7 @@ pub struct BrowserTab {
     pub id: u64,
     pub url: String,
     pub title: String,
+    pub favicon_url: String,
     pub loading: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
@@ -295,6 +452,7 @@ impl BrowserTab {
             id,
             url: String::new(),
             title: String::new(),
+            favicon_url: String::new(),
             loading: false,
             can_go_back: false,
             can_go_forward: false,
@@ -553,11 +711,19 @@ pub(crate) enum SnapshotPurpose {
     AttachAndSubmitAnnotations,
 }
 
+pub(crate) struct WorkspaceHtmlCache {
+    pub(crate) workspace: PathBuf,
+    pub(crate) files: Arc<[PathBuf]>,
+    pub(crate) updated_at: Option<Instant>,
+    pub(crate) refreshing: bool,
+}
+
 pub struct BrowserHost {
     pub tabs: Vec<BrowserTab>,
     pub active_idx: usize,
     next_id: u64,
     pub address_editor: Entity<Editor>,
+    pub start_address_editor: Entity<Editor>,
     pub eval_editor: Entity<Editor>,
     pub annotation_editor: Entity<Editor>,
     pub find_editor: Entity<Editor>,
@@ -575,6 +741,12 @@ pub struct BrowserHost {
     pub full_stage: bool,
     pub offscreen_capture_active: bool,
     pub recent_urls: Vec<String>,
+    pub recent_titles: HashMap<String, String>,
+    pub favicons: HashMap<String, FaviconSlot>,
+    favicon_req_tx: async_channel::Sender<(String, Vec<String>)>,
+    pub tab_drag: Option<BrowserTabDrag>,
+    pub hovered_tab_id: Option<u64>,
+    pub(crate) workspace_html_cache: Option<WorkspaceHtmlCache>,
     pub(crate) event_tx: async_channel::Sender<(u64, WebViewEvent)>,
     pub(crate) snapshot_tx:
         async_channel::Sender<(u64, SnapshotPurpose, Result<CapturedSnapshot, String>)>,
@@ -598,6 +770,18 @@ impl BrowserHost {
             );
             ed.set_placeholder("输入网址、端口或搜索…");
             ed.font_size = FS_CONTROL;
+            ed
+        });
+
+        let start_address_editor = cx.new(|cx| {
+            let mut ed = Editor::new(
+                "输入网址、localhost 端口，或直接搜索网页…",
+                InputMode::Single,
+                window,
+                cx,
+            );
+            ed.set_placeholder("输入网址、localhost 端口，或直接搜索网页…");
+            ed.font_size = FS_UI;
             ed
         });
 
@@ -635,6 +819,29 @@ impl BrowserHost {
                         let cur = tab.url.clone();
                         ed_ent.update(cx, |ed, cx| ed.set_value(cur, win, cx));
                     }
+                    wb.focus_handle.focus(win, cx);
+                    cx.notify();
+                }
+                EditEvent::Changed | EditEvent::Focused | EditEvent::Blurred => {
+                    cx.notify();
+                }
+                EditEvent::Navigate(_) => {}
+            },
+        );
+
+        let sub_start_addr = cx.subscribe_in(
+            &start_address_editor,
+            window,
+            |wb, ed_ent, ev: &EditEvent, win, cx| match ev {
+                EditEvent::Submitted => {
+                    let raw = ed_ent.read(cx).value().trim().to_owned();
+                    if !raw.is_empty() {
+                        ed_ent.update(cx, |ed, cx| ed.set_value("", win, cx));
+                        wb.navigate_active_browser(&raw, win, cx);
+                    }
+                }
+                EditEvent::Escape => {
+                    ed_ent.update(cx, |ed, cx| ed.set_value("", win, cx));
                     wb.focus_handle.focus(win, cx);
                     cx.notify();
                 }
@@ -759,11 +966,74 @@ impl BrowserHost {
         })
         .detach();
 
+        let (favicon_req_tx, favicon_res_rx) = spawn_favicon_worker();
+        cx.spawn_in(window, async move |weak, cx| {
+            while let Ok((domain_key, img_opt)) = favicon_res_rx.recv().await {
+                let Ok(()) = weak.update_in(cx, |wb, _, cx| {
+                    match img_opt {
+                        Some((image, dark_on_transparent)) => {
+                            wb.browser.favicons.insert(
+                                domain_key,
+                                FaviconSlot::Ready {
+                                    image,
+                                    dark_on_transparent,
+                                },
+                            );
+                            cx.notify();
+                        }
+                        None => {
+                            wb.browser
+                                .favicons
+                                .insert(domain_key, FaviconSlot::Failed(Instant::now()));
+                        }
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+
+        // Pre-warm CoreText's CJK (`PingFang SC` across Regular / Medium / Semibold / Bold faces),
+        // Apple Symbols (`⌘⇧↵×`), and monospace font cascades once at window creation so Frame #0
+        // of opening Browser (`⌘⇧B`) never pays a ~10ms `CTFontCreateForString` face load stall!
+        let mut ui_style = window.text_style();
+        ui_style.font_family = crate::ui_primitives::ui_font(cx);
+        let warm_ui = SharedString::from(
+            "浏览器 输入网址、localhost 端口，或直接搜索网页… 必应搜索 百度 MDN 文档 最近访问 全宽浏览 恢复分栏 点选批注 满屏自适应 新标签页 正在打开页面 Apple 官方网站 Microsoft",
+        );
+        for weight in [
+            FontWeight::NORMAL,
+            FontWeight::MEDIUM,
+            FontWeight::SEMIBOLD,
+            FontWeight::BOLD,
+        ] {
+            let mut st = ui_style.clone();
+            st.font_weight = weight;
+            let run = st.to_run(warm_ui.len());
+            let _ = window
+                .text_system()
+                .shape_line(warm_ui.clone(), px(FS_UI), &[run], None);
+        }
+        let mut mono_style = ui_style;
+        mono_style.font_family = mono_font(cx);
+        for weight in [FontWeight::NORMAL, FontWeight::BOLD] {
+            let mut st = mono_style.clone();
+            st.font_weight = weight;
+            let warm_mono =
+                SharedString::from("⌘⇧B ⌘L ⌘T ↵ LOCAL FILE cn.bing.com baidu.com github.com");
+            let mono_run = st.to_run(warm_mono.len());
+            let _ = window
+                .text_system()
+                .shape_line(warm_mono, px(FS_TAG), &[mono_run], None);
+        }
+
         Self {
             tabs: vec![BrowserTab::new(1)],
             active_idx: 0,
             next_id: 2,
             address_editor,
+            start_address_editor,
             eval_editor,
             annotation_editor,
             find_editor,
@@ -781,11 +1051,17 @@ impl BrowserHost {
             full_stage: false,
             offscreen_capture_active: false,
             recent_urls: Vec::new(),
+            recent_titles: HashMap::new(),
+            favicons: HashMap::new(),
+            favicon_req_tx,
+            tab_drag: None,
+            hovered_tab_id: None,
+            workspace_html_cache: None,
             event_tx,
             snapshot_tx,
             was_occluded: false,
             webview_suppressed: false,
-            _subscriptions: vec![sub_addr, sub_eval, sub_ann, sub_find],
+            _subscriptions: vec![sub_addr, sub_start_addr, sub_eval, sub_ann, sub_find],
         }
     }
 
@@ -809,10 +1085,53 @@ impl BrowserHost {
         if url.is_empty() || url.starts_with("about:") || url.starts_with("data:") {
             return;
         }
-        self.recent_urls.retain(|u| u != url);
+        let canon = url.trim_end_matches('/');
+        self.recent_urls
+            .retain(|u| u.trim_end_matches('/') != canon);
         self.recent_urls.insert(0, url.to_owned());
         if self.recent_urls.len() > MAX_RECENT_URLS {
             self.recent_urls.truncate(MAX_RECENT_URLS);
+        }
+    }
+
+    fn record_recent_title(&mut self, url: &str, title: &str) {
+        let clean = title.trim();
+        if url.is_empty() || clean.is_empty() {
+            return;
+        }
+        self.recent_titles.insert(url.to_owned(), clean.to_owned());
+        let trimmed = url.trim_end_matches('/');
+        if trimmed != url {
+            self.recent_titles
+                .insert(trimmed.to_owned(), clean.to_owned());
+        }
+    }
+
+    pub fn ensure_favicon_loaded(&mut self, url_or_host: &str, explicit_icon: Option<&str>) {
+        let Some((domain_key, host)) = parse_favicon_domain_and_host(url_or_host) else {
+            return;
+        };
+        if is_local_or_private_host(&host) {
+            return;
+        }
+        let has_explicit = explicit_icon.is_some_and(|s| !s.trim().is_empty());
+        match self.favicons.get(&domain_key) {
+            Some(FaviconSlot::Ready { .. } | FaviconSlot::Loading) => return,
+            Some(FaviconSlot::Failed(at))
+                if !has_explicit && at.elapsed() < Duration::from_secs(90) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        let candidates = build_favicon_candidates(&host, &domain_key, explicit_icon);
+        if candidates.is_empty() {
+            return;
+        }
+        self.favicons.insert(domain_key.clone(), FaviconSlot::Loading);
+        if let Err(err) = self.favicon_req_tx.try_send((domain_key.clone(), candidates)) {
+            self.favicons.remove(&domain_key);
+            log::debug!("favicon queue busy or closed for {domain_key}: {err}");
         }
     }
 }
@@ -829,6 +1148,553 @@ pub fn compact_url_display(url: &str) -> String {
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
     stripped.trim_end_matches('/').to_owned()
+}
+
+/// Human-friendly URL display that decodes percent-encoded UTF-8 query/path characters
+/// (e.g. `%E5%9B%BD%E8%80%83` -> `国考`) so Recent Visits & Omnibox labels read cleanly.
+pub fn pretty_url_display(url: &str) -> String {
+    let compact = compact_url_display(url);
+    percent_decode_utf8_lossy(&compact)
+}
+
+fn percent_decode_utf8_lossy(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut raw = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%'
+            && let (Some(&b_hi), Some(&b_lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(hi), Some(lo)) =
+                ((b_hi as char).to_digit(16), (b_lo as char).to_digit(16))
+        {
+            raw.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            raw.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(raw).unwrap_or_else(|_| input.to_owned())
+}
+
+pub fn parse_favicon_domain_and_host(url_or_host: &str) -> Option<(String, String)> {
+    let raw = url_or_host.trim();
+    if raw.is_empty() || raw.starts_with("about:") || raw.starts_with("file://") {
+        return None;
+    }
+    let host = if raw.is_ascii() {
+        let after_scheme = raw
+            .strip_prefix("https://")
+            .or_else(|| raw.strip_prefix("http://"))
+            .unwrap_or(raw);
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let h = if host_port.starts_with('[') {
+            host_port
+                .find(']')
+                .and_then(|end| host_port.get(..=end))
+                .unwrap_or(host_port)
+        } else {
+            host_port.split(':').next().unwrap_or(host_port)
+        };
+        let lower = h.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower.chars().any(char::is_whitespace) {
+            return None;
+        }
+        lower
+    } else {
+        let parsed = url::Url::parse(raw)
+            .or_else(|_| url::Url::parse(&format!("https://{raw}")))
+            .ok()?;
+        let h = parsed.host_str()?.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return None;
+        }
+        h
+    };
+    let domain_key = if let Some(stripped) = host.strip_prefix("www.") {
+        if stripped.contains('.') {
+            stripped.to_owned()
+        } else {
+            host.clone()
+        }
+    } else if host == "apple.cn" {
+        "apple.com.cn".to_owned()
+    } else {
+        host.clone()
+    };
+    Some((domain_key, host))
+}
+
+fn is_local_or_private_host(host: &str) -> bool {
+    host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".test")
+}
+
+pub fn build_favicon_candidates(
+    host: &str,
+    domain_key: &str,
+    explicit_icon: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(5);
+    let mut push_unique = |u: String| {
+        if !u.is_empty() && !out.contains(&u) {
+            out.push(u);
+        }
+    };
+    if let Some(exp) = explicit_icon.map(str::trim)
+        && (exp.starts_with("https://")
+            || exp.starts_with("http://")
+            || exp.starts_with("data:image/"))
+    {
+        push_unique(exp.to_owned());
+    }
+    let fetch_host = if host == "apple.cn" {
+        "www.apple.com.cn"
+    } else {
+        host
+    };
+    push_unique(format!("https://{fetch_host}/favicon.ico"));
+    push_unique(format!("https://{fetch_host}/apple-touch-icon.png"));
+    if fetch_host != format!("www.{domain_key}") && domain_key.matches('.').count() >= 1 {
+        push_unique(format!("https://www.{domain_key}/favicon.ico"));
+    }
+    push_unique(format!("https://icons.duckduckgo.com/ip3/{fetch_host}.ico"));
+    out
+}
+
+fn favicon_cache_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".kar")
+        .join("favicons")
+}
+
+fn favicon_cache_path(domain_key: &str) -> PathBuf {
+    const HEX_DIGITS: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
+    let digest = ring::digest::digest(&ring::digest::SHA256, domain_key.as_bytes());
+    let mut hex = String::with_capacity(32);
+    for &b in digest.as_ref().iter().take(16) {
+        if let Some(&hi) = HEX_DIGITS.get(usize::from(b >> 4)) {
+            hex.push(hi);
+        }
+        if let Some(&lo) = HEX_DIGITS.get(usize::from(b & 0x0f)) {
+            hex.push(lo);
+        }
+    }
+    favicon_cache_dir().join(format!("{hex}.png"))
+}
+
+pub fn decode_favicon_bytes_to_rgba(raw_bytes: &[u8]) -> Option<image::RgbaImage> {
+    if raw_bytes.is_empty() || raw_bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let dyn_img = image::load_from_memory(raw_bytes).ok()?;
+    let (w, h) = (dyn_img.width(), dyn_img.height());
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let resized = if w > 64 || h > 64 {
+        dyn_img.resize(64, 64, image::imageops::FilterType::Lanczos3)
+    } else {
+        dyn_img
+    };
+    Some(resized.into_rgba8())
+}
+
+/// Detect favicons composed of dark/black strokes on a transparent background (e.g. `github.com`,
+/// `x.com`, `vercel.com`, `notion.so`) so Dark Mode gives them a crisp Safari-style light pill.
+fn rgba_is_dark_on_transparent(rgba: &image::RgbaImage) -> bool {
+    let mut total = 0u64;
+    let mut transparent = 0u64;
+    let mut visible = 0u64;
+    let mut luma_sum = 0.0f64;
+    for px in rgba.pixels() {
+        total += 1;
+        let [r, g, b, a] = px.0;
+        if a < 96 {
+            transparent += 1;
+        } else {
+            visible += 1;
+            let luma = 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+            luma_sum += luma;
+        }
+    }
+    if total == 0 || visible == 0 {
+        return false;
+    }
+    let trans_ratio = (transparent as f64) / (total as f64);
+    let avg_luma = luma_sum / (visible as f64);
+    trans_ratio >= 0.14 && avg_luma < 72.0
+}
+
+fn rgba_to_bgra_render_image(mut rgba: image::RgbaImage) -> (Arc<RenderImage>, bool) {
+    let dark_on_transparent = rgba_is_dark_on_transparent(&rgba);
+    for px in rgba.pixels_mut() {
+        px.0.swap(0, 2);
+    }
+    (
+        Arc::new(RenderImage::new([image::Frame::new(rgba)])),
+        dark_on_transparent,
+    )
+}
+
+fn decode_data_uri_image_bytes(uri: &str) -> Option<Vec<u8>> {
+    let rest = uri.strip_prefix("data:image/")?;
+    let (meta, payload) = rest.split_once(',')?;
+    if meta.to_ascii_lowercase().contains(";base64") {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode(payload.trim())
+            .ok()
+    } else {
+        None
+    }
+}
+
+fn spawn_favicon_worker() -> (
+    async_channel::Sender<(String, Vec<String>)>,
+    async_channel::Receiver<(String, Option<(Arc<RenderImage>, bool)>)>,
+) {
+    let (req_tx, req_rx) = async_channel::bounded::<(String, Vec<String>)>(64);
+    let (res_tx, res_rx) = async_channel::bounded::<(String, Option<(Arc<RenderImage>, bool)>)>(64);
+    if let Err(err) = std::thread::Builder::new()
+        .name("kwrok-favicon-fetcher".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    log::warn!("failed to build favicon tokio runtime: {err}");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let client = match reqwest::Client::builder()
+                    .timeout(Duration::from_secs(4))
+                    .connect_timeout(Duration::from_millis(2500))
+                    .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15")
+                    .build()
+                {
+                    Ok(c) => Some(c),
+                    Err(err) => {
+                        log::warn!("failed to build favicon HTTP client: {err}");
+                        None
+                    }
+                };
+                let cache_dir = favicon_cache_dir();
+                if let Err(err) = std::fs::create_dir_all(&cache_dir) {
+                    log::debug!("favicon cache dir unavailable ({cache_dir:?}): {err}");
+                }
+
+                while let Ok((domain_key, candidates)) = req_rx.recv().await {
+                    let disk_path = favicon_cache_path(&domain_key);
+                    if let Ok(cached_bytes) = std::fs::read(&disk_path)
+                        && let Some(rgba) = decode_favicon_bytes_to_rgba(&cached_bytes)
+                    {
+                        if res_tx
+                            .send((domain_key, Some(rgba_to_bgra_render_image(rgba))))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let mut resolved: Option<image::RgbaImage> = None;
+                    for cand in candidates {
+                        if cand.starts_with("data:image/") {
+                            if let Some(raw) = decode_data_uri_image_bytes(&cand)
+                                && let Some(rgba) = decode_favicon_bytes_to_rgba(&raw)
+                            {
+                                resolved = Some(rgba);
+                                break;
+                            }
+                            continue;
+                        }
+                        let Some(ref http) = client else {
+                            continue;
+                        };
+                        let Ok(resp) = http.get(&cand).send().await else {
+                            continue;
+                        };
+                        if !resp.status().is_success() {
+                            continue;
+                        }
+                        if resp.content_length().is_some_and(|len| len > 1_048_576) {
+                            continue;
+                        }
+                        let Ok(bytes) = resp.bytes().await else {
+                            continue;
+                        };
+                        if bytes.len() <= 1_048_576
+                            && let Some(rgba) = decode_favicon_bytes_to_rgba(&bytes)
+                        {
+                            resolved = Some(rgba);
+                            break;
+                        }
+                    }
+
+                    let send_res = if let Some(rgba) = resolved {
+                        let mut png_buf = std::io::Cursor::new(Vec::with_capacity(4096));
+                        if rgba
+                            .write_to(&mut png_buf, image::ImageFormat::Png)
+                            .is_ok()
+                            && let Err(err) = std::fs::write(&disk_path, png_buf.into_inner())
+                        {
+                            log::debug!("failed writing favicon cache {disk_path:?}: {err}");
+                        }
+                        res_tx
+                            .send((domain_key, Some(rgba_to_bgra_render_image(rgba))))
+                            .await
+                    } else {
+                        res_tx.send((domain_key, None)).await
+                    };
+                    if send_res.is_err() {
+                        break;
+                    }
+                }
+            });
+        })
+    {
+        log::warn!("failed to spawn kwrok-favicon-fetcher thread: {err}");
+    }
+    (req_tx, res_rx)
+}
+
+/// Render a website's real favicon (live `RenderImage` from DOM `<link rel="icon">` / `/favicon.ico`
+/// with disk cache, backed by crisp brand-accurate vector logos and Safari-style domain monograms).
+fn render_site_favicon(
+    url_or_host: &str,
+    favicons: &HashMap<String, FaviconSlot>,
+    size_px: f32,
+    s: &StudioPalette,
+) -> AnyElement {
+    let raw = url_or_host.trim();
+    let radius = (size_px * 0.25).clamp(3.0, 6.0);
+    if raw.is_empty() {
+        return pro_symbol("0 0 24 24", SVG_TAB_START_PAGE, size_px, s.muted).into_any_element();
+    }
+    if raw.starts_with("file://") {
+        return div()
+            .size(px(size_px))
+            .flex_none()
+            .rounded(px(radius))
+            .bg(s.pro.accent_info.opacity(0.14))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(pro_icon(ProIcon::Code, size_px * 0.72, s.pro.accent_info))
+            .into_any_element();
+    }
+    if let Some((domain_key, host)) = parse_favicon_domain_and_host(raw) {
+        if let Some(FaviconSlot::Ready {
+            image: render_img,
+            dark_on_transparent,
+        }) = favicons.get(&domain_key)
+        {
+            let pad_for_dark = s.dark && *dark_on_transparent;
+            let inner_px = if pad_for_dark {
+                (size_px * 0.78).round().max(10.0)
+            } else {
+                size_px
+            };
+            return div()
+                .size(px(size_px))
+                .flex_none()
+                .rounded(px(radius))
+                .when(pad_for_dark, |d| d.bg(gpui::rgb(0xf1f5f9)))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(render_img.clone())
+                        .size(px(inner_px))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element();
+        }
+        if is_local_or_private_host(&host) {
+            return div()
+                .size(px(size_px))
+                .flex_none()
+                .rounded(px(radius))
+                .bg(s.pro.green_soft)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pro_icon(ProIcon::Terminal, size_px * 0.68, s.pro.green_ink))
+                .into_any_element();
+        }
+        // Instant zero-latency authentic vector brand logos while network fetch warms or when offline
+        if domain_key.ends_with("baidu.com") {
+            return div()
+                .size(px(size_px))
+                .flex_none()
+                .rounded(px(radius))
+                .bg(gpui::rgb(0x2932e1))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pro_symbol("0 0 24 24", SVG_BRAND_BAIDU, size_px * 0.76, gpui::white()))
+                .into_any_element();
+        }
+        if domain_key.ends_with("bing.com") {
+            return div()
+                .size(px(size_px))
+                .flex_none()
+                .rounded(px(radius))
+                .bg(gpui::rgb(0x0078d4))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pro_symbol("0 0 24 24", SVG_BRAND_BING, size_px * 0.76, gpui::white()))
+                .into_any_element();
+        }
+        if domain_key.ends_with("github.com") {
+            let (bg, fg): (Hsla, Hsla) = if s.dark {
+                (gpui::rgb(0xf0f6fc).into(), gpui::rgb(0x0d1117).into())
+            } else {
+                (gpui::rgb(0x24292f).into(), gpui::white())
+            };
+            return div()
+                .size(px(size_px))
+                .flex_none()
+                .rounded(px(radius))
+                .bg(bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pro_symbol("0 0 24 24", SVG_BRAND_GITHUB, size_px * 0.78, fg))
+                .into_any_element();
+        }
+        if domain_key.ends_with("mozilla.org") {
+            return div()
+                .size(px(size_px))
+                .flex_none()
+                .rounded(px(radius))
+                .bg(gpui::rgb(0x111827))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pro_symbol(
+                    "0 0 24 24",
+                    SVG_BRAND_MDN,
+                    size_px * 0.80,
+                    gpui::rgb(0x60a5fa).into(),
+                ))
+                .into_any_element();
+        }
+        if domain_key.ends_with("apple.com")
+            || domain_key.ends_with("apple.com.cn")
+            || domain_key == "apple.cn"
+        {
+            let (bg, fg): (Hsla, Hsla) = if s.dark {
+                (gpui::rgb(0xf5f5f7).into(), gpui::rgb(0x1d1d1f).into())
+            } else {
+                (gpui::rgb(0x1d1d1f).into(), gpui::white())
+            };
+            return div()
+                .size(px(size_px))
+                .flex_none()
+                .rounded(px(radius))
+                .bg(bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pro_symbol("0 0 24 24", SVG_BRAND_APPLE, size_px * 0.78, fg))
+                .into_any_element();
+        }
+        if domain_key.ends_with("youtube.com") || domain_key == "youtu.be" {
+            return div()
+                .size(px(size_px))
+                .flex_none()
+                .rounded(px(radius))
+                .bg(gpui::rgb(0xff0000))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pro_symbol("0 0 24 24", SVG_BRAND_YOUTUBE, size_px * 0.78, gpui::white()))
+                .into_any_element();
+        }
+        if domain_key.ends_with("google.com") {
+            return div()
+                .size(px(size_px))
+                .flex_none()
+                .rounded(px(radius))
+                .bg(if s.dark { gpui::rgb(0xffffff) } else { gpui::rgb(0xf1f5f9) })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pro_symbol(
+                    "0 0 24 24",
+                    SVG_BRAND_GOOGLE,
+                    size_px * 0.78,
+                    gpui::rgb(0x2563eb).into(),
+                ))
+                .into_any_element();
+        }
+        if domain_key.ends_with("bilibili.com") {
+            return div()
+                .size(px(size_px))
+                .flex_none()
+                .rounded(px(radius))
+                .bg(gpui::rgb(0x00aeec))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(pro_symbol("0 0 24 24", SVG_BRAND_BILIBILI, size_px * 0.76, gpui::white()))
+                .into_any_element();
+        }
+
+        // Clean Safari-grade domain monogram badge (never generic wireframe globe spam)
+        let ch = domain_key
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .unwrap_or('W')
+            .to_ascii_uppercase();
+        let hash = domain_key
+            .bytes()
+            .fold(2166136261u32, |acc, b| (acc ^ (b as u32)).wrapping_mul(16777619));
+        let palette_rgb: [u32; 6] = [
+            0x2563eb, 0x0891b2, 0x4f46e5, 0x0d9488, 0xd97706, 0x7c3aed,
+        ];
+        let bg_hex = palette_rgb
+            .get((hash as usize) % palette_rgb.len())
+            .copied()
+            .unwrap_or(0x2563eb);
+        return div()
+            .size(px(size_px))
+            .flex_none()
+            .rounded(px(radius))
+            .bg(gpui::rgb(bg_hex))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px((size_px * 0.62).round().max(8.5)))
+            .line_height(px(size_px))
+            .font_weight(FontWeight::BOLD)
+            .text_color(gpui::white())
+            .child(ch.to_string())
+            .into_any_element();
+    }
+
+    pro_symbol("0 0 24 24", SVG_TAB_START_PAGE, size_px, s.muted).into_any_element()
 }
 
 fn decode_png_to_bgra_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
@@ -1104,10 +1970,76 @@ impl KarWorkbench {
         if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
             self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
         }
-        if self.detected_dev_ports.is_empty() {
-            self.detected_dev_ports = crate::forge_devices_voice::probe_local_dev_ports(&[]);
-        }
+        let _ = self.workspace_html_files_nonblocking(cx);
         cx.notify();
+    }
+
+    pub fn force_expire_workspace_html_cache(&mut self) {
+        if let Some(ref mut cache) = self.browser.workspace_html_cache {
+            cache.updated_at = Some(Instant::now() - Duration::from_secs(60));
+            cache.refreshing = false;
+        }
+    }
+
+    /// O(1) main-thread Stale-While-Revalidate cache for workspace HTML files:
+    /// NEVER performs synchronous `std::fs::read_dir` on the main UI thread (neither on cold start
+    /// nor on 15s TTL expiry); returns cached `Arc<[PathBuf]>` immediately and refreshes on GPUI's
+    /// background executor, calling `cx.notify()` only when the discovered file list changes.
+    pub(crate) fn workspace_html_files_nonblocking(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Arc<[PathBuf]> {
+        let workspace = self.effective_workspace_dir();
+        if self
+            .browser
+            .workspace_html_cache
+            .as_ref()
+            .is_none_or(|c| c.workspace != workspace)
+        {
+            self.browser.workspace_html_cache = Some(WorkspaceHtmlCache {
+                workspace: workspace.clone(),
+                files: Arc::from([]),
+                updated_at: None,
+                refreshing: false,
+            });
+        }
+        let (cached_files, should_refresh) = match self.browser.workspace_html_cache.as_mut() {
+            Some(cache) => {
+                let expired = cache
+                    .updated_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(15));
+                let trigger = !cache.refreshing && expired;
+                if trigger {
+                    cache.refreshing = true;
+                }
+                (cache.files.clone(), trigger)
+            }
+            None => (Arc::from([]), false),
+        };
+        if should_refresh {
+            let ws_bg = workspace.clone();
+            let scan_task = cx
+                .background_executor()
+                .spawn(async move { Arc::<[PathBuf]>::from(discover_workspace_html_files(&ws_bg, 6)) });
+            cx.spawn(async move |weak, cx| {
+                let discovered = scan_task.await;
+                let _ = weak.update(cx, |wb, cx| {
+                    if let Some(ref mut cache) = wb.browser.workspace_html_cache
+                        && cache.workspace == workspace
+                    {
+                        let changed = cache.files != discovered;
+                        cache.files = discovered;
+                        cache.updated_at = Some(Instant::now());
+                        cache.refreshing = false;
+                        if changed {
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        cached_files
     }
 
     /// Codex standard `⌘⇧B`: toggle the built-in Browser panel open/closed from anywhere.
@@ -1151,6 +2083,18 @@ impl KarWorkbench {
             }
             ed.focus(window, cx);
             ed.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn focus_browser_start_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.browser.active_tab()
+            && let Some(ref wv) = tab.webview
+        {
+            wv.focus_parent();
+        }
+        self.browser.start_address_editor.update(cx, |ed, cx| {
+            ed.focus(window, cx);
         });
         cx.notify();
     }
@@ -1248,12 +2192,22 @@ impl KarWorkbench {
                 tab.page_load_failed = false;
                 tab.last_error_banner = None;
                 tab.detected_content_width = None;
-                if bypass_cache {
-                    let _ = wv.reload_bypassing_cache();
+                let reload_res = if bypass_cache {
+                    wv.reload_bypassing_cache()
                 } else {
-                    let _ = wv.reload();
+                    wv.reload()
+                };
+                match reload_res {
+                    Ok(()) => {
+                        watch_info = Some((tab.id, tab.nav_seq));
+                    }
+                    Err(err) => {
+                        log::warn!("browser reload failed for {}: {err}", tab.url);
+                        tab.loading = false;
+                        tab.page_load_failed = true;
+                        tab.last_error_banner = Some(err);
+                    }
                 }
-                watch_info = Some((tab.id, tab.nav_seq));
             }
         }
         if let Some(url) = retry_url {
@@ -1268,6 +2222,8 @@ impl KarWorkbench {
             }
             self.spawn_browser_loading_watchdog(tid, seq, window, cx);
             cx.notify();
+        } else {
+            cx.notify();
         }
     }
 
@@ -1280,10 +2236,17 @@ impl KarWorkbench {
             tab.nav_seq = tab.nav_seq.wrapping_add(1);
             tab.page_load_failed = false;
             tab.last_error_banner = None;
-            let _ = wv.go_back();
-            tab.can_go_back = wv.can_go_back();
-            tab.can_go_forward = wv.can_go_forward();
-            watch_info = Some((tab.id, tab.nav_seq));
+            match wv.go_back() {
+                Ok(()) => {
+                    tab.can_go_back = wv.can_go_back();
+                    tab.can_go_forward = wv.can_go_forward();
+                    watch_info = Some((tab.id, tab.nav_seq));
+                }
+                Err(err) => {
+                    log::warn!("browser go_back failed: {err}");
+                    tab.last_error_banner = Some(err);
+                }
+            }
         }
         if let Some((tid, seq)) = watch_info {
             self.spawn_browser_loading_watchdog(tid, seq, window, cx);
@@ -1300,10 +2263,17 @@ impl KarWorkbench {
             tab.nav_seq = tab.nav_seq.wrapping_add(1);
             tab.page_load_failed = false;
             tab.last_error_banner = None;
-            let _ = wv.go_forward();
-            tab.can_go_back = wv.can_go_back();
-            tab.can_go_forward = wv.can_go_forward();
-            watch_info = Some((tab.id, tab.nav_seq));
+            match wv.go_forward() {
+                Ok(()) => {
+                    tab.can_go_back = wv.can_go_back();
+                    tab.can_go_forward = wv.can_go_forward();
+                    watch_info = Some((tab.id, tab.nav_seq));
+                }
+                Err(err) => {
+                    log::warn!("browser go_forward failed: {err}");
+                    tab.last_error_banner = Some(err);
+                }
+            }
         }
         if let Some((tid, seq)) = watch_info {
             self.spawn_browser_loading_watchdog(tid, seq, window, cx);
@@ -1375,18 +2345,31 @@ impl KarWorkbench {
     ) {
         self.open_menu = None;
         if let Some(tab) = self.browser.active_tab_mut() {
+            let preset_changed = tab.viewport != preset;
             tab.viewport = preset;
-            tab.detected_content_width = None;
+            if preset == BrowserViewportPreset::AutoFit {
+                tab.zoom = 1.0;
+            }
+            if preset_changed {
+                tab.detected_content_width = None;
+            }
             if !matches!(
                 preset,
                 BrowserViewportPreset::Mobile | BrowserViewportPreset::Tablet
             ) {
                 tab.device_landscape = false;
             }
+            let fit = tab.last_fit_scale;
+            let uz = tab.zoom;
             if let Some(ref wv) = tab.webview {
-                let _ = wv.eval_fire_and_forget(
-                    "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 24); }",
-                );
+                wv.set_user_zoom(fit, uz);
+                if preset_changed
+                    && let Err(err) = wv.eval_fire_and_forget(
+                        "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 24); }",
+                    )
+                {
+                    log::debug!("report state after viewport switch skipped: {err}");
+                }
             }
         }
         cx.notify();
@@ -1401,6 +2384,7 @@ impl KarWorkbench {
             tab.nav_seq = tab.nav_seq.wrapping_add(1);
             tab.url.clear();
             tab.title.clear();
+            tab.favicon_url.clear();
             tab.custom_title_pinned = false;
             tab.loading = false;
             tab.can_go_back = false;
@@ -1505,7 +2489,11 @@ impl KarWorkbench {
             tab.backing_image = None;
             tab.snapshot_dims = None;
             if let Some(ref wv) = tab.webview {
-                let _ = wv.load_html(&html);
+                if let Err(err) = wv.load_html(&html) {
+                    log::warn!("browser load_html failed: {err}");
+                    tab.page_load_failed = true;
+                    tab.last_error_banner = Some(err);
+                }
             } else {
                 tab.pending_html = Some(html);
             }
@@ -1544,6 +2532,7 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.browser.record_recent(&url);
+        self.browser.ensure_favicon_loaded(&url, None);
         self.browser
             .address_editor
             .update(cx, |ed, cx| ed.set_value(url.clone(), window, cx));
@@ -1562,6 +2551,7 @@ impl KarWorkbench {
             tab.nav_seq = tab.nav_seq.wrapping_add(1);
             watch_info = Some((tab.id, tab.nav_seq));
             if tab.url != url {
+                tab.favicon_url.clear();
                 tab.snapshot = None;
                 tab.backing_image = None;
                 tab.snapshot_dims = None;
@@ -1595,11 +2585,17 @@ impl KarWorkbench {
             }
         }
         // Keep GPUI focus in sync with AppKit `firstResponder`: when `WKWebView` takes focus after
-        // submitting an address, blur `address_editor` so clicking the URL later always re-focuses cleanly.
+        // submitting an address, blur `address_editor` / `start_address_editor` so clicking later re-focuses cleanly.
         if focus_webview
             && !composer_focused
             && !suppressed
-            && self.browser.address_editor.read(cx).focus.is_focused(window)
+            && (self.browser.address_editor.read(cx).focus.is_focused(window)
+                || self
+                    .browser
+                    .start_address_editor
+                    .read(cx)
+                    .focus
+                    .is_focused(window))
         {
             self.focus_handle.focus(window, cx);
         }
@@ -1677,12 +2673,11 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if idx >= self.browser.tabs.len() {
+        let Some(url) = self.browser.tabs.get(idx).map(|t| t.url.clone()) else {
             return;
-        }
+        };
         self.hide_all_browser_webviews();
         self.browser.active_idx = idx;
-        let url = self.browser.tabs[idx].url.clone();
         self.browser
             .address_editor
             .update(cx, |ed, cx| ed.set_value(url, window, cx));
@@ -1698,7 +2693,7 @@ impl KarWorkbench {
         let Some(pos) = self.browser.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
-        if let Some(ref wv) = self.browser.tabs[pos].webview {
+        if let Some(ref wv) = self.browser.tabs.get(pos).and_then(|t| t.webview.as_ref()) {
             if wv.is_focused() {
                 wv.focus_parent();
             }
@@ -1723,6 +2718,212 @@ impl KarWorkbench {
             .address_editor
             .update(cx, |ed, cx| ed.set_value(url, window, cx));
         cx.notify();
+    }
+
+    pub fn duplicate_browser_subtab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.browser.tabs.len() >= MAX_BROWSER_TABS {
+            let loc = self.ui_locale;
+            self.notify_toast(
+                loc.pick(
+                    "已达到内置浏览器最大标签页上限（24 个）",
+                    "Maximum browser tab limit (24) reached",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some((pos, src_url, src_title, src_favicon, src_viewport, src_zoom)) = self
+            .browser
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.id == tab_id)
+            .map(|(p, t)| {
+                (
+                    p,
+                    t.url.clone(),
+                    t.title.clone(),
+                    t.favicon_url.clone(),
+                    t.viewport,
+                    t.zoom,
+                )
+            })
+        else {
+            return;
+        };
+
+        self.hide_all_browser_webviews();
+        let new_id = self.browser.next_id;
+        self.browser.next_id += 1;
+        let mut dup = BrowserTab::new(new_id);
+        dup.title = src_title;
+        dup.favicon_url = src_favicon;
+        dup.viewport = src_viewport;
+        dup.zoom = src_zoom;
+        let insert_idx = (pos + 1).min(self.browser.tabs.len());
+        self.browser.tabs.insert(insert_idx, dup);
+        self.browser.active_idx = insert_idx;
+
+        if src_url.is_empty() {
+            self.browser
+                .address_editor
+                .update(cx, |ed, cx| ed.set_value("", window, cx));
+            cx.notify();
+        } else {
+            self.navigate_active_browser_resolved(src_url, false, window, cx);
+        }
+    }
+
+    pub fn reload_browser_subtab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.browser.active_tab().is_some_and(|t| t.id == tab_id) {
+            self.reload_active_browser(window, cx);
+            return;
+        }
+        let mut watch_info = None;
+        let mut reload_failed = false;
+        if let Some(tab) = self.browser.tab_by_id_mut(tab_id)
+            && !tab.url.is_empty()
+            && let Some(ref wv) = tab.webview
+        {
+            tab.nav_seq = tab.nav_seq.wrapping_add(1);
+            tab.loading = true;
+            tab.page_load_failed = false;
+            tab.last_error_banner = None;
+            match wv.reload() {
+                Ok(()) => {
+                    watch_info = Some((tab.id, tab.nav_seq));
+                }
+                Err(err) => {
+                    log::warn!("background tab reload failed for {}: {err}", tab.url);
+                    tab.loading = false;
+                    tab.page_load_failed = true;
+                    tab.last_error_banner = Some(err);
+                    reload_failed = true;
+                }
+            }
+        }
+        if let Some((tid, seq)) = watch_info {
+            self.spawn_browser_loading_watchdog(tid, seq, window, cx);
+            cx.notify();
+        } else if reload_failed {
+            cx.notify();
+        }
+    }
+
+    pub fn close_other_browser_subtabs(
+        &mut self,
+        keep_tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.browser.tabs.iter().any(|t| t.id == keep_tab_id) {
+            return;
+        }
+        for tab in &mut self.browser.tabs {
+            if tab.id != keep_tab_id
+                && let Some(ref wv) = tab.webview
+            {
+                if wv.is_focused() {
+                    wv.focus_parent();
+                }
+                wv.set_visible(false);
+            }
+        }
+        self.browser.tabs.retain(|t| t.id == keep_tab_id);
+        self.browser.active_idx = 0;
+        let url = self
+            .browser
+            .active_tab()
+            .map_or_else(String::new, |t| t.url.clone());
+        self.browser
+            .address_editor
+            .update(cx, |ed, cx| ed.set_value(url, window, cx));
+        cx.notify();
+    }
+
+    pub fn close_browser_subtabs_to_right(
+        &mut self,
+        from_tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.browser.tabs.iter().position(|t| t.id == from_tab_id) else {
+            return;
+        };
+        if pos + 1 >= self.browser.tabs.len() {
+            return;
+        }
+        if let Some(tail) = self.browser.tabs.get_mut((pos + 1)..) {
+            for tab in tail {
+                if let Some(ref wv) = tab.webview {
+                    if wv.is_focused() {
+                        wv.focus_parent();
+                    }
+                    wv.set_visible(false);
+                }
+            }
+        }
+        self.browser.tabs.truncate(pos + 1);
+        if self.browser.active_idx >= self.browser.tabs.len() {
+            self.browser.active_idx = self.browser.tabs.len() - 1;
+        }
+        let url = self
+            .browser
+            .active_tab()
+            .map_or_else(String::new, |t| t.url.clone());
+        self.browser
+            .address_editor
+            .update(cx, |ed, cx| ed.set_value(url, window, cx));
+        cx.notify();
+    }
+
+    pub fn update_browser_tab_drag(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
+        let tab_count = self.browser.tabs.len();
+        let Some(mut drag) = self.browser.tab_drag.clone() else {
+            return;
+        };
+        drag.current_mouse_x = mouse_x;
+        let dx = drag.current_mouse_x - drag.press_mouse_x;
+        if !drag.active {
+            if dx.abs() < 4.5 || tab_count <= 1 {
+                self.browser.tab_drag = Some(drag);
+                return;
+            }
+            drag.active = true;
+            self.open_menu = None;
+        }
+        let stride = drag.tab_stride.max(1.0);
+        let max_x = ((tab_count.saturating_sub(1)) as f32) * stride;
+        drag.max_x = max_x;
+        let drag_x = (drag.origin_slot_x + dx).clamp(0.0, max_x);
+        let target_idx = ((drag_x + stride * 0.5) / stride)
+            .floor()
+            .clamp(0.0, (tab_count.saturating_sub(1)) as f32) as usize;
+        if let Some(cur_idx) = self.browser.tabs.iter().position(|t| t.id == drag.tab_id)
+            && cur_idx != target_idx
+        {
+            let moved = self.browser.tabs.remove(cur_idx);
+            self.browser.tabs.insert(target_idx, moved);
+            self.browser.active_idx = target_idx;
+        }
+        self.browser.tab_drag = Some(drag);
+        cx.notify();
+    }
+
+    pub fn finish_browser_tab_drag(&mut self, cx: &mut Context<Self>) {
+        if self.browser.tab_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn toggle_browser_inspect_mode(&mut self, cx: &mut Context<Self>) {
@@ -1966,7 +3167,9 @@ impl KarWorkbench {
                     setTimeout(() => {{ el.style.outline = prevOutline; el.style.outlineOffset = prevOffset; }}, 1600);
                 }})()"#
             );
-            let _ = wv.eval_fire_and_forget(&js);
+            if let Err(err) = wv.eval_fire_and_forget(&js) {
+                log::debug!("annotation scroll highlight skipped: {err}");
+            }
         }
     }
 
@@ -2147,7 +3350,7 @@ impl KarWorkbench {
             let wrapped = format!(
                 "window.__kwrokEval ? window.__kwrokEval({code_json}) : JSON.stringify({{ ok: true, result: eval({code_json}) }})"
             );
-            let _ = wv.eval(&wrapped, move |reply| {
+            if let Err(err) = wv.eval(&wrapped, move |reply| {
                 let outer = serde_json::from_str::<String>(&reply).unwrap_or(reply);
                 let (level, display) =
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&outer) {
@@ -2168,7 +3371,7 @@ impl KarWorkbench {
                     } else {
                         (ConsoleLevel::Log, outer)
                     };
-                let _ = tx.try_send((
+                if let Err(send_err) = tx.try_send((
                     tab_id,
                     WebViewEvent::Ipc(BrowserIpcEvent::Console {
                         level,
@@ -2176,8 +3379,18 @@ impl KarWorkbench {
                         source: "eval".into(),
                         timestamp_ms: epoch_ms_now(),
                     }),
-                ));
-            });
+                )) {
+                    log::debug!("dropping eval console event: {send_err}");
+                }
+            }) {
+                log::warn!("browser JS eval failed: {err}");
+                tab.push_console(BrowserConsoleItem {
+                    level: ConsoleLevel::Error,
+                    message: format!("← Error: {err}"),
+                    source: "eval".into(),
+                    timestamp_ms: epoch_ms_now(),
+                });
+            }
         }
         cx.notify();
     }
@@ -2235,8 +3448,10 @@ impl KarWorkbench {
             WebViewEvent::Navigated(url) => {
                 if !url.is_empty() && !url.starts_with("about:blank") {
                     self.browser.record_recent(&url);
+                    self.browser.ensure_favicon_loaded(&url, None);
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                         if tab.url != url {
+                            tab.favicon_url.clear();
                             tab.annotations.clear();
                             tab.selected_annotation_idx = None;
                             tab.detected_content_width = None;
@@ -2255,10 +3470,12 @@ impl KarWorkbench {
                 }
             }
             WebViewEvent::TitleChanged(title) => {
+                let mut url_for_title = String::new();
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                     if !title.trim().is_empty() {
                         tab.custom_title_pinned = false;
-                        tab.title = title;
+                        tab.title.clone_from(&title);
+                        url_for_title.clone_from(&tab.url);
                     } else if !tab.custom_title_pinned {
                         tab.title.clear();
                     }
@@ -2266,6 +3483,9 @@ impl KarWorkbench {
                         tab.can_go_back = wv.can_go_back();
                         tab.can_go_forward = wv.can_go_forward();
                     }
+                }
+                if !url_for_title.is_empty() {
+                    self.browser.record_recent_title(&url_for_title, &title);
                 }
             }
             WebViewEvent::LoadStarted(url) => {
@@ -2458,9 +3678,11 @@ impl KarWorkbench {
                     can_go_forward: _,
                     content_width,
                     inner_width: _,
+                    favicon_url,
                 } => {
                     let snap_tx = self.browser.snapshot_tx.clone();
                     let mut stale_unloading_ipc = false;
+                    let mut effective_url_for_meta = String::new();
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                         // Guard against timers/observers in the previous document firing while
                         // a provisional cross-origin navigation (`pending_navigation_url`) has not yet committed!
@@ -2473,9 +3695,13 @@ impl KarWorkbench {
                             if !url.is_empty() && !url.starts_with("about:blank") {
                                 tab.url.clone_from(&url);
                             }
+                            if !favicon_url.is_empty() {
+                                tab.favicon_url.clone_from(&favicon_url);
+                            }
+                            effective_url_for_meta.clone_from(&tab.url);
                             if !title.is_empty() {
                                 tab.custom_title_pinned = false;
-                                tab.title = title;
+                                tab.title.clone_from(&title);
                             }
                             let mut fit_changed = false;
                             if content_width > 0 {
@@ -2522,6 +3748,16 @@ impl KarWorkbench {
                                 }
                             }
                         }
+                    }
+                    if !stale_unloading_ipc && !effective_url_for_meta.is_empty() {
+                        if !title.is_empty() {
+                            self.browser
+                                .record_recent_title(&effective_url_for_meta, &title);
+                        }
+                        self.browser.ensure_favicon_loaded(
+                            &effective_url_for_meta,
+                            (!favicon_url.is_empty()).then_some(favicon_url.as_str()),
+                        );
                     }
                     if !stale_unloading_ipc
                         && is_active
@@ -2922,10 +4158,12 @@ impl KarWorkbench {
                     if let Some(tab) = wb.browser.active_tab_mut() {
                         tab.device_landscape = !tab.device_landscape;
                         tab.detected_content_width = None;
-                        if let Some(ref wv) = tab.webview {
-                            let _ = wv.eval_fire_and_forget(
+                        if let Some(ref wv) = tab.webview
+                            && let Err(err) = wv.eval_fire_and_forget(
                                 "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 24); }",
-                            );
+                            )
+                        {
+                            log::debug!("report state after orientation flip skipped: {err}");
                         }
                     }
                     cx.notify();
@@ -3111,6 +4349,129 @@ impl KarWorkbench {
         )
     }
 
+    fn render_browser_tab_context_menu(
+        &self,
+        tab_id: u64,
+        idx: usize,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        let tab_count = self.browser.tabs.len();
+        let tab_url = self
+            .browser
+            .tab_by_id(tab_id)
+            .map_or_else(String::new, |t| t.url.clone());
+        let has_url = !tab_url.is_empty();
+        let has_right = idx + 1 < tab_count;
+        let copy_url = tab_url.clone();
+
+        let rows: Vec<AnyElement> = vec![
+            menu_icon_item(
+                ("browser-tab-ctx-new", tab_id as usize),
+                ProIcon::Plus,
+                loc.pick("新建标签页", "New Tab"),
+                s,
+            )
+            .child(menu_hint("⌘T", s))
+            .on_press(cx, |wb, win, cx| {
+                wb.open_menu = None;
+                wb.new_browser_subtab(win, cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
+                ("browser-tab-ctx-reload", tab_id as usize),
+                ProIcon::Refresh,
+                loc.pick("重新加载标签页", "Reload Tab"),
+                s,
+            )
+            .disabled(!has_url)
+            .child(menu_hint("⌘R", s))
+            .on_press(cx, move |wb, win, cx| {
+                wb.open_menu = None;
+                wb.reload_browser_subtab(tab_id, win, cx);
+            })
+            .into_any_element(),
+            menu_item(
+                ("browser-tab-ctx-dup", tab_id as usize),
+                Some(pro_symbol("0 0 24 24", SVG_DUPLICATE_TAB, 14., s.muted)),
+                loc.pick("复制标签页", "Duplicate Tab"),
+                s,
+            )
+            .on_press(cx, move |wb, win, cx| {
+                wb.open_menu = None;
+                wb.duplicate_browser_subtab(tab_id, win, cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
+                ("browser-tab-ctx-copy-url", tab_id as usize),
+                ProIcon::Copy,
+                loc.pick("复制网址", "Copy URL"),
+                s,
+            )
+            .disabled(!has_url)
+            .on_press(cx, move |wb, _, cx| {
+                wb.open_menu = None;
+                if !copy_url.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                    wb.notify_toast(loc.pick("已复制网址", "URL copied"), cx);
+                }
+                cx.notify();
+            })
+            .into_any_element(),
+            menu_divider(s).into_any_element(),
+            menu_icon_item(
+                ("browser-tab-ctx-close", tab_id as usize),
+                ProIcon::Close,
+                loc.pick("关闭标签页", "Close Tab"),
+                s,
+            )
+            .child(menu_hint("⌘W", s))
+            .on_press(cx, move |wb, win, cx| {
+                wb.open_menu = None;
+                if wb.browser.tabs.len() > 1 {
+                    wb.close_browser_subtab(tab_id, win, cx);
+                } else {
+                    wb.reset_active_browser_to_home(win, cx);
+                }
+            })
+            .into_any_element(),
+            menu_icon_item(
+                ("browser-tab-ctx-close-others", tab_id as usize),
+                ProIcon::Close,
+                loc.pick("关闭其他标签页", "Close Other Tabs"),
+                s,
+            )
+            .disabled(tab_count <= 1)
+            .on_press(cx, move |wb, win, cx| {
+                wb.open_menu = None;
+                wb.close_other_browser_subtabs(tab_id, win, cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
+                ("browser-tab-ctx-close-right", tab_id as usize),
+                ProIcon::ArrowRight,
+                loc.pick("关闭右侧标签页", "Close Tabs to the Right"),
+                s,
+            )
+            .disabled(!has_right)
+            .on_press(cx, move |wb, win, cx| {
+                wb.open_menu = None;
+                wb.close_browser_subtabs_to_right(tab_id, win, cx);
+            })
+            .into_any_element(),
+        ];
+
+        self.render_menu(
+            Menu::BrowserTabActions(tab_id),
+            MenuPlacement::BelowStart,
+            216.,
+            rows,
+            s,
+            cx,
+        )
+    }
+
     pub(crate) fn render_browser_dock_body(
         &mut self,
         pane_w: f32,
@@ -3133,78 +4494,192 @@ impl KarWorkbench {
             .min(self.browser.tabs.len().saturating_sub(1));
         self.browser.active_idx = active_idx;
 
+        let tab_favicon_reqs: Vec<(String, String)> = self
+            .browser
+            .tabs
+            .iter()
+            .filter(|t| !t.url.is_empty())
+            .map(|t| (t.url.clone(), t.favicon_url.clone()))
+            .collect();
+        for (u, fav) in tab_favicon_reqs {
+            self.browser
+                .ensure_favicon_loaded(&u, (!fav.is_empty()).then_some(fav.as_str()));
+        }
+
         let tab_count = self.browser.tabs.len();
-        let active_tab_id = self.browser.tabs[active_idx].id;
-        let active_url = self.browser.tabs[active_idx].url.clone();
-        let active_loading = self.browser.tabs[active_idx].loading;
-        let can_back = self.browser.tabs[active_idx].can_go_back;
-        let can_fwd = self.browser.tabs[active_idx].can_go_forward;
-        let inspect_on = self.browser.tabs[active_idx].inspect_mode;
-        let viewport = self.browser.tabs[active_idx].viewport;
-        let device_landscape = self.browser.tabs[active_idx].device_landscape;
-        let zoom = self.browser.tabs[active_idx].zoom;
-        let last_fit_scale = self.browser.tabs[active_idx].last_fit_scale;
-        let detected_content_w = self.browser.tabs[active_idx].detected_content_width;
-        let known_stage = self.browser.tabs[active_idx].stage_size;
-        let annotations = self.browser.tabs[active_idx].annotations.clone();
-        let err_banner = self.browser.tabs[active_idx].last_error_banner.clone();
-        let active_failed = self.browser.tabs[active_idx].page_load_failed;
-        let cached_backing = self.browser.tabs[active_idx].backing_image.clone();
-        let cached_snapshot = self.browser.tabs[active_idx].snapshot.clone();
-        let snap_dims = self.browser.tabs[active_idx].snapshot_dims;
+        let Some(active_tab_ref) = self.browser.tabs.get(active_idx) else {
+            return div().size_full().into_any_element();
+        };
+        let active_tab_id = active_tab_ref.id;
+        let active_url = active_tab_ref.url.clone();
+        let active_loading = active_tab_ref.loading;
+        let can_back = active_tab_ref.can_go_back;
+        let can_fwd = active_tab_ref.can_go_forward;
+        let inspect_on = active_tab_ref.inspect_mode;
+        let viewport = active_tab_ref.viewport;
+        let device_landscape = active_tab_ref.device_landscape;
+        let zoom = active_tab_ref.zoom;
+        let last_fit_scale = active_tab_ref.last_fit_scale;
+        let detected_content_w = active_tab_ref.detected_content_width;
+        let known_stage = active_tab_ref.stage_size;
+        let annotations = active_tab_ref.annotations.clone();
+        let err_banner = active_tab_ref.last_error_banner.clone();
+        let active_failed = active_tab_ref.page_load_failed;
+        let cached_backing = active_tab_ref.backing_image.clone();
+        let cached_snapshot = active_tab_ref.snapshot.clone();
+        let snap_dims = active_tab_ref.snapshot_dims;
+        let active_existing_wv = active_tab_ref.webview.clone();
+        let active_last_dark_canvas = active_tab_ref.last_dark_canvas;
         let has_live_page = !active_url.is_empty();
         let compact_toolbar = pane_w < 680.;
         let ultra_compact_toolbar = pane_w < 460.;
 
-        // ── 1. Always-Visible Uniform-Width Tab Strip (open by default even with 1 tab) ─
+        // ── 1. Safari-Grade Interactive Tab Strip (Live Drag-to-Reorder, Spring Glide & Real Favicons) ─
         let subtab_strip = {
-            let avail_w = (pane_w - 52.).max(140.);
-            let gap_total = 4.0 * (tab_count.saturating_sub(1) as f32);
-            let uniform_tab_w = ((avail_w - gap_total) / (tab_count as f32))
-                .clamp(116., 184.)
-                .floor();
-            let sensor = pro_selection_sensor();
-            let selected_key = SharedString::from(format!("browser-subtab-{active_tab_id}"));
-            let mut row = div()
-                .id("browser-subtabs-scroll")
-                .flex_1()
-                .min_w_0()
-                .overflow_x_scroll()
+            let avail_w = (pane_w - 12. - 34.).max(120.);
+            let tab_stride = (avail_w / (tab_count as f32)).clamp(108., 206.).floor();
+            let total_tabs_w = tab_stride * (tab_count as f32);
+            let animated_track_slots = pro_spring_f32(
+                "browser-subtab-track-slots",
+                tab_count as f32,
+                0.18,
+                window,
+                cx,
+            )
+            .max(1.0);
+            let track_visual_w = (animated_track_slots * tab_stride).max(total_tabs_w);
+            let scroll_viewport_w = track_visual_w.min(avail_w);
+
+            let active_drag = self
+                .browser
+                .tab_drag
+                .as_ref()
+                .filter(|d| d.active)
+                .cloned();
+            let active_drag_tid = active_drag.as_ref().map(|d| d.tab_id);
+            let hovered_tid = self.browser.hovered_tab_id;
+
+            let well_bg = if s.dark {
+                pro_mix_color(s.stage, s.tray, 0.72)
+            } else {
+                pro_mix_color(s.tray, s.soft, 0.42)
+            };
+            let active_pill_bg = if s.dark {
+                pro_mix_color(s.card, s.ink, 0.065)
+            } else {
+                s.card
+            };
+            let active_pill_border = if s.dark {
+                s.line_strong.opacity(0.78)
+            } else {
+                s.line_soft
+            };
+            let hover_pill_bg = if s.dark {
+                s.ink.opacity(0.06)
+            } else {
+                s.card.opacity(0.62)
+            };
+
+            let mut ordered_indices: Vec<usize> = (0..tab_count).collect();
+            ordered_indices.sort_by_key(|&idx| {
+                let tid = self.browser.tabs.get(idx).map_or(0, |t| t.id);
+                if active_drag_tid == Some(tid) {
+                    2u8
+                } else if idx == active_idx {
+                    1u8
+                } else {
+                    0u8
+                }
+            });
+
+            let mut track = div()
+                .id("browser-subtabs-track")
                 .relative()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(pro_pill_indicator(
-                    "browser-subtabs-pill",
-                    selected_key,
-                    sensor.clone(),
-                    R_SM,
-                    s.card,
-                    Some(s.line_soft),
-                    true,
-                ));
+                .w(px(track_visual_w))
+                .h(px(28.))
+                .flex_none();
 
-            let idle_tab_fill = pro_mix_color(s.tray, s.card, if s.dark { 0.46 } else { 0.52 });
-            let hover_tab_fill = pro_mix_color(s.tray, s.card, 0.82);
-
-            for (idx, t) in self.browser.tabs.iter().enumerate() {
-                let selected = idx == active_idx;
+            for idx in ordered_indices {
+                let Some(t) = self.browser.tabs.get(idx) else {
+                    continue;
+                };
                 let tid = t.id;
+                let selected = idx == active_idx;
+                let is_dragged = active_drag_tid == Some(tid);
+                let is_hovered = hovered_tid == Some(tid) && active_drag_tid.is_none();
                 let title = t.display_title(zh);
+                let tab_url = t.url.clone();
                 let loading = t.loading;
-                let show_close = tab_count > 1 || !t.url.is_empty();
-                let group_name = SharedString::from(format!("browser-subtab-grp-{tid}"));
-                let icon_el = if loading {
+                let show_close = tab_count > 1 || !tab_url.is_empty();
+                let ctx_menu = Menu::BrowserTabActions(tid);
+                let ctx_open = self.open_menu == Some(ctx_menu);
+                let next_tid = self.browser.tabs.get(idx + 1).map(|nt| nt.id);
+                let show_right_sep = next_tid.is_some_and(|ntid| {
+                    !selected
+                        && idx + 1 != active_idx
+                        && !is_dragged
+                        && active_drag_tid != Some(ntid)
+                        && hovered_tid != Some(tid)
+                        && hovered_tid != Some(ntid)
+                });
+
+                let max_drag_x = ((tab_count.saturating_sub(1)) as f32) * tab_stride;
+                let drag_visual_x = active_drag.as_ref().and_then(|d| {
+                    (d.tab_id == tid).then(|| {
+                        (d.origin_slot_x + (d.current_mouse_x - d.press_mouse_x))
+                            .clamp(0.0, max_drag_x)
+                    })
+                });
+                let target_slot_f = match drag_visual_x {
+                    Some(dx) => dx / tab_stride.max(1.0),
+                    None => idx as f32,
+                };
+                let spring_slot_f = pro_spring_f32(
+                    ("browser-tab-slot-pos", tid as usize),
+                    target_slot_f,
+                    if is_dragged { 0.001 } else { 0.19 },
+                    window,
+                    cx,
+                );
+                let slot_x = match drag_visual_x {
+                    Some(dx) => dx,
+                    None => spring_slot_f * tab_stride,
+                };
+
+                let seeded = window.use_keyed_state(
+                    ("browser-tab-appear-seed", tid as usize),
+                    cx,
+                    |_, _| tid == 1,
+                );
+                let was_seeded = *seeded.read(cx);
+                if !was_seeded {
+                    seeded.update(cx, |v, _| *v = true);
+                    window.request_animation_frame();
+                }
+                let entry_t = pro_spring_f32(
+                    ("browser-tab-appear", tid as usize),
+                    if was_seeded { 1.0 } else { 0.0 },
+                    0.18,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                let pill_w = ((tab_stride - 3.0).max(64.0) * (0.82 + 0.18 * entry_t)).round();
+
+                let icon_el: AnyElement = if loading {
                     isolated_spinner(
                         ("browser-subtab-spin", tid as usize),
-                        11.,
+                        12.,
                         s.pro.accent_info,
                         window,
                         cx,
                     )
+                    .into_any_element()
                 } else {
-                    pro_icon(ProIcon::Globe, 12., if selected { s.ink } else { s.muted })
+                    render_site_favicon(&tab_url, &self.browser.favicons, 14., s)
                 };
+
+                let group_name = SharedString::from(format!("browser-subtab-grp-{tid}"));
                 let close_btn = close_button(
                     SharedString::from(format!("browser-subtab-close-{tid}")),
                     format!("{} {title}", loc.pick("关闭", "Close")),
@@ -3216,62 +4691,156 @@ impl KarWorkbench {
                     wb.close_browser_subtab(tid, win, cx);
                 });
 
-                row = row.child(
+                let pill_shadow = if is_dragged {
+                    vec![BoxShadow {
+                        color: gpui::black().opacity(if s.dark { 0.45 } else { 0.16 }),
+                        offset: point(px(0.), px(4.)),
+                        blur_radius: px(14.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }]
+                } else if selected {
+                    vec![BoxShadow {
+                        color: gpui::black().opacity(if s.dark { 0.28 } else { 0.08 }),
+                        offset: point(px(0.), px(1.5)),
+                        blur_radius: px(5.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }]
+                } else {
+                    Vec::new()
+                };
+
+                let tab_pill = div()
+                    .id(("browser-subtab-btn", tid as usize))
+                    .w(px(pill_w))
+                    .h(px(28.))
+                    .pl(px(9.))
+                    .pr(px(if show_close { 25. } else { 9. }))
+                    .rounded(px(7.5))
+                    .opacity(0.35 + 0.65 * entry_t)
+                    .bg(if selected || is_dragged {
+                        active_pill_bg
+                    } else if is_hovered {
+                        hover_pill_bg
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(selected || is_dragged, |d| {
+                        d.border_1()
+                            .border_color(active_pill_border)
+                            .shadow(pill_shadow)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.5))
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |wb, hovered: &bool, _, cx| {
+                        if *hovered {
+                            if wb.browser.hovered_tab_id != Some(tid) {
+                                wb.browser.hovered_tab_id = Some(tid);
+                                cx.notify();
+                            }
+                        } else if wb.browser.hovered_tab_id == Some(tid) {
+                            wb.browser.hovered_tab_id = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
+                            wb.open_menu = None;
+                            if let Some(cur_pos) =
+                                wb.browser.tabs.iter().position(|tab| tab.id == tid)
+                            {
+                                if cur_pos != wb.browser.active_idx {
+                                    wb.select_browser_subtab(cur_pos, win, cx);
+                                }
+                                let max_x = ((wb.browser.tabs.len().saturating_sub(1)) as f32)
+                                    * tab_stride;
+                                wb.browser.tab_drag = Some(BrowserTabDrag {
+                                    tab_id: tid,
+                                    press_mouse_x: f32::from(ev.position.x),
+                                    current_mouse_x: f32::from(ev.position.x),
+                                    origin_slot_x: (cur_pos as f32) * tab_stride,
+                                    tab_stride,
+                                    max_x,
+                                    active: false,
+                                });
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |wb, _, win, cx| {
+                            wb.open_menu = None;
+                            if wb.browser.tabs.len() > 1 {
+                                wb.close_browser_subtab(tid, win, cx);
+                            } else {
+                                wb.reset_active_browser_to_home(win, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |wb, _, _, cx| {
+                            wb.toggle_menu(ctx_menu, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(div().flex_none().flex().items_center().child(icon_el))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_left()
+                            .text_size(s.font_size(FS_META))
+                            .font_weight(if selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if selected || is_hovered {
+                                s.ink
+                            } else {
+                                s.muted
+                            })
+                            .child(title),
+                    );
+
+                let tab_with_menu: AnyElement = if ctx_open {
+                    menu_host(
+                        tab_pill,
+                        self.render_browser_tab_context_menu(tid, idx, s, cx),
+                    )
+                    .into_any_element()
+                } else {
+                    tab_pill.into_any_element()
+                };
+
+                track = track.child(
                     div()
-                        .w(px(uniform_tab_w))
-                        .h(px(26.))
-                        .flex_none()
-                        .relative()
+                        .absolute()
+                        .left(px(slot_x + 1.5))
+                        .top(px(if is_dragged { -0.5 } else { 0.0 }))
+                        .w(px((tab_stride - 3.0).max(64.0)))
+                        .h(px(28.))
                         .flex()
                         .items_center()
                         .group(group_name.clone())
-                        .when(selected, |d| d.child(pro_mark_selected(&sensor)))
-                        .child(
-                            Tactile::ghost(("browser-subtab-btn", tid as usize), s)
-                                .fills(
-                                    if selected {
-                                        gpui::transparent_black()
-                                    } else {
-                                        idle_tab_fill
-                                    },
-                                    if selected {
-                                        gpui::transparent_black()
-                                    } else {
-                                        hover_tab_fill
-                                    },
-                                )
-                                .w_full()
-                                .h_full()
-                                .pl(px(8.))
-                                .pr(px(if show_close { 24. } else { 8. }))
-                                .radius(R_SM)
-                                .gap(px(5.))
-                                .ink(if selected { s.ink } else { s.muted }, s.ink)
-                                .child(div().flex_none().child(icon_el))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_left()
-                                        .text_size(s.font_size(FS_META))
-                                        .font_weight(if selected {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .child(title),
-                                )
-                                .on_press(cx, move |wb, win, cx| {
-                                    wb.select_browser_subtab(idx, win, cx);
-                                }),
-                        )
+                        .child(tab_with_menu)
                         .when(show_close, |d| {
                             d.child(
                                 div()
                                     .absolute()
-                                    .right(px(4.))
-                                    .top(px(4.))
+                                    .right(px(5.))
+                                    .top(px(5.))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
                                     .when(!selected, |st_div| {
                                         st_div
                                             .opacity(0.)
@@ -3279,21 +4848,52 @@ impl KarWorkbench {
                                     })
                                     .child(close_btn),
                             )
+                        })
+                        .when(show_right_sep, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .right(px(-2.0))
+                                    .top(px(7.))
+                                    .w(px(1.))
+                                    .h(px(14.))
+                                    .rounded_full()
+                                    .bg(s.line_soft),
+                            )
                         }),
                 );
             }
 
+            let scroll_wrap = div()
+                .id("browser-subtabs-scroll")
+                .w(px(scroll_viewport_w))
+                .h(px(28.))
+                .flex_none()
+                .overflow_x_scroll()
+                .flex()
+                .items_center()
+                .child(track);
+
             div()
-                .h(px(34.))
-                .px(px(8.))
+                .id("browser-subtabs-bar")
+                .h(px(36.))
+                .px(px(6.))
                 .border_b_1()
                 .border_color(s.line_soft)
-                .bg(s.tray)
+                .bg(well_bg)
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .child(row)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|wb, ev: &MouseDownEvent, win, cx| {
+                        if ev.click_count == 2 {
+                            wb.new_browser_subtab(win, cx);
+                        }
+                    }),
+                )
+                .child(scroll_wrap)
                 .child(
                     icon_button_sm(
                         "browser-new-subtab-strip",
@@ -3304,6 +4904,7 @@ impl KarWorkbench {
                     .tip_above(loc.pick("新建标签页 ⌘T", "New tab ⌘T"))
                     .on_press(cx, |wb, win, cx| wb.new_browser_subtab(win, cx)),
                 )
+                .child(div().flex_1().h_full())
                 .into_any_element()
         };
         let live_native_wv = has_live_page && !active_failed;
@@ -3497,7 +5098,7 @@ impl KarWorkbench {
                                             .truncate()
                                             .text_size(s.font_size(FS_CONTROL))
                                             .text_color(s.ink)
-                                            .child(compact_url_display(&active_url)),
+                                            .child(pretty_url_display(&active_url)),
                                     )
                                 }),
                         )
@@ -3926,11 +5527,15 @@ impl KarWorkbench {
 
         // ── 5. Main Stage: Start Page OR Error Card OR 100%-Fit Live WebView ──
         let stage_area = if !has_live_page {
-            pro_view_transition_fill(
-                "browser-empty-stage-vtx",
-                SharedString::from(format!("start-{active_tab_id}")),
-                self.render_browser_start_page(pane_w, s, cx),
-            )
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(self.render_browser_start_page(pane_w, s, window, cx))
+                .into_any_element()
         } else if active_failed {
             let detail = err_banner.unwrap_or_else(|| {
                 loc.pick(
@@ -4035,8 +5640,8 @@ impl KarWorkbench {
             let suppressed = self.browser.webview_suppressed;
             let theme_is_dark = s.dark;
             let user_zoom = zoom;
-            let existing_wv = self.browser.tabs[active_idx].webview.clone();
-            let last_dark_canvas = self.browser.tabs[active_idx].last_dark_canvas;
+            let existing_wv = active_existing_wv;
+            let last_dark_canvas = active_last_dark_canvas;
 
             let win_h = f32::from(window.viewport_size().height);
             let extra_bars_h = if show_find_bar { 35. } else { 0. }
@@ -4379,10 +5984,12 @@ impl KarWorkbench {
                                                 if let Some(tab) = wb.browser.active_tab_mut() {
                                                     tab.device_landscape = !tab.device_landscape;
                                                     tab.detected_content_width = None;
-                                                    if let Some(ref wv) = tab.webview {
-                                                        let _ = wv.eval_fire_and_forget(
+                                                    if let Some(ref wv) = tab.webview
+                                                        && let Err(err) = wv.eval_fire_and_forget(
                                                             "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 24); }",
-                                                        );
+                                                        )
+                                                    {
+                                                        log::debug!("bezel orientation report skipped: {err}");
                                                     }
                                                 }
                                                 cx.notify();
@@ -4473,54 +6080,16 @@ impl KarWorkbench {
     }
 
     fn render_browser_start_page(
-        &self,
+        &mut self,
         pane_w: f32,
         s: &StudioPalette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loc = self.ui_locale;
-        let workspace = self.effective_workspace_dir();
-        let html_files = discover_workspace_html_files(&workspace, 6);
+        let html_files = self.workspace_html_files_nonblocking(cx);
         let compact_grid = pane_w < 640.;
 
-        // 1. Editorial Hero + Interactive Omnibox Launch Trigger
-        let hero_omnibox = Tactile::soft("browser-hero-omnibox-launch", s)
-            .fills(s.card, pro_mix_color(s.card, s.ink, 0.035))
-            .outlined(s.line_soft, s.line_strong)
-            .w_full()
-            .h(px(42.))
-            .px(px(14.))
-            .radius(R_CARD)
-            .gap(px(10.))
-            .child(pro_icon(ProIcon::Search, 14., s.muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(s.font_size(FS_UI))
-                    .text_color(s.muted)
-                    .child(loc.pick(
-                        "输入网址、localhost 端口，或直接搜索网页…",
-                        "Enter a URL, localhost port, or search query…",
-                    )),
-            )
-            .child(
-                div()
-                    .px(px(6.))
-                    .py(px(1.5))
-                    .rounded(px(R_SM))
-                    .bg(s.soft)
-                    .font_family(mono_font(cx))
-                    .text_size(px(FS_TAG))
-                    .text_color(s.faint)
-                    .child("⌘L"),
-            )
-            .on_press(cx, |wb, win, cx| {
-                wb.focus_browser_address_bar(win, cx);
-            });
-
-        // 2. Quick Access Responsive Tile Grid
         let sites = [
             (
                 loc.pick("必应搜索", "Bing"),
@@ -4539,12 +6108,174 @@ impl KarWorkbench {
                 "https://developer.mozilla.org/zh-CN/",
             ),
         ];
+        for (_, _, site_url) in sites {
+            self.browser.ensure_favicon_loaded(site_url, None);
+        }
+        let recent_snapshot: Vec<String> =
+            self.browser.recent_urls.iter().take(6).cloned().collect();
+        for u in &recent_snapshot {
+            self.browser.ensure_favicon_loaded(u, None);
+        }
+
+        // 1. Live Inline Editable Start-Page Omnibox (click directly to type URL, localhost port, or search)
+        let start_ent = self.browser.start_address_editor.clone();
+        let start_focused = start_ent.read(cx).focus.is_focused(window);
+        let start_focus_t = pro_spring_f32(
+            "browser-start-omnibox-focus-spring",
+            f32::from(start_focused),
+            0.18,
+            window,
+            cx,
+        )
+        .clamp(0., 1.);
+        let start_val = start_ent.read(cx).value().trim().to_owned();
+        let start_border = pro_mix_color(
+            s.line_soft,
+            s.pro.accent_info.opacity(0.9),
+            start_focus_t,
+        );
+        let start_bg = pro_mix_color(
+            s.card,
+            if s.dark {
+                pro_mix_color(s.card, s.ink, 0.04)
+            } else {
+                s.card
+            },
+            start_focus_t,
+        );
+
+        let hero_omnibox = div()
+            .id("browser-hero-omnibox")
+            .w_full()
+            .h(px(44.))
+            .px(px(14.))
+            .rounded(px(R_CARD))
+            .bg(start_bg)
+            .border_1()
+            .border_color(start_border)
+            .when(start_focused, |d| {
+                d.shadow(vec![BoxShadow {
+                    color: s.pro.accent_info.opacity(if s.dark { 0.22 } else { 0.14 }),
+                    offset: point(px(0.), px(2.)),
+                    blur_radius: px(12.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+            })
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |wb, _, win, cx| {
+                    if !start_focused {
+                        wb.focus_browser_start_bar(win, cx);
+                    }
+                    win.prevent_default();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(pro_icon(
+                ProIcon::Search,
+                14.5,
+                if start_focused {
+                    s.pro.accent_info
+                } else {
+                    s.muted
+                },
+            ))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .overflow_hidden()
+                    .child(div().size_full().child(start_ent.clone()))
+                    .when(!start_focused, |slot| {
+                        slot.child(
+                            div()
+                                .id("browser-hero-omnibox-focus-catcher")
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|wb, _, win, cx| {
+                                        wb.focus_browser_start_bar(win, cx);
+                                        win.prevent_default();
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .on_mouse_down(MouseButton::Left, |_, win, cx| {
+                        win.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .when(!start_val.is_empty(), |acts| {
+                        let clear_ent = start_ent.clone();
+                        let submit_ent = start_ent.clone();
+                        acts.child(
+                            Tactile::ghost("browser-start-clear", s)
+                                .size(px(22.))
+                                .justify_center()
+                                .tip_above(loc.pick("清空", "Clear"))
+                                .child(pro_icon(ProIcon::Close, 11., s.muted))
+                                .on_press(cx, move |_, win, cx| {
+                                    clear_ent.update(cx, |ed, cx| {
+                                        ed.set_value("", win, cx);
+                                        ed.focus(win, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            primary_button_sm(
+                                "browser-start-submit",
+                                loc.pick("前往 ↵", "Go ↵"),
+                                s,
+                            )
+                            .on_press(cx, move |wb, win, cx| {
+                                let raw = submit_ent.read(cx).value().trim().to_owned();
+                                if !raw.is_empty() {
+                                    submit_ent.update(cx, |ed, cx| ed.set_value("", win, cx));
+                                    wb.navigate_active_browser(&raw, win, cx);
+                                }
+                            }),
+                        )
+                    })
+                    .when(start_val.is_empty(), |acts| {
+                        acts.child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.5))
+                                .rounded(px(R_SM))
+                                .bg(s.soft)
+                                .font_family(mono_font(cx))
+                                .text_size(px(FS_TAG))
+                                .text_color(s.faint)
+                                .child("⌘L"),
+                        )
+                    }),
+            );
+
+        // 2. Quick Access Responsive Tile Grid with Real Site Favicons
         let mut quick_grid = div()
             .w_full()
             .flex()
             .flex_wrap()
             .gap(px(10.));
         for (ix, (label, host, site_url)) in sites.into_iter().enumerate() {
+            let icon_badge = render_site_favicon(site_url, &self.browser.favicons, 28., s);
             quick_grid = quick_grid.child(
                 Tactile::soft(("browser-quick-site", ix), s)
                     .fills(s.card, pro_mix_color(s.card, s.ink, 0.04))
@@ -4555,17 +6286,7 @@ impl KarWorkbench {
                     .px(px(12.))
                     .radius(R_CARD)
                     .gap(px(10.))
-                    .child(
-                        div()
-                            .size(px(30.))
-                            .flex_none()
-                            .rounded(px(8.))
-                            .bg(s.soft)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(pro_icon(ProIcon::Globe, 14., s.ink)),
-                    )
+                    .child(icon_badge)
                     .child(
                         div()
                             .flex_1()
@@ -4594,117 +6315,6 @@ impl KarWorkbench {
                         wb.open_url_in_browser(site_url, false, win, cx);
                     }),
             );
-        }
-
-        // 3. Local Dev Servers Card
-        let has_ports = !self.detected_dev_ports.is_empty();
-        let mut ports_section = div()
-            .p(px(16.))
-            .rounded(px(R_CARD))
-            .bg(s.card)
-            .border_1()
-            .border_color(s.line_soft)
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .child(div().size(px(7.)).rounded_full().bg(if has_ports {
-                                s.pro.green
-                            } else {
-                                s.faint
-                            }))
-                            .child(
-                                div()
-                                    .text_size(s.font_size(FS_UI))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(s.ink)
-                                    .child(loc.pick("本地开发服务", "Local Dev Servers")),
-                            )
-                            .when(has_ports, |r| {
-                                r.child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(R_PILL))
-                                        .bg(s.pro.green_soft)
-                                        .font_features(tnum_features())
-                                        .text_size(px(FS_TAG))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(s.pro.green_ink)
-                                        .child(format!("{} 在线", self.detected_dev_ports.len())),
-                                )
-                            }),
-                    )
-                    .child(
-                        soft_button_sm(
-                            "browser-scan-ports",
-                            loc.pick("扫描端口", "Scan ports"),
-                            s,
-                        )
-                        .child(pro_icon(ProIcon::Refresh, ICON_XS, s.muted))
-                        .on_press(cx, |wb, _, cx| {
-                            wb.detected_dev_ports =
-                                crate::forge_devices_voice::probe_local_dev_ports(&[]);
-                            cx.notify();
-                        }),
-                    ),
-            );
-
-        if !has_ports {
-            let mut presets = div().flex().flex_wrap().gap(px(6.));
-            for port in [3000u16, 5173, 8080, 4173] {
-                let url = format!("http://localhost:{port}");
-                presets = presets.child(
-                    Tactile::soft(("browser-preset-port", port as usize), s)
-                        .h(px(28.))
-                        .px(px(10.))
-                        .radius(R_SM)
-                        .font_family(mono_font(cx))
-                        .font_features(tnum_features())
-                        .text_size(px(FS_META))
-                        .text_color(s.ink)
-                        .child(format!("localhost:{port}"))
-                        .on_press(cx, move |wb, win, cx| {
-                            wb.open_url_in_browser(&url, false, win, cx);
-                        }),
-                );
-            }
-            ports_section = ports_section.child(presets);
-        } else {
-            let mut grid = div().flex().flex_wrap().gap(px(8.));
-            for &port in &self.detected_dev_ports {
-                let url = format!("http://localhost:{port}");
-                grid = grid.child(
-                    Tactile::soft(("browser-live-port", port as usize), s)
-                        .h(px(34.))
-                        .px(px(12.))
-                        .radius(R_CTRL)
-                        .gap(px(7.))
-                        .fills(s.pro.green_soft, s.pro.green_soft)
-                        .font_family(mono_font(cx))
-                        .font_features(tnum_features())
-                        .text_size(s.font_size(FS_META))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(s.pro.green_ink)
-                        .child(div().size(px(6.)).rounded_full().bg(s.pro.green))
-                        .child(format!("localhost:{port}"))
-                        .child(pro_icon(ProIcon::ArrowRight, 11.5, s.pro.green_ink))
-                        .on_press(cx, move |wb, win, cx| {
-                            wb.open_url_in_browser(&url, false, win, cx);
-                        }),
-                );
-            }
-            ports_section = ports_section.child(grid);
         }
 
         let html_section = (!html_files.is_empty()).then(|| {
@@ -4741,7 +6351,7 @@ impl KarWorkbench {
             list
         });
 
-        let recent_section = (!self.browser.recent_urls.is_empty()).then(|| {
+        let recent_section = (!recent_snapshot.is_empty()).then(|| {
             let mut card = div()
                 .p(px(14.))
                 .rounded(px(R_CARD))
@@ -4750,34 +6360,66 @@ impl KarWorkbench {
                 .border_color(s.line_soft)
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(3.))
                 .child(
                     div()
-                        .pb(px(2.))
+                        .pb(px(3.))
                         .text_size(s.font_size(FS_META))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(s.muted)
                         .child(loc.pick("最近访问", "Recent")),
                 );
-            for (ix, url) in self.browser.recent_urls.iter().take(5).cloned().enumerate() {
+            for (ix, url) in recent_snapshot.into_iter().enumerate() {
                 let go = url.clone();
+                let site_logo = render_site_favicon(&url, &self.browser.favicons, 16., s);
+                let clean_url = pretty_url_display(&url);
+                let saved_title = self
+                    .browser
+                    .recent_titles
+                    .get(&url)
+                    .or_else(|| self.browser.recent_titles.get(url.trim_end_matches('/')))
+                    .cloned();
+                let host_hint = parse_favicon_domain_and_host(&url).map(|(_, h)| h);
                 card = card.child(
                     Tactile::ghost(("browser-recent-url", ix), s)
                         .w_full()
-                        .h(px(30.))
+                        .h(px(34.))
                         .px(px(8.))
                         .radius(R_SM)
-                        .gap(px(8.))
-                        .child(pro_icon(ProIcon::Globe, 12.5, s.muted))
+                        .gap(px(9.))
+                        .child(site_logo)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .font_family(mono_font(cx))
-                                .text_size(s.font_size(FS_META))
-                                .text_color(s.ink)
-                                .child(compact_url_display(&url)),
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(s.font_size(FS_META))
+                                        .text_color(s.ink)
+                                        .when(saved_title.is_none(), |d| d.font_family(mono_font(cx)))
+                                        .child(saved_title.clone().unwrap_or_else(|| clean_url.clone())),
+                                )
+                                .when_some(
+                                    saved_title.as_ref().and(host_hint),
+                                    |d, host_lbl| {
+                                        d.child(
+                                            div()
+                                                .flex_none()
+                                                .max_w(px(160.))
+                                                .truncate()
+                                                .font_family(mono_font(cx))
+                                                .text_size(px(10.5))
+                                                .text_color(s.faint)
+                                                .child(host_lbl),
+                                        )
+                                    },
+                                ),
                         )
                         .child(pro_icon(ProIcon::ChevronRight, 12., s.faint))
                         .on_press(cx, move |wb, win, cx| {
@@ -4794,8 +6436,9 @@ impl KarWorkbench {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .px(px(if compact_grid { 16. } else { 24. }))
-            .py(px(26.))
+            .py(px(28.))
             .child(
                 div()
                     .w_full()
@@ -4812,17 +6455,10 @@ impl KarWorkbench {
                             .gap(px(12.))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(pro_icon(ProIcon::Globe, 17., s.ink))
-                                    .child(
-                                        div()
-                                            .text_size(s.font_size(FS_TITLE))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(s.ink)
-                                            .child(loc.pick("浏览器", "Browser")),
-                                    ),
+                                    .text_size(s.font_size(FS_TITLE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(s.ink)
+                                    .child(loc.pick("浏览器", "Browser")),
                             )
                             .child(
                                 div()
@@ -4838,7 +6474,6 @@ impl KarWorkbench {
                     )
                     .child(hero_omnibox)
                     .child(quick_grid)
-                    .child(ports_section)
                     .when_some(html_section, |d, c| d.child(c))
                     .when_some(recent_section, |d, c| d.child(c)),
             )
@@ -5418,7 +7053,8 @@ mod tests {
     use super::{
         BrowserAnnotation, BrowserConsoleItem, BrowserNetworkItem, BrowserTab,
         BrowserViewportPreset, DEFAULT_DESKTOP_LAYOUT_WIDTH, MAX_CONSOLE_ITEMS, MAX_NETWORK_ITEMS,
-        compact_url_display,
+        build_favicon_candidates, compact_url_display, decode_favicon_bytes_to_rgba,
+        parse_favicon_domain_and_host, pretty_url_display,
     };
     use kwrok_webview::ConsoleLevel;
 
@@ -5529,5 +7165,56 @@ mod tests {
         assert!(prompt.contains("React <DeployButton>"));
         assert!(prompt.contains("改成圆角渐变蓝"));
         assert!(prompt.contains("居中对齐"));
+    }
+
+    #[test]
+    fn favicon_domain_candidates_decoding_and_pretty_utf8_urls_work() {
+        assert_eq!(
+            parse_favicon_domain_and_host("https://www.baidu.com/s?wd=test"),
+            Some(("baidu.com".into(), "www.baidu.com".into()))
+        );
+        assert_eq!(
+            parse_favicon_domain_and_host("https://apple.cn/"),
+            Some(("apple.com.cn".into(), "apple.cn".into()))
+        );
+        assert_eq!(
+            parse_favicon_domain_and_host("cn.bing.com"),
+            Some(("cn.bing.com".into(), "cn.bing.com".into()))
+        );
+
+        let cands = build_favicon_candidates(
+            "www.baidu.com",
+            "baidu.com",
+            Some("https://www.baidu.com/img/baidu_85beaf5496f291521eb75ba38eacbd87.svg"),
+        );
+        assert!(cands.iter().any(|c| c == "https://www.baidu.com/favicon.ico"));
+
+        assert_eq!(
+            pretty_url_display("https://www.baidu.com/s?wd=%E5%9B%BD%E8%80%83%E7%AC%94%E8%AF%95"),
+            "www.baidu.com/s?wd=国考笔试"
+        );
+
+        // 1x1 spacer PNG must be rejected so tracking pixels never overwrite crisp brand logos
+        let mut tiny_buf = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut tiny_buf, image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode_favicon_bytes_to_rgba(tiny_buf.get_ref()).is_none());
+
+        // Real 32x32 PNG & ICO favicons decode cleanly and clamp oversized dimensions to <=64x64
+        let mut ico_buf = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([41, 50, 225, 255]))
+            .write_to(&mut ico_buf, image::ImageFormat::Ico)
+            .unwrap();
+        let decoded_ico = decode_favicon_bytes_to_rgba(ico_buf.get_ref()).expect("valid 32x32 ICO");
+        assert_eq!((decoded_ico.width(), decoded_ico.height()), (32, 32));
+
+        let mut hi_res_png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(180, 180, image::Rgba([0, 120, 212, 255]))
+            .write_to(&mut hi_res_png, image::ImageFormat::Png)
+            .unwrap();
+        let decoded_png =
+            decode_favicon_bytes_to_rgba(hi_res_png.get_ref()).expect("valid 180x180 apple-touch-icon");
+        assert_eq!((decoded_png.width(), decoded_png.height()), (64, 64));
     }
 }

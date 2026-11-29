@@ -413,13 +413,161 @@ fn run_macos_adversarial_suite() {
                 .unwrap_or_else(|e| Err(e.to_string()));
 
             // Phase B: Direct UI / Focus / Zoom / Viewport / Rapid Subtab & Teardown Torture on Main Thread!
-            let ui_outcome = mcp_outcome.and_then(|()| {
-                let mut res: Result<(), String> = Ok(());
-                let _ = window.update(cx, |_, win, cx| {
-                    res = verify_ui_focus_zoom_subtabs_and_teardown(&wb_ui, http_addr, win, cx);
+            let ui_outcome = mcp_outcome
+                .and_then(|()| {
+                    let mut res: Result<(), String> = Ok(());
+                    let _ = window.update(cx, |_, win, cx| {
+                        res = verify_ui_focus_zoom_subtabs_and_teardown(&wb_ui, http_addr, win, cx);
+                    });
+                    res
+                })
+                .and_then(|()| {
+                    // Phase B2: Separate `window.update` cycle so `Effect::Emit(EditEvent::Submitted)`
+                    // flushes across `App` effect boundary exactly like real macOS NSEvent dispatch!
+                    let mut prep_res: Result<(), String> = Ok(());
+                    let _ = window.update(cx, |_, win, cx| {
+                        win.resize(size(px(1280.0), px(820.0)));
+                        wb_ui.update(cx, |wb, cx| {
+                            wb.open_browser_dock_tab(cx);
+                            wb.set_layout_mode(WorkspaceLayoutMode::Split, cx);
+                            wb.reset_active_browser_to_home(win, cx);
+                            wb.focus_handle.focus(win, cx);
+                            cx.notify();
+                        });
+                        win.refresh();
+                        win.draw(cx).clear(cx);
+                        let (divider_x, vp_w) = {
+                            let wb = wb_ui.read(cx);
+                            let vw = f32::from(win.viewport_size().width);
+                            (wb.document_divider_x(vw), vw)
+                        };
+                        let hero_pt = point(px((divider_x + vp_w) * 0.5), px(206.0));
+                        win.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position: hero_pt,
+                                pressed_button: None,
+                                modifiers: Modifiers::default(),
+                            }),
+                            cx,
+                        );
+                        win.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                position: hero_pt,
+                                button: MouseButton::Left,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                                first_mouse: false,
+                            }),
+                            cx,
+                        );
+                        win.dispatch_event(
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                position: hero_pt,
+                                button: MouseButton::Left,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                            }),
+                            cx,
+                        );
+                        win.refresh();
+                        win.draw(cx).clear(cx);
+                        if !wb_ui
+                            .read(cx)
+                            .browser
+                            .start_address_editor
+                            .read(cx)
+                            .focus
+                            .is_focused(win)
+                        {
+                            prep_res = Err(
+                                "Clicking Start-Page hero_omnibox failed to focus start_address_editor!"
+                                    .into(),
+                            );
+                            return;
+                        }
+                        let start_ed = wb_ui.read(cx).browser.start_address_editor.clone();
+                        let target_portal = format!("http://{http_addr}/portal");
+                        start_ed.update(cx, |ed, cx| {
+                            gpui::EntityInputHandler::replace_text_in_range(
+                                ed,
+                                None,
+                                &target_portal,
+                                win,
+                                cx,
+                            );
+                        });
+                        win.refresh();
+                        win.draw(cx).clear(cx);
+                        let handled =
+                            win.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+                        if !handled {
+                            prep_res = Err(
+                                "Pressing Enter inside focused start_address_editor was not handled!"
+                                    .into(),
+                            );
+                        }
+                    });
+                    // Regression test for clicking `满屏自适应` -> `智能满屏 100%` across real 180ms timer boundary:
+                    // MUST NEVER panic/abort after menu exit hold expires, and MUST cleanly unhide WKWebView!
+                    let _ = window.update(cx, |_, win, cx| {
+                        wb_ui.update(cx, |wb, cx| {
+                            wb.open_menu = Some(kar_desktop::workbench::Menu::BrowserViewport);
+                            cx.notify();
+                        });
+                        win.refresh();
+                        win.draw(cx).clear(cx);
+                        wb_ui.update(cx, |wb, cx| {
+                            wb.set_browser_viewport(
+                                kar_desktop::ui_browser::BrowserViewportPreset::AutoFit,
+                                cx,
+                            );
+                        });
+                        win.refresh();
+                        win.draw(cx).clear(cx);
+                    });
+                    prep_res
                 });
-                res
-            });
+
+            // Pump 180ms of real async runloop time after closing `Menu::BrowserViewport` (`满屏自适应`)
+            // to guarantee the 124ms menu-exit hold completes cleanly with zero panic/crash!
+            let ui_outcome = if let Ok(()) = ui_outcome {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let mut check_res: Result<(), String> = Ok(());
+                let _ = window.update(cx, |_, win, cx| {
+                    win.refresh();
+                    win.draw(cx).clear(cx);
+                    let wb = wb_ui.read(cx);
+                    let active_u = wb
+                        .browser
+                        .active_tab()
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    let start_val = wb
+                        .browser
+                        .start_address_editor
+                        .read(cx)
+                        .value()
+                        .to_owned();
+                    let wv_visible = wb
+                        .browser
+                        .active_tab()
+                        .and_then(|t| t.webview.as_ref())
+                        .is_some_and(|wv| wv.is_visible());
+                    if !active_u.contains("/portal") || !start_val.is_empty() || !wv_visible {
+                        check_res = Err(format!(
+                            "Start-Page Enter or AutoFit menu-close unhide failed: active_url={active_u:?}, start_val={start_val:?}, wv_visible={wv_visible}"
+                        ));
+                    }
+                    wb_ui.update(cx, |wb, _| {
+                        wb.teardown_browser_on_dock_close();
+                    });
+                });
+                check_res
+            } else {
+                ui_outcome
+            };
 
             let _ = bridge_tx.send(KarCommand::Shutdown).await;
             cx.background_executor()
@@ -943,6 +1091,62 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
         }
     }
 
+    // 6b. Test Safari Tab Duplicate + Live Drag-to-Reorder + Close-Right + Close-Others
+    win.resize(size(px(1280.0), px(820.0)));
+    wb_ent.update(cx, |wb, cx| {
+        wb.set_layout_mode(WorkspaceLayoutMode::Split, cx);
+        wb.open_url_in_browser(&format!("http://{http_addr}/portal"), false, win, cx);
+    });
+    let first_tid = wb_ent.read(cx).browser.tabs[0].id;
+    wb_ent.update(cx, |wb, cx| {
+        wb.duplicate_browser_subtab(first_tid, win, cx);
+        wb.open_url_in_browser(&format!("http://{http_addr}/wide-1280"), true, win, cx);
+        wb.open_url_in_browser(&format!("http://{http_addr}/responsive"), true, win, cx);
+    });
+    win.refresh();
+    win.draw(cx).clear(cx);
+    {
+        let ids_before: Vec<u64> = wb_ent.read(cx).browser.tabs.iter().map(|t| t.id).collect();
+        if ids_before.len() != 4 {
+            return Err(format!("Expected 4 tabs after duplicate + 2 opens, got {}", ids_before.len()));
+        }
+        let drag_tid = ids_before[0];
+        wb_ent.update(cx, |wb, cx| {
+            wb.select_browser_subtab(0, win, cx);
+            wb.browser.tab_drag = Some(kar_desktop::ui_browser::BrowserTabDrag {
+                tab_id: drag_tid,
+                press_mouse_x: 100.0,
+                current_mouse_x: 100.0,
+                origin_slot_x: 0.0,
+                tab_stride: 140.0,
+                max_x: 420.0,
+                active: false,
+            });
+            wb.update_browser_tab_drag(395.0, cx); // drag slot 0 -> slot 2!
+            wb.finish_browser_tab_drag(cx);
+        });
+        let ids_after_drag: Vec<u64> = wb_ent.read(cx).browser.tabs.iter().map(|t| t.id).collect();
+        if ids_after_drag[2] != drag_tid || wb_ent.read(cx).browser.active_idx != 2 {
+            return Err(format!(
+                "Safari tab drag-to-reorder failed! before={ids_before:?}, after={ids_after_drag:?}"
+            ));
+        }
+        wb_ent.update(cx, |wb, cx| {
+            wb.close_browser_subtabs_to_right(ids_after_drag[1], win, cx);
+        });
+        if wb_ent.read(cx).browser.tabs.len() != 2 {
+            return Err("close_browser_subtabs_to_right did not truncate right tabs!".into());
+        }
+        let keep_tid = wb_ent.read(cx).browser.tabs[1].id;
+        wb_ent.update(cx, |wb, cx| {
+            wb.close_other_browser_subtabs(keep_tid, win, cx);
+        });
+        if wb_ent.read(cx).browser.tabs.len() != 1 || wb_ent.read(cx).browser.tabs[0].id != keep_tid {
+            return Err("close_other_browser_subtabs failed!".into());
+        }
+        wb_ent.update(cx, |wb, cx| wb.reset_active_browser_to_home(win, cx));
+    }
+
     // 7. Split Divider Real AppKit `hitTest:` Passthrough While Loading + Flush Edge + Zero-Flicker Backing
     win.resize(size(px(1280.0), px(820.0)));
     wb_ent.update(cx, |wb, cx| {
@@ -1030,11 +1234,13 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
             ));
         }
     }
-    // Conversely, right-pane `+` (`Menu::DocAdd`) and `Menu::BrowserViewport` MUST cleanly occlude WKWebView
-    // while keeping pre-decoded `backing_image` synchronously warm on Frame 0!
+    // Conversely, right-pane `+` (`Menu::DocAdd`), `Menu::BrowserViewport`, and right-click
+    // `Menu::BrowserTabActions` MUST cleanly occlude WKWebView while keeping pre-decoded `backing_image` warm!
+    let active_tid_for_menu = wb_ent.read(cx).browser.active_tab().unwrap().id;
     for right_menu in [
         kar_desktop::workbench::Menu::DocAdd,
         kar_desktop::workbench::Menu::BrowserViewport,
+        kar_desktop::workbench::Menu::BrowserTabActions(active_tid_for_menu),
     ] {
         wb_ent.update(cx, |wb, cx| {
             wb.open_menu = Some(right_menu);

@@ -301,6 +301,7 @@ impl KarWorkbench {
                         .min_h_0()
                         .max_h(relative(if center_w < 460. { 0.46 } else { 0.38 }))
                         .overflow_y_scroll()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .child(card);
                     (None, Some(panel))
                 } else {
@@ -1711,7 +1712,9 @@ impl KarWorkbench {
                         div().max_w(relative(0.86)).px(px(12.)).py(px(7.))
                             .rounded(px(R_CARD)).bg(s.hover).child(
                                 div().id("planned-task-scroll").max_h(px(20. * visible_lines))
-                                    .overflow_y_scroll().text_size(s.font_size(FS_UI)).line_height(s.line_height(20.))
+                                    .overflow_y_scroll()
+                                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                                    .text_size(s.font_size(FS_UI)).line_height(s.line_height(20.))
                                     .text_color(s.ink).child(topic.to_owned())
                             )
                     )
@@ -3335,6 +3338,7 @@ impl KarWorkbench {
             .w(px(44.))
             .h_full()
             .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .items_center()
@@ -3387,6 +3391,7 @@ impl KarWorkbench {
             .role(Role::ListBox)
             .size_full()
             .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .track_scroll(&scroll)
             .px(px(6.))
             .py(px(MODEL_LIST_PAD));
@@ -3500,6 +3505,7 @@ impl KarWorkbench {
                 .h_full()
                 .flex_none()
                 .overflow_y_scroll()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .px(px(8.))
                 .bg(s.tray)
                 .border_l_1()
@@ -5317,6 +5323,7 @@ impl KarWorkbench {
             .w_full()
             .min_w_0()
             .overflow_hidden()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .when(in_rail, |d| d.h_full().bg(crate::ui_primitives::material::panel_surface(s)))
             .when(!in_rail, |d| {
                 d.rounded(px(12.)).border_1().border_color(s.line).bg(s.surface)
@@ -5715,9 +5722,14 @@ impl KarWorkbench {
         }
 
         card.child(
-            div().id("approval-details").min_h(px(24.)).overflow_y_scroll()
-                .child(detail.when(!controls.policies.is_empty(), |d| d.child(policy_rows)))
-        ).child(actions)
+            div()
+                .id("approval-details")
+                .min_h(px(24.))
+                .overflow_y_scroll()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(detail.when(!controls.policies.is_empty(), |d| d.child(policy_rows))),
+        )
+        .child(actions)
     }
 
     pub(crate) fn handle_dropped_paths(

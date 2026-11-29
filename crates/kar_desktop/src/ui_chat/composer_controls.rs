@@ -182,6 +182,7 @@ impl KarWorkbench {
                         .w_full()
                         .max_h(px(68.))
                         .overflow_y_scroll()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .child(row),
                 ),
             )

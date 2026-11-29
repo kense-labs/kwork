@@ -37,7 +37,32 @@ impl KarWorkbench {
         if needs_spawn {
             match InteractivePtySession::spawn(&self.config.chat_dir, &cwd, 32, 110) {
                 Ok(pty) => {
+                    let dirty_rx = pty.dirty_rx.clone();
+                    let pty_ptr = std::sync::Arc::downgrade(&pty);
                     self.active_pty = Some(pty);
+                    cx.spawn(async move |weak, cx| {
+                        while dirty_rx.recv().await.is_ok() {
+                            let Some(alive_pty) = pty_ptr.upgrade() else {
+                                break;
+                            };
+                            let keep = weak
+                                .update(cx, |wb, cx| {
+                                    let is_current = wb
+                                        .active_pty
+                                        .as_ref()
+                                        .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &alive_pty));
+                                    if is_current {
+                                        cx.notify();
+                                    }
+                                    is_current
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
                     cx.notify();
                 }
                 Err(err) => {
@@ -236,10 +261,6 @@ impl KarWorkbench {
 
         let pty_snap = if in_pty {
             if let Some(ref pty) = self.active_pty {
-                if pty.is_alive() {
-                    // Request periodic repaint so live shell output streams smoothly
-                    window.request_animation_frame();
-                }
                 let snap = pty.snapshot(s.dark);
                 for port in &snap.detected_ports {
                     if !self.detected_dev_ports.contains(port) {

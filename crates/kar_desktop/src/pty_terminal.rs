@@ -69,6 +69,7 @@ struct TerminalStatus {
 pub struct InteractivePtySession {
     input: mpsc::Sender<TerminalInput>,
     screen: Arc<Mutex<SharedPtyScreen>>,
+    pub dirty_rx: async_channel::Receiver<()>,
     pub cwd: PathBuf,
 }
 
@@ -102,6 +103,7 @@ fn drive_terminal(
     cols: u16,
     input: mpsc::Receiver<TerminalInput>,
     screen: &Mutex<SharedPtyScreen>,
+    dirty_tx: &async_channel::Sender<()>,
 ) -> Result<()> {
     let engine = Engine::open(ChatStore::open(chat_dir)?, cwd)?;
     let id = Uuid::new_v4();
@@ -118,6 +120,7 @@ fn drive_terminal(
     let result = (|| {
         let mut cursor = 0;
         loop {
+            let mut mutated = false;
             match input.recv_timeout(Duration::from_millis(65)) {
                 Ok(TerminalInput::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(TerminalInput::Bytes(bytes)) => {
@@ -136,11 +139,13 @@ fn drive_terminal(
                         .parser
                         .screen_mut()
                         .set_size(rows, cols);
+                    mutated = true;
                 }
                 Ok(TerminalInput::Clear) => {
                     let receipt = call(Method::POST, &format!("{terminal}/clear"), None)?;
                     cursor = receipt["cursor"].as_u64().context("missing clear cursor")?;
                     screen.lock().unwrap_or_else(|e| e.into_inner()).reset();
+                    mutated = true;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -151,11 +156,19 @@ fn drive_terminal(
             )?)?;
             cursor = page.next;
             let bytes = STANDARD.decode(page.data_base64)?;
-            let mut screen = screen.lock().unwrap_or_else(|e| e.into_inner());
-            if page.missed {
-                screen.reset();
+            if page.missed || !bytes.is_empty() {
+                let mut screen = screen.lock().unwrap_or_else(|e| e.into_inner());
+                if page.missed {
+                    screen.reset();
+                }
+                if !bytes.is_empty() {
+                    screen.append(&bytes);
+                }
+                mutated = true;
             }
-            screen.append(&bytes);
+            if mutated {
+                let _ = dirty_tx.try_send(());
+            }
             if !matches!(
                 page.terminal.status.state.as_str(),
                 "starting" | "running" | "closing"
@@ -180,9 +193,11 @@ impl InteractivePtySession {
             exited: false,
         }));
         let (tx, rx) = mpsc::channel();
+        let (dirty_tx, dirty_rx) = async_channel::bounded::<()>(1);
         let session = Arc::new(Self {
             input: tx,
             screen: screen.clone(),
+            dirty_rx,
             cwd: cwd.into(),
         });
         let chat_dir = chat_dir.to_owned();
@@ -190,12 +205,13 @@ impl InteractivePtySession {
         std::thread::Builder::new()
             .name("kar-terminal-viewer".into())
             .spawn(move || {
-                let result = drive_terminal(&chat_dir, &cwd, rows, cols, rx, &screen);
+                let result = drive_terminal(&chat_dir, &cwd, rows, cols, rx, &screen, &dirty_tx);
                 let mut screen = screen.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(error) = result {
                     screen.append(format!("\r\nKar: {error}\r\n").as_bytes());
                 }
                 screen.exited = true;
+                let _ = dirty_tx.try_send(());
             })?;
         Ok(session)
     }

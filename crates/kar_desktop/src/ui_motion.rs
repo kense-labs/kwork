@@ -1087,17 +1087,19 @@ struct IsolatedSpinner {
 
 impl IsolatedSpinner {
     fn new(side: f32, color: Hsla, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.spawn_in(window, async move |weak, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(28))
-                    .await;
-                let Ok(()) = weak.update(cx, |_, cx| cx.notify()) else {
-                    break;
-                };
-            }
-        })
-        .detach();
+        if !disabled_motion(cx) {
+            cx.spawn_in(window, async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(28))
+                        .await;
+                    let Ok(()) = weak.update(cx, |_, cx| cx.notify()) else {
+                        break;
+                    };
+                }
+            })
+            .detach();
+        }
         Self { side, color }
     }
 }
@@ -1114,22 +1116,123 @@ impl Render for IsolatedSpinner {
     }
 }
 
+struct IsolatedSpinnerElement {
+    id: ElementId,
+    side: f32,
+    color: Hsla,
+}
+
+impl IntoElement for IsolatedSpinnerElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for IsolatedSpinnerElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(self.side).into();
+        style.size.height = px(self.side).into();
+        style.flex_shrink = 0.0;
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let side = self.side;
+        let color = self.color;
+        let mut child = if let Some(gid) = global_id {
+            // Use `with_element_state` directly WITHOUT `observe_keyed_state` so `IsolatedSpinner`'s
+            // 28ms `cx.notify()` invalidates ONLY its own `side × side` cached view and NEVER triggers
+            // `KarWorkbench::render`!
+            let ent = window.with_element_state(
+                gid,
+                |state: Option<Entity<IsolatedSpinner>>, window| {
+                    let s = state
+                        .unwrap_or_else(|| cx.new(|cx| IsolatedSpinner::new(side, color, window, cx)));
+                    (s.clone(), s)
+                },
+            );
+            let needs_sync = {
+                let cur = ent.read(cx);
+                (cur.side - side).abs() > 0.01 || cur.color != color
+            };
+            if needs_sync {
+                ent.update(cx, |sp, _| {
+                    sp.side = side;
+                    sp.color = color;
+                });
+            }
+            ent.cached(StyleRefinement::default().size(px(side)).flex_none())
+                .into_any_element()
+        } else {
+            glyph::spinner(0., side, color).into_any_element()
+        };
+        let avail = size(
+            AvailableSpace::Definite(bounds.size.width),
+            AvailableSpace::Definite(bounds.size.height),
+        );
+        child.prepaint_as_root(bounds.origin, avail, window, cx);
+        Some(child)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(child) = prepaint.as_mut() {
+            child.paint(window, cx);
+        }
+    }
+}
+
 /// Zero-parent-redraw cached spinner (`Entity<IsolatedSpinner>`): ticks ONLY its own `side × side`
 /// subtree so `KarWorkbench::render` never re-runs while websites load!
 pub fn isolated_spinner(
     id: impl Into<ElementId>,
     side: f32,
     color: Hsla,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> AnyElement {
-    let ent = window.use_keyed_state(id, cx, |win, cx| IsolatedSpinner::new(side, color, win, cx));
-    ent.update(cx, |sp, _| {
-        sp.side = side;
-        sp.color = color;
-    });
-    ent.cached(StyleRefinement::default().size(px(side)).flex_none())
-        .into_any_element()
+    IsolatedSpinnerElement {
+        id: id.into(),
+        side,
+        color,
+    }
+    .into_any_element()
 }
 
 struct MorphGlyphAnim {

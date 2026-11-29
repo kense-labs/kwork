@@ -74,6 +74,8 @@ pub enum BrowserIpcEvent {
         content_width: u32,
         #[serde(default)]
         inner_width: u32,
+        #[serde(default)]
+        favicon_url: String,
     },
     Console {
         level: ConsoleLevel,
@@ -976,6 +978,45 @@ pub const BRIDGE_INIT_JS: &str = r#"
     }
   };
 
+  const extractFaviconUrl = () => {
+    try {
+      const links = document.querySelectorAll(
+        'link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"], link[rel="apple-touch-icon-precomposed"]'
+      );
+      let bestHref = '';
+      let bestScore = -1;
+      for (let i = 0; i < links.length; i++) {
+        const el = links[i];
+        const rawHref = (el.getAttribute('href') || '').trim();
+        if (!rawHref || rawHref.startsWith('javascript:')) continue;
+        const rel = (el.getAttribute('rel') || '').toLowerCase();
+        const type = (el.getAttribute('type') || '').toLowerCase();
+        const sizes = (el.getAttribute('sizes') || '').toLowerCase();
+        const lowerHref = rawHref.toLowerCase();
+        if (type.includes('svg') || lowerHref.endsWith('.svg') || lowerHref.startsWith('data:image/svg')) {
+          continue;
+        }
+        let score = 10;
+        if (type.includes('png') || lowerHref.includes('.png')) score += 30;
+        else if (type.includes('webp') || lowerHref.includes('.webp')) score += 25;
+        else if (type.includes('icon') || lowerHref.includes('.ico')) score += 20;
+        if (rel.includes('apple-touch-icon')) score += 18;
+        if (sizes.includes('64x64') || sizes.includes('48x48') || sizes.includes('32x32') || sizes.includes('180x180')) {
+          score += 15;
+        }
+        if (score > bestScore) {
+          try {
+            bestHref = new URL(rawHref, location.href).href;
+            bestScore = score;
+          } catch (_) {}
+        }
+      }
+      return bestHref ? clampStr(safeWellFormed(bestHref), 800) : '';
+    } catch (_) {
+      return '';
+    }
+  };
+
   const postStatePayload = (cw) => {
     if (pageUnloading) return;
     const navApi = window.navigation;
@@ -987,7 +1028,8 @@ pub const BRIDGE_INIT_JS: &str = r#"
       can_go_back: !!(navApi && navApi.canGoBack),
       can_go_forward: !!(navApi && navApi.canGoForward),
       content_width: cw,
-      inner_width: Math.max(0, Math.round(window.innerWidth || 0))
+      inner_width: Math.max(0, Math.round(window.innerWidth || 0)),
+      favicon_url: extractFaviconUrl()
     });
   };
 
@@ -2077,6 +2119,8 @@ mod native {
         edge_passthrough: objc2::rc::Retained<macos_delegates::KwrokEdgePassthroughView>,
         #[cfg(target_os = "macos")]
         zoom_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
+        #[cfg(target_os = "macos")]
+        last_backing_scale: std::cell::Cell<f64>,
     }
 
     pub(crate) fn sanitize_url_for_load(raw: &str) -> Result<String, String> {
@@ -2126,6 +2170,10 @@ mod native {
 
     impl BrowserWebView {
         pub fn build(window: &impl HasWindowHandle, init: WebViewInit) -> Result<Self, String> {
+            #[cfg(target_os = "macos")]
+            let Some(mtm) = objc2_foundation::MainThreadMarker::new() else {
+                return Err("必须在主线程初始化系统浏览器组件".into());
+            };
             let cb_nav = init.on_event.clone();
             let cb_ui = init.on_event.clone();
             #[cfg(target_os = "macos")]
@@ -2215,14 +2263,16 @@ mod native {
                 .map_err(|err| format!("初始化系统浏览器组件失败：{err}"))?;
 
             #[cfg(target_os = "macos")]
-            let nav_proxy = macos_delegates::install_navigation_proxy(&inner, cb_nav);
+            let nav_proxy = macos_delegates::install_navigation_proxy(mtm, &inner, cb_nav);
             #[cfg(target_os = "macos")]
-            let ui_proxy = macos_delegates::install_ui_proxy(&inner, cb_ui);
+            let ui_proxy = macos_delegates::install_ui_proxy(mtm, &inner, cb_ui);
             #[cfg(target_os = "macos")]
             let edge_passthrough =
-                macos_delegates::install_edge_passthrough(&inner, init.bounds, init.visible);
+                macos_delegates::install_edge_passthrough(mtm, &inner, init.bounds, init.visible);
             #[cfg(target_os = "macos")]
             let zoom_monitor = macos_delegates::install_zoom_gesture_monitor(&inner, cb_zoom);
+            #[cfg(target_os = "macos")]
+            let initial_scale = macos_delegates::read_backing_scale(&inner);
 
             let view = Self {
                 inner,
@@ -2234,6 +2284,8 @@ mod native {
                 edge_passthrough,
                 #[cfg(target_os = "macos")]
                 zoom_monitor,
+                #[cfg(target_os = "macos")]
+                last_backing_scale: std::cell::Cell::new(initial_scale),
             };
 
             if let Some(url) = pending_initial_url {
@@ -2390,6 +2442,7 @@ mod native {
                 macos_delegates::sync_bounds_and_visibility(
                     &self.inner,
                     &self.edge_passthrough,
+                    &self.last_backing_scale,
                     rect,
                     visible,
                     None,
@@ -2422,6 +2475,7 @@ mod native {
                 macos_delegates::sync_bounds_and_visibility(
                     &self.inner,
                     &self.edge_passthrough,
+                    &self.last_backing_scale,
                     rect,
                     visible,
                     Some(base_page_zoom),
@@ -3285,12 +3339,12 @@ mod native {
         }
 
         pub fn install_edge_passthrough(
+            mtm: MainThreadMarker,
             webview: &WebView,
             rect: LogicalRect,
             visible: bool,
         ) -> Retained<KwrokEdgePassthroughView> {
             let wk = webview.webview();
-            let mtm = MainThreadMarker::new().expect("WKWebView must be created on the main thread");
             let alloc = mtm.alloc::<KwrokEdgePassthroughView>().set_ivars(());
             let edge: Retained<KwrokEdgePassthroughView> = unsafe {
                 msg_send![super(alloc), initWithFrame: NSRect::ZERO]
@@ -3482,11 +3536,11 @@ mod native {
         }
 
         pub fn install_navigation_proxy(
+            mtm: MainThreadMarker,
             webview: &WebView,
             on_event: WebViewEventCallback,
         ) -> Retained<KwrokNavDelegateProxy> {
             let wk = webview.webview();
-            let mtm = MainThreadMarker::new().expect("WKWebView must be created on the main thread");
             // Disable AppKit automatic subview resizing (`ViewMinYMargin` set by `wry`) so GPUI owns
             // 100% deterministic pixel-exact positioning across live window stretching & zoom.
             wk.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
@@ -3529,11 +3583,11 @@ mod native {
         }
 
         pub fn install_ui_proxy(
+            mtm: MainThreadMarker,
             webview: &WebView,
             on_event: WebViewEventCallback,
         ) -> Retained<KwrokUIDelegateProxy> {
             let wk = webview.webview();
-            let mtm = MainThreadMarker::new().expect("WKWebView must be created on the main thread");
             let orig = unsafe { wk.UIDelegate() };
             let alloc = mtm
                 .alloc::<KwrokUIDelegateProxy>()
@@ -3675,14 +3729,32 @@ mod native {
             !hit.is_null() && std::ptr::eq(hit.cast_const(), parent_ptr)
         }
 
+        pub fn read_backing_scale(webview: &WebView) -> f64 {
+            if MainThreadMarker::new().is_none() {
+                return 0.0;
+            }
+            webview
+                .webview()
+                .window()
+                .map_or(0.0, |w| w.backingScaleFactor())
+        }
+
         pub fn sync_bounds_and_visibility(
             webview: &WebView,
             edge: &KwrokEdgePassthroughView,
+            last_backing_scale: &Cell<f64>,
             rect: LogicalRect,
             visible: bool,
             target_zoom: Option<f64>,
             sync_js_zoom: bool,
         ) {
+            if MainThreadMarker::new().is_none() {
+                debug_assert!(
+                    false,
+                    "sync_bounds_and_visibility must only mutate AppKit views on the main thread"
+                );
+                return;
+            }
             let wk = webview.webview();
             if !visible {
                 if !wk.isHidden() {
@@ -3707,32 +3779,54 @@ mod native {
                 || (cur.origin.y - target.origin.y).abs() > 0.05
                 || (cur.size.width - target.size.width).abs() > 0.05
                 || (cur.size.height - target.size.height).abs() > 0.05;
-            if was_hidden {
-                wk.setHidden(false);
-                wk.setFrame(target);
-                wk.layoutSubtreeIfNeeded();
-                edge.setFrame(edge_target);
-                edge.setHidden(false);
-            } else {
-                if frame_changed {
-                    wk.setFrame(target);
-                    edge.setFrame(edge_target);
-                }
-                if edge.isHidden() {
-                    edge.setFrame(edge_target);
-                    edge.setHidden(false);
-                }
+            let cur_scale = wk.window().map_or(0.0, |w| w.backingScaleFactor());
+            let prev_scale = last_backing_scale.get();
+            let scale_changed =
+                cur_scale > 0.0 && prev_scale > 0.0 && (cur_scale - prev_scale).abs() > 0.01;
+            if cur_scale > 0.0 {
+                last_backing_scale.set(cur_scale);
             }
+
+            let mut zoom_changed = false;
             if let Some(z) = target_zoom {
                 let cur_z = unsafe { wk.pageZoom() };
                 if (cur_z - z).abs() > 0.002 {
+                    zoom_changed = true;
                     unsafe {
                         wk.setPageZoom(z);
                     }
                     if sync_js_zoom {
-                        let js = format!("if (window.__kwrokSetHostZoom) {{ window.__kwrokSetHostZoom({z:.4}); }}");
+                        let js = format!(
+                            "if (window.__kwrokSetHostZoom) {{ window.__kwrokSetHostZoom({z:.4}); }}"
+                        );
                         safe_eval_fire_and_forget(webview, &js);
                     }
+                }
+            }
+
+            if was_hidden {
+                // If geometry, Retina backingScaleFactor (external display drag), or pageZoom changed
+                // while hidden behind a menu/modal, commit frame + layoutSubtreeIfNeeded BEFORE unhiding
+                // so the very first visible frame has zero crop, offset, or black border; otherwise take
+                // the <0.01ms fast path!
+                if frame_changed || scale_changed || zoom_changed {
+                    wk.setFrame(target);
+                    wk.layoutSubtreeIfNeeded();
+                }
+                wk.setHidden(false);
+                edge.setFrame(edge_target);
+                edge.setHidden(false);
+            } else {
+                if frame_changed || scale_changed {
+                    wk.setFrame(target);
+                    edge.setFrame(edge_target);
+                    if scale_changed {
+                        wk.layoutSubtreeIfNeeded();
+                    }
+                }
+                if edge.isHidden() {
+                    edge.setFrame(edge_target);
+                    edge.setHidden(false);
                 }
             }
         }
@@ -3956,47 +4050,41 @@ mod native {
                         let total_src = stride.saturating_mul(h_px);
                         let src_all = std::slice::from_raw_parts(ptr, total_src);
                         for y in 0..h_px {
-                            let row = &src_all[y * stride..];
-                            let dst_row = &mut bgra[y * w_px * 4..(y + 1) * w_px * 4];
+                            let Some(row) = src_all.get(y * stride..) else {
+                                break;
+                            };
+                            let Some(dst_row) = bgra.get_mut(y * w_px * 4..(y + 1) * w_px * 4)
+                            else {
+                                break;
+                            };
                             if bpp == 32 && spp >= 4 {
+                                let Some(src_pixels) = row.get(..w_px * 4) else {
+                                    break;
+                                };
                                 if little_32 && alpha_first {
                                     // Native BGRA in memory
-                                    dst_row.copy_from_slice(&row[..w_px * 4]);
+                                    dst_row.copy_from_slice(src_pixels);
                                 } else if alpha_first {
                                     // ARGB -> BGRA
-                                    for x in 0..w_px {
-                                        let a = row[x * 4];
-                                        let r = row[x * 4 + 1];
-                                        let g = row[x * 4 + 2];
-                                        let b = row[x * 4 + 3];
-                                        dst_row[x * 4] = b;
-                                        dst_row[x * 4 + 1] = g;
-                                        dst_row[x * 4 + 2] = r;
-                                        dst_row[x * 4 + 3] = a;
+                                    for (sp, dp) in
+                                        src_pixels.chunks_exact(4).zip(dst_row.chunks_exact_mut(4))
+                                    {
+                                        dp.copy_from_slice(&[sp[3], sp[2], sp[1], sp[0]]);
                                     }
                                 } else {
                                     // Standard RGBA -> BGRA
-                                    for x in 0..w_px {
-                                        let r = row[x * 4];
-                                        let g = row[x * 4 + 1];
-                                        let b = row[x * 4 + 2];
-                                        let a = row[x * 4 + 3];
-                                        dst_row[x * 4] = b;
-                                        dst_row[x * 4 + 1] = g;
-                                        dst_row[x * 4 + 2] = r;
-                                        dst_row[x * 4 + 3] = a;
+                                    for (sp, dp) in
+                                        src_pixels.chunks_exact(4).zip(dst_row.chunks_exact_mut(4))
+                                    {
+                                        dp.copy_from_slice(&[sp[2], sp[1], sp[0], sp[3]]);
                                     }
                                 }
-                            } else {
+                            } else if let Some(src_pixels) = row.get(..w_px * 3) {
                                 // 24-bit RGB -> BGRA
-                                for x in 0..w_px {
-                                    let r = row[x * 3];
-                                    let g = row[x * 3 + 1];
-                                    let b = row[x * 3 + 2];
-                                    dst_row[x * 4] = b;
-                                    dst_row[x * 4 + 1] = g;
-                                    dst_row[x * 4 + 2] = r;
-                                    dst_row[x * 4 + 3] = 255;
+                                for (sp, dp) in
+                                    src_pixels.chunks_exact(3).zip(dst_row.chunks_exact_mut(4))
+                                {
+                                    dp.copy_from_slice(&[sp[2], sp[1], sp[0], 255]);
                                 }
                             }
                         }
@@ -4345,15 +4433,16 @@ mod tests {
     #[test]
     fn ipc_events_deserialize_state_console_and_picked_elements() {
         let state: BrowserIpcEvent = serde_json::from_str(
-            r#"{"kind":"state","url":"http://localhost:5173/","title":"App","ready_state":"complete","can_go_back":true,"can_go_forward":false}"#,
+            r#"{"kind":"state","url":"http://localhost:5173/","title":"App","ready_state":"complete","can_go_back":true,"can_go_forward":false,"favicon_url":"https://www.baidu.com/favicon.ico"}"#,
         )
         .unwrap();
         assert!(matches!(
             state,
             BrowserIpcEvent::State {
                 can_go_back: true,
+                ref favicon_url,
                 ..
-            }
+            } if favicon_url == "https://www.baidu.com/favicon.ico"
         ));
 
         let err: BrowserIpcEvent = serde_json::from_str(

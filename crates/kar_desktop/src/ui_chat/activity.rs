@@ -838,10 +838,17 @@ impl KarWorkbench {
                 if let Some(strip) = tabs.take() {
                     box_el = box_el.child(div().flex().child(strip));
                 }
-                let viewer = self.tool_json_viewers.borrow_mut().entry(id).or_insert_with(|| {
+                let viewer = self.tool_json_viewers.borrow_mut().entry(id.clone()).or_insert_with(|| {
                     cx.new(|cx| JsonViewer::new(label, value, window, cx).with_max_height(180.))
                 }).clone();
-                box_el = box_el.child(viewer);
+                box_el = box_el.child(
+                    div()
+                        .id(SharedString::from(format!("{id}-json-wrap")))
+                        .w_full()
+                        .min_w_0()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(viewer),
+                );
                 continue;
             }
             let copy = copy_text_button(
@@ -857,6 +864,7 @@ impl KarWorkbench {
                 .min_w_0()
                 .max_h(px(160.))
                 .overflow_y_scroll()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .tab_stop(true)
                 .font_family(mono_font(cx))
                 .text_size(px(code_size))

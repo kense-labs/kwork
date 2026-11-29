@@ -224,6 +224,7 @@ pub enum Menu {
     DocMore,
     BrowserViewport,
     BrowserMore,
+    BrowserTabActions(u64),
 }
 
 impl Menu {
@@ -254,6 +255,7 @@ impl Menu {
             Self::DocMore => "menu-doc-more",
             Self::BrowserViewport => "menu-browser-viewport",
             Self::BrowserMore => "menu-browser-more",
+            Self::BrowserTabActions(_) => "menu-browser-tab-actions",
         }
     }
 }
@@ -570,6 +572,7 @@ pub struct KarWorkbench {
     pub open_menu: Option<Menu>,
     pub(crate) right_menu_was_occluding: bool,
     pub(crate) right_menu_hold_until: Option<Instant>,
+    pub render_frame_count: u64,
     /// The menu a press outside just closed, and when.
     pub command_palette_open: bool,
     palette_return_focus: Option<FocusHandle>,
@@ -1602,6 +1605,7 @@ impl KarWorkbench {
             open_menu: config.open_context_popover.then_some(Menu::ContextUsage),
             right_menu_was_occluding: false,
             right_menu_hold_until: None,
+            render_frame_count: 0,
             palette_return_focus: None,
             command_palette_open: false,
             cmd_query_editor,
@@ -7734,6 +7738,7 @@ impl KarWorkbench {
 
 impl Render for KarWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_frame_count = self.render_frame_count.wrapping_add(1);
         if let Some(screen) = self.onboarding_view(window, cx) {
             self.hide_all_browser_webviews();
             return screen;
@@ -7863,35 +7868,27 @@ impl Render for KarWorkbench {
                         | Menu::OfficeTabActions(_)
                         | Menu::BrowserViewport
                         | Menu::BrowserMore
+                        | Menu::BrowserTabActions(_)
                 )
         });
         let now_inst = Instant::now();
         if self.right_menu_was_occluding && !right_menu_active {
-            let hold_until = now_inst + Duration::from_millis(128);
-            self.right_menu_hold_until = Some(hold_until);
-            cx.spawn_in(window, async move |weak, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(134))
-                    .await;
-                let _ = weak.update_in(cx, |wb, win, cx| {
-                    if wb
-                        .right_menu_hold_until
-                        .is_some_and(|u| Instant::now() >= u)
-                    {
-                        wb.right_menu_hold_until = None;
-                        win.request_animation_frame();
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+            self.right_menu_hold_until = Some(now_inst + Duration::from_millis(124));
         } else if right_menu_active {
             self.right_menu_hold_until = None;
         }
         self.right_menu_was_occluding = right_menu_active;
-        let menu_exit_holding = self
-            .right_menu_hold_until
-            .is_some_and(|until| now_inst < until);
+        let menu_exit_holding = if let Some(until) = self.right_menu_hold_until {
+            if now_inst < until {
+                window.request_animation_frame();
+                true
+            } else {
+                self.right_menu_hold_until = None;
+                false
+            }
+        } else {
+            false
+        };
         let right_menu_occludes = right_menu_active || menu_exit_holding;
         let browser_occluded = overlay_open
             || drawer_active
@@ -8174,6 +8171,7 @@ impl Render for KarWorkbench {
                         && !this.side_question_open
                         && !this.github_issue_sheet.open
                         && !this.browser.address_editor.read(cx).focus.is_focused(window)
+                        && !this.browser.start_address_editor.read(cx).focus.is_focused(window)
                         && !this.browser.find_editor.read(cx).focus.is_focused(window)
                     {
                         this.set_sidebar_open(false, cx);
@@ -8217,6 +8215,9 @@ impl Render for KarWorkbench {
                         (start_h + dy).clamp(crate::ui_browser::DEVTOOLS_MIN_H, max_h);
                     cx.notify();
                 }
+                if this.browser.tab_drag.is_some() {
+                    this.update_browser_tab_drag(f32::from(ev.position.x), cx);
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -8232,6 +8233,9 @@ impl Render for KarWorkbench {
                         this.browser.dragging_devtools = false;
                         this.browser.devtools_drag_anchor = None;
                         cx.notify();
+                    }
+                    if this.browser.tab_drag.is_some() {
+                        this.finish_browser_tab_drag(cx);
                     }
                 }),
             )
@@ -8276,6 +8280,9 @@ impl Render for KarWorkbench {
             .child(self.branch_dialog.clone())
             .child(self.quick_edit_dialog.clone())
             .child(toast_layer)
+            .when(self.render_frame_count <= 2, |root| {
+                root.child(crate::ui_browser::render_browser_svg_atlas_prewarm(&s, cx))
+            })
             .when_some(delete_undo, |root, banner| root.child(
                 div().absolute().top(px(52.)).left(px(2.)).w_full().max_w(px(380.)).child(banner),
             ))
