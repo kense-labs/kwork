@@ -450,8 +450,9 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
     win: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
-    // 1. Verify Vector 12 pinned `#order-btn` onto `wb.pinned_target` and focused Chat Composer!
-    {
+    // 1. Verify Vector 12 pinned `#order-btn` onto `wb.pinned_target`, focused Chat Composer,
+    // and populated synchronous BGRA `backing_image` on page load completion!
+    let warmed_backing = {
         let wb = wb_ent.read(cx);
         if !wb.is_chat_composer_focused(win, cx) {
             return Err("Chat Composer did not hold focus after MCP + Element Picker!".into());
@@ -467,7 +468,18 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
             }
             other => return Err(format!("Vector 12 unexpected locator variant: {other:?}")),
         }
-    }
+        let backing = wb
+            .browser
+            .active_tab()
+            .and_then(|t| t.backing_image.clone());
+        if backing.is_none() {
+            return Err(
+                "Active BrowserTab did not populate pre-decoded BGRA `backing_image` after page load!"
+                    .into(),
+            );
+        }
+        backing
+    };
 
     // 2. Focus WebView, then invoke `focus_browser_address_bar` (`⌘L`) and verify responder returns to GPUI!
     wb_ent.update(cx, |wb, cx| {
@@ -706,18 +718,132 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
     {
         let wb = wb_ent.read(cx);
         let tab = wb.browser.active_tab().unwrap();
-        if tab.webview.is_some() || !tab.url.is_empty() || tab.snapshot.is_some() {
-            return Err("reset_active_browser_to_home did not tear down WebView & stale snapshot".into());
+        if tab.webview.is_some()
+            || !tab.url.is_empty()
+            || tab.snapshot.is_some()
+            || tab.backing_image.is_some()
+        {
+            return Err(
+                "reset_active_browser_to_home did not tear down WebView & stale snapshot/backing_image"
+                    .into(),
+            );
         }
     }
 
-    // 7. Layout toggle (`ChatFocus` <-> `Split` <-> `CanvasWide`) & Settings modal occlusion check
+    // 7. Split Divider Real AppKit `hitTest:` Passthrough While Loading + Flush Edge + Zero-Flicker Backing
+    win.resize(size(px(1280.0), px(820.0)));
     wb_ent.update(cx, |wb, cx| {
+        wb.set_layout_mode(WorkspaceLayoutMode::Split, cx);
         wb.open_url_in_browser(&format!("http://{http_addr}/portal"), false, win, cx);
+        if let Some(tab) = wb.browser.active_tab_mut() {
+            tab.loading = true;
+            tab.backing_image = warmed_backing.clone();
+        }
+        cx.notify();
     });
     win.refresh();
     win.draw(cx).clear(cx);
+    for &ratio in &[0.38f32, 0.46, 0.55, 0.62, 0.50] {
+        wb_ent.update(cx, |wb, cx| {
+            wb.set_split_ratio_immediate(ratio, cx);
+        });
+        win.refresh();
+        win.draw(cx).clear(cx);
+        win.refresh();
+        win.draw(cx).clear(cx);
+        let wb = wb_ent.read(cx);
+        let wv = wb
+            .browser
+            .active_tab()
+            .and_then(|t| t.webview.as_ref())
+            .ok_or("missing active WebView while dragging split divider during load")?;
+        let nb = wv
+            .native_bounds()
+            .ok_or("missing native_bounds while dragging split divider during load")?;
+        let vp_w = f32::from(win.viewport_size().width);
+        let expected_divider_x = wb.document_divider_x(vp_w);
+        // (a) Flush 0px edge-to-edge geometry (never leave a 6px dark stripe in Dark Mode!)
+        if (nb.x - (expected_divider_x + 0.5)).abs() > 2.0 {
+            return Err(format!(
+                "WKWebView NSView left a visual gap/stripe beside split divider! divider_x={expected_divider_x:.1}, nb={nb:?}"
+            ));
+        }
+        // (b) Real AppKit `-[NSView hitTest:]` on the right half of `kar-split-divider` (`+3.5pt`)
+        // MUST route to GPUI's host view via `KwrokEdgePassthroughView`, NOT `WKWebView`!
+        let mid_y = nb.y + nb.height * 0.5;
+        if !wv.parent_handles_hit_at(expected_divider_x + 3.5, mid_y) {
+            return Err(format!(
+                "AppKit hitTest at split divider right half ({:.1}, {mid_y:.1}) was stolen by WKWebView!",
+                expected_divider_x + 3.5
+            ));
+        }
+        // (c) Real AppKit `-[NSView hitTest:]` inside webpage body (`+40pt`) MUST still route to `WKWebView`!
+        if wv.parent_handles_hit_at(expected_divider_x + 40.0, mid_y) {
+            return Err(format!(
+                "AppKit hitTest inside webpage body ({:.1}, {mid_y:.1}) did not reach WKWebView!",
+                expected_divider_x + 40.0
+            ));
+        }
+        // (d) Resize MUST NEVER wipe `backing_image` to `None` (preventing post-resize menu flicker!)
+        if wb.browser.active_tab().unwrap().backing_image.is_none() {
+            return Err("Split resize wiped pre-decoded BGRA `backing_image` to None!".into());
+        }
+    }
     wb_ent.update(cx, |wb, cx| {
+        if let Some(tab) = wb.browser.active_tab_mut() {
+            tab.loading = false;
+        }
+        cx.notify();
+    });
+
+    // 7b. Left-pane menus (`Menu::ComposerAdd` "+", `Menu::ComposerAgent`, `Menu::SidebarMore`)
+    // MUST NOT hide/flicker the right-pane WKWebView in Split mode!
+    for left_menu in [
+        kar_desktop::workbench::Menu::ComposerAdd,
+        kar_desktop::workbench::Menu::ComposerAgent,
+        kar_desktop::workbench::Menu::SidebarMore,
+    ] {
+        wb_ent.update(cx, |wb, cx| {
+            wb.open_menu = Some(left_menu);
+            cx.notify();
+        });
+        win.refresh();
+        win.draw(cx).clear(cx);
+        let wb = wb_ent.read(cx);
+        let tab = wb.browser.active_tab().unwrap();
+        if !tab.last_visible || !tab.webview.as_ref().unwrap().is_visible() {
+            return Err(format!(
+                "Left-pane menu {left_menu:?} unnecessarily hid/flickered right-pane WKWebView in Split mode!"
+            ));
+        }
+    }
+    // Conversely, right-pane `+` (`Menu::DocAdd`) and `Menu::BrowserViewport` MUST cleanly occlude WKWebView
+    // while keeping pre-decoded `backing_image` synchronously warm on Frame 0!
+    for right_menu in [
+        kar_desktop::workbench::Menu::DocAdd,
+        kar_desktop::workbench::Menu::BrowserViewport,
+    ] {
+        wb_ent.update(cx, |wb, cx| {
+            wb.open_menu = Some(right_menu);
+            cx.notify();
+        });
+        win.refresh();
+        win.draw(cx).clear(cx);
+        let wb = wb_ent.read(cx);
+        let tab = wb.browser.active_tab().unwrap();
+        if tab.last_visible || tab.webview.as_ref().unwrap().is_visible() {
+            return Err(format!(
+                "Right-pane menu {right_menu:?} failed to occlude WKWebView!"
+            ));
+        }
+        if tab.backing_image.is_none() {
+            return Err(format!(
+                "Right-pane menu {right_menu:?} had None backing_image on Frame 0 (would flash)!"
+            ));
+        }
+    }
+    wb_ent.update(cx, |wb, cx| {
+        wb.open_menu = None;
         wb.set_layout_mode(WorkspaceLayoutMode::CanvasWide, cx);
     });
     win.refresh();

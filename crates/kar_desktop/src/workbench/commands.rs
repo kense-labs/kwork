@@ -274,10 +274,10 @@ const LOCAL: &[LocalEntry] = &[
     LocalEntry::new(
         LocalSlash::Browser,
         "/browser",
-        ("内置浏览器", "Browser preview"),
+        ("浏览器", "Browser"),
         (
-            "打开内置系统浏览器预览网页或点选元素",
-            "Open the built-in browser to preview pages and pick elements",
+            "打开浏览器预览网页或点选元素",
+            "Open the browser to preview pages and pick elements",
         ),
         ProIcon::Globe,
         &["/browse", "/preview"],

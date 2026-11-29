@@ -97,6 +97,8 @@ struct CliOptions {
     browser_console: bool,
     browser_inspect: bool,
     browser_pin_element: bool,
+    browser_multi_tabs: bool,
+    open_doc_add_menu: bool,
     expand_git_diff: bool,
     enable_worktree_mode: bool,
     open_runtime_popover: bool,
@@ -143,6 +145,8 @@ fn parse_cli() -> CliOptions {
     let mut browser_console = false;
     let mut browser_inspect = false;
     let mut browser_pin_element = false;
+    let mut browser_multi_tabs = false;
+    let mut open_doc_add_menu = false;
     let mut expand_git_diff = false;
     let mut enable_worktree_mode = false;
     let mut open_runtime_popover = false;
@@ -249,6 +253,13 @@ fn parse_cli() -> CliOptions {
             "--browser-pin-element" => {
                 wb.open_browser_tab = true;
                 browser_pin_element = true;
+            }
+            "--browser-multi-tabs" => {
+                wb.open_browser_tab = true;
+                browser_multi_tabs = true;
+            }
+            "--open-doc-add-menu" => {
+                open_doc_add_menu = true;
             }
             "--open-terminal-tab" => {
                 wb.open_terminal_tab = true;
@@ -454,6 +465,8 @@ fn parse_cli() -> CliOptions {
         browser_console,
         browser_inspect,
         browser_pin_element,
+        browser_multi_tabs,
+        open_doc_add_menu,
         expand_git_diff,
         enable_worktree_mode,
         open_runtime_popover,
@@ -559,6 +572,8 @@ fn main() {
         let br_console = opts.browser_console;
         let br_inspect = opts.browser_inspect;
         let br_pin = opts.browser_pin_element;
+        let br_multi = opts.browser_multi_tabs;
+        let doc_add_menu = opts.open_doc_add_menu;
         let exp_git_diff = opts.expand_git_diff;
         let enable_wt = opts.enable_worktree_mode;
         let open_rt_pop = opts.open_runtime_popover;
@@ -583,6 +598,8 @@ fn main() {
             || br_console
             || br_inspect
             || br_pin
+            || br_multi
+            || doc_add_menu
             || exp_git_diff
             || enable_wt
             || open_rt_pop
@@ -741,6 +758,23 @@ fn main() {
                             wb.browser.annotation_editor.update(cx, |ed, cx| {
                                 ed.set_value("改成渐变深蓝并加阴影", window, cx);
                             });
+                            cx.notify();
+                        }
+                        if br_multi {
+                            if let Some(first) = wb.browser.tabs.first_mut() {
+                                first.title = "你好_百度搜索".into();
+                                first.custom_title_pinned = true;
+                            }
+                            wb.new_browser_subtab(window, cx);
+                            if let Some(second) = wb.browser.active_tab_mut() {
+                                second.title = "搜索 - Microsoft 必应".into();
+                                second.custom_title_pinned = true;
+                            }
+                            wb.new_browser_subtab(window, cx);
+                            cx.notify();
+                        }
+                        if doc_add_menu {
+                            wb.open_menu = Some(Menu::DocAdd);
                             cx.notify();
                         }
                     });

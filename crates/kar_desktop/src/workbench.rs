@@ -7113,6 +7113,28 @@ impl KarWorkbench {
 
     // ── Studio Hub Actions (Git, Code Tabs, Skills/MCP, Usage, Handoff, Logs) ─
 
+    pub(crate) fn is_pane_dragging(&self) -> bool {
+        self.pane_drag.is_some()
+    }
+
+    /// Synchronously set the split ratio as during live mouse divider dragging (`settle = false`).
+    pub fn set_split_ratio_immediate(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        let clamped = ratio.clamp(0.28, 0.72);
+        self.split_ratio = clamped;
+        self.layout_mode = WorkspaceLayoutMode::Split;
+        self.split_anim.reset(clamped);
+        self.dock_reveal.reset(1.);
+        cx.notify();
+    }
+
+    /// Current X coordinate of the `Divider::Document` split boundary in window logical px.
+    pub fn document_divider_x(&self, viewport_w: f32) -> f32 {
+        let rail_space = if self.sidebar_open { self.sidebar_width } else { 0. };
+        let usable = (viewport_w - rail_space).max(1.);
+        let span = resize::chat_span((usable - SHEET_GUTTER).max(1.), self.split_ratio);
+        rail_space + span.value + SHEET_GUTTER * 0.5
+    }
+
     pub fn close_all_overlays(&mut self, cx: &mut Context<Self>) {
         self.command_palette_open = false;
         self.settings_open = false;
@@ -7498,10 +7520,17 @@ impl Render for KarWorkbench {
         let browser_mounted = show_doc
             && self.right_surface == RightPaneSurface::Browser
             && (single_dock || dock_reveal > 0.96);
+        let right_menu_occludes = self.open_menu.is_some_and(|m| {
+            single_dock
+                || matches!(
+                    m,
+                    Menu::DocAdd | Menu::DocMore | Menu::BrowserViewport | Menu::BrowserMore
+                )
+        });
         let browser_occluded = overlay_open
             || drawer_active
             || self.command_palette_open
-            || self.open_menu.is_some()
+            || right_menu_occludes
             || self.any_dialog_open(cx)
             || kantor_ui::overlay::menu_shield(window).is_some();
         self.sync_browser_webview_visibility(browser_mounted, browser_occluded, window);
@@ -7962,8 +7991,8 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         id: "browser_dock",
-        label: "打开内置浏览器与实时预览",
-        label_en: "Open built-in browser & preview",
+        label: "打开浏览器",
+        label_en: "Open browser",
         section: "工作区侧栏",
         shortcut: "⇧⌘B",
         icon: ProIcon::Globe,

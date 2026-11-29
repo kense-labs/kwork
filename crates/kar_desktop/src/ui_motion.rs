@@ -107,6 +107,7 @@ pub struct Tactile {
     ink: Option<(Hsla, Hsla)>,
     on_click: Option<ClickFn>,
     tip: Option<SharedString>,
+    tip_above: bool,
     aria: Option<SharedString>,
     role: Role,
     selection: Option<bool>,
@@ -136,6 +137,7 @@ impl Tactile {
             ink: None,
             on_click: None,
             tip: None,
+            tip_above: false,
             aria: None,
             role: Role::Button,
             selection: None,
@@ -254,6 +256,18 @@ impl Tactile {
             self.aria = Some(text.clone());
         }
         self.tip = Some(text);
+        self
+    }
+
+    /// Render the hover hint above the control so native child `NSView` surfaces
+    /// (such as `WKWebView`) directly below a toolbar never clip the tooltip.
+    pub fn tip_above(mut self, text: impl Into<SharedString>) -> Self {
+        let text = text.into();
+        if self.aria.is_none() {
+            self.aria = Some(text.clone());
+        }
+        self.tip = Some(text);
+        self.tip_above = true;
         self
     }
 
@@ -453,6 +467,10 @@ impl RenderOnce for Tactile {
         let on_click = self.on_click;
         let selection_control = self.selection.is_some();
 
+        let tip_above = self.tip_above;
+        let show_above_tip = tip_above && !disabled && !self.lit && hov > 0.88 && down < 0.08;
+        let tip_text = self.tip;
+
         root.role(self.role)
             .when_some(self.focus.or(button_focus), |d, focus| d.track_focus(&focus))
             .when_some(self.selection, |d, selected| {
@@ -503,8 +521,38 @@ impl RenderOnce for Tactile {
                         d.on_click(move |ev, window, cx| f(ev, window, cx))
                     })
             })
-            .when_some(self.tip, |d, text| {
-                d.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+            .when(!tip_above, |d| {
+                d.when_some(tip_text.clone(), |d, text| {
+                    d.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                })
+            })
+            .when(show_above_tip, |d| {
+                d.when_some(tip_text, |d, text| {
+                    let pill = div()
+                        .px(px(8.))
+                        .py(px(3.5))
+                        .rounded(px(R_SM))
+                        .bg(palette.card)
+                        .border_1()
+                        .border_color(palette.line_strong)
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(palette.ink)
+                        .whitespace_nowrap()
+                        .child(text);
+                    d.child(
+                        div().absolute().size_0().top_0().left_0().child(
+                            deferred(
+                                anchored()
+                                    .anchor(Anchor::BottomLeft)
+                                    .offset(point(px(0.), px(-6.)))
+                                    .snap_to_window_with_margin(Edges::all(px(8.)))
+                                    .child(pill),
+                            )
+                            .with_priority(5),
+                        ),
+                    )
+                })
             })
             .child(paint_face)
             .children(self.children)

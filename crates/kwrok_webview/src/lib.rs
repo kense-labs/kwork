@@ -1623,6 +1623,8 @@ mod native {
         _nav_proxy: objc2::rc::Retained<macos_delegates::KwrokNavDelegateProxy>,
         #[cfg(target_os = "macos")]
         _ui_proxy: objc2::rc::Retained<macos_delegates::KwrokUIDelegateProxy>,
+        #[cfg(target_os = "macos")]
+        edge_passthrough: objc2::rc::Retained<macos_delegates::KwrokEdgePassthroughView>,
     }
 
     pub(crate) fn sanitize_url_for_load(raw: &str) -> Result<String, String> {
@@ -1762,6 +1764,9 @@ mod native {
             let nav_proxy = macos_delegates::install_navigation_proxy(&inner, cb_nav);
             #[cfg(target_os = "macos")]
             let ui_proxy = macos_delegates::install_ui_proxy(&inner, cb_ui);
+            #[cfg(target_os = "macos")]
+            let edge_passthrough =
+                macos_delegates::install_edge_passthrough(&inner, init.bounds, init.visible);
 
             let view = Self {
                 inner,
@@ -1769,6 +1774,8 @@ mod native {
                 _nav_proxy: nav_proxy,
                 #[cfg(target_os = "macos")]
                 _ui_proxy: ui_proxy,
+                #[cfg(target_os = "macos")]
+                edge_passthrough,
             };
 
             if let Some(url) = pending_initial_url {
@@ -1863,7 +1870,7 @@ mod native {
         pub fn set_bounds(&self, rect: LogicalRect) {
             #[cfg(target_os = "macos")]
             {
-                macos_delegates::safe_set_bounds(&self.inner, rect);
+                macos_delegates::safe_set_bounds(&self.inner, &self.edge_passthrough, rect);
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -1874,7 +1881,7 @@ mod native {
         pub fn set_visible(&self, visible: bool) {
             #[cfg(target_os = "macos")]
             {
-                macos_delegates::safe_set_visible(&self.inner, visible);
+                macos_delegates::safe_set_visible(&self.inner, &self.edge_passthrough, visible);
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -1904,11 +1911,32 @@ mod native {
             }
         }
 
+        /// Returns `true` when AppKit's real `-[NSView hitTest:]` on the parent view routes `(x, y)`
+        /// (in top-left logical window coordinates) to GPUI's host view rather than `WKWebView`.
+        pub fn parent_handles_hit_at(&self, x: f32, y: f32) -> bool {
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::parent_handles_hit_at(&self.inner, x, y)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (x, y);
+                true
+            }
+        }
+
         /// Self-healing single-pass geometry & visibility sync against live AppKit `WKWebView` state.
         pub fn sync_bounds_and_visibility(&self, rect: LogicalRect, visible: bool) {
             #[cfg(target_os = "macos")]
             {
-                macos_delegates::sync_bounds_and_visibility(&self.inner, rect, visible, None);
+                macos_delegates::sync_bounds_and_visibility(
+                    &self.inner,
+                    &self.edge_passthrough,
+                    rect,
+                    visible,
+                    None,
+                    false,
+                );
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -1917,15 +1945,29 @@ mod native {
             }
         }
 
-        /// Atomic single-pass reconciler for bounds, visibility, AND vector `pageZoom` (plus JS HUD zoom compensation).
-        pub fn sync_viewport(&self, rect: LogicalRect, visible: bool, effective_zoom: f64) {
+        /// Atomic single-pass reconciler for bounds, visibility, AND vector `pageZoom` (plus optional JS HUD zoom compensation).
+        pub fn sync_viewport(
+            &self,
+            rect: LogicalRect,
+            visible: bool,
+            effective_zoom: f64,
+            sync_js_zoom: bool,
+        ) {
             let clamped = effective_zoom.clamp(0.15, 3.5);
             #[cfg(target_os = "macos")]
             {
-                macos_delegates::sync_bounds_and_visibility(&self.inner, rect, visible, Some(clamped));
+                macos_delegates::sync_bounds_and_visibility(
+                    &self.inner,
+                    &self.edge_passthrough,
+                    rect,
+                    visible,
+                    Some(clamped),
+                    sync_js_zoom,
+                );
             }
             #[cfg(not(target_os = "macos"))]
             {
+                let _ = sync_js_zoom;
                 let _ = self.inner.set_bounds(to_wry_rect(rect));
                 let _ = self.inner.set_visible(visible);
                 let _ = self.inner.zoom(clamped);
@@ -2080,14 +2122,14 @@ mod native {
             }
         }
 
-        /// Fast, downscaled non-blocking compositor snapshot for modal/overlay backing (`< 4ms`).
+        /// Full-Retina non-blocking compositor snapshot for modal/overlay backing (`afterScreenUpdates = false`).
         pub fn capture_snapshot_png_fast_backing<F>(&self, callback: F)
         where
             F: FnOnce(Result<CapturedSnapshot, String>) + Send + 'static,
         {
             #[cfg(target_os = "macos")]
             {
-                capture_macos_wkwebview_png(&self.inner, Some(720.0), false, callback);
+                capture_macos_wkwebview_png(&self.inner, None, false, callback);
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -2102,7 +2144,7 @@ mod native {
         fn drop(&mut self) {
             #[cfg(target_os = "macos")]
             {
-                macos_delegates::teardown_before_drop(&self.inner);
+                macos_delegates::teardown_before_drop(&self.inner, &self.edge_passthrough);
             }
         }
     }
@@ -2686,6 +2728,84 @@ mod native {
             }
         );
 
+        /// Transparent `7pt` left-edge hit-test passthrough view ordered `NSWindowAbove` `WKWebView`.
+        ///
+        /// Why this exists: GPUI's split divider (`kar-split-divider`, `13pt` hit width) straddles
+        /// `[divider_x - 6.5, divider_x + 6.5]`, while `WKWebView` starts flush at `divider_x + 0.5`.
+        /// Without this view, AppKit's `-[NSView hitTest:]` tests subviews before `GPUIView`, routing
+        /// `[divider_x + 0.5 .. divider_x + 6.5]` to `WKWebView` so users cannot grab the split handle
+        /// while a page is loading or mounted. Returning `self.superview()` (`GPUIView`) from `hitTest:`
+        /// routes pointer hover, resize cursor, and drag events in that `7pt` strip directly to GPUI
+        /// while keeping `WKWebView` 100% flush edge-to-edge with zero visual seam!
+        const SPLIT_EDGE_PASSTHROUGH_WIDTH: f64 = 7.0;
+
+        define_class!(
+            #[unsafe(super(NSView))]
+            #[thread_kind = MainThreadOnly]
+            pub struct KwrokEdgePassthroughView;
+
+            impl KwrokEdgePassthroughView {
+                #[unsafe(method(hitTest:))]
+                fn hit_test(&self, point: NSPoint) -> *mut NSView {
+                    if self.isHidden() {
+                        return std::ptr::null_mut();
+                    }
+                    let f = self.frame();
+                    let inside = point.x >= f.origin.x
+                        && point.x <= f.origin.x + f.size.width
+                        && point.y >= f.origin.y
+                        && point.y <= f.origin.y + f.size.height;
+                    if inside {
+                        unsafe { self.superview() }
+                            .map_or(std::ptr::null_mut(), |p| Retained::as_ptr(&p).cast_mut())
+                    } else {
+                        std::ptr::null_mut()
+                    }
+                }
+            }
+        );
+
+        fn edge_ns_rect(target: NSRect) -> NSRect {
+            NSRect::new(
+                target.origin,
+                NSSize::new(
+                    target.size.width.min(SPLIT_EDGE_PASSTHROUGH_WIDTH),
+                    target.size.height,
+                ),
+            )
+        }
+
+        pub fn install_edge_passthrough(
+            webview: &WebView,
+            rect: LogicalRect,
+            visible: bool,
+        ) -> Retained<KwrokEdgePassthroughView> {
+            let wk = webview.webview();
+            let mtm = MainThreadMarker::new().expect("WKWebView must be created on the main thread");
+            let alloc = mtm.alloc::<KwrokEdgePassthroughView>().set_ivars(());
+            let edge: Retained<KwrokEdgePassthroughView> = unsafe {
+                msg_send![super(alloc), initWithFrame: NSRect::ZERO]
+            };
+            edge.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
+            edge.setHidden(!visible);
+            if let Some(parent) = unsafe { wk.superview() } {
+                let target = target_ns_rect(&parent, rect);
+                edge.setFrame(edge_ns_rect(target));
+                // 1isize == NSWindowAbove: place `edge` immediately above `wk` in `parent.subviews`
+                // so `parent`'s reverse-order `hitTest:` consults `edge` before `wk`.
+                let wk_view: &NSView = &wk;
+                let _: () = unsafe {
+                    msg_send![
+                        &*parent,
+                        addSubview: &*edge,
+                        positioned: 1isize,
+                        relativeTo: wk_view
+                    ]
+                };
+            }
+            edge
+        }
+
         pub fn install_navigation_proxy(
             webview: &WebView,
             on_event: WebViewEventCallback,
@@ -2793,21 +2913,31 @@ mod native {
             NSRect::new(NSPoint::new(x, origin_y), NSSize::new(w, h))
         }
 
-        pub fn safe_set_bounds(webview: &WebView, rect: LogicalRect) {
+        pub fn safe_set_bounds(
+            webview: &WebView,
+            edge: &KwrokEdgePassthroughView,
+            rect: LogicalRect,
+        ) {
             let wk = webview.webview();
             let Some(parent) = (unsafe { wk.superview() }) else {
                 return;
             };
             let target = target_ns_rect(&parent, rect);
             wk.setFrame(target);
+            edge.setFrame(edge_ns_rect(target));
         }
 
-        pub fn safe_set_visible(webview: &WebView, visible: bool) {
+        pub fn safe_set_visible(
+            webview: &WebView,
+            edge: &KwrokEdgePassthroughView,
+            visible: bool,
+        ) {
             let wk = webview.webview();
             if !visible && is_webview_focused(webview) {
                 let _ = webview.focus_parent();
             }
             wk.setHidden(!visible);
+            edge.setHidden(!visible);
         }
 
         pub fn is_webview_visible(webview: &WebView) -> bool {
@@ -2831,11 +2961,34 @@ mod native {
             })
         }
 
+        pub fn parent_handles_hit_at(webview: &WebView, x: f32, y: f32) -> bool {
+            let wk = webview.webview();
+            let Some(parent) = (unsafe { wk.superview() }) else {
+                return true;
+            };
+            let pt_y = if parent.isFlipped() {
+                f64::from(y)
+            } else {
+                parent.bounds().size.height - f64::from(y)
+            };
+            let pt_in_parent = NSPoint::new(f64::from(x), pt_y);
+            let pt_for_parent = if let Some(super_p) = unsafe { parent.superview() } {
+                parent.convertPoint_toView(pt_in_parent, Some(&super_p))
+            } else {
+                pt_in_parent
+            };
+            let hit: *mut NSView = unsafe { msg_send![&*parent, hitTest: pt_for_parent] };
+            let parent_ptr: *const NSView = &*parent;
+            !hit.is_null() && std::ptr::eq(hit.cast_const(), parent_ptr)
+        }
+
         pub fn sync_bounds_and_visibility(
             webview: &WebView,
+            edge: &KwrokEdgePassthroughView,
             rect: LogicalRect,
             visible: bool,
             target_zoom: Option<f64>,
+            sync_js_zoom: bool,
         ) {
             let wk = webview.webview();
             if !visible {
@@ -2845,12 +2998,16 @@ mod native {
                     }
                     wk.setHidden(true);
                 }
+                if !edge.isHidden() {
+                    edge.setHidden(true);
+                }
                 return;
             }
             let Some(parent) = (unsafe { wk.superview() }) else {
                 return;
             };
             let target = target_ns_rect(&parent, rect);
+            let edge_target = edge_ns_rect(target);
             let was_hidden = wk.isHidden();
             let cur = wk.frame();
             let frame_changed = (cur.origin.x - target.origin.x).abs() > 0.05
@@ -2861,8 +3018,17 @@ mod native {
                 wk.setHidden(false);
                 wk.setFrame(target);
                 wk.layoutSubtreeIfNeeded();
-            } else if frame_changed {
-                wk.setFrame(target);
+                edge.setFrame(edge_target);
+                edge.setHidden(false);
+            } else {
+                if frame_changed {
+                    wk.setFrame(target);
+                    edge.setFrame(edge_target);
+                }
+                if edge.isHidden() {
+                    edge.setFrame(edge_target);
+                    edge.setHidden(false);
+                }
             }
             if let Some(z) = target_zoom {
                 let cur_z = unsafe { wk.pageZoom() };
@@ -2870,8 +3036,10 @@ mod native {
                     unsafe {
                         wk.setPageZoom(z);
                     }
-                    let js = format!("if (window.__kwrokSetHostZoom) {{ window.__kwrokSetHostZoom({z:.4}); }}");
-                    safe_eval_fire_and_forget(webview, &js);
+                    if sync_js_zoom {
+                        let js = format!("if (window.__kwrokSetHostZoom) {{ window.__kwrokSetHostZoom({z:.4}); }}");
+                        safe_eval_fire_and_forget(webview, &js);
+                    }
                 }
             }
         }
@@ -2975,10 +3143,12 @@ mod native {
             }
         }
 
-        pub fn teardown_before_drop(webview: &WebView) {
+        pub fn teardown_before_drop(webview: &WebView, edge: &KwrokEdgePassthroughView) {
             if is_webview_focused(webview) {
                 let _ = webview.focus_parent();
             }
+            edge.setHidden(true);
+            edge.removeFromSuperview();
             let wk = webview.webview();
             wk.setHidden(true);
             unsafe {
@@ -3140,8 +3310,18 @@ mod native {
         pub fn native_bounds(&self) -> Option<LogicalRect> {
             None
         }
+        pub fn parent_handles_hit_at(&self, _x: f32, _y: f32) -> bool {
+            true
+        }
         pub fn sync_bounds_and_visibility(&self, _rect: LogicalRect, _visible: bool) {}
-        pub fn sync_viewport(&self, _rect: LogicalRect, _visible: bool, _effective_zoom: f64) {}
+        pub fn sync_viewport(
+            &self,
+            _rect: LogicalRect,
+            _visible: bool,
+            _effective_zoom: f64,
+            _sync_js_zoom: bool,
+        ) {
+        }
         pub fn effective_zoom(&self) -> f64 {
             1.0
         }

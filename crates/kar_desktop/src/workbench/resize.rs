@@ -337,9 +337,14 @@ impl KarWorkbench {
             .flex()
             .items_center()
             .justify_center()
-            .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(hint).build(window, cx)
-            })
+            .when(
+                collapsed || !self.has_visible_native_browser_webview(),
+                |d| {
+                    d.tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(hint).build(window, cx)
+                    })
+                },
+            )
             .on_hover(cx.listener(move |_, hover: &bool, _, cx| {
                 motion.update(cx, |m, cx| {
                     let target = if *hover { 1. } else { 0. };
@@ -366,6 +371,7 @@ impl KarWorkbench {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
+                        wb.blur_active_browser_webview();
                         key_focus.focus(win, cx);
                         win.prevent_default();
                         cx.stop_propagation();

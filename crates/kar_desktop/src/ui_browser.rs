@@ -15,7 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui::{prelude::*, *};
 use kui::{
     components::pro_chrome::{
-        pro_ease, pro_fold, pro_mix_color, pro_presence, pro_spring_f32, pro_view_transition_fill,
+        pro_ease, pro_fold, pro_mark_selected, pro_mix_color, pro_pill_indicator, pro_presence,
+        pro_selection_sensor, pro_spring_f32, pro_view_transition_fill,
     },
     primitives::{
         editor::{EditEvent, Editor, InputMode},
@@ -276,7 +277,9 @@ pub struct BrowserTab {
     pub last_bounds: LogicalRect,
     pub last_visible: bool,
     pub snapshot: Option<Arc<Image>>,
+    pub backing_image: Option<Arc<RenderImage>>,
     pub snapshot_dims: Option<(u32, u32)>,
+    pub resize_snap_seq: u64,
     pub last_error_banner: Option<String>,
     pub page_load_failed: bool,
     pub nav_seq: u64,
@@ -313,7 +316,9 @@ impl BrowserTab {
             last_bounds: LogicalRect::default(),
             last_visible: false,
             snapshot: None,
+            backing_image: None,
             snapshot_dims: None,
+            resize_snap_seq: 0,
             last_error_banner: None,
             page_load_failed: false,
             nav_seq: 0,
@@ -707,8 +712,24 @@ impl BrowserHost {
 
         cx.spawn_in(window, async move |weak, cx| {
             while let Ok((tab_id, purpose, result)) = snapshot_rx.recv().await {
+                let decoded_backing = match &result {
+                    Ok(captured) => {
+                        let bytes = captured.png_bytes.clone();
+                        cx.background_executor()
+                            .spawn(async move { decode_png_to_bgra_render_image(&bytes) })
+                            .await
+                    }
+                    Err(_) => None,
+                };
                 let Ok(()) = weak.update_in(cx, |wb, window, cx| {
-                    wb.handle_browser_snapshot_result(tab_id, purpose, result, window, cx);
+                    wb.handle_browser_snapshot_result(
+                        tab_id,
+                        purpose,
+                        result,
+                        decoded_backing,
+                        window,
+                        cx,
+                    );
                 }) else {
                     break;
                 };
@@ -782,6 +803,14 @@ pub fn compact_url_display(url: &str) -> String {
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
     stripped.trim_end_matches('/').to_owned()
+}
+
+fn decode_png_to_bgra_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let mut rgba = image::load_from_memory(png_bytes).ok()?.into_rgba8();
+    for px in rgba.pixels_mut() {
+        px.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(rgba)])))
 }
 
 fn epoch_ms_now() -> u64 {
@@ -936,8 +965,26 @@ impl KarWorkbench {
             tab.annotations.clear();
             tab.selected_annotation_idx = None;
             tab.snapshot = None;
+            tab.backing_image = None;
             tab.snapshot_dims = None;
         }
+    }
+
+    pub(crate) fn blur_active_browser_webview(&self) {
+        if let Some(tab) = self.browser.active_tab()
+            && let Some(ref wv) = tab.webview
+        {
+            wv.focus_parent();
+        }
+    }
+
+    pub(crate) fn has_visible_native_browser_webview(&self) -> bool {
+        self.right_surface == RightPaneSurface::Browser
+            && !self.browser.webview_suppressed
+            && self
+                .browser
+                .active_tab()
+                .is_some_and(|t| t.last_visible && t.webview.is_some())
     }
 
     pub fn focus_chat_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -959,6 +1006,7 @@ impl KarWorkbench {
     ) {
         if occluded && !self.browser.was_occluded {
             if let Some(tab) = self.browser.active_tab()
+                && tab.backing_image.is_none()
                 && let Some(ref wv) = tab.webview
             {
                 let tab_id = tab.id;
@@ -1249,6 +1297,7 @@ impl KarWorkbench {
             tab.page_load_failed = false;
             tab.last_error_banner = None;
             tab.snapshot = None;
+            tab.backing_image = None;
             tab.snapshot_dims = None;
             tab.webview = None;
         }
@@ -1338,6 +1387,7 @@ impl KarWorkbench {
             tab.last_error_banner = None;
             tab.page_load_failed = false;
             tab.snapshot = None;
+            tab.backing_image = None;
             tab.snapshot_dims = None;
             if let Some(ref wv) = tab.webview {
                 let _ = wv.load_html(&html);
@@ -1398,6 +1448,7 @@ impl KarWorkbench {
             watch_info = Some((tab.id, tab.nav_seq));
             if tab.url != url {
                 tab.snapshot = None;
+                tab.backing_image = None;
                 tab.snapshot_dims = None;
                 tab.annotations.clear();
                 tab.selected_annotation_idx = None;
@@ -2519,6 +2570,7 @@ impl KarWorkbench {
         tab_id: u64,
         purpose: SnapshotPurpose,
         result: Result<CapturedSnapshot, String>,
+        decoded_backing: Option<Arc<RenderImage>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2531,6 +2583,9 @@ impl KarWorkbench {
                 ));
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                     tab.snapshot = Some(img);
+                    if let Some(backing) = decoded_backing {
+                        tab.backing_image = Some(backing);
+                    }
                     tab.snapshot_dims = Some((captured.width, captured.height));
                     if !matches!(purpose, SnapshotPurpose::CacheOnly)
                         && let Some(ref wv) = tab.webview
@@ -2877,12 +2932,14 @@ impl KarWorkbench {
     pub(crate) fn render_browser_dock_body(
         &mut self,
         pane_w: f32,
+        _single_dock: bool,
         s: &StudioPalette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loc = self.ui_locale;
         let zh = loc == crate::ui_primitives::UiLocale::Zh;
+        let pane_dragging = self.is_pane_dragging();
         if self.browser.tabs.is_empty() {
             let id = self.browser.next_id;
             self.browser.next_id += 1;
@@ -2915,83 +2972,147 @@ impl KarWorkbench {
         let fail_net_cnt = self.browser.tabs[active_idx].failed_network_count;
         let err_banner = self.browser.tabs[active_idx].last_error_banner.clone();
         let active_failed = self.browser.tabs[active_idx].page_load_failed;
+        let cached_backing = self.browser.tabs[active_idx].backing_image.clone();
         let cached_snapshot = self.browser.tabs[active_idx].snapshot.clone();
         let has_live_page = !active_url.is_empty();
-        let compact_toolbar = pane_w < 580.;
+        let compact_toolbar = pane_w < 700.;
 
-        // ── 1. Multi-Tab Strip (smooth spring pill indicator + fold disclosure) ─
+        // ── 1. Uniform-Width Multi-Tab Strip (sliding pill indicator + equal tab widths) ─
         let show_subtabs = tab_count > 1;
         let subtab_strip_el = show_subtabs.then(|| {
-            let mut items = Vec::with_capacity(tab_count);
+            let avail_w = (pane_w - 52.).max(140.);
+            let gap_total = 4.0 * (tab_count.saturating_sub(1) as f32);
+            let uniform_tab_w = ((avail_w - gap_total) / (tab_count as f32))
+                .clamp(116., 184.)
+                .floor();
+            let sensor = pro_selection_sensor();
+            let selected_key = SharedString::from(format!("browser-subtab-{active_tab_id}"));
+            let mut row = div()
+                .id("browser-subtabs-scroll")
+                .flex_1()
+                .min_w_0()
+                .overflow_x_scroll()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(pro_pill_indicator(
+                    "browser-subtabs-pill",
+                    selected_key,
+                    sensor.clone(),
+                    R_SM,
+                    s.card,
+                    Some(s.line_soft),
+                    true,
+                ));
+
+            let idle_tab_fill = pro_mix_color(s.tray, s.card, if s.dark { 0.46 } else { 0.52 });
+            let hover_tab_fill = pro_mix_color(s.tray, s.card, 0.82);
+
             for (idx, t) in self.browser.tabs.iter().enumerate() {
                 let selected = idx == active_idx;
                 let tid = t.id;
                 let title = t.display_title(zh);
                 let loading = t.loading;
+                let group_name = SharedString::from(format!("browser-subtab-grp-{tid}"));
                 let icon_el = if loading {
                     spinner(11., s.pro.accent_info, window, cx).into_any_element()
                 } else {
                     pro_icon(ProIcon::Globe, 12., if selected { s.ink } else { s.muted })
                 };
-                let label_node = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(icon_el)
-                    .child(
-                        div()
-                            .max_w(px(148.))
-                            .truncate()
-                            .text_size(s.font_size(FS_META))
-                            .child(title.clone()),
-                    );
-                items.push(
-                    Item::new(
-                        format!("browser-subtab-{tid}"),
-                        title.clone(),
-                        selected,
-                        cx,
-                        move |wb, win, cx| wb.select_browser_subtab(idx, win, cx),
-                    )
-                    .content(label_node)
-                    .close(
-                        close_button(
-                            SharedString::from(format!("browser-subtab-close-{tid}")),
-                            format!("{} {title}", loc.pick("关闭", "Close")),
-                            s,
+                let close_btn = close_button(
+                    SharedString::from(format!("browser-subtab-close-{tid}")),
+                    format!("{} {title}", loc.pick("关闭", "Close")),
+                    s,
+                )
+                .size(px(18.))
+                .tip_above(loc.pick("关闭标签页", "Close tab"))
+                .on_press(cx, move |wb, win, cx| {
+                    wb.close_browser_subtab(tid, win, cx);
+                });
+
+                row = row.child(
+                    div()
+                        .w(px(uniform_tab_w))
+                        .h(px(26.))
+                        .flex_none()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .group(group_name.clone())
+                        .when(selected, |d| d.child(pro_mark_selected(&sensor)))
+                        .child(
+                            Tactile::ghost(("browser-subtab-btn", tid as usize), s)
+                                .fills(
+                                    if selected {
+                                        gpui::transparent_black()
+                                    } else {
+                                        idle_tab_fill
+                                    },
+                                    if selected {
+                                        gpui::transparent_black()
+                                    } else {
+                                        hover_tab_fill
+                                    },
+                                )
+                                .w_full()
+                                .h_full()
+                                .pl(px(8.))
+                                .pr(px(24.))
+                                .radius(R_SM)
+                                .gap(px(5.))
+                                .ink(if selected { s.ink } else { s.muted }, s.ink)
+                                .child(div().flex_none().child(icon_el))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_left()
+                                        .text_size(s.font_size(FS_META))
+                                        .font_weight(if selected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .child(title),
+                                )
+                                .on_press(cx, move |wb, win, cx| {
+                                    wb.select_browser_subtab(idx, win, cx);
+                                }),
                         )
-                        .on_press(cx, move |wb, win, cx| {
-                            wb.close_browser_subtab(tid, win, cx);
-                        }),
-                    ),
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(4.))
+                                .top(px(4.))
+                                .when(!selected, |d| {
+                                    d.opacity(0.).group_hover(group_name, |st| st.opacity(1.))
+                                })
+                                .child(close_btn),
+                        ),
                 );
             }
+
             div()
                 .h(px(34.))
                 .px(px(8.))
                 .border_b_1()
                 .border_color(s.line_soft)
-                .bg(s.tray.opacity(0.55))
+                .bg(s.tray)
                 .flex_none()
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .child(
-                    div().flex_1().min_w_0().child(SelectionStrip::new(
-                        "browser-subtabs-strip",
-                        loc.pick("浏览器标签页", "Browser tabs"),
-                        Group::Documents,
-                        items,
-                        s,
-                    )),
-                )
+                .child(row)
                 .child(
                     icon_button_sm(
                         "browser-new-subtab-strip",
                         ProIcon::Plus,
-                        loc.pick("新建浏览器标签页 (⌘T)", "New browser tab (⌘T)"),
+                        loc.pick("新建标签页 (⌘T)", "New tab (⌘T)"),
                         s,
                     )
+                    .tip_above(loc.pick("新建标签页 ⌘T", "New tab ⌘T"))
                     .on_press(cx, |wb, win, cx| wb.new_browser_subtab(win, cx)),
                 )
                 .into_any_element()
@@ -3043,7 +3164,7 @@ impl KarWorkbench {
         let omnibox = div()
             .id("browser-omnibox")
             .flex_1()
-            .min_w_0()
+            .min_w(px(108.))
             .h(px(30.))
             .px(px(10.))
             .rounded(px(R_CTRL))
@@ -3134,7 +3255,7 @@ impl KarWorkbench {
                     Tactile::ghost("browser-clear-omnibox", s)
                         .size(px(18.))
                         .justify_center()
-                        .tip(loc.pick("清空输入", "Clear"))
+                        .tip_above(loc.pick("清空输入", "Clear"))
                         .child(pro_icon(ProIcon::Close, 10.5, s.muted))
                         .on_press(cx, move |_, win, cx| {
                             clear_ent.update(cx, |ed, cx| {
@@ -3150,7 +3271,7 @@ impl KarWorkbench {
                     Tactile::ghost("browser-omnibox-go", s)
                         .size(px(20.))
                         .justify_center()
-                        .tip(loc.pick("前往该地址 (Enter)", "Navigate (Enter)"))
+                        .tip_above(loc.pick("前往 ↵", "Go ↵"))
                         .child(pro_icon(ProIcon::ArrowRight, 12., s.pro.accent_info))
                         .on_press(cx, move |wb, win, cx| {
                             let raw = go_ent.read(cx).value().to_owned();
@@ -3164,7 +3285,7 @@ impl KarWorkbench {
                     Tactile::ghost("browser-copy-url", s)
                         .size(px(20.))
                         .justify_center()
-                        .tip(loc.pick("复制当前网址", "Copy URL"))
+                        .tip_above(loc.pick("复制网址", "Copy URL"))
                         .child(pro_icon(ProIcon::Copy, 11.5, s.muted))
                         .on_press(cx, move |wb, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
@@ -3187,10 +3308,7 @@ impl KarWorkbench {
             .gap(px(4.))
             .lit(inspect_on)
             .disabled(!has_live_page)
-            .tip(loc.pick(
-                "点选批注网页元素（识别 React/Vue 组件并支持多处标注一键交给智能体修改）",
-                "Inspect & annotate page elements (Codex Ask-for-Changes workflow)",
-            ))
+            .tip_above(loc.pick("点选批注网页元素", "Inspect & annotate elements"))
             .child(pro_symbol(
                 "0 0 24 24",
                 SVG_CROSSHAIR_PICKER,
@@ -3226,10 +3344,7 @@ impl KarWorkbench {
             .justify_center()
             .radius(R_CTRL)
             .disabled(!has_live_page)
-            .tip(loc.pick(
-                "截取当前网页高清画面添加到对话附件",
-                "Attach Retina page screenshot to chat",
-            ))
+            .tip_above(loc.pick("截图添加到对话", "Attach page screenshot"))
             .child(pro_symbol("0 0 24 24", SVG_CAMERA_SHOT, 14., s.text))
             .on_press(cx, |wb, _, cx| wb.capture_browser_to_chat(cx));
 
@@ -3262,10 +3377,7 @@ impl KarWorkbench {
                 .radius(R_CTRL)
                 .gap(px(4.))
                 .lit(self.open_menu == Some(Menu::BrowserViewport) || vp_custom)
-                .tip(loc.pick(
-                    "页面视口与缩放控制（默认智能满屏 100% 完整显示内容）",
-                    "Viewport & Zoom (Auto-Fit 100% full content by default)",
-                ))
+                .tip_above(loc.pick("视口与缩放", "Viewport & Zoom"))
                 .child(pro_symbol("0 0 24 24", vp_svg, 13.5, vp_color))
                 .when(!compact_toolbar || vp_custom, |b| {
                     b.child(
@@ -3296,10 +3408,7 @@ impl KarWorkbench {
             .radius(R_CTRL)
             .gap(px(4.))
             .lit(console_open)
-            .tip(loc.pick(
-                "打开网页控制台与网络请求监控",
-                "Toggle Console & Network Inspector",
-            ))
+            .tip_above(loc.pick("控制台与网络", "Console & Network"))
             .child(pro_icon(
                 ProIcon::Terminal,
                 13.,
@@ -3334,9 +3443,10 @@ impl KarWorkbench {
             icon_button_sm(
                 "browser-more-btn",
                 ProIcon::MoreHorizontal,
-                loc.pick("更多浏览器功能 (查找 / 强刷 / 检查器)", "More browser actions"),
+                loc.pick("更多操作", "More actions"),
                 s,
             )
+            .tip_above(loc.pick("更多操作", "More actions"))
             .lit(self.open_menu == Some(Menu::BrowserMore))
             .on_press(cx, |wb, _, cx| wb.toggle_menu(Menu::BrowserMore, cx)),
             self.render_browser_more_menu(has_live_page, &active_url, s, cx),
@@ -3347,7 +3457,7 @@ impl KarWorkbench {
             .px(px(8.))
             .border_b_1()
             .border_color(s.line_soft)
-            .bg(s.stage.opacity(0.55))
+            .bg(s.surface)
             .flex_none()
             .flex()
             .items_center()
@@ -3356,9 +3466,10 @@ impl KarWorkbench {
                 icon_button_sm(
                     "browser-back",
                     ProIcon::ArrowLeft,
-                    loc.pick("后退 (⌘[)", "Back (⌘[)"),
+                    loc.pick("后退 ⌘[", "Back ⌘["),
                     s,
                 )
+                .tip_above(loc.pick("后退 ⌘[", "Back ⌘["))
                 .disabled(!can_back)
                 .on_press(cx, |wb, win, cx| wb.browser_go_back(win, cx)),
             )
@@ -3366,9 +3477,10 @@ impl KarWorkbench {
                 icon_button_sm(
                     "browser-forward",
                     ProIcon::ArrowRight,
-                    loc.pick("前进 (⌘])", "Forward (⌘])"),
+                    loc.pick("前进 ⌘]", "Forward ⌘]"),
                     s,
                 )
+                .tip_above(loc.pick("前进 ⌘]", "Forward ⌘]"))
                 .disabled(!can_fwd)
                 .on_press(cx, |wb, win, cx| wb.browser_go_forward(win, cx)),
             )
@@ -3376,7 +3488,7 @@ impl KarWorkbench {
                 Tactile::ghost("browser-loading-spin", s)
                     .size(px(CTRL_SM_H))
                     .justify_center()
-                    .tip(loc.pick("正在加载页面（点击停止）", "Loading page (click to stop)"))
+                    .tip_above(loc.pick("停止加载", "Stop loading"))
                     .child(spinner(13., s.pro.accent_info, window, cx))
                     .on_press(cx, |wb, _, cx| {
                         if let Some(tab) = wb.browser.active_tab_mut() {
@@ -3392,9 +3504,10 @@ impl KarWorkbench {
                 icon_button_sm(
                     "browser-reload",
                     ProIcon::Refresh,
-                    loc.pick("刷新页面 (⌘R，强刷 ⌘⇧R)", "Reload (⌘R)"),
+                    loc.pick("刷新 ⌘R", "Reload ⌘R"),
                     s,
                 )
+                .tip_above(loc.pick("刷新 ⌘R", "Reload ⌘R"))
                 .disabled(!has_live_page)
                 .on_press(cx, |wb, win, cx| wb.reload_active_browser(win, cx))
                 .into_any_element()
@@ -3404,9 +3517,10 @@ impl KarWorkbench {
                     icon_button_sm(
                         "browser-home",
                         ProIcon::Home,
-                        loc.pick("返回起始页", "Browser start page"),
+                        loc.pick("起始页", "Start page"),
                         s,
                     )
+                    .tip_above(loc.pick("起始页", "Start page"))
                     .on_press(cx, |wb, win, cx| wb.reset_active_browser_to_home(win, cx)),
                 )
             })
@@ -3429,7 +3543,7 @@ impl KarWorkbench {
                 .px(px(10.))
                 .border_b_1()
                 .border_color(s.line_soft)
-                .bg(s.tray.opacity(0.65))
+                .bg(s.tray)
                 .flex_none()
                 .flex()
                 .items_center()
@@ -3911,7 +4025,7 @@ impl KarWorkbench {
                 .py(px(6.))
                 .border_b_1()
                 .border_color(s.pro.red_ink.opacity(0.18))
-                .bg(s.pro.red_soft.opacity(0.55))
+                .bg(s.pro.red_soft)
                 .flex_none()
                 .flex()
                 .items_center()
@@ -3963,6 +4077,7 @@ impl KarWorkbench {
                 BrowserLoadingBar {
                     opacity: amt,
                     color: accent_bar,
+                    paused: pane_dragging,
                 }
                 .into_any_element()
             },
@@ -4132,9 +4247,11 @@ impl KarWorkbench {
             );
             let is_device_frame = constrained_box.is_some();
 
+            let sync_js_zoom = inspect_on || !annotations.is_empty();
+
             // CRITICAL: Both the occluded snapshot backing (`img`) and the geometry probe (`canvas`)
-            // MUST be `.absolute().inset_0()` inside `.relative()`, and `img` MUST only mount when
-            // `suppressed == true`!
+            // MUST be `.absolute().inset_0()` inside `.relative()`, and pre-decoded BGRA `RenderImage`
+            // (`cached_backing`) paints synchronously on Frame 0 so menu opens NEVER flash!
             let webview_slot = div()
                 .relative()
                 .map(|d| {
@@ -4145,15 +4262,25 @@ impl KarWorkbench {
                     }
                 })
                 .when(suppressed || offscreen_backing, |d| {
-                    d.when_some(cached_snapshot, |d, snap| {
+                    if let Some(backing) = cached_backing {
+                        d.child(
+                            img(backing)
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Fill),
+                        )
+                    } else if let Some(snap) = cached_snapshot {
                         d.child(
                             img(snap)
                                 .absolute()
                                 .inset_0()
                                 .size_full()
-                                .object_fit(ObjectFit::Cover),
+                                .object_fit(ObjectFit::Fill),
                         )
-                    })
+                    } else {
+                        d
+                    }
                 })
                 .child(
                     div()
@@ -4193,25 +4320,47 @@ impl KarWorkbench {
 
                                     // Fast path (99.99% of frames): atomic frame + visibility + vector `pageZoom`!
                                     if let Some(ref wv) = existing_wv {
-                                        wv.sync_viewport(rect, !suppressed, eff_zoom);
-                                        let _ = bench.update(cx, |wb, _| {
+                                        wv.sync_viewport(
+                                            rect,
+                                            !suppressed,
+                                            eff_zoom,
+                                            sync_js_zoom,
+                                        );
+                                        let _ = bench.update(cx, |wb, cx| {
                                             let hide_now =
                                                 wb.browser.webview_suppressed || suppressed;
                                             let offscreen_now =
                                                 wb.browser.offscreen_capture_active;
+                                            let dragging_now = wb.is_pane_dragging();
+                                            let mut schedule_refresh: Option<(
+                                                u64,
+                                                u64,
+                                                Rc<BrowserWebView>,
+                                            )> = None;
                                             if let Some(tab) =
                                                 wb.browser.tab_by_id_mut(active_tab_id)
                                             {
                                                 tab.last_fit_scale = live_fit_scale;
-                                                if !hide_now
-                                                    && !offscreen_now
-                                                    && ((tab.last_bounds.width - rect.width).abs()
-                                                        > 8.0
+                                                let resized =
+                                                    (tab.last_bounds.width - rect.width).abs()
+                                                        > 6.0
                                                         || (tab.last_bounds.height - rect.height)
                                                             .abs()
-                                                            > 8.0)
+                                                            > 6.0;
+                                                if !hide_now
+                                                    && !offscreen_now
+                                                    && !dragging_now
+                                                    && resized
+                                                    && !tab.loading
+                                                    && let Some(ref wv_rc) = tab.webview
                                                 {
-                                                    tab.snapshot = None;
+                                                    tab.resize_snap_seq =
+                                                        tab.resize_snap_seq.wrapping_add(1);
+                                                    schedule_refresh = Some((
+                                                        tab.id,
+                                                        tab.resize_snap_seq,
+                                                        wv_rc.clone(),
+                                                    ));
                                                 }
                                                 if tab.url.is_empty()
                                                     || tab.page_load_failed
@@ -4225,6 +4374,33 @@ impl KarWorkbench {
                                                     tab.last_bounds = rect;
                                                     tab.last_visible = true;
                                                 }
+                                            }
+                                            if let Some((tid, seq, wv_rc)) = schedule_refresh {
+                                                let snap_tx = wb.browser.snapshot_tx.clone();
+                                                cx.spawn_in(win, async move |weak, cx| {
+                                                    cx.background_executor()
+                                                        .timer(std::time::Duration::from_millis(200))
+                                                        .await;
+                                                    let _ = weak.update(cx, |wb, _| {
+                                                        if let Some(t) =
+                                                            wb.browser.tab_by_id_mut(tid)
+                                                            && t.resize_snap_seq == seq
+                                                            && !wb.is_pane_dragging()
+                                                            && !wb.browser.webview_suppressed
+                                                        {
+                                                            wv_rc.capture_snapshot_png_fast_backing(
+                                                                move |res| {
+                                                                    let _ = snap_tx.try_send((
+                                                                        tid,
+                                                                        SnapshotPurpose::CacheOnly,
+                                                                        res,
+                                                                    ));
+                                                                },
+                                                            );
+                                                        }
+                                                    });
+                                                })
+                                                .detach();
                                             }
                                         });
                                         return;
@@ -4261,6 +4437,7 @@ impl KarWorkbench {
                                                         rect,
                                                         show_initially,
                                                         eff_zoom,
+                                                        sync_js_zoom,
                                                     );
                                                     tab.last_fit_scale = live_fit_scale;
                                                     tab.last_bounds = rect;
@@ -4357,7 +4534,7 @@ impl KarWorkbench {
                                         Tactile::ghost("browser-bezel-rotate", s)
                                             .size(px(20.))
                                             .justify_center()
-                                            .tip(loc.pick("旋转横竖屏", "Rotate orientation"))
+                                            .tip_above(loc.pick("旋转横竖屏", "Rotate"))
                                             .child(pro_symbol(
                                                 "0 0 24 24",
                                                 SVG_ROTATE_DEVICE,
@@ -4379,10 +4556,7 @@ impl KarWorkbench {
                                     .px(px(5.))
                                     .text_size(px(10.5))
                                     .text_color(s.pro.accent_info)
-                                    .tip(loc.pick(
-                                        "恢复智能满屏 100%",
-                                        "Return to Auto-Fit 100%",
-                                    ))
+                                    .tip_above(loc.pick("恢复满屏自适应", "Auto-Fit 100%"))
                                     .child(loc.pick("满屏 ×", "Auto-Fit ×"))
                                     .on_press(cx, |wb, _, cx| {
                                         wb.set_browser_viewport(
@@ -4423,6 +4597,7 @@ impl KarWorkbench {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .bg(s.card)
                     .overflow_hidden()
                     .child(stage_probe)
                     .child(webview_slot)
@@ -4640,16 +4815,6 @@ impl KarWorkbench {
             );
 
         if !has_ports {
-            ports_section = ports_section.child(
-                div()
-                    .text_size(s.font_size(FS_META))
-                    .line_height(px(19.))
-                    .text_color(s.muted)
-                    .child(loc.pick(
-                        "启动 Vite / Next.js / Cargo 等本地服务后端口将自动浮现，也可直接点击常用端口预览：",
-                        "Listening localhost ports appear automatically once your dev server starts:",
-                    )),
-            );
             let mut presets = div().flex().flex_wrap().gap(px(6.));
             for port in [3000u16, 5173, 8080, 4173] {
                 let url = format!("http://localhost:{port}");
@@ -4777,53 +4942,6 @@ impl KarWorkbench {
             card
         });
 
-        // 4. Scannable 3-Pillar Capability Strip (replaces dense bullet-point prose)
-        let mut feature_pills = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .gap(px(8.));
-        for (title, sub) in [
-            (
-                loc.pick("100% 满屏自适应", "100% Auto-Fit"),
-                loc.pick("任意分栏宽度完整呈现网页", "Zero horizontal clipping"),
-            ),
-            (
-                loc.pick("组件级点选批注", "Visual Annotate"),
-                loc.pick("识别 React/Vue 一键改界面", "Ask AI with DOM & Retina shot"),
-            ),
-            (
-                loc.pick("控制台与网络诊断", "Console & Network"),
-                loc.pick("实时捕获报错并送入对话", "One-click error debugging"),
-            ),
-        ] {
-            feature_pills = feature_pills.child(
-                div()
-                    .flex_1()
-                    .min_w(px(148.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(R_CARD))
-                    .bg(s.tray.opacity(if s.dark { 0.72 } else { 0.65 }))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(s.font_size(FS_META))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(s.ink)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(FS_TAG))
-                            .text_color(s.muted)
-                            .child(sub),
-                    ),
-            );
-        }
-
         div()
             .id("browser-start-scroll")
             .flex_1()
@@ -4843,39 +4961,21 @@ impl KarWorkbench {
                     .child(
                         div()
                             .flex()
-                            .items_start()
+                            .items_center()
                             .justify_between()
                             .gap(px(12.))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(3.))
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(pro_icon(ProIcon::Globe, 17., s.ink))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .child(pro_icon(ProIcon::Globe, 17., s.ink))
-                                            .child(
-                                                div()
-                                                    .text_size(s.font_size(FS_TITLE))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(s.ink)
-                                                    .child(loc.pick(
-                                                        "浏览与实时预览",
-                                                        "Browser & Live Preview",
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(s.font_size(FS_META))
-                                            .text_color(s.muted)
-                                            .child(loc.pick(
-                                                "与智能体并排预览真实网页、调试本地服务并点选元素直接修改代码。",
-                                                "Preview live apps beside chat, inspect components, and send visual changes.",
-                                            )),
+                                            .text_size(s.font_size(FS_TITLE))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(s.ink)
+                                            .child(loc.pick("浏览器", "Browser")),
                                     ),
                             )
                             .child(
@@ -4894,8 +4994,7 @@ impl KarWorkbench {
                     .child(quick_grid)
                     .child(ports_section)
                     .when_some(html_section, |d, c| d.child(c))
-                    .when_some(recent_section, |d, c| d.child(c))
-                    .child(feature_pills),
+                    .when_some(recent_section, |d, c| d.child(c)),
             )
             .into_any_element()
     }
@@ -5469,11 +5568,12 @@ impl KarWorkbench {
 struct BrowserLoadingBar {
     opacity: f32,
     color: Hsla,
+    paused: bool,
 }
 
 impl RenderOnce for BrowserLoadingBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let reduced = disabled_motion(cx);
+        let reduced = disabled_motion(cx) || self.paused;
         if !reduced && self.opacity > 0.01 {
             window.request_animation_frame();
         }

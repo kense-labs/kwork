@@ -65,11 +65,12 @@ impl KarWorkbench {
             + usize::from(self.files_tab_open)
             + usize::from(self.terminal_tab_open);
         let name_max_w = match tab_count {
-            0 | 1 => 200.,
-            2 => 148.,
-            3 => 116.,
-            _ => 96.,
+            0 | 1 => 180.,
+            2 => 112.,
+            3 => 98.,
+            _ => 86.,
         };
+        let uniform_multi = tab_count > 1;
         for (surface, is_open, selected, label, glyph, key) in [
             (
                 RightPaneSurface::Browser,
@@ -124,7 +125,12 @@ impl KarWorkbench {
                         .items_center()
                         .gap(px(5.))
                         .child(icon)
-                        .child(label),
+                        .child(
+                            div()
+                                .when(uniform_multi, |d| d.w(px(name_max_w)).text_left())
+                                .truncate()
+                                .child(label),
+                        ),
                 )
                 .close(
                     close_button(SharedString::from(format!("{key}-close")), close_label, &s)
@@ -141,7 +147,18 @@ impl KarWorkbench {
                 .items_center()
                 .gap(px(6.))
                 .child(render_office_chip(tab.kind, &s))
-                .child(div().max_w(px(name_max_w)).truncate().child(name.clone()))
+                .child(
+                    div()
+                        .map(|d| {
+                            if uniform_multi {
+                                d.w(px(name_max_w)).text_left()
+                            } else {
+                                d.max_w(px(name_max_w))
+                            }
+                        })
+                        .truncate()
+                        .child(name.clone()),
+                )
                 .when(tab.is_dirty(cx), |d| {
                     d.child(div().size(px(6.)).rounded_full().bg(s.pro.amber))
                 })
@@ -190,7 +207,18 @@ impl KarWorkbench {
                         .items_center()
                         .gap(px(5.))
                         .child(pro_icon(ProIcon::Code, 13., s.pro.purple))
-                        .child(div().max_w(px(name_max_w)).truncate().child(label)),
+                        .child(
+                            div()
+                                .map(|d| {
+                                    if uniform_multi {
+                                        d.w(px(name_max_w)).text_left()
+                                    } else {
+                                        d.max_w(px(name_max_w))
+                                    }
+                                })
+                                .truncate()
+                                .child(label),
+                        ),
                 )
                 .close(
                     close_button(SharedString::from(format!("{key}-close")), close_label, &s)
@@ -356,10 +384,7 @@ impl KarWorkbench {
                                 icon_button_sm(
                                     "browser-full-stage-header",
                                     ProIcon::SidebarLeft,
-                                    loc.pick(
-                                        "全宽沉浸浏览（暂时收起对话分栏）",
-                                        "Full-width browser stage",
-                                    ),
+                                    loc.pick("全宽浏览", "Full width"),
                                     &s,
                                 )
                                 .on_press(cx, |this, _, cx| {
@@ -375,7 +400,9 @@ impl KarWorkbench {
             );
 
         let body = match self.right_surface.clone() {
-            RightPaneSurface::Browser => self.render_browser_dock_body(pane_w, &s, window, cx),
+            RightPaneSurface::Browser => {
+                self.render_browser_dock_body(pane_w, single_dock, &s, window, cx)
+            }
             RightPaneSurface::GitWorkbench => pro_view_transition_fill(
                 "dock-surface-vtx",
                 "surface-git",
@@ -994,25 +1021,25 @@ impl KarWorkbench {
             (
                 RightPaneSurface::Browser,
                 ProIcon::Globe,
-                loc.pick("内置浏览器与实时预览", "Browser & Live Preview"),
+                loc.pick("浏览器", "Browser"),
                 "⌘⇧B",
             ),
             (
                 RightPaneSurface::Terminal,
                 ProIcon::Terminal,
-                loc.pick("交互终端与命令流", "Interactive Terminal"),
+                loc.pick("终端", "Terminal"),
                 "⌘J",
             ),
             (
                 RightPaneSurface::Files,
                 ProIcon::Folder,
-                loc.pick("工作区文件树", "Workspace Files"),
+                loc.pick("文件", "Files"),
                 "",
             ),
             (
                 RightPaneSurface::GitWorkbench,
                 ProIcon::GitBranch,
-                loc.pick("Git 变更审查", "Git Diff & Review"),
+                loc.pick("Git 变更", "Git Changes"),
                 "",
             ),
         ]
