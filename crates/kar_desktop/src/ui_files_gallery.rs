@@ -28,6 +28,7 @@ enum DocFilter {
     Word,
     Excel,
     Ppt,
+    Markdown,
     Pdf,
 }
 
@@ -38,6 +39,7 @@ impl DocFilter {
             Self::Word => kind == OfficeKind::Word,
             Self::Excel => kind == OfficeKind::Excel,
             Self::Ppt => kind == OfficeKind::Ppt,
+            Self::Markdown => kind == OfficeKind::Markdown,
             Self::Pdf => kind == OfficeKind::Pdf,
         }
     }
@@ -48,6 +50,7 @@ impl DocFilter {
             Self::Word => "word",
             Self::Excel => "excel",
             Self::Ppt => "ppt",
+            Self::Markdown => "markdown",
             Self::Pdf => "pdf",
         }
     }
@@ -100,6 +103,7 @@ impl KarWorkbench {
                 (DocFilter::Word, loc.pick("文档", "Docs")),
                 (DocFilter::Excel, loc.pick("表格", "Sheets")),
                 (DocFilter::Ppt, loc.pick("演示", "Slides")),
+                (DocFilter::Markdown, "Markdown"),
                 (DocFilter::Pdf, "PDF"),
             ],
             active_filter,
@@ -158,6 +162,13 @@ impl KarWorkbench {
                 loc.pick("幻灯片画布", "Slide canvas"),
                 MiniDocPreviewKind::Presentation,
                 0xb45535,
+            ),
+            (
+                OfficeKind::Markdown,
+                loc.pick("Markdown", "Markdown"),
+                loc.pick("双栏实时排版", "Live GFM studio"),
+                MiniDocPreviewKind::Document,
+                0x334155,
             ),
             (
                 OfficeKind::Pdf,
@@ -273,14 +284,29 @@ impl KarWorkbench {
                 continue;
             }
             let dirty = tab.is_dirty(cx);
+            let tab_id = tab.id;
+            let is_demo = tab.is_demo;
             let status = if dirty {
                 loc.pick("未保存修改", "Unsaved changes")
             } else {
-                loc.pick("编辑中", "Open")
+                loc.pick("编辑中（右键可重命名）", "Open (right-click to rename)")
             };
             list = list.child(
-                document_row(("library-tab", idx), tab.kind, name, status.to_owned(), dirty, &s)
-                    .on_press(cx, move |this, win, cx| this.activate_office_tab(idx, win, cx)),
+                div()
+                    .w_full()
+                    .when(!is_demo, |d| {
+                        d.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, win, cx| {
+                                cx.stop_propagation();
+                                this.open_rename_office_tab_dialog(tab_id, win, cx);
+                            }),
+                        )
+                    })
+                    .child(
+                        document_row(("library-tab", idx), tab.kind, name, status.to_owned(), dirty, &s)
+                            .on_press(cx, move |this, win, cx| this.activate_office_tab(idx, win, cx)),
+                    ),
             );
             count += 1;
         }
@@ -298,16 +324,32 @@ impl KarWorkbench {
                 continue;
             }
             let path: PathBuf = item.rel_path.clone();
+            let abs_for_rename = workspace.join(&item.rel_path);
             let directory = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| loc.pick("工作区根目录", "Workspace").to_owned());
             list = list.child(
-                document_row(("library-file", n), kind, item.name.clone(), directory, false, &s)
-                    .on_press(cx, move |this, win, cx| {
-                        this.open_workspace_any_file(path.clone(), win, cx)
-                    }),
+                div()
+                    .w_full()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, win, cx| {
+                            cx.stop_propagation();
+                            this.open_rename_workspace_file_dialog(
+                                abs_for_rename.clone(),
+                                win,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        document_row(("library-file", n), kind, item.name.clone(), directory, false, &s)
+                            .on_press(cx, move |this, win, cx| {
+                                this.open_workspace_any_file(path.clone(), win, cx)
+                            }),
+                    ),
             );
             count += 1;
         }
@@ -394,6 +436,16 @@ impl KarWorkbench {
                 loc.pick(
                     "请梳理这份演示文稿的叙事结构，给出逐页精简与视觉优化建议。",
                     "Review the structure of this deck and suggest edits slide by slide.",
+                ),
+            ),
+            (
+                OfficeKind::Markdown,
+                "sample_guide.md",
+                loc.pick("研发技术方案与里程碑文稿", "Engineering RFC & milestones"),
+                loc.pick("实时双栏排版、章节大纲、表格与任务清单", "Live split GFM, outline, tables & tasks"),
+                loc.pick(
+                    "请审阅这份 Markdown 技术方案的结构与里程碑表，并补充风险应对章节。",
+                    "Review this Markdown RFC and add a risk-mitigation section.",
                 ),
             ),
         ]

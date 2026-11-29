@@ -5,7 +5,7 @@ use crate::ui_motion::selection::{Group, Item, SelectionStrip};
 use gpui::{prelude::*, *};
 use kui::{
     components::pro_chrome::{pro_fold, pro_presence, pro_view_transition_fill},
-    primitives::pro_icons::{ProIcon, pro_icon},
+    primitives::pro_icons::{ProIcon, pro_icon, pro_symbol},
 };
 
 use crate::{
@@ -31,6 +31,7 @@ impl KarWorkbench {
     pub(crate) fn render_office_pane(
         &mut self,
         pane_w: f32,
+        doc_left_x: f32,
         single_dock: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -142,6 +143,9 @@ impl KarWorkbench {
             let selected = is_office_surface && self.active_office_tab == Some(idx);
             let name = clean_display_doc_name(&tab.doc_name(cx));
             let tab_id = tab.id;
+            let is_demo = tab.is_demo;
+            let ctx_menu = Menu::OfficeTabActions(tab_id);
+            let ctx_open = self.open_menu == Some(ctx_menu);
             let label = div()
                 .flex()
                 .items_center()
@@ -164,20 +168,40 @@ impl KarWorkbench {
                 })
                 .when(tab.is_demo && selected, |d| d.child(render_sample_tag(&s)));
             let close_label = format!("{} {name}", loc.pick("关闭", "Close"));
-            tabs.push(
-                Item::new(
-                    format!("office-tab-{tab_id}"),
-                    name,
-                    selected,
-                    cx,
-                    move |wb, win, cx| wb.activate_office_tab(idx, win, cx),
-                )
-                .content(label)
-                .close(
-                    close_button(SharedString::from(format!("office-tab-close-{tab_id}")), close_label, &s)
-                        .on_press(cx, move |wb, win, cx| wb.close_office_tab(tab_id, win, cx)),
-                ),
+            let mut item = Item::new(
+                format!("office-tab-{tab_id}"),
+                name,
+                selected,
+                cx,
+                move |wb, win, cx| {
+                    if selected && !is_demo {
+                        wb.open_rename_office_tab_dialog(tab_id, win, cx);
+                    } else {
+                        wb.activate_office_tab(idx, win, cx);
+                    }
+                },
+            )
+            .on_right_click(cx, move |wb, _, cx| {
+                wb.toggle_menu(ctx_menu, cx);
+            })
+            .content(label)
+            .close(
+                close_button(SharedString::from(format!("office-tab-close-{tab_id}")), close_label, &s)
+                    .on_press(cx, move |wb, win, cx| wb.close_office_tab(tab_id, win, cx)),
             );
+            if ctx_open {
+                item = item.popup(self.render_office_tab_context_menu(
+                    ctx_menu,
+                    idx,
+                    tab_id,
+                    is_demo,
+                    tab.path(cx),
+                    MenuPlacement::BelowStart,
+                    &s,
+                    cx,
+                ));
+            }
+            tabs.push(item);
         }
         for rel_path in &self.code_tab_order {
             let selected = self.right_surface == RightPaneSurface::CodeFile(rel_path.clone());
@@ -263,11 +287,8 @@ impl KarWorkbench {
         let has_more = is_office_surface && active_tab.is_some() && !active_is_demo;
         let browser_full =
             self.right_surface == RightPaneSurface::Browser && self.browser.full_stage;
-        let left_pad = if single_dock && self.inline_sidebar_reveal < 0.05 {
-            macos_traffic_pad(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP
-        } else {
-            10.
-        };
+        let traffic_clear = macos_traffic_pad(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
+        let left_pad = (traffic_clear - doc_left_x).max(10.);
         let right_pad = TITLEBAR_EDGE_INSET + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
         let header_content = if single_dock && !browser_full && self.thread_details_open {
             // Leave the document's Save and More actions in their usual slots.
@@ -291,11 +312,17 @@ impl KarWorkbench {
                 .into_any_element()
         };
         let header = crate::ui_primitives::titlebar_controls_row(window)
+            .id("office-header-bar")
             .relative()
             .pl(px(left_pad))
             .pr(px(right_pad))
             .justify_between()
             .gap(px(8.))
+            .on_hover(cx.listener(|wb, hovered: &bool, _, _| {
+                if *hovered && wb.right_surface == RightPaneSurface::Browser {
+                    wb.refresh_active_browser_snapshot_debounced();
+                }
+            }))
             .child(header_content)
             .child(
                 div()
@@ -341,56 +368,87 @@ impl KarWorkbench {
                             },
                         )
                     })
-                    .when(browser_full, |d| {
-                        d.child(
-                            soft_button_sm(
-                                "browser-restore-split-header",
-                                loc.pick("恢复分栏", "Split view"),
-                                &s,
-                            )
-                            .child(pro_icon(ProIcon::SidebarLeft, ICON_XS, s.muted))
-                            .tip(loc.pick("恢复与左侧对话并排分栏", "Restore side-by-side split with chat"))
-                            .on_press(cx, |this, _, cx| {
-                                this.browser.full_stage = false;
-                                cx.notify();
-                            }),
-                        )
-                    })
                     .when(single_dock && !browser_full, |d| {
                         d.child(self.thread_details_toggle(&s, cx))
                     })
-                    .when(!single_dock && !browser_full, |d| {
-                        d.child(
-                            icon_button_sm(
-                                "office-wide-toggle",
-                                ProIcon::Expand,
-                                if wide_canvas {
-                                    loc.pick("恢复均衡分栏", "Balanced split")
-                                } else {
-                                    loc.pick("加宽右侧画布", "Widen right stage")
-                                },
-                                &s,
-                            )
-                            .lit(wide_canvas)
-                            .on_press(cx, |this, _, cx| this.toggle_wide_document(cx)),
-                        )
-                    })
                     .when(
                         self.right_surface == RightPaneSurface::Browser
-                            && !browser_full
-                            && !single_dock,
+                            && (!single_dock || browser_full),
+                        |d| {
+                            const SVG_FULLSTAGE_EXPAND: &str = "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7";
+                            const SVG_FULLSTAGE_SPLIT: &str = "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7";
+                            let fg = if browser_full { s.pro.accent_info } else { s.text };
+                            let ic = if browser_full { s.pro.accent_info } else { s.muted };
+                            d.child(
+                                Tactile::ghost(
+                                    if browser_full {
+                                        "browser-restore-split-header"
+                                    } else {
+                                        "browser-full-stage-header"
+                                    },
+                                    &s,
+                                )
+                                .h(px(CTRL_SM_H))
+                                .px(px(7.5))
+                                .radius(R_CTRL)
+                                .gap(px(4.5))
+                                .lit(browser_full)
+                                .tip(if browser_full {
+                                    loc.pick(
+                                        "恢复左侧边栏与对话并排分栏",
+                                        "Restore sidebar & split view",
+                                    )
+                                } else {
+                                    loc.pick(
+                                        "收起侧边栏并展开全宽浏览",
+                                        "Collapse sidebars for full-width browsing",
+                                    )
+                                })
+                                .child(pro_symbol(
+                                    "0 0 24 24",
+                                    if browser_full {
+                                        SVG_FULLSTAGE_SPLIT
+                                    } else {
+                                        SVG_FULLSTAGE_EXPAND
+                                    },
+                                    12.5,
+                                    ic,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(s.font_size(FS_META))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(fg)
+                                        .child(if browser_full {
+                                            loc.pick("恢复分栏", "Split view")
+                                        } else {
+                                            loc.pick("全宽浏览", "Full width")
+                                        }),
+                                )
+                                .on_press(cx, |this, _, cx| {
+                                    this.toggle_browser_full_stage(cx);
+                                }),
+                            )
+                        },
+                    )
+                    .when(
+                        self.right_surface != RightPaneSurface::Browser
+                            && !single_dock
+                            && !browser_full,
                         |d| {
                             d.child(
                                 icon_button_sm(
-                                    "browser-full-stage-header",
-                                    ProIcon::SidebarLeft,
-                                    loc.pick("全宽浏览", "Full width"),
+                                    "office-wide-toggle",
+                                    ProIcon::Expand,
+                                    if wide_canvas {
+                                        loc.pick("恢复均衡分栏", "Balanced split")
+                                    } else {
+                                        loc.pick("加宽右侧画布", "Widen right stage")
+                                    },
                                     &s,
                                 )
-                                .on_press(cx, |this, _, cx| {
-                                    this.browser.full_stage = true;
-                                    cx.notify();
-                                }),
+                                .lit(wide_canvas)
+                                .on_press(cx, |this, _, cx| this.toggle_wide_document(cx)),
                             )
                         },
                     )
@@ -458,7 +516,7 @@ impl KarWorkbench {
                     let telemetry = tab.live_telemetry(cx);
                     let tab_kind = tab.kind;
                     let (ai_label, ai_prompt) = match tab_kind {
-                        OfficeKind::Word => (
+                        OfficeKind::Word | OfficeKind::Markdown => (
                             loc.pick("AI 润色", "AI Polish"),
                             loc.pick(
                                 "请结合当前引用的文档段落进行专业润色，保持原意更凝练流畅：",
@@ -826,12 +884,111 @@ impl KarWorkbench {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_office_tab_context_menu(
+        &self,
+        menu: Menu,
+        tab_idx: usize,
+        tab_id: u64,
+        is_demo: bool,
+        disk_path: Option<std::path::PathBuf>,
+        placement: MenuPlacement,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if !is_demo {
+            rows.push(
+                menu_icon_item(
+                    SharedString::from(format!("doc-ctx-rename-{tab_id}")),
+                    ProIcon::Note,
+                    loc.pick("重命名文稿…", "Rename document…"),
+                    s,
+                )
+                .on_press(cx, move |this, win, cx| {
+                    this.open_rename_office_tab_dialog(tab_id, win, cx);
+                })
+                .into_any_element(),
+            );
+            rows.push(
+                menu_icon_item(
+                    SharedString::from(format!("doc-ctx-save-{tab_id}")),
+                    ProIcon::Check,
+                    loc.pick("保存", "Save"),
+                    s,
+                )
+                .child(menu_hint("⌘S", s))
+                .on_press(cx, move |this, win, cx| {
+                    this.open_menu = None;
+                    this.activate_office_tab(tab_idx, win, cx);
+                    this.save_active_document(win, cx);
+                })
+                .into_any_element(),
+            );
+            rows.push(
+                menu_icon_item(
+                    SharedString::from(format!("doc-ctx-save-as-{tab_id}")),
+                    ProIcon::Folder,
+                    loc.pick("另存为…", "Save as…"),
+                    s,
+                )
+                .on_press(cx, move |this, win, cx| {
+                    this.open_menu = None;
+                    this.activate_office_tab(tab_idx, win, cx);
+                    this.prompt_save_as_active_document(win, cx);
+                })
+                .into_any_element(),
+            );
+        }
+        if let Some(p) = disk_path {
+            rows.push(
+                menu_icon_item(
+                    SharedString::from(format!("doc-ctx-reveal-{tab_id}")),
+                    ProIcon::FolderOpen,
+                    loc.pick("在访达中显示", "Reveal in Finder"),
+                    s,
+                )
+                .on_press(cx, move |this, _, cx| {
+                    this.open_menu = None;
+                    cx.reveal_path(&p);
+                    cx.notify();
+                })
+                .into_any_element(),
+            );
+        }
+        if !rows.is_empty() {
+            rows.push(menu_divider(s).into_any_element());
+        }
+        rows.push(
+            menu_icon_item(
+                SharedString::from(format!("doc-ctx-close-{tab_id}")),
+                ProIcon::Close,
+                loc.pick("关闭文稿", "Close document"),
+                s,
+            )
+            .on_press(cx, move |this, win, cx| {
+                this.open_menu = None;
+                this.close_office_tab(tab_id, win, cx);
+            })
+            .into_any_element(),
+        );
+        self.render_menu(menu, placement, 204., rows, s, cx)
+    }
+
     fn render_office_more_menu(&self, s: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
         let active_id = self
             .active_office_tab
             .and_then(|i| self.office_tabs.get(i))
             .map(|t| t.id);
         let rows: Vec<AnyElement> = vec![
+            menu_icon_item("doc-more-rename", ProIcon::Note, "重命名文稿…", s)
+                .on_press(cx, move |this, window, cx| {
+                    if let Some(id) = active_id {
+                        this.open_rename_office_tab_dialog(id, window, cx);
+                    }
+                })
+                .into_any_element(),
             menu_icon_item("doc-more-save", ProIcon::Check, "保存", s)
                 .child(menu_hint("⌘S", s))
                 .on_press(cx, |this, window, cx| {
@@ -970,6 +1127,11 @@ impl KarWorkbench {
                 OfficeKind::Ppt,
                 loc.pick("演示文稿", "Presentation"),
                 "PPTX",
+            ),
+            (
+                OfficeKind::Markdown,
+                loc.pick("Markdown", "Markdown"),
+                "MD",
             ),
         ]
         .into_iter()

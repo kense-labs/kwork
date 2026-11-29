@@ -230,7 +230,7 @@ const SETTINGS_DEEP_INDEX: &[DeepSettingItem] = &[
         tab: SettingsTab::Agents,
         title_zh: "模型管理与新对话权限",
         title_en: "Models and permissions for new chats",
-        keywords: "models & access providers & models favorite custom permission effort worktree 模型与权限 收藏 隐藏 推理 权限 工作树 高级设置",
+        keywords: "models & access providers & models favorite custom permission effort worktree api aster harness 模型与权限 收藏 隐藏 推理 权限 工作树 API 设置",
     },
     DeepSettingItem {
         tab: SettingsTab::Agents,

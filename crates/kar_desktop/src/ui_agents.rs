@@ -908,25 +908,56 @@ impl KarWorkbench {
             shell = shell.child(add);
         }
 
-        let advanced = window.use_keyed_state("agents-advanced-open", cx, |_, _| false);
-        let advanced_open = *advanced.read(cx);
-        let advanced_button = agent_disclosure(
-            "agents-toggle-advanced",
+        let api_settings = window.use_keyed_state("agents-api-settings-open", cx, |_, _| true);
+        let api_settings_open = *api_settings.read(cx);
+        let api_settings_button = agent_disclosure(
+            "agents-toggle-api-settings",
             ProIcon::Sliders,
-            loc.pick("高级设置", "Advanced settings"),
-            advanced_open,
+            loc.pick("API 设置", "API Settings"),
+            api_settings_open,
             s,
         )
         .on_press(cx, move |_, _, cx| {
-            advanced.update(cx, |open, cx| {
+            api_settings.update(cx, |open, cx| {
                 *open = !*open;
                 cx.notify();
             });
         });
-        shell = shell.child(div().flex().items_start().child(advanced_button));
-        if !advanced_open {
+        shell = shell.child(div().flex().items_start().child(api_settings_button));
+        if !api_settings_open {
             return shell.into_any_element();
         }
+
+        let api_card = crate::aster::config_path().map(|_| {
+            let inline_cfg = self.render_builtin_model_config_form(s, window, cx);
+            let btn = soft_button(
+                "settings-builtin-model-config",
+                loc.pick("定位配置文件", "Reveal file"),
+                s,
+            )
+            .on_press(cx, |_, _, cx| {
+                if let Some(path) = crate::node_runtime::ensure_builtin_config_template() {
+                    cx.reveal_path(&path);
+                }
+            });
+            card_box(s)
+                .flex()
+                .flex_col()
+                .child(settings_row_item(
+                    loc.pick(
+                        "内置 API 与默认模型（Aster Harness）",
+                        "Built-in API & Models (Aster Harness)",
+                    ),
+                    loc.pick(
+                        "默认采用内置 Aster Harness 运行环境驱动对话与工具调用；可在此直接配置模型服务商、API 地址、默认模型与密钥。",
+                        "Powered by the built-in Aster Harness runtime; configure your API endpoint, default model, and key here.",
+                    ),
+                    btn.into_any_element(),
+                    stacked,
+                    s,
+                ))
+                .child(inline_cfg)
+        });
 
         let effort_menu = crate::ui_motion::menu_host(
             soft_button(
@@ -988,31 +1019,6 @@ impl KarWorkbench {
                     stacked,
                     s,
                 ))
-            })
-            .when(crate::aster::config_path().is_some(), |d| {
-                let inline_cfg = self.render_builtin_model_config_form(s, window, cx);
-                let btn = soft_button(
-                    "settings-builtin-model-config",
-                    loc.pick("定位配置文件", "Reveal file"),
-                    s,
-                )
-                .on_press(cx, |_, _, cx| {
-                    if let Some(path) = crate::node_runtime::ensure_builtin_config_template() {
-                        cx.reveal_path(&path);
-                    }
-                });
-                d.child(settings_divider(s))
-                    .child(settings_row_item(
-                        loc.pick("内置模型配置", "Model configuration"),
-                        loc.pick(
-                            "管理默认内置运行环境的模型服务地址与密钥。",
-                            "Configure model providers and API keys for the built-in runtime.",
-                        ),
-                        btn.into_any_element(),
-                        stacked,
-                        s,
-                    ))
-                    .child(inline_cfg)
             });
 
         let acp_name_inp = window.use_keyed_state("acp-custom-name", cx, |win, cx| {
@@ -1094,6 +1100,7 @@ impl KarWorkbench {
         );
 
         shell
+            .when_some(api_card, |col, card| col.child(card.mt(px(4.))))
             .child(
                 div()
                     .child(settings_section_title(loc.pick("新对话偏好", "New conversation defaults"), s))
@@ -1163,8 +1170,15 @@ impl KarWorkbench {
         use kui::components::password_field::PasswordField;
 
         let loc = self.ui_locale;
+        let saved_cfg = window
+            .use_keyed_state("builtin-cfg-disk-snap", cx, |_, _| {
+                crate::node_runtime::read_builtin_model_config()
+            })
+            .read(cx)
+            .clone();
         let presets: &[(&str, &str, &str, &str)] = &[
             ("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+            ("zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4", "glm-5"),
             (
                 "dashscope",
                 "通义千问",
@@ -1173,31 +1187,75 @@ impl KarWorkbench {
             ),
             ("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o"),
             ("kimi", "Kimi", "https://api.moonshot.cn/v1", "kimi-k2-0905-preview"),
+            ("custom", loc.pick("自定义", "Custom"), "", ""),
         ];
-        let slug_state = window.use_keyed_state("builtin-cfg-slug", cx, |_, _| "deepseek".to_owned());
-        let url_inp = window.use_keyed_state("builtin-cfg-url", cx, |win, cx| {
-            let mut i = Input::new("builtin-base-url", "API Base URL", win, cx)
-                .with_placeholder("https://api.deepseek.com/v1", cx);
-            i.set_value("https://api.deepseek.com/v1", win, cx);
-            i
+        let init_slug = saved_cfg
+            .as_ref()
+            .map(|c| c.provider_slug.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "deepseek".to_owned());
+        let init_url = saved_cfg
+            .as_ref()
+            .map(|c| c.base_url.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://api.deepseek.com/v1".to_owned());
+        let init_model = saved_cfg
+            .as_ref()
+            .map(|c| c.model_id.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "deepseek-chat".to_owned());
+
+        let slug_state = window.use_keyed_state("builtin-cfg-slug", cx, {
+            let init_slug = init_slug.clone();
+            move |_, _| init_slug
         });
-        let model_inp = window.use_keyed_state("builtin-cfg-model", cx, |win, cx| {
-            let mut i = Input::new("builtin-model-id", loc.pick("默认模型", "Model ID"), win, cx)
-                .with_placeholder("deepseek-chat", cx);
-            i.set_value("deepseek-chat", win, cx);
-            i
+        let url_inp = window.use_keyed_state("builtin-cfg-url", cx, {
+            let init_url = init_url.clone();
+            move |win, cx| {
+                let mut i = Input::new("builtin-base-url", "API Base URL", win, cx)
+                    .with_placeholder("https://api.deepseek.com/v1", cx);
+                i.set_value(&init_url, win, cx);
+                i
+            }
         });
+        let model_inp = window.use_keyed_state("builtin-cfg-model", cx, {
+            let init_model = init_model.clone();
+            move |win, cx| {
+                let mut i = Input::new("builtin-model-id", loc.pick("默认模型", "Model ID"), win, cx)
+                    .with_placeholder("deepseek-chat", cx);
+                i.set_value(&init_model, win, cx);
+                i
+            }
+        });
+        let active_slug = slug_state.read(cx).clone();
+        let has_saved_key_for_slug = saved_cfg
+            .as_ref()
+            .is_some_and(|c| c.provider_slug == active_slug && c.has_api_key);
+        let key_label = if has_saved_key_for_slug {
+            loc.pick(
+                "API Key（已保存密钥，留空保持不变，输入新密钥可覆盖）",
+                "API Key (saved — leave blank to keep or enter a new key)",
+            )
+        } else {
+            "API Key (sk-...)"
+        };
         let key_inp = window.use_keyed_state("builtin-cfg-key", cx, |win, cx| {
-            PasswordField::new("builtin-api-key", "API Key (sk-...)", win, cx)
+            PasswordField::new("builtin-api-key", key_label, win, cx)
         });
 
-        let active_slug = slug_state.read(cx).clone();
+        let known_preset = presets
+            .iter()
+            .any(|(slug, _, _, _)| *slug != "custom" && *slug == active_slug);
         let mut preset_row = div().flex().flex_wrap().items_center().gap(px(6.));
         for &(slug, label, base_url, default_model) in presets {
             let slug_st = slug_state.clone();
             let u_st = url_inp.clone();
             let m_st = model_inp.clone();
-            let lit = active_slug == slug;
+            let lit = if slug == "custom" {
+                active_slug == "custom" || !known_preset
+            } else {
+                active_slug == slug
+            };
             preset_row = preset_row.child(
                 Tactile::soft(SharedString::from(format!("builtin-preset-{slug}")), s)
                     .h(px(26.))
@@ -1208,10 +1266,27 @@ impl KarWorkbench {
                     .child(label)
                     .on_press(cx, move |_, win, cx| {
                         slug_st.update(cx, |v, _| *v = slug.to_owned());
-                        u_st.update(cx, |i, cx| i.set_value(base_url, win, cx));
-                        m_st.update(cx, |i, cx| i.set_value(default_model, win, cx));
+                        if !base_url.is_empty() {
+                            u_st.update(cx, |i, cx| i.set_value(base_url, win, cx));
+                        }
+                        if !default_model.is_empty() {
+                            m_st.update(cx, |i, cx| i.set_value(default_model, win, cx));
+                        }
                         cx.notify();
                     }),
+            );
+        }
+        if has_saved_key_for_slug {
+            preset_row = preset_row.child(
+                div()
+                    .ml_auto()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(R_SM))
+                    .bg(s.pro.green_soft)
+                    .text_size(s.font_size(FS_META))
+                    .text_color(s.pro.green)
+                    .child(loc.pick("已配置 API Key", "API Key configured")),
             );
         }
 
@@ -1219,6 +1294,9 @@ impl KarWorkbench {
         let url_for_save = url_inp.clone();
         let model_for_save = model_inp.clone();
         let key_for_save = key_inp.clone();
+        let snap_state = window.use_keyed_state("builtin-cfg-disk-snap", cx, |_, _| {
+            crate::node_runtime::read_builtin_model_config()
+        });
 
         div()
             .px(px(14.))
@@ -1231,35 +1309,72 @@ impl KarWorkbench {
             .child(div().w_full().child(model_inp))
             .child(div().w_full().child(key_inp))
             .child(
-                div().flex().justify_end().child(
-                    soft_button_sm(
-                        "save-builtin-model-cfg",
-                        loc.pick("保存默认模型服务", "Save provider"),
-                        s,
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.muted)
+                            .child(loc.pick(
+                                "配置文件：~/.aster/config.acl（兼容任意 OpenAI 接口格式）",
+                                "Config: ~/.aster/config.acl (OpenAI-compatible)",
+                            )),
                     )
-                    .on_press(cx, move |wb, win, cx| {
-                        let slug = slug_for_save.read(cx).clone();
-                        let base_url = url_for_save.read(cx).value(cx).trim().to_owned();
-                        let model_id = model_for_save.read(cx).value(cx).trim().to_owned();
-                        let api_key = key_for_save.read(cx).value(cx).trim().to_owned();
-                        match crate::node_runtime::save_builtin_model_config(
-                            &slug, &base_url, &api_key, &model_id,
-                        ) {
-                            Ok(_) => {
-                                key_for_save.update(cx, |i, cx| i.set_value("", win, cx));
-                                wb.notify_toast(
-                                    loc.pick(
-                                        "默认运行环境模型配置已保存并生效",
-                                        "Default model configuration saved",
-                                    ),
-                                    cx,
-                                );
-                                wb.bridge.send(KarCommand::ProbeProvidersOnly);
+                    .child(
+                        primary_button_sm(
+                            "save-builtin-model-cfg",
+                            loc.pick("保存 API 与模型设置", "Save API & Model"),
+                            s,
+                        )
+                        .on_press(cx, move |wb, win, cx| {
+                            let slug = slug_for_save.read(cx).clone();
+                            let base_url = url_for_save.read(cx).value(cx).trim().to_owned();
+                            let model_id = model_for_save.read(cx).value(cx).trim().to_owned();
+                            let api_key = key_for_save.read(cx).value(cx).trim().to_owned();
+                            match crate::node_runtime::save_builtin_model_config(
+                                &slug, &base_url, &api_key, &model_id,
+                            ) {
+                                Ok(_) => {
+                                    key_for_save.update(cx, |i, cx| i.set_value("", win, cx));
+                                    snap_state.update(cx, |v, _| {
+                                        *v = crate::node_runtime::read_builtin_model_config();
+                                    });
+                                    let clean_model = model_id
+                                        .strip_prefix(&format!("{slug}/"))
+                                        .unwrap_or(&model_id);
+                                    if wb
+                                        .providers
+                                        .iter()
+                                        .any(|p| crate::aster::is_aster(&p.id))
+                                    {
+                                        wb.selected_model =
+                                            Some(format!("{slug}/{clean_model}"));
+                                        wb.save_agent_choice(cx);
+                                    }
+                                    wb.notify_toast(
+                                        loc.pick(
+                                            "Aster Harness API 与模型配置已保存并立即生效",
+                                            "Aster Harness API & model configuration saved",
+                                        ),
+                                        cx,
+                                    );
+                                    wb.bridge.send(KarCommand::ProbeProvidersOnly);
+                                    if let Some(aster_rt) = wb
+                                        .providers
+                                        .iter()
+                                        .find(|p| crate::aster::is_aster(&p.id))
+                                        .map(|p| p.id.clone())
+                                    {
+                                        wb.request_model_catalog(&aster_rt);
+                                    }
+                                }
+                                Err(err) => wb.notify_warning(format!("{err}"), cx),
                             }
-                            Err(err) => wb.notify_warning(format!("{err}"), cx),
-                        }
-                    }),
-                ),
+                        }),
+                    ),
             )
     }
 

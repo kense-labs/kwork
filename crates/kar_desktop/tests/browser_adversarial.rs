@@ -787,6 +787,34 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
     win.refresh();
     win.draw(cx).clear(cx);
 
+    // 3d. Smooth UI Full-Stage Toggle (`set_browser_full_stage`): auto-collapses Left Sidebar on enter & restores on exit!
+    wb_ent.update(cx, |wb, cx| {
+        wb.set_sidebar_open(true, cx);
+    });
+    if !wb_ent.read(cx).sidebar_open {
+        return Err("expected sidebar_open == true before set_browser_full_stage".into());
+    }
+    wb_ent.update(cx, |wb, cx| {
+        wb.set_browser_full_stage(true, cx);
+    });
+    if !wb_ent.read(cx).browser.full_stage || wb_ent.read(cx).sidebar_open {
+        return Err(format!(
+            "set_browser_full_stage(true) must auto-collapse Left Sidebar: full_stage={}, sidebar_open={}",
+            wb_ent.read(cx).browser.full_stage,
+            wb_ent.read(cx).sidebar_open
+        ));
+    }
+    wb_ent.update(cx, |wb, cx| {
+        wb.set_browser_full_stage(false, cx);
+    });
+    if wb_ent.read(cx).browser.full_stage || !wb_ent.read(cx).sidebar_open {
+        return Err(format!(
+            "set_browser_full_stage(false) must restore Left Sidebar: full_stage={}, sidebar_open={}",
+            wb_ent.read(cx).browser.full_stage,
+            wb_ent.read(cx).sidebar_open
+        ));
+    }
+
     // 4. Rapid Subtab Stress: try creating 35 subtabs -> must cap cleanly at MAX_BROWSER_TABS (24)
     wb_ent.update(cx, |wb, cx| {
         for i in 0..35 {
@@ -1440,13 +1468,20 @@ async fn run_adversarial_mcp_attacks(
     let (_, dom_pins) = call_tool(
         "browser_eval",
         json!({
-            "expression": "document.getElementById('__kwrok_pins_host__') ? document.getElementById('__kwrok_pins_host__').children.length : 0"
+            "expression": "(function() { const h = document.getElementById('__kwrok_pins_host__'); const r = h && (h.shadowRoot || h); if (!r) return 0; const ta = r.querySelector('textarea'); if (ta) { ta.value = '改成圆角深蓝主按钮'; ta.dispatchEvent(new Event('input', { bubbles: true })); } return r.children.length; })()"
         }),
     )?;
     let dom_pins_v: Value = serde_json::from_str(&dom_pins).map_err(|e| e.to_string())?;
     if dom_pins_v["result"].as_u64().unwrap_or(0) < 4 {
         return Err(format!(
-            "Vector 14 FAILED live visual pin badges not rendered on page: {dom_pins}"
+            "Vector 14 FAILED live Shadow-DOM pins + Codex inline comment popover not rendered on page: {dom_pins}"
+        ));
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (_, st_note) = call_tool("browser_status", json!({}))?;
+    if !st_note.contains("改成圆角深蓝主按钮") {
+        return Err(format!(
+            "Vector 14 FAILED live Codex inline popover note IPC sync: {st_note}"
         ));
     }
 

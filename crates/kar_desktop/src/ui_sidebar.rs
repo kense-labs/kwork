@@ -710,65 +710,109 @@ impl KarWorkbench {
                     && self.active_office_tab == Some(idx);
                 let dirty = tab.is_dirty(cx);
                 let tab_id = tab.id;
+                let is_demo = tab.is_demo;
+                let disk_path = tab.path(cx);
+                let doc_menu = Menu::SidebarDocActions(tab_id);
+                let doc_menu_open = self.open_menu == Some(doc_menu);
                 let grp = SharedString::from(format!("side-doc-grp-{tab_id}"));
                 let row_focus = window.use_keyed_state(grp.clone(), cx, |_, cx| cx.focus_handle());
                 let row_focus = row_focus.read(cx).clone();
-                let keyboard = window.last_input_was_keyboard() && row_focus.contains_focused(window, cx);
-                docs_col = docs_col.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(px(34.))
-                        .group(grp.clone())
-                        .track_focus(&row_focus)
-                        .flex()
-                        .items_center()
-                        .child(
-                            Tactile::ghost(SharedString::from(format!("side-doc-{tab_id}")), &s)
-                                .lit(in_front)
-                                .lit_fill(s.sidebar_selected)
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(34.))
-                                .pl(px(8.))
-                                .pr(px(4.))
-                                .gap(px(7.))
-                                .child(render_office_chip(tab.kind, &s))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(s.font_size(FS_META))
-                                        .font_weight(if in_front {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if in_front { s.ink } else { s.text })
-                                        .child(name),
-                                )
-                                .when(dirty, |row| row.child(status_dot(s.pro.amber)))
-                                .when(tab.is_demo, |row| row.child(render_sample_tag(&s)))
-                                .on_press(cx, move |this, win, cx| this.activate_office_tab(idx, win, cx)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .mr(px(4.))
-                                .when(!keyboard, |d| d.opacity(0.).group_hover(grp, |st| st.opacity(1.)))
-                                .child(
-                                    close_button(
-                                        SharedString::from(format!("side-doc-close-{tab_id}")),
-                                        loc.pick("关闭文档", "Close document"),
+                let show_doc_acts = doc_menu_open
+                    || (window.last_input_was_keyboard() && row_focus.contains_focused(window, cx));
+                let mut doc_row = div()
+                    .relative()
+                    .w_full()
+                    .h(px(34.))
+                    .group(grp.clone())
+                    .track_focus(&row_focus)
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_menu(doc_menu, cx);
+                        }),
+                    )
+                    .child(
+                        Tactile::ghost(SharedString::from(format!("side-doc-{tab_id}")), &s)
+                            .lit(in_front)
+                            .lit_fill(s.sidebar_selected)
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(34.))
+                            .pl(px(8.))
+                            .pr(px(4.))
+                            .gap(px(7.))
+                            .child(render_office_chip(tab.kind, &s))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(s.font_size(FS_META))
+                                    .font_weight(if in_front {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if in_front { s.ink } else { s.text })
+                                    .child(name),
+                            )
+                            .when(dirty, |row| row.child(status_dot(s.pro.amber)))
+                            .when(tab.is_demo, |row| row.child(render_sample_tag(&s)))
+                            .on_press(cx, move |this, win, cx| this.activate_office_tab(idx, win, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .mr(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .when(!show_doc_acts, |d| d.opacity(0.).group_hover(grp, |st| st.opacity(1.)))
+                            .when(!is_demo, |d| {
+                                d.child(
+                                    Tactile::ghost(
+                                        SharedString::from(format!("side-doc-more-{tab_id}")),
                                         &s,
                                     )
-                                    .on_press(cx, move |this, win, cx| {
-                                        this.close_office_tab(tab_id, win, cx)
+                                    .size(px(22.))
+                                    .justify_center()
+                                    .radius(R_CTRL)
+                                    .lit(doc_menu_open)
+                                    .tip(loc.pick("文稿操作（可重命名）", "Document actions"))
+                                    .child(pro_icon(ProIcon::MoreHorizontal, 12.5, s.muted))
+                                    .on_press(cx, move |this, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_menu(doc_menu, cx);
                                     }),
-                                ),
-                        ),
-                );
+                                )
+                            })
+                            .child(
+                                close_button(
+                                    SharedString::from(format!("side-doc-close-{tab_id}")),
+                                    loc.pick("关闭文档", "Close document"),
+                                    &s,
+                                )
+                                .on_press(cx, move |this, win, cx| {
+                                    this.close_office_tab(tab_id, win, cx)
+                                }),
+                            ),
+                    );
+                if doc_menu_open {
+                    doc_row = doc_row.child(self.render_office_tab_context_menu(
+                        doc_menu,
+                        idx,
+                        tab_id,
+                        is_demo,
+                        disk_path,
+                        MenuPlacement::BelowEnd,
+                        &s,
+                        cx,
+                    ));
+                }
+                docs_col = docs_col.child(doc_row);
             }
             list_col = list_col.child(docs_col);
         }

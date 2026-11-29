@@ -188,6 +188,14 @@ pub enum InboxScopeFilter {
     Done,
 }
 
+/// Target entity for the unified Rename modal (`⌘` / click tab / right-click sidebar).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenameTarget {
+    Chat(Uuid),
+    OfficeTab(u64),
+    WorkspaceFile(PathBuf),
+}
+
 /// The menus of the window. At most one is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
@@ -207,6 +215,8 @@ pub enum Menu {
     SidebarFilter,
     SidebarMore,
     ThreadActions(Uuid),
+    SidebarDocActions(u64),
+    OfficeTabActions(u64),
     DetailsOpenIn,
     DetailsScripts,
     ChatMore,
@@ -235,6 +245,8 @@ impl Menu {
             Self::SidebarFilter => "menu-sidebar-filter",
             Self::SidebarMore => "menu-sidebar-more",
             Self::ThreadActions(_) => "menu-sidebar-thread-actions",
+            Self::SidebarDocActions(_) => "menu-sidebar-doc-actions",
+            Self::OfficeTabActions(_) => "menu-office-tab-actions",
             Self::DetailsOpenIn => "menu-details-open-in",
             Self::DetailsScripts => "menu-details-scripts",
             Self::ChatMore => "menu-chat-more",
@@ -254,6 +266,23 @@ fn attachment_tray_labels(locale: UiLocale) -> (&'static str, &'static str) {
             "Office documents open in the canvas. Other files attach to this draft.",
         ),
     )
+}
+
+fn normalize_renamed_doc_filename(trimmed: &str, orig_ext: &str) -> String {
+    if orig_ext.is_empty() {
+        return trimmed.to_owned();
+    }
+    let want_suffix = format!(".{}", orig_ext.to_ascii_lowercase());
+    if trimmed.to_ascii_lowercase().ends_with(&want_suffix) {
+        trimmed.to_owned()
+    } else if orig_ext.eq_ignore_ascii_case("md")
+        && (trimmed.to_ascii_lowercase().ends_with(".markdown")
+            || trimmed.to_ascii_lowercase().ends_with(".mdx"))
+    {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.{orig_ext}")
+    }
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -498,6 +527,7 @@ pub struct KarWorkbench {
     // ── Shell geometry & T3 Code Panel States ───────────────────────────────
     previous_window_width: f32,
     restore_sidebar_after_wide: bool,
+    restore_sidebar_after_browser_full: bool,
     restore_sidebar_after_resize: bool,
     drawer_return_focus: Option<(MainStageView, FocusHandle)>,
     pub sidebar_open: bool,
@@ -530,11 +560,16 @@ pub struct KarWorkbench {
     pub(crate) split_anim: Slide,
     /// Fraction of the open document pane currently revealed.
     dock_reveal: Slide,
+    /// Smooth 0.0 -> 1.0 transition between Split and Full-Width Browser (`SHELL_SETTLE`).
+    pub(crate) browser_full_anim: Slide,
+    pub(crate) browser_full_animated_target: bool,
     /// Fraction of the inline sidebar present in the layout. Overlay drawers reserve no space.
     pub(crate) inline_sidebar_reveal: f32,
 
     // ── Overlays ────────────────────────────────────────────────────────────
     pub open_menu: Option<Menu>,
+    pub(crate) right_menu_was_occluding: bool,
+    pub(crate) right_menu_hold_until: Option<Instant>,
     /// The menu a press outside just closed, and when.
     pub command_palette_open: bool,
     palette_return_focus: Option<FocusHandle>,
@@ -573,7 +608,7 @@ pub struct KarWorkbench {
     pub(crate) branch_dialog: Entity<Dialog>,
     pub(crate) branch_input: Entity<Input>,
     pub(crate) branch_workspace: Option<PathBuf>,
-    pub(crate) rename_target_chat: Option<Uuid>,
+    pub(crate) rename_target: Option<RenameTarget>,
     pub(crate) quick_edit_dialog: Entity<Dialog>,
     pub(crate) quick_edit_primary: Entity<Input>,
     pub(crate) quick_edit_secondary: Entity<Input>,
@@ -1144,14 +1179,14 @@ impl KarWorkbench {
         .detach();
 
         let rename_input = cx.new(|cx| {
-            Input::new("kar-rename-chat-input", "对话标题", window, cx)
-                .with_placeholder("输入新的对话标题", cx)
+            Input::new("kar-rename-chat-input", "名称", window, cx)
+                .with_placeholder("输入新的名称", cx)
         });
         let rename_field_for_dialog = rename_input.clone();
         let rename_dialog = cx.new(|cx| {
-            Dialog::new("kar-rename-chat-dialog", "重命名对话", "重命名对话", cx)
+            Dialog::new("kar-rename-chat-dialog", "重命名", "重命名", cx)
                 .without_trigger()
-                .with_description("标题保存在本机对话记录中，侧边栏和顶部标题栏同步更新。")
+                .with_description("输入新的名称并按回车保存；文稿会自动保留原有格式后缀。")
                 .with_body(move |_, _| div().w_full().py_1().child(rename_field_for_dialog.clone()))
                 .with_cancel("取消")
                 .with_confirm("保存")
@@ -1159,13 +1194,13 @@ impl KarWorkbench {
         cx.subscribe_in(
             &rename_dialog,
             window,
-            |this, _, ev: &SurfaceEvent, _, cx| {
+            |this, _, ev: &SurfaceEvent, win, cx| {
                 if *ev == SurfaceEvent::Confirmed
-                    && let Some(chat_id) = this.rename_target_chat.take()
+                    && let Some(target) = this.rename_target.take()
                 {
                     let title = this.rename_input.read(cx).value(cx).trim().to_owned();
                     if !title.is_empty() {
-                        this.bridge.send(KarCommand::RenameChat { chat_id, title });
+                        this.apply_rename_target(target, &title, win, cx);
                     }
                 }
             },
@@ -1526,6 +1561,7 @@ impl KarWorkbench {
             focus_handle: cx.focus_handle(),
             previous_window_width: f32::from(window.viewport_size().width),
             restore_sidebar_after_wide: false,
+            restore_sidebar_after_browser_full: false,
             restore_sidebar_after_resize: false,
             drawer_return_focus: None,
             sidebar_open: initial_sidebar_open,
@@ -1560,8 +1596,12 @@ impl KarWorkbench {
             sidebar_width,
             split_anim: Slide::new(split_ratio),
             dock_reveal: Slide::new(if initial_layout == WorkspaceLayoutMode::ChatFocus { 0. } else { 1. }),
+            browser_full_anim: Slide::new(0.),
+            browser_full_animated_target: false,
             inline_sidebar_reveal: if initial_sidebar_open { 1.0 } else { 0.0 },
             open_menu: config.open_context_popover.then_some(Menu::ContextUsage),
+            right_menu_was_occluding: false,
+            right_menu_hold_until: None,
             palette_return_focus: None,
             command_palette_open: false,
             cmd_query_editor,
@@ -1594,7 +1634,7 @@ impl KarWorkbench {
             branch_input,
             branch_dialog,
             branch_workspace: None,
-            rename_target_chat: None,
+            rename_target: None,
             quick_edit_dialog,
             quick_edit_primary,
             quick_edit_secondary,
@@ -1942,12 +1982,52 @@ impl KarWorkbench {
 
     /// Show or hide the document pane beside the conversation.
     pub fn toggle_document_pane(&mut self, cx: &mut Context<Self>) {
+        if self.browser.full_stage {
+            self.set_browser_full_stage(false, cx);
+        }
         let next = if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
             WorkspaceLayoutMode::Split
         } else {
             WorkspaceLayoutMode::ChatFocus
         };
         self.set_layout_mode(next, cx);
+    }
+
+    /// Smoothly transition Browser between Split (`false`) and Full-Width (`true`),
+    /// collapsing the Left Sidebar on enter and restoring it on exit at 120fps (`SHELL_SETTLE`).
+    pub fn set_browser_full_stage(&mut self, full: bool, cx: &mut Context<Self>) {
+        if self.browser.full_stage == full && self.browser_full_animated_target == full {
+            return;
+        }
+        if full {
+            self.refresh_active_browser_snapshot_debounced();
+            let was_sidebar_open = self.sidebar_open;
+            if was_sidebar_open {
+                self.set_sidebar_open(false, cx);
+                self.restore_sidebar_after_browser_full = true;
+            }
+            if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
+                self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
+            }
+            self.browser.full_stage = true;
+            self.browser_full_animated_target = true;
+            self.browser_full_anim.duration(1.0, SHELL_SETTLE, cx);
+        } else {
+            self.refresh_active_browser_snapshot_debounced();
+            self.browser.full_stage = false;
+            self.browser_full_animated_target = false;
+            self.browser_full_anim.duration(0.0, SHELL_SETTLE, cx);
+            let narrow = self.previous_window_width < AUTO_COLLAPSE_RAIL_WIDTH;
+            if std::mem::take(&mut self.restore_sidebar_after_browser_full) && !narrow {
+                self.set_sidebar_open(true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_browser_full_stage(&mut self, cx: &mut Context<Self>) {
+        let next = !self.browser.full_stage;
+        self.set_browser_full_stage(next, cx);
     }
 
     pub fn toggle_thread_details(&mut self, cx: &mut Context<Self>) {
@@ -2283,6 +2363,7 @@ impl KarWorkbench {
                 self.restore_sidebar_after_resize = false;
             }
             self.restore_sidebar_after_wide = false;
+            self.restore_sidebar_after_browser_full = false;
             self.sidebar_open = open;
             self.sidebar_anim.duration(
                 if open { self.sidebar_width } else { 0. },
@@ -2359,7 +2440,7 @@ impl KarWorkbench {
         self.open_menu = None;
         self.command_palette_open = false;
         self.provider_sheet_open = false;
-        self.rename_target_chat = Some(chat_id);
+        self.rename_target = Some(RenameTarget::Chat(chat_id));
         self.rename_input
             .update(cx, |inp, cx| inp.set_value(current_title.to_owned(), window, cx));
         self.rename_dialog
@@ -2369,6 +2450,220 @@ impl KarWorkbench {
             .focus_handle(cx)
             .focus(window, cx);
         cx.notify();
+    }
+
+    pub fn open_rename_office_tab_dialog(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.office_tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.is_demo {
+            self.notify_warning(
+                self.ui_locale.pick(
+                    "协同演练文档不支持直接改名，请使用另存为",
+                    "Sample demo tabs cannot be renamed directly",
+                ),
+                cx,
+            );
+            return;
+        }
+        let raw_name = clean_display_doc_name(&tab.doc_name(cx));
+        let stem = Path::new(&raw_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&raw_name)
+            .to_owned();
+        self.open_menu = None;
+        self.command_palette_open = false;
+        self.provider_sheet_open = false;
+        self.rename_target = Some(RenameTarget::OfficeTab(tab_id));
+        self.rename_input
+            .update(cx, |inp, cx| inp.set_value(stem, window, cx));
+        self.rename_dialog
+            .update(cx, |d, cx| d.set_open(true, window, cx));
+        self.rename_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_rename_workspace_file_dialog(
+        &mut self,
+        abs_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open_tab_id) = self
+            .office_tabs
+            .iter()
+            .find(|t| !t.is_demo && t.path(cx).as_deref() == Some(abs_path.as_path()))
+            .map(|t| t.id)
+        {
+            self.open_rename_office_tab_dialog(open_tab_id, window, cx);
+            return;
+        }
+        let stem = abs_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未命名文档")
+            .to_owned();
+        self.open_menu = None;
+        self.command_palette_open = false;
+        self.provider_sheet_open = false;
+        self.rename_target = Some(RenameTarget::WorkspaceFile(abs_path));
+        self.rename_input
+            .update(cx, |inp, cx| inp.set_value(stem, window, cx));
+        self.rename_dialog
+            .update(cx, |d, cx| d.set_open(true, window, cx));
+        self.rename_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn rename_office_tab_direct(
+        &mut self,
+        tab_id: u64,
+        new_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let Some(idx) = self.office_tabs.iter().position(|t| t.id == tab_id) else {
+            return Err("未找到目标文稿标签页".into());
+        };
+        let tab = self.office_tabs[idx].clone();
+        if tab.is_demo {
+            return Err("协同演练文档不支持直接改名".into());
+        }
+        let trimmed = new_name.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains(['/', '\\', '\0'])
+        {
+            return Err("请输入合法的文稿名称（不能包含路径分隔符）".into());
+        }
+        let orig_ext = tab
+            .path(cx)
+            .and_then(|p| p.extension().map(|e| e.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| tab.kind.default_extension().to_owned());
+        let final_filename = normalize_renamed_doc_filename(trimmed, &orig_ext);
+
+        if let Some(old_path) = tab.path(cx) {
+            let new_path = old_path.with_file_name(&final_filename);
+            if new_path == old_path {
+                return Ok(final_filename);
+            }
+            if new_path.exists() {
+                return Err(format!("同名文件 `{final_filename}` 已存在，请换一个名称"));
+            }
+            if tab.is_dirty(cx) {
+                tab.save_copy_to(&new_path, window, cx)
+                    .map_err(|e| format!("保存重命名后的文稿失败：{e:#}"))?;
+                let _ = std::fs::remove_file(&old_path);
+            } else {
+                std::fs::rename(&old_path, &new_path)
+                    .map_err(|e| format!("重命名文件失败：{e}"))?;
+            }
+            if let OfficeEditorView::Markdown(ref e) = tab.view {
+                e.update(cx, |v, cx| v.rebind_path(new_path.clone(), cx));
+            } else if let Ok(reopened) =
+                OfficeTab::open_file(tab_id, new_path.clone(), false, None, window, cx)
+            {
+                self.office_tabs[idx] = reopened;
+            }
+            if let Some(ref mut pinned) = self.pinned_target
+                && pinned.tab_id == tab_id
+            {
+                pinned.doc_name.clone_from(&final_filename);
+                pinned.file_path = Some(new_path);
+            }
+            let ws = self.effective_workspace_dir();
+            self.bridge.send(KarCommand::RefreshWorkspaceTree {
+                workspace: ws,
+                show_hidden: self.tree_show_hidden,
+            });
+        } else {
+            tab.set_untitled_name(final_filename.clone(), cx);
+            if let Some(ref mut pinned) = self.pinned_target
+                && pinned.tab_id == tab_id
+            {
+                pinned.doc_name.clone_from(&final_filename);
+            }
+        }
+        cx.notify();
+        Ok(final_filename)
+    }
+
+    fn apply_rename_target(
+        &mut self,
+        target: RenameTarget,
+        raw_title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            RenameTarget::Chat(chat_id) => {
+                self.bridge.send(KarCommand::RenameChat {
+                    chat_id,
+                    title: raw_title.to_owned(),
+                });
+            }
+            RenameTarget::OfficeTab(tab_id) => {
+                match self.rename_office_tab_direct(tab_id, raw_title, window, cx) {
+                    Ok(final_name) => {
+                        self.notify_toast(format!("文稿已重命名为 {final_name}"), cx);
+                    }
+                    Err(err) => self.notify_warning(err, cx),
+                }
+            }
+            RenameTarget::WorkspaceFile(old_path) => {
+                let trimmed = raw_title.trim();
+                if trimmed.is_empty()
+                    || trimmed == "."
+                    || trimmed == ".."
+                    || trimmed.contains(['/', '\\', '\0'])
+                {
+                    self.notify_warning("请输入合法的文件名（不能包含路径分隔符）", cx);
+                    return;
+                }
+                let orig_ext = old_path
+                    .extension()
+                    .map(|e| e.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let final_filename = normalize_renamed_doc_filename(trimmed, &orig_ext);
+                let new_path = old_path.with_file_name(&final_filename);
+                if new_path == old_path {
+                    return;
+                }
+                if new_path.exists() {
+                    self.notify_warning(
+                        format!("同名文件 `{final_filename}` 已存在，请换一个名称"),
+                        cx,
+                    );
+                    return;
+                }
+                match std::fs::rename(&old_path, &new_path) {
+                    Ok(()) => {
+                        let ws = self.effective_workspace_dir();
+                        self.bridge.send(KarCommand::RefreshWorkspaceTree {
+                            workspace: ws,
+                            show_hidden: self.tree_show_hidden,
+                        });
+                        self.notify_toast(format!("已重命名为 {final_filename}"), cx);
+                    }
+                    Err(err) => self.notify_warning(format!("重命名失败：{err}"), cx),
+                }
+            }
+        }
     }
 
     /// Briefly confirm something that worked.
@@ -2535,6 +2830,7 @@ impl KarWorkbench {
             "new_docx" => self.open_blank_office_tab(OfficeKind::Word, window, cx),
             "new_xlsx" => self.open_blank_office_tab(OfficeKind::Excel, window, cx),
             "new_pptx" => self.open_blank_office_tab(OfficeKind::Ppt, window, cx),
+            "new_md" => self.open_blank_office_tab(OfficeKind::Markdown, window, cx),
             "toggle_docs" => self.toggle_document_pane(cx),
             "toggle_wide" => self.toggle_wide_document(cx),
             "toggle_sidebar" => self.toggle_sidebar(cx),
@@ -4452,7 +4748,9 @@ impl KarWorkbench {
             self.main_stage_view = MainStageView::Conversation;
         }
         self.close_all_overlays(cx);
-        self.browser.full_stage = false;
+        if self.browser.full_stage {
+            self.set_browser_full_stage(false, cx);
+        }
         if f32::from(window.viewport_size().width) < COMPACT_WORKSPACE_WIDTH {
             self.dismiss_compact_sidebar(cx);
             self.set_layout_mode(WorkspaceLayoutMode::ChatFocus, cx);
@@ -4769,7 +5067,10 @@ impl KarWorkbench {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        this.notify_warning(format!("{name} 不是 Word、Excel 或 PPT 文件"), cx);
+                        this.notify_warning(
+                            format!("{name} 不是支持的文稿格式（支持 Word、Excel、PPT、Markdown 与 PDF）"),
+                            cx,
+                        );
                     }
                 }
             });
@@ -5157,12 +5458,7 @@ impl KarWorkbench {
             return;
         }
         let target_path = tab.path(cx).unwrap_or_else(|| {
-            let ext = match tab.kind {
-                OfficeKind::Word => "docx",
-                OfficeKind::Excel => "xlsx",
-                OfficeKind::Ppt => "pptx",
-                OfficeKind::Pdf => "pdf",
-            };
+            let ext = tab.kind.default_extension();
             self.config
                 .docs_dir
                 .join(format!("untitled_{}.{ext}", tab.id))
@@ -5283,6 +5579,14 @@ impl KarWorkbench {
             SelectionLocator::PdfPage { page_index, .. } => {
                 (sel.excerpt.clone(), format!("{}", page_index + 1))
             }
+            SelectionLocator::MarkdownSection {
+                start_line,
+                end_line,
+                ..
+            } => (
+                sel.excerpt.clone(),
+                format!("{start_line}-{end_line}"),
+            ),
             SelectionLocator::CodeLines { start_line, .. } => {
                 (sel.excerpt.clone(), format!("{start_line}"))
             }
@@ -5362,6 +5666,19 @@ impl KarWorkbench {
                     cx,
                 );
                 Ok(format!("已跳转至 PDF 第 {} 页", page + 1))
+            }
+            SelectionLocator::MarkdownSection {
+                start_line,
+                end_line,
+                ..
+            } => {
+                let (s_line, e_line) = secondary
+                    .split_once('-')
+                    .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+                    .or_else(|| secondary.parse::<usize>().ok().map(|n| (n, n)))
+                    .unwrap_or((*start_line, *end_line));
+                tab.replace_markdown_lines(s_line, e_line, &primary, window, cx)
+                    .map(|()| format!("已修改 Markdown 第 {s_line}–{e_line} 行"))
             }
             SelectionLocator::CodeLines { .. } => Ok("代码文件请在聊天或终端中修改".into()),
             SelectionLocator::WebElement { .. } => Ok("网页元素请在对话中直接描述修改要求".into()),
@@ -7514,19 +7831,68 @@ impl Render for KarWorkbench {
         let show_doc = in_conversation_stage
             && (self.layout_mode != WorkspaceLayoutMode::ChatFocus
                 || (!compact && dock_reveal > 0.001));
-        let full_stage_browser = self.browser.full_stage
-            && self.right_surface == RightPaneSurface::Browser;
-        let single_dock = (compact || full_stage_browser) && show_doc;
+        if self.browser.full_stage != self.browser_full_animated_target {
+            self.browser_full_animated_target = self.browser.full_stage;
+            self.browser_full_anim.reset(f32::from(self.browser.full_stage));
+        }
+        if self.right_surface != RightPaneSurface::Browser
+            && (self.browser.full_stage || self.browser_full_anim.value(cx) > 0.001)
+        {
+            self.browser.full_stage = false;
+            self.browser_full_animated_target = false;
+            self.browser_full_anim.reset(0.);
+        }
+        let full_t = if self.right_surface == RightPaneSurface::Browser && !compact && show_doc {
+            self.browser_full_anim.get(window, cx).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let full_in_flight = full_t > 0.012 && full_t < 0.988;
+        let full_settled = full_t >= 0.988;
+        let single_dock = (compact || full_settled) && show_doc;
         let browser_mounted = show_doc
             && self.right_surface == RightPaneSurface::Browser
+            && !full_in_flight
             && (single_dock || dock_reveal > 0.96);
-        let right_menu_occludes = self.open_menu.is_some_and(|m| {
+        let right_menu_active = self.open_menu.is_some_and(|m| {
             single_dock
                 || matches!(
                     m,
-                    Menu::DocAdd | Menu::DocMore | Menu::BrowserViewport | Menu::BrowserMore
+                    Menu::DocAdd
+                        | Menu::DocMore
+                        | Menu::OfficeTabActions(_)
+                        | Menu::BrowserViewport
+                        | Menu::BrowserMore
                 )
         });
+        let now_inst = Instant::now();
+        if self.right_menu_was_occluding && !right_menu_active {
+            let hold_until = now_inst + Duration::from_millis(128);
+            self.right_menu_hold_until = Some(hold_until);
+            cx.spawn_in(window, async move |weak, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(134))
+                    .await;
+                let _ = weak.update_in(cx, |wb, win, cx| {
+                    if wb
+                        .right_menu_hold_until
+                        .is_some_and(|u| Instant::now() >= u)
+                    {
+                        wb.right_menu_hold_until = None;
+                        win.request_animation_frame();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else if right_menu_active {
+            self.right_menu_hold_until = None;
+        }
+        self.right_menu_was_occluding = right_menu_active;
+        let menu_exit_holding = self
+            .right_menu_hold_until
+            .is_some_and(|until| now_inst < until);
+        let right_menu_occludes = right_menu_active || menu_exit_holding;
         let browser_occluded = overlay_open
             || drawer_active
             || self.command_palette_open
@@ -7560,13 +7926,36 @@ impl Render for KarWorkbench {
         let split_span = resize::chat_span((usable - SHEET_GUTTER).max(1.), self.split_anim.get(window, cx));
         // Constrain the open layout once, then reveal it from zero. Applying the document
         // minimum to the animated width would jump the divider by up to DOC_MIN_W at click.
-        let dock_w = if single_dock { usable } else { split_span.extent - split_span.value };
-        let revealed_width = if show_doc && !single_dock { (dock_w + SHEET_GUTTER) * dock_reveal } else { 0. };
-        let chat_w = usable - revealed_width;
+        let base_dock_w = split_span.extent - split_span.value;
+        let dock_w = if compact && show_doc {
+            usable
+        } else if full_t > 0. {
+            base_dock_w + (usable - base_dock_w) * full_t
+        } else {
+            base_dock_w
+        };
+        let gutter_w = if show_doc && !single_dock {
+            SHEET_GUTTER * dock_reveal * (1. - full_t)
+        } else {
+            0.
+        };
+        let revealed_width = if show_doc && !single_dock {
+            dock_w * dock_reveal + gutter_w
+        } else if single_dock {
+            usable
+        } else {
+            0.
+        };
+        let chat_w = (usable - revealed_width).max(0.);
+        let pinned_chat_layout_w = if full_in_flight {
+            (usable - (base_dock_w + SHEET_GUTTER) * dock_reveal).max(1.)
+        } else {
+            chat_w.max(1.)
+        };
         let (stage_key, inner_stage, review_rail_open) = match self.main_stage_view {
             MainStageView::Conversation if single_dock => ("stage-conversation", div().into_any_element(), false),
             MainStageView::Conversation => {
-                let (chat, rail) = self.render_chat_pane(rail_space, chat_w, revealed_width, window, cx);
+                let (chat, rail) = self.render_chat_pane(rail_space, pinned_chat_layout_w, revealed_width, window, cx);
                 ("stage-conversation", chat, rail)
             }
             MainStageView::TasksInbox => {
@@ -7579,14 +7968,15 @@ impl Render for KarWorkbench {
         let chat_view = pro_view_transition_fill("kar-main-stage-vtx", stage_key, inner_stage);
         let term_drawer =
             (term_drawer_h > 0.5).then(|| self.render_bottom_terminal_drawer(&s, window, cx));
-        let doc_view = show_doc.then(|| self.render_office_pane(dock_w, single_dock, window, cx));
+        let doc_left_x = rail_space + if single_dock { 0. } else { chat_w + gutter_w };
+        let doc_view = show_doc.then(|| self.render_office_pane(dock_w, doc_left_x, single_dock, window, cx));
         let sidebar_view = (sidebar_w > 0.).then(|| self.render_sidebar(rail_width, window, cx));
 
         // An in-flight split is narrower than its draggable minimum. Until the visible
         // boundary reaches that minimum, a drag would snap to a different width.
-        let dividers_ready = compact || !in_conversation_stage ||
-            (dock_reveal - f32::from(!dock_closed)).abs() * (dock_w + SHEET_GUTTER) <= 1.;
-        let left_handle = (dividers_ready && (!compact || !self.sidebar_open)).then(|| {
+        let dividers_ready = !full_in_flight && (compact || !in_conversation_stage ||
+            (dock_reveal - f32::from(!dock_closed)).abs() * (dock_w + SHEET_GUTTER) <= 1.);
+        let left_handle = (dividers_ready && !full_settled && (!compact || !self.sidebar_open)).then(|| {
             let span = Span {
                 value: rail_width,
                 min: resize::SIDEBAR_MIN,
@@ -7600,14 +7990,34 @@ impl Render for KarWorkbench {
                 Divider::Sidebar, x, span, !self.sidebar_open, document_width, &s, window, cx,
             )
         });
-        let show_right_handle = dividers_ready && in_conversation_stage && !review_rail_open && !drawer_active
+        let show_right_handle = dividers_ready && !full_settled && in_conversation_stage && !review_rail_open && !drawer_active
             && (!compact || dock_closed);
         let right_handle = show_right_handle.then(|| {
-            let x = if show_doc { rail_space + chat_w + SHEET_GUTTER * 0.5 * dock_reveal } else { window_w };
+            let x = if show_doc { rail_space + chat_w + gutter_w * 0.5 } else { window_w };
             self.workspace_divider(
                 Divider::Document, x, split_span, dock_closed, None, &s, window, cx,
             )
         });
+
+        let chat_body_slot = if full_in_flight {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(pinned_chat_layout_w))
+                        .overflow_hidden()
+                        .child(chat_view),
+                )
+        } else {
+            div().flex_1().min_h_0().overflow_hidden().child(chat_view)
+        };
 
         let chat_column = div()
             .h_full()
@@ -7622,7 +8032,7 @@ impl Render for KarWorkbench {
                     d.flex_1().min_w_0()
                 }
             })
-            .child(div().flex_1().min_h_0().overflow_hidden().child(chat_view))
+            .child(chat_body_slot)
             .when_some(term_drawer, |d, drawer| {
                 d.child(
                     div()
@@ -7688,7 +8098,7 @@ impl Render for KarWorkbench {
             .flex()
             .flex_row()
             .when(!single_dock, |d| d.child(chat_column))
-            .when(show_doc && !single_dock, |d| d.child(div().flex_none().h_full().w(px(SHEET_GUTTER * dock_reveal)).bg(s.line)))
+            .when(show_doc && !single_dock, |d| d.child(div().flex_none().h_full().w(px(gutter_w)).bg(s.line)))
             .when_some(doc_view, |d, doc| {
                 d.child(
                     div()

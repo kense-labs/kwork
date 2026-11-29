@@ -15,6 +15,7 @@ pub mod hardware;
 pub mod forge_devices_voice;
 pub mod kar_bridge;
 mod kremote;
+pub mod markdown_doc;
 pub mod mcp_office;
 pub(crate) mod node_runtime;
 mod onboarding_audio;

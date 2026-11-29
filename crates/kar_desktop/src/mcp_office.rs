@@ -159,8 +159,8 @@ pub(crate) fn office_tool_specs() -> Vec<(&'static str, &'static str, Value)> {
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["word", "excel", "ppt"],
-                        "description": "Document format to create (`word` -> .docx, `excel` -> .xlsx, `ppt` -> .pptx; default `word`)."
+                        "enum": ["word", "excel", "ppt", "markdown"],
+                        "description": "Document format to create (`word` -> .docx, `excel` -> .xlsx, `ppt` -> .pptx, `markdown` -> .md; default `word`)."
                     },
                     "title": { "type": "string", "description": "Document title (used as default filename stem and inserted as centered Title in Word when provided)." },
                     "path": { "type": "string", "description": "Optional relative (to workspace) or absolute save path. When omitted, defaults to `<workspace>/<title>.<ext>`." },
@@ -177,13 +177,40 @@ pub(crate) fn office_tool_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "office_open_document",
-            "Open an existing local Word (.docx/.doc/.rtf/.odt), Excel (.xlsx/.xls/.ods/.csv), PowerPoint (.pptx/.ppt/.odp), or PDF (.pdf) file into Kwork's built-in Office pane.",
+            "Open an existing local Word (.docx/.doc/.rtf/.odt), Excel (.xlsx/.xls/.ods/.csv), PowerPoint (.pptx/.ppt/.odp), Markdown (.md/.markdown/.mdx), or PDF (.pdf) file into Kwork's built-in Office pane.",
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Workspace-relative or absolute path to the document." }
                 },
                 "required": ["path"],
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "office_read_markdown",
+            "Read the live Markdown source and heading outline of an open Markdown (.md) tab in Kwork's Office pane.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "integer", "description": "Optional tab_id from `office_list_tabs`; defaults to active Markdown tab." }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        (
+            "office_write_markdown",
+            "Update an open Markdown (.md) tab in Kwork's Office pane (replace full text or a 1-based line span) and optionally save to disk.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "integer", "description": "Optional tab_id from `office_list_tabs`; defaults to active Markdown tab." },
+                    "content": { "type": "string", "description": "Markdown content to write." },
+                    "markdown": { "type": "string", "description": "Alias for `content`." },
+                    "start_line": { "type": "integer", "description": "Optional 1-based start line when replacing a specific section." },
+                    "end_line": { "type": "integer", "description": "Optional 1-based end line (inclusive) when replacing a specific section." },
+                    "save": { "type": "boolean", "description": "Whether to immediately save to disk if bound to a file path (default true)." }
+                },
                 "additionalProperties": false
             }),
         ),
@@ -1273,6 +1300,65 @@ impl KarWorkbench {
                         .map_err(|e| e.to_string())
                 }
             }
+            "office_read_markdown" => {
+                let tab = self.resolve_mcp_tab(args, Some(crate::types::OfficeKind::Markdown))?;
+                let OfficeEditorView::Markdown(ref e) = tab.view else {
+                    return Err("不是 Markdown 文档".into());
+                };
+                let text = e.read(cx).document_text(cx);
+                let headings: Vec<Value> = crate::markdown_doc::extract_markdown_headings(&text)
+                    .into_iter()
+                    .map(|h| json!({ "depth": h.depth, "text": h.text, "line": h.line }))
+                    .collect();
+                serde_json::to_string_pretty(&json!({
+                    "tab_id": tab.id,
+                    "name": clean_display_doc_name(&tab.doc_name(cx)),
+                    "path": tab.path(cx).map(|p| p.display().to_string()),
+                    "line_count": text.lines().count().max(1),
+                    "headings": headings,
+                    "content": text,
+                }))
+                .map_err(|e| e.to_string())
+            }
+            "office_write_markdown" => {
+                let tab = self.resolve_mcp_tab(args, Some(crate::types::OfficeKind::Markdown))?;
+                let content = args
+                    .get("content")
+                    .or_else(|| args.get("markdown"))
+                    .or_else(|| args.get("text"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "缺少 `content` 参数".to_owned())?;
+                let save = args.get("save").and_then(Value::as_bool).unwrap_or(true);
+                let start_line = args.get("start_line").and_then(Value::as_u64).map(|n| n as usize);
+                let end_line = args.get("end_line").and_then(Value::as_u64).map(|n| n as usize);
+                let OfficeEditorView::Markdown(ref e) = tab.view else {
+                    return Err("不是 Markdown 文档".into());
+                };
+                if let Some(s) = start_line {
+                    let end = end_line.unwrap_or(s).max(s);
+                    e.update(cx, |v, cx| v.replace_line_span(s, end, content, window, cx))
+                        .map_err(|err| err.to_string())?;
+                } else {
+                    e.update(cx, |v, cx| v.set_document_text(content, true, window, cx));
+                }
+                let mut saved_to = None;
+                if save && tab.path(cx).is_some() && !tab.is_demo {
+                    saved_to = Some(
+                        tab.save_in_place(window, cx)
+                            .map_err(|err| err.to_string())?,
+                    );
+                }
+                let doc_name = clean_display_doc_name(&tab.doc_name(cx));
+                let rev = tab.revision(cx).unwrap_or(1);
+                serde_json::to_string_pretty(&json!({
+                    "status": "updated",
+                    "tab_id": tab.id,
+                    "name": doc_name,
+                    "revision": rev,
+                    "saved_path": saved_to,
+                }))
+                .map_err(|e| e.to_string())
+            }
             other => Err(format!("未知工具: {other}")),
         }
     }
@@ -1430,6 +1516,12 @@ impl KarWorkbench {
                             "effective_zoom": t.effective_zoom(),
                             "viewport": t.viewport.label_en(),
                             "annotations_count": t.annotations.len(),
+                            "annotations": t.annotations.iter().map(|a| json!({
+                                "index": a.index,
+                                "selector": a.selector,
+                                "component": a.component_name,
+                                "note": a.note,
+                            })).collect::<Vec<_>>(),
                             "error_count": t.error_count,
                             "warn_count": t.warn_count,
                             "failed_network_count": t.failed_network_count,

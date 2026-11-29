@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{prelude::*, *};
 use kui::{
@@ -122,8 +122,8 @@ impl BrowserViewportPreset {
     ) -> (Option<(f32, f32)>, f64) {
         match self.device_dimensions(landscape) {
             Some((dev_w, dev_h)) => {
-                let avail_w = (stage_w - 24.).max(80.);
-                let avail_h = (stage_h - 54.).max(80.);
+                let avail_w = (stage_w - 32.).max(80.);
+                let avail_h = (stage_h - 62.).max(80.);
                 let fit = (avail_w / dev_w).min(avail_h / dev_h).min(1.0);
                 let fw = (dev_w * fit).round().max(64.);
                 let fh = (dev_h * fit).round().max(64.);
@@ -276,8 +276,10 @@ pub struct BrowserTab {
     pub pending_navigation_url: Option<String>,
     pub last_bounds: LogicalRect,
     pub last_visible: bool,
+    pub last_dark_canvas: Option<bool>,
     pub snapshot: Option<Arc<Image>>,
     pub backing_image: Option<Arc<RenderImage>>,
+    pub last_backing_refresh_at: Option<Instant>,
     pub snapshot_dims: Option<(u32, u32)>,
     pub resize_snap_seq: u64,
     pub last_error_banner: Option<String>,
@@ -315,8 +317,10 @@ impl BrowserTab {
             pending_navigation_url: None,
             last_bounds: LogicalRect::default(),
             last_visible: false,
+            last_dark_canvas: None,
             snapshot: None,
             backing_image: None,
+            last_backing_refresh_at: None,
             snapshot_dims: None,
             resize_snap_seq: 0,
             last_error_banner: None,
@@ -413,6 +417,8 @@ impl BrowserTab {
                 serde_json::json!({
                     "index": a.index,
                     "selector": a.selector,
+                    "tag": a.tag_name,
+                    "component": a.component_name,
                     "note": a.note,
                 })
             })
@@ -712,12 +718,20 @@ impl BrowserHost {
 
         cx.spawn_in(window, async move |weak, cx| {
             while let Ok((tab_id, purpose, result)) = snapshot_rx.recv().await {
-                let decoded_backing = match &result {
+                let mut result = result;
+                let decoded_backing = match &mut result {
                     Ok(captured) => {
-                        let bytes = captured.png_bytes.clone();
-                        cx.background_executor()
-                            .spawn(async move { decode_png_to_bgra_render_image(&bytes) })
-                            .await
+                        if let Some(bgra) = captured.bgra_bytes.take() {
+                            image::RgbaImage::from_raw(captured.width, captured.height, bgra)
+                                .map(|buf| Arc::new(RenderImage::new([image::Frame::new(buf)])))
+                        } else if !captured.png_bytes.is_empty() {
+                            let bytes = captured.png_bytes.clone();
+                            cx.background_executor()
+                                .spawn(async move { decode_png_to_bgra_render_image(&bytes) })
+                                .await
+                        } else {
+                            None
+                        }
                     }
                     Err(_) => None,
                 };
@@ -775,6 +789,10 @@ impl BrowserHost {
         self.tabs.get_mut(self.active_idx)
     }
 
+    pub fn tab_by_id(&self, id: u64) -> Option<&BrowserTab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
     pub fn tab_by_id_mut(&mut self, id: u64) -> Option<&mut BrowserTab> {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
@@ -819,8 +837,33 @@ fn epoch_ms_now() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+fn error_host_display(url: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(url) {
+        if parsed.scheme() == "file" {
+            return compact_url_display(url);
+        }
+        if let Some(h) = parsed.host_str()
+            && !h.is_empty()
+        {
+            return match parsed.port() {
+                Some(port) => format!("{h}:{port}"),
+                None => h.to_owned(),
+            };
+        }
+    }
+    let short = compact_url_display(url);
+    short
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&short)
+        .chars()
+        .take(64)
+        .collect()
+}
+
 fn format_browser_load_error(code: i64, url: &str, raw_msg: &str, zh: bool) -> String {
-    let host = compact_url_display(url);
+    let host = error_host_display(url);
     let is_local = url.starts_with("http://localhost")
         || url.starts_with("http://127.0.0.1")
         || url.starts_with("http://[::1]");
@@ -1324,11 +1367,17 @@ impl KarWorkbench {
         self.open_menu = None;
         if let Some(tab) = self.browser.active_tab_mut() {
             tab.viewport = preset;
+            tab.detected_content_width = None;
             if !matches!(
                 preset,
                 BrowserViewportPreset::Mobile | BrowserViewportPreset::Tablet
             ) {
                 tab.device_landscape = false;
+            }
+            if let Some(ref wv) = tab.webview {
+                let _ = wv.eval_fire_and_forget(
+                    "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 24); }",
+                );
             }
         }
         cx.notify();
@@ -1668,7 +1717,6 @@ impl KarWorkbench {
     }
 
     pub fn toggle_browser_inspect_mode(&mut self, cx: &mut Context<Self>) {
-        let loc = self.ui_locale;
         if let Some(tab) = self.browser.active_tab_mut() {
             if tab.webview.is_none() || tab.url.is_empty() {
                 return;
@@ -1680,15 +1728,6 @@ impl KarWorkbench {
                 if active {
                     wv.focus();
                 }
-            }
-            if active {
-                self.notify_toast(
-                    loc.pick(
-                        "点选批注已开启：悬停预览组件名与样式，点击任意元素即可添加批注（Esc 取消）",
-                        "Annotate mode: hover to inspect React/Vue components & click to pin notes (Esc to cancel)",
-                    ),
-                    cx,
-                );
             }
         }
         cx.notify();
@@ -1841,6 +1880,30 @@ impl KarWorkbench {
         {
             let tab_id = tab.id;
             let tx = self.browser.snapshot_tx.clone();
+            wv.capture_snapshot_png_fast_backing(move |res| {
+                let _ = tx.try_send((tab_id, SnapshotPurpose::CacheOnly, res));
+            });
+        }
+    }
+
+    /// Pre-warm the GPU-resident BGRA backing texture on toolbar hover or before layout slides
+    /// (debounced to 450ms so WebKit compositor is never spammed).
+    pub fn refresh_active_browser_snapshot_debounced(&mut self) {
+        let tx = self.browser.snapshot_tx.clone();
+        if let Some(tab) = self.browser.active_tab_mut()
+            && !tab.url.is_empty()
+            && !tab.page_load_failed
+            && let Some(ref wv) = tab.webview
+        {
+            let now = Instant::now();
+            if tab
+                .last_backing_refresh_at
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(450))
+            {
+                return;
+            }
+            tab.last_backing_refresh_at = Some(now);
+            let tab_id = tab.id;
             wv.capture_snapshot_png_fast_backing(move |res| {
                 let _ = tx.try_send((tab_id, SnapshotPurpose::CacheOnly, res));
             });
@@ -2517,6 +2580,74 @@ impl KarWorkbench {
                         tab.inspect_mode = false;
                     }
                 }
+                BrowserIpcEvent::AnnotationPickMore => {
+                    if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                        tab.inspect_mode = true;
+                    }
+                }
+                BrowserIpcEvent::AnnotationNoteUpdated { selector, note } => {
+                    let mut updated_target = None;
+                    if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                        if let Some(pos) =
+                            tab.annotations.iter().position(|a| a.selector == selector)
+                        {
+                            tab.annotations[pos].note = note.clone();
+                            tab.selected_annotation_idx = Some(pos);
+                            updated_target = tab.compose_annotations_target();
+                        }
+                    }
+                    if let Some(tgt) = updated_target {
+                        self.pinned_target = Some(tgt);
+                    }
+                    if is_active {
+                        self.browser
+                            .annotation_editor
+                            .update(cx, |ed, cx| ed.set_value(note, window, cx));
+                    }
+                }
+                BrowserIpcEvent::AnnotationRemoved { selector } => {
+                    if let Some(pos) = self
+                        .browser
+                        .tab_by_id(tab_id)
+                        .and_then(|t| t.annotations.iter().position(|a| a.selector == selector))
+                    {
+                        self.remove_browser_annotation(pos, window, cx);
+                        return;
+                    }
+                }
+                BrowserIpcEvent::AnnotationClearAll => {
+                    if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                        tab.inspect_mode = false;
+                        tab.clear_annotations();
+                    }
+                    if self
+                        .pinned_target
+                        .as_ref()
+                        .is_some_and(SelectionTarget::is_web)
+                    {
+                        self.pinned_target = None;
+                    }
+                    self.browser
+                        .annotation_editor
+                        .update(cx, |ed, cx| ed.set_value("", window, cx));
+                }
+                BrowserIpcEvent::AnnotationDispatch {
+                    submit_immediately,
+                    selector,
+                    note,
+                } => {
+                    if !selector.is_empty()
+                        && let Some(tab) = self.browser.tab_by_id_mut(tab_id)
+                        && let Some(pos) =
+                            tab.annotations.iter().position(|a| a.selector == selector)
+                    {
+                        tab.annotations[pos].note = note;
+                        tab.selected_annotation_idx = Some(pos);
+                        tab.sync_pins_to_webview();
+                    }
+                    self.send_browser_annotations_to_chat(submit_immediately, window, cx);
+                    return;
+                }
                 BrowserIpcEvent::CloseRequested => {
                     let script_opened = self
                         .browser
@@ -2539,32 +2670,25 @@ impl KarWorkbench {
                 } => {
                     let mut composed_target = None;
                     let mut selected_note = String::new();
-                    let mut pin_num = 1usize;
-                    let mut total_pins = 0usize;
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                         tab.inspect_mode = false;
-                        if let Some(ref wv) = tab.webview {
-                            wv.focus_parent();
-                        }
                         if let Some(existing_idx) =
                             tab.annotations.iter().position(|a| a.selector == selector)
                         {
                             tab.selected_annotation_idx = Some(existing_idx);
                             selected_note.clone_from(&tab.annotations[existing_idx].note);
-                            pin_num = tab.annotations[existing_idx].index;
                         } else {
                             if tab.annotations.len() >= MAX_ANNOTATIONS_PER_TAB {
                                 tab.annotations.remove(0);
                             }
                             let idx = tab.annotations.len() + 1;
-                            pin_num = idx;
                             tab.annotations.push(BrowserAnnotation {
                                 index: idx,
                                 url,
                                 page_title: title,
                                 selector,
-                                tag_name: tag_name.clone(),
-                                component_name: component_name.clone(),
+                                tag_name,
+                                component_name,
                                 text_excerpt,
                                 html_snippet,
                                 bounds_summary,
@@ -2575,7 +2699,6 @@ impl KarWorkbench {
                             tab.selected_annotation_idx =
                                 Some(tab.annotations.len().saturating_sub(1));
                         }
-                        total_pins = tab.annotations.len();
                         tab.sync_pins_to_webview();
                         composed_target = tab.compose_annotations_target();
                     }
@@ -2586,30 +2709,7 @@ impl KarWorkbench {
                         self.browser
                             .annotation_editor
                             .update(cx, |ed, cx| ed.set_value(selected_note, window, cx));
-                        if total_pins <= 1 {
-                            self.reveal_chat_composer(window, cx);
-                            self.composer_editor
-                                .update(cx, |ed, cx| ed.focus(window, cx));
-                        } else {
-                            self.browser
-                                .annotation_editor
-                                .update(cx, |ed, cx| ed.focus(window, cx));
-                        }
                     }
-                    let comp_suffix = if component_name.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({component_name})")
-                    };
-                    let msg = match self.ui_locale {
-                        crate::ui_primitives::UiLocale::Zh => {
-                            format!("已添加网页标注 #{pin_num} <{tag_name}>{comp_suffix} — 可输入批注或继续点选多处")
-                        }
-                        crate::ui_primitives::UiLocale::En => {
-                            format!("Pinned #{pin_num} <{tag_name}>{comp_suffix} — add a note or pick more elements")
-                        }
-                    };
-                    self.notify_toast(msg, cx);
                 }
             },
         }
@@ -2628,12 +2728,14 @@ impl KarWorkbench {
         let loc = self.ui_locale;
         match result {
             Ok(captured) => {
-                let img = Arc::new(Image::from_bytes(
-                    ImageFormat::Png,
-                    captured.png_bytes.clone(),
-                ));
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
-                    tab.snapshot = Some(img);
+                    if !captured.png_bytes.is_empty() {
+                        let img = Arc::new(Image::from_bytes(
+                            ImageFormat::Png,
+                            captured.png_bytes.clone(),
+                        ));
+                        tab.snapshot = Some(img);
+                    }
                     if let Some(backing) = decoded_backing {
                         tab.backing_image = Some(backing);
                     }
@@ -2793,6 +2895,12 @@ impl KarWorkbench {
                     wb.open_menu = None;
                     if let Some(tab) = wb.browser.active_tab_mut() {
                         tab.device_landscape = !tab.device_landscape;
+                        tab.detected_content_width = None;
+                        if let Some(ref wv) = tab.webview {
+                            let _ = wv.eval_fire_and_forget(
+                                "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 24); }",
+                            );
+                        }
                     }
                     cx.notify();
                 })
@@ -2926,8 +3034,7 @@ impl KarWorkbench {
             )
             .on_press(cx, |wb, _, cx| {
                 wb.open_menu = None;
-                wb.browser.full_stage = !wb.browser.full_stage;
-                cx.notify();
+                wb.toggle_browser_full_stage(cx);
             })
             .into_any_element(),
             menu_icon_item(
@@ -3015,16 +3122,14 @@ impl KarWorkbench {
         let detected_content_w = self.browser.tabs[active_idx].detected_content_width;
         let known_stage = self.browser.tabs[active_idx].stage_size;
         let annotations = self.browser.tabs[active_idx].annotations.clone();
-        let selected_ann_idx = self.browser.tabs[active_idx].selected_annotation_idx;
-        let err_cnt = self.browser.tabs[active_idx].error_count;
-        let warn_cnt = self.browser.tabs[active_idx].warn_count;
-        let fail_net_cnt = self.browser.tabs[active_idx].failed_network_count;
         let err_banner = self.browser.tabs[active_idx].last_error_banner.clone();
         let active_failed = self.browser.tabs[active_idx].page_load_failed;
         let cached_backing = self.browser.tabs[active_idx].backing_image.clone();
         let cached_snapshot = self.browser.tabs[active_idx].snapshot.clone();
+        let snap_dims = self.browser.tabs[active_idx].snapshot_dims;
         let has_live_page = !active_url.is_empty();
-        let compact_toolbar = pane_w < 700.;
+        let compact_toolbar = pane_w < 680.;
+        let ultra_compact_toolbar = pane_w < 460.;
 
         // ── 1. Always-Visible Uniform-Width Tab Strip (open by default even with 1 tab) ─
         let subtab_strip = {
@@ -3196,7 +3301,6 @@ impl KarWorkbench {
         let is_local_url = active_url.starts_with("http://localhost")
             || active_url.starts_with("http://127.0.0.1")
             || active_url.starts_with("http://[::1]");
-        let is_https = active_url.starts_with("https://");
         let is_file = active_url.starts_with("file://");
         let show_go_btn = addr_focused && !addr_val.is_empty() && addr_val != active_url;
 
@@ -3268,7 +3372,7 @@ impl KarWorkbench {
         let omnibox = div()
             .id("browser-omnibox")
             .flex_1()
-            .min_w(px(108.))
+            .min_w(px(if ultra_compact_toolbar { 72. } else { 108. }))
             .h(px(30.))
             .px(px(10.))
             .rounded(px(R_CTRL))
@@ -3290,42 +3394,36 @@ impl KarWorkbench {
                     cx.stop_propagation();
                 }),
             )
-            .child(if is_local_url {
-                div()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(4.))
-                    .bg(s.pro.green_soft)
-                    .font_family(mono_font(cx))
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(s.pro.green_ink)
-                    .child("LOCAL")
-                    .into_any_element()
-            } else if is_file {
-                div()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(4.))
-                    .bg(s.pro.accent_info.opacity(0.14))
-                    .font_family(mono_font(cx))
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(s.pro.accent_info)
-                    .child("FILE")
-                    .into_any_element()
-            } else {
-                pro_icon(
-                    if addr_focused {
-                        ProIcon::Search
-                    } else if is_https {
-                        ProIcon::Check
-                    } else {
-                        ProIcon::Globe
-                    },
-                    12.5,
-                    if is_https { s.pro.green_ink } else { s.muted },
+            .when(is_local_url, |d| {
+                d.child(
+                    div()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(s.pro.green_soft)
+                        .font_family(mono_font(cx))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(s.pro.green_ink)
+                        .child("LOCAL"),
                 )
+            })
+            .when(!is_local_url && is_file, |d| {
+                d.child(
+                    div()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(s.pro.accent_info.opacity(0.14))
+                        .font_family(mono_font(cx))
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(s.pro.accent_info)
+                        .child("FILE"),
+                )
+            })
+            .when(!is_local_url && !is_file && !has_live_page, |d| {
+                d.child(pro_icon(ProIcon::Search, 12.5, s.muted))
             })
             .child(
                 div()
@@ -3461,7 +3559,7 @@ impl KarWorkbench {
                 .lit(self.open_menu == Some(Menu::BrowserViewport) || vp_custom)
                 .tip_above(loc.pick("视口与缩放", "Viewport & Zoom"))
                 .child(pro_symbol("0 0 24 24", vp_svg, 13.5, vp_color))
-                .when(!compact_toolbar || vp_custom, |b| {
+                .when(!ultra_compact_toolbar && (!compact_toolbar || vp_custom), |b| {
                     b.child(
                         div()
                             .font_features(tnum_features())
@@ -3482,45 +3580,6 @@ impl KarWorkbench {
             ),
         );
 
-        let total_alerts = err_cnt + fail_net_cnt;
-        let console_open = self.browser.console_open;
-        let console_btn = Tactile::ghost("browser-console-toggle", s)
-            .h(px(CTRL_SM_H))
-            .px(px(6.))
-            .radius(R_CTRL)
-            .gap(px(4.))
-            .lit(console_open)
-            .tip_above(loc.pick("控制台与网络", "Console & Network"))
-            .child(pro_icon(
-                ProIcon::Terminal,
-                13.,
-                if total_alerts > 0 {
-                    s.pro.red_ink
-                } else if warn_cnt > 0 {
-                    s.pro.amber_ink
-                } else {
-                    s.muted
-                },
-            ))
-            .when(total_alerts > 0, |b| {
-                b.child(
-                    div()
-                        .px(px(4.5))
-                        .py(px(0.5))
-                        .rounded(px(R_PILL))
-                        .bg(s.pro.red_soft)
-                        .font_features(tnum_features())
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(s.pro.red_ink)
-                        .child(total_alerts.to_string()),
-                )
-            })
-            .on_press(cx, |wb, _, cx| {
-                wb.browser.console_open = !wb.browser.console_open;
-                cx.notify();
-            });
-
         let more_menu = menu_host(
             icon_button_sm(
                 "browser-more-btn",
@@ -3535,6 +3594,7 @@ impl KarWorkbench {
         );
 
         let toolbar = div()
+            .id("browser-toolbar-row")
             .h(px(40.))
             .px(px(8.))
             .border_b_1()
@@ -3544,6 +3604,11 @@ impl KarWorkbench {
             .flex()
             .items_center()
             .gap(px(4.))
+            .on_hover(cx.listener(|wb, hovered: &bool, _, _| {
+                if *hovered {
+                    wb.refresh_active_browser_snapshot_debounced();
+                }
+            }))
             .child(
                 icon_button_sm(
                     "browser-back",
@@ -3555,17 +3620,19 @@ impl KarWorkbench {
                 .disabled(!can_back)
                 .on_press(cx, |wb, win, cx| wb.browser_go_back(win, cx)),
             )
-            .child(
-                icon_button_sm(
-                    "browser-forward",
-                    ProIcon::ArrowRight,
-                    loc.pick("前进 ⌘]", "Forward ⌘]"),
-                    s,
+            .when(!ultra_compact_toolbar || can_fwd, |bar| {
+                bar.child(
+                    icon_button_sm(
+                        "browser-forward",
+                        ProIcon::ArrowRight,
+                        loc.pick("前进 ⌘]", "Forward ⌘]"),
+                        s,
+                    )
+                    .tip_above(loc.pick("前进 ⌘]", "Forward ⌘]"))
+                    .disabled(!can_fwd)
+                    .on_press(cx, |wb, win, cx| wb.browser_go_forward(win, cx)),
                 )
-                .tip_above(loc.pick("前进 ⌘]", "Forward ⌘]"))
-                .disabled(!can_fwd)
-                .on_press(cx, |wb, win, cx| wb.browser_go_forward(win, cx)),
-            )
+            })
             .child(if active_loading {
                 Tactile::ghost("browser-loading-spin", s)
                     .size(px(CTRL_SM_H))
@@ -3594,7 +3661,7 @@ impl KarWorkbench {
                 .on_press(cx, |wb, win, cx| wb.reload_active_browser(win, cx))
                 .into_any_element()
             })
-            .when(has_live_page, |bar| {
+            .when(has_live_page && !ultra_compact_toolbar, |bar| {
                 bar.child(
                     icon_button_sm(
                         "browser-home",
@@ -3610,7 +3677,6 @@ impl KarWorkbench {
             .child(inspect_btn)
             .child(shot_btn)
             .child(viewport_menu)
-            .child(console_btn)
             .child(more_menu);
 
         // ── 2c. In-Page Find Bar (`⌘F`, smooth spring disclosure) ──────────────
@@ -3723,288 +3789,6 @@ impl KarWorkbench {
                 35.,
                 0.,
                 move || find_bar.unwrap_or_else(|| div().into_any_element()),
-            )
-            .into_any_element()
-        };
-
-        // ── 3. Kwork Monochrome Visual Element Annotation Workbench ───────────
-        let show_annotate = inspect_on || !annotations.is_empty();
-        let annotation_workbench = show_annotate.then(|| {
-            let mut inner = div()
-                .flex_1()
-                .min_w_0()
-                .px(px(10.))
-                .py(px(7.))
-                .flex()
-                .flex_col()
-                .gap(px(6.));
-
-            let top_row = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(pro_symbol(
-                            "0 0 24 24",
-                            SVG_CROSSHAIR_PICKER,
-                            13.5,
-                            s.pro.accent_info,
-                        ))
-                        .child(
-                            div()
-                                .truncate()
-                                .font_features(tnum_features())
-                                .text_size(s.font_size(FS_META))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(s.ink)
-                                .child(if inspect_on && annotations.is_empty() {
-                                    loc.pick(
-                                        "悬停预览组件，点击任意元素添加批注（Esc 退出）",
-                                        "Hover to inspect & click an element to annotate (Esc to exit)",
-                                    )
-                                    .to_owned()
-                                } else if inspect_on {
-                                    loc.pick(
-                                        "继续点击网页中的下一处元素…",
-                                        "Click another element on the page…",
-                                    )
-                                    .to_owned()
-                                } else if zh {
-                                    format!("已标注 {} 处元素", annotations.len())
-                                } else {
-                                    format!("{} pinned", annotations.len())
-                                }),
-                        )
-                        .when(!inspect_on && annotations.len() < MAX_ANNOTATIONS_PER_TAB, |r| {
-                            r.child(
-                                Tactile::ghost("browser-ann-pick-more", s)
-                                    .h(px(24.))
-                                    .px(px(7.))
-                                    .radius(R_SM)
-                                    .gap(px(3.))
-                                    .text_size(s.font_size(FS_META))
-                                    .ink(s.muted, s.ink)
-                                    .child(pro_icon(ProIcon::Plus, 11., s.muted))
-                                    .child(loc.pick("继续点选", "Add pin"))
-                                    .on_press(cx, |wb, _, cx| wb.toggle_browser_inspect_mode(cx)),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .when(!annotations.is_empty(), |r| {
-                            r.child(
-                                soft_button_sm(
-                                    "browser-ann-attach-chat",
-                                    loc.pick("填入对话", "To draft"),
-                                    s,
-                                )
-                                .on_press(cx, |wb, win, cx| {
-                                    wb.send_browser_annotations_to_chat(false, win, cx);
-                                }),
-                            )
-                            .child(
-                                primary_button_sm(
-                                    "browser-ann-submit-now",
-                                    loc.pick("发送修改", "Ask AI"),
-                                    s,
-                                )
-                                .child(pro_icon(ProIcon::ArrowRight, 11., s.on_primary))
-                                .on_press(cx, |wb, win, cx| {
-                                    wb.send_browser_annotations_to_chat(true, win, cx);
-                                }),
-                            )
-                        })
-                        .child(
-                            icon_button_sm(
-                                "browser-ann-dismiss",
-                                ProIcon::Close,
-                                if inspect_on && annotations.is_empty() {
-                                    loc.pick("退出点选模式 (Esc)", "Exit inspect mode")
-                                } else {
-                                    loc.pick("清空全部标注并关闭", "Clear all annotations")
-                                },
-                                s,
-                            )
-                            .on_press(cx, |wb, win, cx| {
-                                if let Some(tab) = wb.browser.active_tab_mut() {
-                                    tab.inspect_mode = false;
-                                    if let Some(ref wv) = tab.webview {
-                                        wv.set_inspect_mode(false);
-                                    }
-                                    tab.clear_annotations();
-                                }
-                                if wb
-                                    .pinned_target
-                                    .as_ref()
-                                    .is_some_and(SelectionTarget::is_web)
-                                {
-                                    wb.pinned_target = None;
-                                }
-                                wb.browser
-                                    .annotation_editor
-                                    .update(cx, |ed, cx| ed.set_value("", win, cx));
-                                cx.notify();
-                            }),
-                        ),
-                );
-            inner = inner.child(top_row);
-
-            if !annotations.is_empty() {
-                let mut chips_row = div()
-                    .id("browser-ann-chips-scroll")
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .overflow_x_scroll();
-                for (ix, ann) in annotations.iter().enumerate() {
-                    let is_sel = selected_ann_idx == Some(ix);
-                    let has_note = !ann.note.trim().is_empty();
-                    let note_to_load = ann.note.clone();
-                    let sel_str = ann.selector.clone();
-                    let url_str = ann.url.clone();
-                    let chip_text = if !ann.component_name.is_empty() {
-                        format!("#{} {} · <{}>", ann.index, ann.component_name, ann.tag_name)
-                    } else {
-                        format!("#{} <{}>", ann.index, ann.tag_name)
-                    };
-                    let pill_group = SharedString::from(format!("browser-ann-grp-{ix}"));
-                    chips_row = chips_row.child(
-                        div()
-                            .group(pill_group.clone())
-                            .h(px(24.))
-                            .pl(px(8.))
-                            .pr(px(3.))
-                            .rounded(px(R_SM))
-                            .bg(if is_sel {
-                                s.pro.accent_info.opacity(if s.dark { 0.16 } else { 0.10 })
-                            } else {
-                                s.soft
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                Tactile::ghost(("browser-ann-chip", ix), s)
-                                    .h(px(20.))
-                                    .px(px(2.))
-                                    .gap(px(4.))
-                                    .font_family(mono_font(cx))
-                                    .text_size(px(10.5))
-                                    .text_color(if is_sel {
-                                        s.pro.accent_info
-                                    } else {
-                                        s.ink
-                                    })
-                                    .when(has_note, |b| {
-                                        b.child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded_full()
-                                                .bg(s.pro.accent_info),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .max_w(px(184.))
-                                            .truncate()
-                                            .child(chip_text.clone()),
-                                    )
-                                    .on_press(cx, move |wb, win, cx| {
-                                        if let Some(tab) = wb.browser.active_tab_mut() {
-                                            tab.selected_annotation_idx = Some(ix);
-                                        }
-                                        wb.browser.annotation_editor.update(cx, |ed, cx| {
-                                            ed.set_value(note_to_load.clone(), win, cx);
-                                            ed.focus(win, cx);
-                                        });
-                                        wb.highlight_selector_in_browser(
-                                            &url_str, &sel_str, win, cx,
-                                        );
-                                    }),
-                            )
-                            .child(
-                                close_button(
-                                    SharedString::from(format!("browser-ann-rm-{ix}")),
-                                    format!("移除 {chip_text}"),
-                                    s,
-                                )
-                                .on_press(cx, move |wb, win, cx| {
-                                    wb.remove_browser_annotation(ix, win, cx);
-                                }),
-                            ),
-                    );
-                }
-                inner = inner.child(chips_row);
-
-                let ann_ent = self.browser.annotation_editor.clone();
-                let sel_num = selected_ann_idx.map_or(1, |i| i + 1);
-                let note_input_row = div()
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(R_SM))
-                    .bg(if s.dark { s.soft } else { s.tray })
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_text()
-                    .on_mouse_down(MouseButton::Left, move |_, win, cx| {
-                        ann_ent.update(cx, |ed, cx| ed.focus(win, cx));
-                    })
-                    .child(
-                        div()
-                            .px(px(5.5))
-                            .py(px(1.))
-                            .rounded(px(R_PILL))
-                            .bg(s.pro.accent_info.opacity(0.14))
-                            .font_features(tnum_features())
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(s.pro.accent_info)
-                            .child(format!("#{sel_num}")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(19.))
-                            .child(self.browser.annotation_editor.clone()),
-                    );
-                inner = inner.child(note_input_row);
-            }
-
-            div()
-                .w_full()
-                .border_b_1()
-                .border_color(s.line_soft)
-                .bg(s.surface)
-                .flex_none()
-                .flex()
-                .items_stretch()
-                .child(div().w(px(2.5)).flex_none().bg(s.pro.accent_info))
-                .child(inner)
-                .into_any_element()
-        });
-        let annotate_fold = if live_native_wv {
-            annotation_workbench.unwrap_or_else(|| div().into_any_element())
-        } else {
-            pro_fold(
-                "browser-annotate-fold",
-                show_annotate,
-                88.,
-                0.,
-                move || annotation_workbench.unwrap_or_else(|| div().into_any_element()),
             )
             .into_any_element()
         };
@@ -4221,15 +4005,17 @@ impl KarWorkbench {
             let bench = cx.weak_entity();
             let stage_bench = cx.weak_entity();
             let suppressed = self.browser.webview_suppressed;
-            let offscreen_backing = self.browser.offscreen_capture_active;
+            let theme_is_dark = s.dark;
             let user_zoom = zoom;
             let existing_wv = self.browser.tabs[active_idx].webview.clone();
+            let last_dark_canvas = self.browser.tabs[active_idx].last_dark_canvas;
 
             let win_h = f32::from(window.viewport_size().height);
-            let max_avail_h = (win_h - 92. - live_dt_h).max(160.);
-            let fallback_h = (win_h - 110. - live_dt_h).max(180.);
+            let extra_bars_h = if show_find_bar { 35. } else { 0. }
+                + if show_err_strip { 32. } else { 0. };
+            let max_avail_h = (win_h - 120. - extra_bars_h - live_dt_h).max(140.);
             let (est_stage_w, raw_stage_h) =
-                known_stage.unwrap_or((pane_w.max(180.), fallback_h));
+                known_stage.unwrap_or((pane_w.max(180.), max_avail_h));
             let est_stage_h = raw_stage_h.min(max_avail_h);
             let (constrained_box, device_fit_scale) = viewport.compute_fit_layout(
                 est_stage_w,
@@ -4241,11 +4027,24 @@ impl KarWorkbench {
 
             let sync_js_zoom = inspect_on || !annotations.is_empty();
 
-            // CRITICAL: Both the occluded snapshot backing (`img`) and the geometry probe (`canvas`)
-            // MUST be `.absolute().inset_0()` inside `.relative()`, and pre-decoded BGRA `RenderImage`
-            // (`cached_backing`) paints synchronously on Frame 0 so menu opens NEVER flash!
+            let (slot_est_w, slot_est_h) =
+                constrained_box.unwrap_or((pane_w.max(1.), est_stage_h.max(1.)));
+            let proportional_backing_w = snap_dims
+                .filter(|&(sw, sh)| sw > 0 && sh > 0)
+                .and_then(|(sw, sh)| {
+                    let slot_aspect = slot_est_w / slot_est_h.max(1.);
+                    let snap_aspect = sw as f32 / sh as f32;
+                    ((slot_aspect - snap_aspect).abs() > 0.05)
+                        .then_some((slot_est_h * snap_aspect).max(1.))
+                });
+
+            // CRITICAL: Keep the pre-decoded BGRA `RenderImage` (`cached_backing`) PERMANENTLY
+            // mounted underneath `WKWebView` so its texture stays 100% resident in GPUI's Metal
+            // atlas (`0.0ms` upload stall on menu open AND `0`-frame flash on menu open/close!),
+            // and lock proportional width during `全宽浏览` <-> `恢复分栏` slide frames so text never stretches!
             let webview_slot = div()
                 .relative()
+                .overflow_hidden()
                 .map(|d| {
                     if let Some((fw, fh)) = constrained_box {
                         d.w(px(fw)).h(px(fh)).bg(s.card)
@@ -4253,23 +4052,29 @@ impl KarWorkbench {
                         d.size_full().bg(s.card)
                     }
                 })
-                .when(suppressed || offscreen_backing, |d| {
+                .map(|d| {
                     if let Some(backing) = cached_backing {
-                        d.child(
-                            img(backing)
-                                .absolute()
-                                .inset_0()
-                                .size_full()
-                                .object_fit(ObjectFit::Fill),
-                        )
+                        let pic = img(backing)
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .h_full()
+                            .object_fit(ObjectFit::Fill);
+                        d.child(match proportional_backing_w {
+                            Some(pw) => pic.w(px(pw)),
+                            None => pic.w_full(),
+                        })
                     } else if let Some(snap) = cached_snapshot {
-                        d.child(
-                            img(snap)
-                                .absolute()
-                                .inset_0()
-                                .size_full()
-                                .object_fit(ObjectFit::Fill),
-                        )
+                        let pic = img(snap)
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .h_full()
+                            .object_fit(ObjectFit::Fill);
+                        d.child(match proportional_backing_w {
+                            Some(pw) => pic.w(px(pw)),
+                            None => pic.w_full(),
+                        })
                     } else {
                         d
                     }
@@ -4312,6 +4117,9 @@ impl KarWorkbench {
 
                                     // Fast path (99.99% of frames): atomic frame + visibility + vector `pageZoom`!
                                     if let Some(ref wv) = existing_wv {
+                                        if last_dark_canvas != Some(theme_is_dark) {
+                                            wv.set_canvas_dark(theme_is_dark);
+                                        }
                                         wv.sync_viewport(
                                             rect,
                                             !suppressed,
@@ -4332,6 +4140,7 @@ impl KarWorkbench {
                                             if let Some(tab) =
                                                 wb.browser.tab_by_id_mut(active_tab_id)
                                             {
+                                                tab.last_dark_canvas = Some(theme_is_dark);
                                                 tab.last_fit_scale = live_fit_scale;
                                                 let resized =
                                                     (tab.last_bounds.width - rect.width).abs()
@@ -4425,12 +4234,14 @@ impl KarWorkbench {
                                             };
                                             match BrowserWebView::build(win, init) {
                                                 Ok(wv) => {
+                                                    wv.set_canvas_dark(theme_is_dark);
                                                     wv.sync_viewport(
                                                         rect,
                                                         show_initially,
                                                         eff_zoom,
                                                         sync_js_zoom,
                                                     );
+                                                    tab.last_dark_canvas = Some(theme_is_dark);
                                                     tab.last_fit_scale = live_fit_scale;
                                                     tab.last_bounds = rect;
                                                     tab.last_visible = show_initially;
@@ -4536,6 +4347,12 @@ impl KarWorkbench {
                                             .on_press(cx, |wb, _, cx| {
                                                 if let Some(tab) = wb.browser.active_tab_mut() {
                                                     tab.device_landscape = !tab.device_landscape;
+                                                    tab.detected_content_width = None;
+                                                    if let Some(ref wv) = tab.webview {
+                                                        let _ = wv.eval_fire_and_forget(
+                                                            "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 24); }",
+                                                        );
+                                                    }
                                                 }
                                                 cx.notify();
                                             }),
@@ -4560,6 +4377,7 @@ impl KarWorkbench {
                     );
 
                 let device_card = div()
+                    .flex_none()
                     .rounded(px(12.))
                     .border_1()
                     .border_color(s.line_strong)
@@ -4576,12 +4394,19 @@ impl KarWorkbench {
                     .min_h_0()
                     .w_full()
                     .bg(s.tray)
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .overflow_hidden()
                     .child(stage_probe)
-                    .child(device_card)
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .p(px(14.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(device_card),
+                    )
                     .into_any_element()
             } else {
                 div()
@@ -4609,7 +4434,6 @@ impl KarWorkbench {
             .child(subtab_strip)
             .child(toolbar)
             .child(find_bar_fold)
-            .child(annotate_fold)
             .child(error_strip_fold)
             .child(loading_bar)
             .child(stage_area)

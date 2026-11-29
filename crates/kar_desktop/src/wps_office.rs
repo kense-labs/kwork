@@ -1133,9 +1133,10 @@ impl KarWorkbench {
             "word" | "docx" | "doc" => (OfficeKind::Word, "docx"),
             "excel" | "xlsx" | "sheet" | "sheets" => (OfficeKind::Excel, "xlsx"),
             "ppt" | "pptx" | "slides" | "powerpoint" => (OfficeKind::Ppt, "pptx"),
+            "markdown" | "md" | "mdx" => (OfficeKind::Markdown, "md"),
             other => {
                 return Err(format!(
-                    "不支持的文档类型 `{other}`（可选：`word`、`excel`、`ppt`）"
+                    "不支持的文档类型 `{other}`（可选：`word`、`excel`、`ppt`、`markdown`）"
                 ));
             }
         };
@@ -1254,6 +1255,15 @@ impl KarWorkbench {
                 pres.save_as(&dest)
                     .map_err(|e| format!("保存初始演示文稿失败：{e}"))?;
             }
+            OfficeKind::Markdown => {
+                let initial = if let Some(t) = title {
+                    format!("# {t}\n\n")
+                } else {
+                    "# 未命名文稿\n\n".to_owned()
+                };
+                std::fs::write(&dest, initial.as_bytes())
+                    .map_err(|e| format!("保存初始 Markdown 文稿失败：{e}"))?;
+            }
             OfficeKind::Pdf => unreachable!(),
         }
 
@@ -1338,12 +1348,7 @@ impl KarWorkbench {
         if tab.is_demo {
             return Err("演示模式文档仅用于演示，禁止直接覆盖真实文件".into());
         }
-        let ext = match tab.kind {
-            OfficeKind::Word => "docx",
-            OfficeKind::Excel => "xlsx",
-            OfficeKind::Ppt => "pptx",
-            OfficeKind::Pdf => "pdf",
-        };
+        let ext = tab.kind.default_extension();
         let workspace = self.effective_workspace_dir();
 
         if let Some(raw_path) = args
@@ -1452,6 +1457,16 @@ impl KarWorkbench {
             if let Some(first_line) = heading {
                 let stem = sanitize_filename_stem(&first_line);
                 if stem != "未命名文档" {
+                    return format!("{stem}.{ext}");
+                }
+            }
+        } else if let OfficeEditorView::Markdown(ref e) = tab.view {
+            let raw = tab.doc_name(cx);
+            if raw.starts_with("未命名")
+                && let Some(h) = e.read(cx).headings().first()
+            {
+                let stem = sanitize_filename_stem(&h.text);
+                if stem != "未命名文档" && stem != "未命名文稿" {
                     return format!("{stem}.{ext}");
                 }
             }
@@ -2216,6 +2231,30 @@ impl KarWorkbench {
                     "slides": slides,
                 })
             }),
+            OfficeEditorView::Markdown(e) => {
+                let v = e.read(cx);
+                let text = v.document_text(cx);
+                let headings: Vec<Value> = crate::markdown_doc::extract_markdown_headings(&text)
+                    .into_iter()
+                    .map(|h| {
+                        json!({
+                            "depth": h.depth,
+                            "text": h.text,
+                            "line": h.line,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "tab_id": tab.id,
+                    "kind": "MD",
+                    "document": doc_name,
+                    "path": v.path().map(|p| p.display().to_string()),
+                    "needs_save_as": v.path().is_none(),
+                    "line_count": text.lines().count().max(1),
+                    "char_count": text.chars().count(),
+                    "headings": headings,
+                })
+            }
             OfficeEditorView::Pdf(e) => {
                 let path = e
                     .read(cx)
@@ -2334,6 +2373,22 @@ impl KarWorkbench {
                         .map_err(|e| e.to_string())
                 })
             })?,
+            OfficeEditorView::Markdown(e) => {
+                let text = e.read(cx).document_text(cx);
+                let paras: Vec<docs_engine::Paragraph> = text
+                    .lines()
+                    .map(|l| docs_engine::Paragraph::new(l.trim_start_matches('#').trim()))
+                    .collect();
+                let doc = Document::from_paragraphs(if paras.is_empty() {
+                    vec![docs_engine::Paragraph::new("")]
+                } else {
+                    paras
+                });
+                with_pdf_engine(|engine| {
+                    let laid = docs_pdf::lay_out(&doc, engine);
+                    docs_pdf::write(&docs_pdf::scene(&doc, &laid)).map_err(|e| e.to_string())
+                })?
+            }
             OfficeEditorView::Pdf(e) => {
                 let path = e
                     .read(cx)

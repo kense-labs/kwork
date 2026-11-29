@@ -631,18 +631,36 @@ impl DesktopPreferences {
         prefs.code_font_size = prefs.code_font_size.clamp(11.0, 18.0);
         prefs.bottom_terminal_h = prefs.bottom_terminal_h.clamp(176.0, 640.0);
 
-        // Merge any external edits made directly to `keybindings.json`.
+        // Merge any external edits made directly to `keybindings.json`, keeping only chords
+        // that actually override the built-in default so unmodified rows stay clean.
         if let Ok(raw) = std::fs::read_to_string(Self::keybindings_json_path(store_dir))
             && let Ok(entries) = serde_json::from_str::<Vec<KeybindingFileEntry>>(&raw)
         {
             for entry in entries {
-                if !entry.command.trim().is_empty() && !entry.key.trim().is_empty() {
+                let cmd = entry.command.trim();
+                let key = entry.key.trim();
+                if cmd.is_empty() || key.is_empty() {
+                    continue;
+                }
+                let is_default = KEYBINDING_COMMANDS
+                    .iter()
+                    .find(|d| d.id == cmd)
+                    .is_some_and(|d| d.default_chord.eq_ignore_ascii_case(key));
+                if is_default {
+                    prefs.custom_keybindings.remove(cmd);
+                } else {
                     prefs
                         .custom_keybindings
-                        .insert(entry.command.trim().to_owned(), entry.key.trim().to_owned());
+                        .insert(cmd.to_owned(), key.to_owned());
                 }
             }
         }
+        prefs.custom_keybindings.retain(|cmd, key| {
+            !KEYBINDING_COMMANDS
+                .iter()
+                .find(|d| d.id == cmd.as_str())
+                .is_some_and(|d| d.default_chord.eq_ignore_ascii_case(key.trim()))
+        });
         prefs
     }
 

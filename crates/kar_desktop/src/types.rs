@@ -447,6 +447,7 @@ pub enum OfficeKind {
     Word,
     Excel,
     Ppt,
+    Markdown,
     Pdf,
 }
 
@@ -456,6 +457,7 @@ impl OfficeKind {
             Self::Word => "Word (.docx)",
             Self::Excel => "Excel (.xlsx)",
             Self::Ppt => "PPT (.pptx)",
+            Self::Markdown => "Markdown (.md)",
             Self::Pdf => "PDF (.pdf)",
         }
     }
@@ -465,7 +467,18 @@ impl OfficeKind {
             Self::Word => "DOCX",
             Self::Excel => "XLSX",
             Self::Ppt => "PPTX",
+            Self::Markdown => "MD",
             Self::Pdf => "PDF",
+        }
+    }
+
+    pub fn default_extension(self) -> &'static str {
+        match self {
+            Self::Word => "docx",
+            Self::Excel => "xlsx",
+            Self::Ppt => "pptx",
+            Self::Markdown => "md",
+            Self::Pdf => "pdf",
         }
     }
 
@@ -475,6 +488,7 @@ impl OfficeKind {
             "docx" | "doc" | "rtf" | "odt" => Some(Self::Word),
             "xlsx" | "xls" | "csv" | "ods" => Some(Self::Excel),
             "pptx" | "ppt" | "odp" => Some(Self::Ppt),
+            "md" | "markdown" | "mdx" => Some(Self::Markdown),
             "pdf" => Some(Self::Pdf),
             _ => None,
         }
@@ -513,6 +527,14 @@ pub enum SelectionLocator {
     PdfPage {
         page_index: usize,
         total_pages: usize,
+    },
+    MarkdownSection {
+        heading: String,
+        start_line: usize,
+        end_line: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byte_offsets: Option<(usize, usize)>,
+        total_lines: usize,
     },
     CodeLines {
         rel_path: PathBuf,
@@ -578,6 +600,23 @@ impl SelectionLocator {
                 page_index,
                 total_pages,
             } => format!("第 {} / {} 页", page_index + 1, (*total_pages).max(1)),
+            Self::MarkdownSection {
+                heading,
+                start_line,
+                end_line,
+                ..
+            } => {
+                let span = if start_line == end_line {
+                    format!("第 {start_line} 行")
+                } else {
+                    format!("第 {start_line}–{end_line} 行")
+                };
+                if heading.trim().is_empty() {
+                    span
+                } else {
+                    format!("{heading} · {span}")
+                }
+            }
             Self::CodeLines {
                 start_line,
                 end_line,
@@ -745,6 +784,19 @@ impl SelectionTarget {
                 page_index,
                 total_pages,
             } => format!("PDF 页码: 第 {} 页（共 {} 页）", page_index + 1, total_pages),
+            SelectionLocator::MarkdownSection {
+                heading,
+                start_line,
+                end_line,
+                total_lines,
+                ..
+            } => {
+                if heading.is_empty() {
+                    format!("Markdown 行范围: 第 {start_line}–{end_line} 行（共 {total_lines} 行）")
+                } else {
+                    format!("Markdown 章节 `{heading}` · 第 {start_line}–{end_line} 行（共 {total_lines} 行）")
+                }
+            }
             SelectionLocator::CodeLines { language, .. } => format!("语言: {language}"),
             SelectionLocator::WebElement { selector, .. } => format!("选择器: `{selector}`"),
         };

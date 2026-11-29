@@ -31,10 +31,10 @@ use crate::{
         soft_button, soft_button_sm, text_button_sm,
     },
     ui_primitives::{
-        CTRL_H, CTRL_SM_H, FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_XS, R_CTRL, R_PILL, R_SM, R_XS,
-        StudioPalette, card_box, mono_font, render_kar_brand_lockup, render_kbd, search_input_box,
-        settings_divider, settings_input_action_row, settings_page_shell, settings_row_item, settings_section_title,
-        sub_card_box, tnum_features,
+        CTRL_H, CTRL_SM_H, FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_XS, R_CARD, R_CTRL, R_PILL, R_SM,
+        R_XS, StudioPalette, card_box, mono_font, render_kar_brand_lockup, render_kbd,
+        search_input_box, settings_divider, settings_input_action_row, settings_page_shell,
+        settings_row_item, settings_section_title, sub_card_box, tnum_features,
     },
     workbench::KarWorkbench,
 };
@@ -729,7 +729,9 @@ impl KarWorkbench {
         let platform = ShortcutPlatform::detected();
 
         let kb_json_path = DesktopPreferences::keybindings_json_path(&self.config.chat_dir);
-        let has_custom = !self.prefs.custom_keybindings.is_empty();
+        let has_custom = KEYBINDING_COMMANDS
+            .iter()
+            .any(|d| !self.prefs.effective_chord(d.id).eq_ignore_ascii_case(d.default_chord));
 
         let top_bar = div()
             .w_full()
@@ -795,13 +797,15 @@ impl KarWorkbench {
             }
             let cat = def.category(loc);
             if cat != last_cat {
-                if shown > 0 {
+                let first_in_card = shown == 0;
+                if !first_in_card {
                     list_card = list_card.child(settings_divider(s));
                 }
                 list_card = list_card.child(
                     div()
                         .px(px(16.))
                         .py(px(8.))
+                        .when(first_in_card, |d| d.rounded_t(px((R_CARD - 1.).max(0.))))
                         .bg(s.tray)
                         .text_size(s.font_size(FS_META))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -815,7 +819,7 @@ impl KarWorkbench {
             shown += 1;
 
             let is_rec = active_rec.as_deref() == Some(def.id);
-            let is_modified = self.prefs.custom_keybindings.contains_key(def.id);
+            let is_modified = !chord.eq_ignore_ascii_case(def.default_chord);
             let conflict = self.prefs.find_conflict(def.id, &chord);
             let cmd_id = def.id.to_owned();
             let cmd_for_reset = def.id.to_owned();
@@ -845,18 +849,6 @@ impl KarWorkbench {
                                     .text_color(s.ink)
                                     .child(def.label(loc)),
                             )
-                            .when(is_modified, |d| {
-                                d.child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(R_PILL))
-                                        .bg(s.pro.accent_soft)
-                                        .text_size(s.font_size(FS_TAG))
-                                        .text_color(s.pro.accent_info)
-                                        .child(loc.pick("已自定义", "Modified")),
-                                )
-                            })
                             .when_some(conflict, |d, other| {
                                 d.child(
                                     div()

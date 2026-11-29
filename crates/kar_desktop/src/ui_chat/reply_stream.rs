@@ -537,9 +537,24 @@ impl RenderOnce for ReplyMarkdown {
             .list_style(StyleRefinement::default().text_color(s.muted))
             .on_link_click(move |href, _, win, cx| {
                 let url = href.as_ref();
-                if let Some(local_path) = url.strip_prefix("file://") {
-                    let clean = local_path.split('#').next().unwrap_or(local_path);
-                    let _ = std::process::Command::new("open").arg(clean).spawn();
+                if url.starts_with("file://") {
+                    let without_frag = url.split('#').next().unwrap_or(url);
+                    let resolved_path = url::Url::parse(without_frag)
+                        .ok()
+                        .and_then(|u| u.to_file_path().ok())
+                        .unwrap_or_else(|| {
+                            PathBuf::from(without_frag.trim_start_matches("file://"))
+                        });
+                    if resolved_path.is_file()
+                        && workbench
+                            .update(cx, |wb, cx| {
+                                wb.open_workspace_any_file(resolved_path.clone(), win, cx);
+                            })
+                            .is_ok()
+                    {
+                        return;
+                    }
+                    let _ = std::process::Command::new("open").arg(resolved_path).spawn();
                 } else if (url.starts_with("http://") || url.starts_with("https://"))
                     && workbench
                         .update(cx, |wb, cx| wb.open_url_in_browser(url, false, win, cx))

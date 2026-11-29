@@ -623,7 +623,7 @@ pub fn render_side_question_icon(side: f32, color: Hsla) -> AnyElement {
 /// Line icon for a kind of document.
 pub fn render_doc_outline_icon(kind: OfficeKind, side: f32, color: Hsla) -> AnyElement {
     let path = match kind {
-        OfficeKind::Word => SVG_DOC_CHIP,
+        OfficeKind::Word | OfficeKind::Markdown => SVG_DOC_CHIP,
         OfficeKind::Excel => SVG_SHEET_CHIP,
         OfficeKind::Ppt => SVG_SLIDE_CHIP,
         OfficeKind::Pdf => SVG_PDF_CHIP,
@@ -872,12 +872,13 @@ pub fn render_file_ext_badge(ext_or_path: &str, s: &StudioPalette, cx: &App) -> 
         .child(short)
 }
 
-/// The W / X / P / F square that says what kind of document something is.
+/// The W / X / P / M / F square that says what kind of document something is.
 pub fn render_office_chip(kind: OfficeKind, s: &StudioPalette) -> Div {
     let (bg, fg, letter) = match kind {
         OfficeKind::Word => (s.pro.accent_soft, s.pro.accent_info, "W"),
         OfficeKind::Excel => (s.pro.green_soft, s.pro.green_ink, "X"),
         OfficeKind::Ppt => (s.pro.amber_soft, s.pro.amber_ink, "P"),
+        OfficeKind::Markdown => (s.soft, s.ink, "M"),
         OfficeKind::Pdf => (s.pro.red_soft, s.pro.red_ink, "F"),
     };
     div()

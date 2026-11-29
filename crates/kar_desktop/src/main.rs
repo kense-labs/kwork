@@ -94,11 +94,15 @@ struct CliOptions {
     open_settings_tab: Option<SettingsTab>,
     open_files_tab: bool,
     browser_mobile: bool,
+    browser_full: bool,
     browser_console: bool,
     browser_inspect: bool,
+    browser_inspect_popover: bool,
     browser_pin_element: bool,
     browser_multi_tabs: bool,
     open_doc_add_menu: bool,
+    doc_tab_menu: bool,
+    md_outline: bool,
     expand_git_diff: bool,
     enable_worktree_mode: bool,
     open_runtime_popover: bool,
@@ -142,11 +146,15 @@ fn parse_cli() -> CliOptions {
     let mut open_settings_tab = None;
     let mut open_files_tab = false;
     let mut browser_mobile = false;
+    let mut browser_full = false;
     let mut browser_console = false;
     let mut browser_inspect = false;
+    let mut browser_inspect_popover = false;
     let mut browser_pin_element = false;
     let mut browser_multi_tabs = false;
     let mut open_doc_add_menu = false;
+    let mut doc_tab_menu = false;
+    let mut md_outline = false;
     let mut expand_git_diff = false;
     let mut enable_worktree_mode = false;
     let mut open_runtime_popover = false;
@@ -242,6 +250,10 @@ fn parse_cli() -> CliOptions {
                 wb.open_browser_tab = true;
                 browser_mobile = true;
             }
+            "--browser-full" => {
+                wb.open_browser_tab = true;
+                browser_full = true;
+            }
             "--browser-console" => {
                 wb.open_browser_tab = true;
                 browser_console = true;
@@ -249,6 +261,10 @@ fn parse_cli() -> CliOptions {
             "--browser-inspect" => {
                 wb.open_browser_tab = true;
                 browser_inspect = true;
+            }
+            "--browser-inspect-popover" => {
+                wb.open_browser_tab = true;
+                browser_inspect_popover = true;
             }
             "--browser-pin-element" => {
                 wb.open_browser_tab = true;
@@ -260,6 +276,12 @@ fn parse_cli() -> CliOptions {
             }
             "--open-doc-add-menu" => {
                 open_doc_add_menu = true;
+            }
+            "--doc-tab-menu" => {
+                doc_tab_menu = true;
+            }
+            "--md-outline" => {
+                md_outline = true;
             }
             "--open-terminal-tab" => {
                 wb.open_terminal_tab = true;
@@ -462,11 +484,15 @@ fn parse_cli() -> CliOptions {
         open_settings_tab,
         open_files_tab,
         browser_mobile,
+        browser_full,
         browser_console,
         browser_inspect,
+        browser_inspect_popover,
         browser_pin_element,
         browser_multi_tabs,
         open_doc_add_menu,
+        doc_tab_menu,
+        md_outline,
         expand_git_diff,
         enable_worktree_mode,
         open_runtime_popover,
@@ -569,11 +595,15 @@ fn main() {
         let open_set_tab = opts.open_settings_tab;
         let open_files = opts.open_files_tab;
         let br_mobile = opts.browser_mobile;
+        let br_full = opts.browser_full;
         let br_console = opts.browser_console;
         let br_inspect = opts.browser_inspect;
+        let br_inspect_pop = opts.browser_inspect_popover;
         let br_pin = opts.browser_pin_element;
         let br_multi = opts.browser_multi_tabs;
         let doc_add_menu = opts.open_doc_add_menu;
+        let open_doc_tab_menu = opts.doc_tab_menu;
+        let open_md_outline = opts.md_outline;
         let exp_git_diff = opts.expand_git_diff;
         let enable_wt = opts.enable_worktree_mode;
         let open_rt_pop = opts.open_runtime_popover;
@@ -595,11 +625,15 @@ fn main() {
             || open_set_tab.is_some()
             || open_files
             || br_mobile
+            || br_full
             || br_console
             || br_inspect
+            || br_inspect_pop
             || br_pin
             || br_multi
             || doc_add_menu
+            || open_doc_tab_menu
+            || open_md_outline
             || exp_git_diff
             || enable_wt
             || open_rt_pop
@@ -701,10 +735,13 @@ fn main() {
                             wb.select_brief_revision(rev, cx);
                         }
                         if br_mobile {
-                            if let Some(tab) = wb.browser.active_tab_mut() {
-                                tab.viewport = kar_desktop::ui_browser::BrowserViewportPreset::Mobile;
-                            }
-                            cx.notify();
+                            wb.set_browser_viewport(
+                                kar_desktop::ui_browser::BrowserViewportPreset::Mobile,
+                                cx,
+                            );
+                        }
+                        if br_full {
+                            wb.set_browser_full_stage(true, cx);
                         }
                         if br_console {
                             wb.browser.console_open = true;
@@ -712,6 +749,30 @@ fn main() {
                         }
                         if br_inspect {
                             wb.toggle_browser_inspect_mode(cx);
+                        }
+                        if br_inspect_pop {
+                            wb.toggle_browser_inspect_mode(cx);
+                            if let Some(tab) = wb.browser.active_tab()
+                                && let Some(ref wv) = tab.webview
+                            {
+                                let _ = wv.eval_fire_and_forget(
+                                    r#"(function() {
+                                        if (window.__kwrokSetInspectMode) window.__kwrokSetInspectMode(true);
+                                        const el = document.querySelector('a, button, h1, h2, input') || document.body;
+                                        if (el) {
+                                            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                                            const host = document.getElementById('__kwrok_pins_host__');
+                                            if (host && host.shadowRoot) {
+                                                const ta = host.shadowRoot.querySelector('textarea');
+                                                if (ta) {
+                                                    ta.value = '把这个按钮改成主色调圆角胶囊样式，并优化点击动效';
+                                                    ta.dispatchEvent(new Event('input', { bubbles: true }));
+                                                }
+                                            }
+                                        }
+                                    })()"#,
+                                );
+                            }
                         }
                         if br_pin {
                             let url = wb
@@ -777,12 +838,34 @@ fn main() {
                             wb.open_menu = Some(Menu::DocAdd);
                             cx.notify();
                         }
+                        if open_doc_tab_menu
+                            && let Some(idx) = wb.active_office_tab
+                            && let Some(tab) = wb.office_tabs.get(idx)
+                        {
+                            wb.open_menu = Some(Menu::OfficeTabActions(tab.id));
+                            cx.notify();
+                        }
+                        if open_md_outline
+                            && let Some(idx) = wb.active_office_tab
+                            && let Some(tab) = wb.office_tabs.get(idx)
+                            && let kar_desktop::office_host::OfficeEditorView::Markdown(ref md) =
+                                tab.view
+                        {
+                            md.update(cx, |doc, cx| doc.toggle_outline(cx));
+                        }
                     });
                     window.refresh();
                     window.draw(cx).clear(cx);
                 });
                 cx.background_executor()
                     .timer(Duration::from_millis(320))
+                    .await;
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
                     .await;
                 let _ = win_handle.update(cx, |_, window, cx| {
                     window.refresh();

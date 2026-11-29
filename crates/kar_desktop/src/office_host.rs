@@ -13,7 +13,10 @@ use sheets_ui::SheetsView;
 use slides_engine::{Focus as SlideFocus, LINE_BREAK, Presentation, ShapeKind};
 use slides_ui::SlidesView;
 
-use crate::types::{OfficeKind, SelectionLocator, SelectionTarget};
+use crate::{
+    markdown_doc::MarkdownDocView,
+    types::{OfficeKind, SelectionLocator, SelectionTarget},
+};
 
 const EMU_PER_CM: f64 = 360_000.0;
 
@@ -22,6 +25,7 @@ pub enum OfficeEditorView {
     Word(Entity<DocsView>),
     Excel(Entity<SheetsView>),
     Ppt(Entity<SlidesView>),
+    Markdown(Entity<MarkdownDocView>),
     Pdf(Entity<PdfView>),
 }
 
@@ -55,6 +59,9 @@ impl OfficeTab {
             }
             OfficeKind::Ppt => {
                 OfficeEditorView::Ppt(cx.new(|cx| SlidesView::new(Some(path), window, cx)))
+            }
+            OfficeKind::Markdown => {
+                OfficeEditorView::Markdown(cx.new(|cx| MarkdownDocView::new(Some(path), window, cx)))
             }
             OfficeKind::Pdf => {
                 OfficeEditorView::Pdf(cx.new(|cx| PdfView::new(Some(path), window, cx)))
@@ -130,6 +137,18 @@ impl OfficeTab {
                 }
                 OfficeEditorView::Ppt(ent)
             }
+            OfficeKind::Markdown => {
+                let ent = cx.new(|cx| MarkdownDocView::new(None, window, cx));
+                ent.update(cx, |v, cx| {
+                    let name = if zh {
+                        format!("未命名文稿{suffix}.md")
+                    } else {
+                        format!("Untitled{suffix}.md")
+                    };
+                    v.set_untitled_name(name, cx);
+                });
+                OfficeEditorView::Markdown(ent)
+            }
             OfficeKind::Pdf => {
                 OfficeEditorView::Pdf(cx.new(|cx| PdfView::new(None, window, cx)))
             }
@@ -148,6 +167,7 @@ impl OfficeTab {
             OfficeEditorView::Word(e) => e.clone().into(),
             OfficeEditorView::Excel(e) => e.clone().into(),
             OfficeEditorView::Ppt(e) => e.clone().into(),
+            OfficeEditorView::Markdown(e) => e.clone().into(),
             OfficeEditorView::Pdf(e) => e.clone().into(),
         }
     }
@@ -157,6 +177,7 @@ impl OfficeTab {
             OfficeEditorView::Word(e) => e.read(cx).doc_name(cx),
             OfficeEditorView::Excel(e) => e.read(cx).doc_name(cx),
             OfficeEditorView::Ppt(e) => e.read(cx).doc_name(cx),
+            OfficeEditorView::Markdown(e) => e.read(cx).doc_name(),
             OfficeEditorView::Pdf(e) => e.read(cx).doc_name(cx),
         };
         if self.is_demo && !raw.starts_with("[演示]") {
@@ -166,11 +187,22 @@ impl OfficeTab {
         }
     }
 
+    pub fn set_untitled_name(&self, name: String, cx: &mut App) {
+        match &self.view {
+            OfficeEditorView::Word(e) => e.update(cx, |v, cx| v.set_untitled_name(name, cx)),
+            OfficeEditorView::Excel(e) => e.update(cx, |v, cx| v.set_untitled_name(name, cx)),
+            OfficeEditorView::Ppt(e) => e.update(cx, |v, cx| v.set_untitled_name(name, cx)),
+            OfficeEditorView::Markdown(e) => e.update(cx, |v, cx| v.set_untitled_name(name, cx)),
+            OfficeEditorView::Pdf(e) => e.update(cx, |v, cx| v.set_untitled_name(name, cx)),
+        }
+    }
+
     pub fn path(&self, cx: &App) -> Option<PathBuf> {
         match &self.view {
             OfficeEditorView::Word(e) => e.read(cx).path(cx),
             OfficeEditorView::Excel(e) => e.read(cx).path(cx),
             OfficeEditorView::Ppt(e) => e.read(cx).path(cx),
+            OfficeEditorView::Markdown(e) => e.read(cx).path(),
             OfficeEditorView::Pdf(e) => e.read(cx).path(cx),
         }
     }
@@ -180,6 +212,7 @@ impl OfficeTab {
             OfficeEditorView::Word(e) => e.read(cx).is_dirty(cx),
             OfficeEditorView::Excel(e) => e.read(cx).is_dirty(cx),
             OfficeEditorView::Ppt(e) => e.read(cx).is_dirty(cx),
+            OfficeEditorView::Markdown(e) => !self.is_demo && e.read(cx).is_dirty(),
             OfficeEditorView::Pdf(e) => !self.is_demo && e.read(cx).is_dirty(cx),
         }
     }
@@ -189,6 +222,7 @@ impl OfficeTab {
             OfficeEditorView::Word(e) => e.read(cx).revision(cx),
             OfficeEditorView::Excel(e) => e.read(cx).revision(cx),
             OfficeEditorView::Ppt(e) => e.read(cx).revision(cx),
+            OfficeEditorView::Markdown(e) => e.read(cx).revision(),
             OfficeEditorView::Pdf(e) => e.read(cx).revision(cx),
         }
     }
@@ -196,9 +230,10 @@ impl OfficeTab {
     pub fn is_busy(&self, cx: &App) -> bool {
         match &self.view {
             OfficeEditorView::Excel(e) => e.read(cx).is_busy(),
-            OfficeEditorView::Word(_) | OfficeEditorView::Ppt(_) | OfficeEditorView::Pdf(_) => {
-                false
-            }
+            OfficeEditorView::Word(_)
+            | OfficeEditorView::Ppt(_)
+            | OfficeEditorView::Markdown(_)
+            | OfficeEditorView::Pdf(_) => false,
         }
     }
 
@@ -207,18 +242,34 @@ impl OfficeTab {
             OfficeEditorView::Word(e) => e.read(cx).agent_read(|doc, _| doc.needs_save_as()),
             OfficeEditorView::Excel(e) => e.read(cx).agent_read(cx, |book, _| book.path().is_none()),
             OfficeEditorView::Ppt(e) => e.read(cx).agent_read(|pres, _| pres.needs_save_as()),
+            OfficeEditorView::Markdown(e) => e.read(cx).path().is_none(),
             OfficeEditorView::Pdf(e) => e.read(cx).path(cx).is_none(),
         }
     }
 
     pub fn default_save_filename(&self, cx: &App) -> String {
         let raw = self.doc_name(cx);
-        let ext = match self.kind {
-            OfficeKind::Word => "docx",
-            OfficeKind::Excel => "xlsx",
-            OfficeKind::Ppt => "pptx",
-            OfficeKind::Pdf => "pdf",
-        };
+        let ext = self.kind.default_extension();
+        if raw.starts_with("未命名")
+            && let OfficeEditorView::Markdown(ref e) = self.view
+            && let Some(h) = e.read(cx).headings().first()
+        {
+            let h_clean: String = h
+                .text
+                .chars()
+                .map(|c| {
+                    if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let h_trim = h_clean.trim();
+            if !h_trim.is_empty() && !h_trim.starts_with("未命名") {
+                return format!("{h_trim}.{ext}");
+            }
+        }
         let stem = std::path::Path::new(&raw)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -232,6 +283,7 @@ impl OfficeTab {
             OfficeEditorView::Word(e) => e.read(cx).status(),
             OfficeEditorView::Excel(e) => e.read(cx).status(),
             OfficeEditorView::Ppt(e) => e.read(cx).status(),
+            OfficeEditorView::Markdown(e) => e.read(cx).status(),
             OfficeEditorView::Pdf(e) => e.read(cx).status(),
         }
     }
@@ -254,6 +306,10 @@ impl OfficeTab {
                 let loc = e.read(cx).location();
                 (!loc.trim().is_empty()).then_some(loc)
             }
+            OfficeEditorView::Markdown(e) => {
+                let loc = e.read(cx).location(cx);
+                (!loc.trim().is_empty()).then_some(loc)
+            }
             OfficeEditorView::Pdf(e) => {
                 let loc = e.read(cx).location();
                 (!loc.trim().is_empty()).then_some(loc)
@@ -266,6 +322,7 @@ impl OfficeTab {
             OfficeEditorView::Word(e) => e.update(cx, |v, cx| v.focus(window, cx)),
             OfficeEditorView::Excel(e) => e.update(cx, |v, cx| v.focus(window, cx)),
             OfficeEditorView::Ppt(e) => e.update(cx, |v, cx| v.focus(window, cx)),
+            OfficeEditorView::Markdown(e) => e.update(cx, |v, cx| v.focus(window, cx)),
             OfficeEditorView::Pdf(e) => e.update(cx, |v, cx| v.focus(window, cx)),
         }
     }
@@ -285,6 +342,7 @@ impl OfficeTab {
             OfficeEditorView::Word(e) => e.update(cx, |v, cx| v.agent_save(None, window, cx)),
             OfficeEditorView::Excel(e) => e.update(cx, |v, cx| v.agent_save(None, window, cx)),
             OfficeEditorView::Ppt(e) => e.update(cx, |v, cx| v.agent_save(None, window, cx)),
+            OfficeEditorView::Markdown(e) => e.update(cx, |v, cx| v.agent_save(None, window, cx)),
             OfficeEditorView::Pdf(e) => {
                 e.update(cx, |v, cx| v.save_doc(window, cx));
                 Ok(self.doc_name(cx))
@@ -308,6 +366,9 @@ impl OfficeTab {
                 })
             }
             OfficeEditorView::Ppt(e) => e.update(cx, |v, cx| v.agent_save(Some(dest), window, cx)),
+            OfficeEditorView::Markdown(e) => {
+                e.update(cx, |v, cx| v.agent_save(Some(dest), window, cx))
+            }
             OfficeEditorView::Pdf(e) => {
                 if let Some(src) = e.read(cx).path(cx) {
                     std::fs::copy(&src, dest)?;
@@ -448,6 +509,25 @@ impl OfficeTab {
                     }
                 })
             }
+            OfficeEditorView::Markdown(e) => {
+                let (heading, start_line, end_line, byte_offsets, total_lines, excerpt) =
+                    e.read(cx).capture_selection_parts(cx);
+                SelectionTarget {
+                    tab_id: self.id,
+                    file_path,
+                    doc_name,
+                    kind: OfficeKind::Markdown,
+                    base_revision,
+                    locator: SelectionLocator::MarkdownSection {
+                        heading,
+                        start_line,
+                        end_line,
+                        byte_offsets,
+                        total_lines,
+                    },
+                    excerpt,
+                }
+            }
             OfficeEditorView::Pdf(e) => {
                 let v = e.read(cx);
                 let page_index = v.current_page();
@@ -543,8 +623,27 @@ impl OfficeTab {
                     v.focus(window, cx);
                 });
             }
+            (OfficeEditorView::Markdown(e), SelectionLocator::MarkdownSection { .. }) => {
+                e.update(cx, |v, cx| v.focus(window, cx));
+            }
             _ => {}
         }
+    }
+
+    pub fn replace_markdown_lines(
+        &self,
+        start_line: usize,
+        end_line: usize,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        let OfficeEditorView::Markdown(e) = &self.view else {
+            bail!("当前标签不是 Markdown 文档");
+        };
+        e.update(cx, |v, cx| {
+            v.replace_line_span(start_line, end_line, new_text, window, cx)
+        })
     }
 
     pub fn replace_word_paragraph(
@@ -739,6 +838,31 @@ pub(crate) fn working_sample(dir: &Path, filename: &str) -> Result<PathBuf> {
         "sample_minutes.docx" => include_bytes!("../../../tests/corpus/docx/minutes.docx"),
         "sample_formulas.xlsx" => include_bytes!("../../../tests/corpus/xlsx/01_formulas.xlsx"),
         "sample_deck.pptx" => include_bytes!("../../../tests/corpus/pptx/deck.pptx"),
+        "sample_guide.md" => r#"# Kwork 产品研发技术方案
+
+> 这是一份原生 Markdown 协同文稿示例，支持实时双栏排版、大纲跳转、表格与代码块。
+
+## 1. 核心目标
+
+- **极致流畅交互**：120Hz 原生 GPUI 硬件加速渲染与零闪屏过渡。
+- **全格式办公协同**：Word、Excel、PowerPoint、Markdown 与 PDF 同等深度编辑。
+- **人机无缝共创**：选中任意章节即可点击上方「引用到对话」或「AI 润色」。
+
+## 2. 里程碑排期
+
+| 阶段 | 核心交付物 | 负责人 | 状态 |
+| :--- | :--- | :--- | :--- |
+| M1 | 架构设计与原型验证 | 平台组 | 已完成 |
+| M2 | 浏览器与 Markdown 工作室 | 桌面组 | 进行中 |
+| M3 | 自动化验收与正式发布 | 质量组 | 待启动 |
+
+## 3. 待办清单
+
+- [x] 完成内置 Aster Harness API 设置面板
+- [x] 支持文稿标签页与侧边栏右键直接重命名
+- [ ] 输出最终版本发布说明
+"#
+        .as_bytes(),
         _ => bail!("未知示例文件 {filename}"),
     };
     let path = dir.join(filename);

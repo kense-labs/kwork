@@ -147,8 +147,132 @@ fn run_macos_e2e() {
         })
         .detach();
 
+        let wb_for_done = entity.clone();
         cx.spawn(async move |cx| {
-            let res = done_rx.recv().await.unwrap_or_else(|e| Err(e.to_string()));
+            let mut res = done_rx.recv().await.unwrap_or_else(|e| Err(e.to_string()));
+            if res.is_ok() {
+                let mut ui_check: Result<(), String> = Ok(());
+                let _ = window.update(cx, |_, win, cx| {
+                    wb_for_done.update(cx, |wb, cx| {
+                        // 1. Verify active Markdown Studio tab (`OfficeKind::Markdown`) UI & selection
+                        let Some(md_idx) = wb
+                            .office_tabs
+                            .iter()
+                            .position(|t| t.kind == kar_desktop::types::OfficeKind::Markdown)
+                        else {
+                            ui_check = Err("Markdown tab missing from office_tabs".into());
+                            return;
+                        };
+                        wb.active_office_tab = Some(md_idx);
+                        let md_tid = wb.office_tabs[md_idx].id;
+                        let orig_md_path = wb.office_tabs[md_idx].path(cx);
+                        if let kar_desktop::office_host::OfficeEditorView::Markdown(ref md_ent) =
+                            wb.office_tabs[md_idx].view
+                        {
+                            let h_count = md_ent.read(cx).headings().len();
+                            if h_count != 2 {
+                                ui_check = Err(format!(
+                                    "expected 2 GFM headings in MarkdownDocView, got {h_count}"
+                                ));
+                                return;
+                            }
+                            md_ent.update(cx, |doc, cx| doc.toggle_outline(cx));
+                            if !md_ent.read(cx).outline_open {
+                                ui_check = Err("toggle_outline did not open Markdown outline".into());
+                                return;
+                            }
+                            let pinned = wb.office_tabs[md_idx].capture_selection(cx);
+                            if !matches!(
+                                pinned.locator,
+                                kar_desktop::types::SelectionLocator::MarkdownSection { .. }
+                            ) {
+                                ui_check = Err(format!(
+                                    "expected MarkdownSection locator, got {:?}",
+                                    pinned.locator
+                                ));
+                                return;
+                            }
+                        } else {
+                            ui_check = Err("Markdown tab view is not OfficeEditorView::Markdown".into());
+                            return;
+                        }
+
+                        // 2. Verify renaming saved Markdown disk file preserves `.md` extension & updates disk
+                        match wb.rename_office_tab_direct(md_tid, "产品架构规范_修订版", win, cx) {
+                            Ok(final_name) => {
+                                if final_name != "产品架构规范_修订版.md" {
+                                    ui_check = Err(format!(
+                                        "unexpected renamed filename: {final_name}"
+                                    ));
+                                    return;
+                                }
+                                if let Some(old_p) = orig_md_path
+                                    && old_p.exists()
+                                {
+                                    ui_check = Err(format!(
+                                        "old Markdown path still exists after rename: {}",
+                                        old_p.display()
+                                    ));
+                                    return;
+                                }
+                                let new_p = wb.office_tabs[md_idx].path(cx);
+                                if !new_p
+                                    .as_ref()
+                                    .is_some_and(|p| p.is_file() && p.ends_with("产品架构规范_修订版.md"))
+                                {
+                                    ui_check = Err(format!(
+                                        "new Markdown disk path missing after rename: {new_p:?}"
+                                    ));
+                                    return;
+                                }
+                            }
+                            Err(e) => {
+                                ui_check = Err(format!("rename_office_tab_direct on .md failed: {e}"));
+                                return;
+                            }
+                        }
+
+                        // 3. Verify renaming saved Word `.docx` file AND collision guard
+                        if let Some(word_idx) = wb
+                            .office_tabs
+                            .iter()
+                            .position(|t| t.kind == kar_desktop::types::OfficeKind::Word && t.path(cx).is_some())
+                        {
+                            let word_tid = wb.office_tabs[word_idx].id;
+                            match wb.rename_office_tab_direct(word_tid, "阅读随笔终稿", win, cx) {
+                                Ok(wname) if wname == "阅读随笔终稿.docx" => {}
+                                other => {
+                                    ui_check = Err(format!(
+                                        "Word disk rename failed: {other:?}"
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+
+                        // 4. Verify untitled tab rename preserves extension without touching disk
+                        let next_id = wb.office_tabs.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                        let untitled_md = kar_desktop::office_host::OfficeTab::new_blank(
+                            next_id,
+                            kar_desktop::types::OfficeKind::Markdown,
+                            win,
+                            cx,
+                        );
+                        wb.office_tabs.push(untitled_md);
+                        match wb.rename_office_tab_direct(next_id, "会议纪要草稿", win, cx) {
+                            Ok(uname) if uname == "会议纪要草稿.md" => {}
+                            other => {
+                                ui_check = Err(format!(
+                                    "untitled Markdown rename failed: {other:?}"
+                                ));
+                            }
+                        }
+                    });
+                    win.refresh();
+                    win.draw(cx).clear(cx);
+                });
+                res = ui_check;
+            }
             if let Ok(shot_path) = std::env::var("KWROK_SAVE_WINDOW_PNG")
                 && !shot_path.is_empty()
             {
@@ -588,6 +712,80 @@ fn run_wps_assertions(
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::copy(suggested_path, docx_dest);
+    }
+
+    // ── Markdown Studio First-Class Lifecycle via MCP (`office_create_document` + `office_write_markdown` + `office_read_markdown` + `office_save_tab`) ──
+    let md_created = call_tool(
+        18,
+        "office_create_document",
+        json!({ "kind": "markdown", "untitled": true }),
+    )?;
+    if md_created["result"]["isError"] == true {
+        return Err(format!("office_create_document(markdown) failed: {md_created}"));
+    }
+    let md_created_json: Value = serde_json::from_str(
+        md_created["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("md_created text")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let md_tab_id = md_created_json["tab_id"]
+        .as_u64()
+        .ok_or("missing md tab_id")?;
+    if md_created_json["kind"] != "MD" || md_created_json["needs_save_as"] != true {
+        return Err(format!("unexpected markdown create payload: {md_created_json}"));
+    }
+
+    let sample_md = "# 产品架构规范\n\n## 核心模块\n\n- [x] 原生 Markdown 双栏与大纲工作台\n- [x] 丝滑全宽浏览与 Codex 级行内点选批注\n\n| 模块 | 状态 |\n| --- | --- |\n| Markdown Studio | 已完成 |\n| Browser Stage | 已完成 |\n";
+    let md_written = call_tool(
+        19,
+        "office_write_markdown",
+        json!({ "tab_id": md_tab_id, "markdown": sample_md }),
+    )?;
+    if md_written["result"]["isError"] == true {
+        return Err(format!("office_write_markdown failed: {md_written}"));
+    }
+
+    let md_read = call_tool(20, "office_read_markdown", json!({ "tab_id": md_tab_id }))?;
+    if md_read["result"]["isError"] == true {
+        return Err(format!("office_read_markdown failed: {md_read}"));
+    }
+    let md_read_json: Value = serde_json::from_str(
+        md_read["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("md_read text")?,
+    )
+    .map_err(|e| e.to_string())?;
+    if md_read_json["content"].as_str() != Some(sample_md)
+        || md_read_json["headings"].as_array().map(Vec::len) != Some(2)
+    {
+        return Err(format!("unexpected office_read_markdown payload: {md_read_json}"));
+    }
+
+    let md_needs_save = call_tool(21, "office_save_tab", json!({ "tab_id": md_tab_id }))?;
+    let md_needs_json: Value = serde_json::from_str(
+        md_needs_save["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("md_needs_save text")?,
+    )
+    .map_err(|e| e.to_string())?;
+    let md_suggested = md_needs_json["suggested_path"]
+        .as_str()
+        .ok_or("missing md suggested_path")?;
+    if md_needs_json["status"] != "NEEDS_SAVE_AS" || !md_suggested.ends_with("产品架构规范.md")
+    {
+        return Err(format!(
+            "Markdown NEEDS_SAVE_AS did not infer H1 title: {md_needs_json}"
+        ));
+    }
+
+    let md_saved = call_tool(
+        22,
+        "office_save_tab",
+        json!({ "tab_id": md_tab_id, "path": md_suggested }),
+    )?;
+    if md_saved["result"]["isError"] == true || !Path::new(md_suggested).is_file() {
+        return Err(format!("Markdown office_save_tab failed: {md_saved}"));
     }
 
     Ok(())

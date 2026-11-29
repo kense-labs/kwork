@@ -95,6 +95,7 @@ pub(crate) fn extract_office_readable_lines(full_path: &Path, is_new: bool) -> O
     }
     let prefix = if is_new { "+" } else { " " };
     match kind {
+        OfficeKind::Markdown => return None,
         OfficeKind::Word => {
             let doc = docs_engine::Document::open(full_path).ok()?;
             let mut out = Vec::new();

@@ -26,6 +26,8 @@ pub struct Item {
     content: Option<AnyElement>,
     close: Option<Tactile>,
     select: Select,
+    secondary: Option<Select>,
+    popup: Option<AnyElement>,
 }
 
 impl Item {
@@ -46,6 +48,8 @@ impl Item {
             select: Rc::new(move |win, cx| {
                 let _ = view.update(cx, |view, cx| action(view, win, cx));
             }),
+            secondary: None,
+            popup: None,
         }
     }
 
@@ -56,6 +60,23 @@ impl Item {
 
     pub fn close(mut self, close: Tactile) -> Self {
         self.close = Some(close);
+        self
+    }
+
+    pub fn on_right_click<V: 'static>(
+        mut self,
+        cx: &Context<V>,
+        action: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    ) -> Self {
+        let view = cx.weak_entity();
+        self.secondary = Some(Rc::new(move |win, cx| {
+            let _ = view.update(cx, |view, cx| action(view, win, cx));
+        }));
+        self
+    }
+
+    pub fn popup(mut self, popup: AnyElement) -> Self {
+        self.popup = Some(popup);
         self
     }
 }
@@ -234,6 +255,8 @@ impl RenderOnce for SelectionStrip {
                     press_focus.focus(win, cx);
                 }
             }));
+            let secondary = item.secondary;
+            let popup = item.popup;
             strip = strip.child(
                 div()
                     .relative()
@@ -241,8 +264,15 @@ impl RenderOnce for SelectionStrip {
                     .flex()
                     .items_center()
                     .group(group.clone())
+                    .when_some(secondary, |d, right_fn| {
+                        d.on_mouse_down(MouseButton::Right, move |_, win, cx| {
+                            cx.stop_propagation();
+                            right_fn(win, cx);
+                        })
+                    })
                     .when(item.selected, |d| d.child(pro_mark_selected(&sensor)))
                     .child(button)
+                    .when_some(popup, |d, menu_el| d.child(menu_el))
                     .when_some(item.close, |d, mut close| {
                         close.tab_stop = item.selected;
                         if has_other_tabs && let Some(action) = close.on_click.take() {

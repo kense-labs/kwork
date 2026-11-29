@@ -18,10 +18,12 @@ pub struct LogicalRect {
     pub height: f32,
 }
 
-/// Captured PNG frame from the live system WebView.
+/// Captured frame from the live system WebView (either full Retina PNG for AI attachments,
+/// or zero-compression raw BGRA8 pixels for `<1ms` 120fps GPUI backing textures).
 #[derive(Clone, Debug)]
 pub struct CapturedSnapshot {
     pub png_bytes: Vec<u8>,
+    pub bgra_bytes: Option<Vec<u8>>,
     pub width: u32,
     pub height: u32,
 }
@@ -124,6 +126,22 @@ pub enum BrowserIpcEvent {
     },
     ZoomBy {
         factor: f64,
+    },
+    AnnotationNoteUpdated {
+        selector: String,
+        note: String,
+    },
+    AnnotationRemoved {
+        selector: String,
+    },
+    AnnotationClearAll,
+    AnnotationPickMore,
+    AnnotationDispatch {
+        submit_immediately: bool,
+        #[serde(default)]
+        selector: String,
+        #[serde(default)]
+        note: String,
     },
     InspectCancelled,
     CloseRequested,
@@ -905,10 +923,27 @@ pub const BRIDGE_INIT_JS: &str = r#"
       const iw = Math.round(window.innerWidth || 0);
       const de = document.documentElement;
       const body = document.body;
-      const sw = Math.max(
+      let sw = Math.max(
         de ? (de.scrollWidth || 0) : 0,
         body ? (body.scrollWidth || 0) : 0
       );
+      // Detect clipped semantic headers/headings when a site sets `overflow-x: hidden` on html/body
+      if (iw > 0) {
+        const keyNodes = document.querySelectorAll('header, nav, h1, h2, main > section:first-child');
+        let checked = 0;
+        for (const el of keyNodes) {
+          if (checked >= 16) break;
+          checked += 1;
+          if (!el || el.getAttribute('aria-hidden') === 'true') continue;
+          const cs = window.getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') continue;
+          if (cs.overflowX === 'auto' || cs.overflowX === 'scroll') continue;
+          const esw = Math.ceil(el.scrollWidth || 0);
+          if (esw > sw && esw <= 1600) {
+            sw = esw;
+          }
+        }
+      }
       if (!hasResponsiveViewportMeta()) {
         return Math.min(1920, Math.max(1280, Math.ceil(sw)));
       }
@@ -960,6 +995,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
   });
   window.addEventListener('popstate', scheduleReportState);
   window.addEventListener('hashchange', scheduleReportState);
+  window.addEventListener('resize', scheduleReportState);
   window.addEventListener('pageshow', () => { pageUnloading = false; reportStateNow(); });
   window.addEventListener('DOMContentLoaded', () => {
     reportStateNow();
@@ -1069,20 +1105,32 @@ pub const BRIDGE_INIT_JS: &str = r#"
     return parts.join(' > ') || el.tagName.toLowerCase();
   };
 
-  // 3. Codex-Style Interactive Visual Element Picker + Numbered Multi-Pin Overlay (Zoom-Compensated!)
+  // 3. Codex-Exact Shadow-DOM Visual Element Picker + Inline Floating Comment Popover + Multi-Pin
   let hostZoom = 1.0;
   let inspectActive = false;
   let overlayHost = null;
+  let overlayRoot = null;
   let boxEl = null;
   let badgeEl = null;
+  let hudEl = null;
   let hoveredEl = null;
   let pinsHost = null;
+  let pinsRoot = null;
+  let popoverEl = null;
+  let activePopoverPin = null;
   let activePins = [];
   let pinsRaf = 0;
+  let screenshotCleanMode = false;
 
   const uiInverseScale = () => {
     const z = Number(hostZoom) || 1.0;
     return z < 0.98 ? Math.min(2.8, 1.0 / Math.max(0.25, z)) : 1.0;
+  };
+
+  const stopHostBubble = (el) => {
+    for (const evt of ['mousedown', 'mouseup', 'click', 'dblclick', 'pointerdown', 'pointerup', 'keydown', 'keyup', 'keypress', 'input']) {
+      el.addEventListener(evt, (e) => { e.stopPropagation(); }, false);
+    }
   };
 
   const ensureOverlay = () => {
@@ -1092,12 +1140,42 @@ pub const BRIDGE_INIT_JS: &str = r#"
     overlayHost = document.createElement('div');
     overlayHost.id = '__kwrok_inspect_host__';
     overlayHost.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+    overlayRoot = overlayHost.attachShadow ? overlayHost.attachShadow({ mode: 'open' }) : overlayHost;
+
     boxEl = document.createElement('div');
-    boxEl.style.cssText = 'position:fixed;border:2px solid #2563eb;background:rgba(37,99,235,0.11);border-radius:5px;box-sizing:border-box;pointer-events:none;transition:all 38ms ease-out;display:none;box-shadow:0 0 0 1px rgba(255,255,255,0.5);';
+    boxEl.style.cssText = 'position:fixed;border:2px solid #2563eb;background:rgba(37,99,235,0.09);border-radius:6px;box-sizing:border-box;pointer-events:none;transition:left 32ms ease-out,top 32ms ease-out,width 32ms ease-out,height 32ms ease-out;display:none;box-shadow:0 0 0 1px rgba(255,255,255,0.65),0 4px 16px rgba(37,99,235,0.16);';
+
     badgeEl = document.createElement('div');
-    badgeEl.style.cssText = 'position:fixed;padding:4px 8px;border-radius:6px;background:rgba(15,23,42,0.95);color:#f8fafc;font:600 11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap;box-shadow:0 6px 18px rgba(0,0,0,0.32);border:1px solid rgba(96,165,250,0.55);display:none;transform-origin:top left;';
-    overlayHost.appendChild(boxEl);
-    overlayHost.appendChild(badgeEl);
+    badgeEl.style.cssText = 'position:fixed;padding:4px 9px;border-radius:7px;background:rgba(15,23,42,0.94);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#f8fafc;font:600 11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap;box-shadow:0 8px 20px rgba(0,0,0,0.28);border:1px solid rgba(255,255,255,0.14);display:none;transform-origin:top left;';
+
+    hudEl = document.createElement('div');
+    hudEl.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);padding:6px 12px;border-radius:999px;background:rgba(15,23,42,0.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#f8fafc;font:500 12px/1.3 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;display:flex;align-items:center;gap:8px;box-shadow:0 8px 24px rgba(0,0,0,0.24);border:1px solid rgba(255,255,255,0.14);pointer-events:auto;white-space:nowrap;transform-origin:top center;';
+    stopHostBubble(hudEl);
+    const dot = document.createElement('span');
+    dot.style.cssText = 'width:7px;height:7px;border-radius:999px;background:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,0.28);flex:none;';
+    const txt = document.createElement('span');
+    txt.textContent = '点选页面元素添加批注';
+    const escHint = document.createElement('span');
+    escHint.style.cssText = 'padding:1px 6px;border-radius:5px;background:rgba(255,255,255,0.12);color:rgba(248,250,252,0.78);font:500 10.5px/1.35 ui-monospace,SFMono-Regular,monospace;';
+    escHint.textContent = 'Esc 退出';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '×';
+    closeBtn.style.cssText = 'border:none;background:transparent;color:rgba(248,250,252,0.75);font:600 15px/1 sans-serif;cursor:pointer;padding:0 2px;margin-left:2px;';
+    closeBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setInspectMode(false);
+      post({ kind: 'inspect_cancelled' });
+    });
+    hudEl.appendChild(dot);
+    hudEl.appendChild(txt);
+    hudEl.appendChild(escHint);
+    hudEl.appendChild(closeBtn);
+
+    overlayRoot.appendChild(boxEl);
+    overlayRoot.appendChild(badgeEl);
+    overlayRoot.appendChild(hudEl);
     mountRoot.appendChild(overlayHost);
   };
 
@@ -1107,29 +1185,222 @@ pub const BRIDGE_INIT_JS: &str = r#"
       overlayHost.parentNode.removeChild(overlayHost);
     }
     overlayHost = null;
+    overlayRoot = null;
     boxEl = null;
     badgeEl = null;
+    hudEl = null;
     if (document.documentElement) {
       document.documentElement.style.cursor = '';
     }
   };
 
-  const renderPinsNow = () => {
-    pinsRaf = 0;
-    if (!activePins.length) {
-      if (pinsHost && pinsHost.parentNode) pinsHost.parentNode.removeChild(pinsHost);
-      pinsHost = null;
-      return;
-    }
+  const ensurePinsRoot = () => {
     const mountRoot = document.documentElement || document.body;
-    if (!mountRoot) return;
+    if (!mountRoot) return null;
     if (!pinsHost || !pinsHost.isConnected) {
       pinsHost = document.createElement('div');
       pinsHost.id = '__kwrok_pins_host__';
       pinsHost.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;';
+      pinsRoot = pinsHost.attachShadow ? pinsHost.attachShadow({ mode: 'open' }) : pinsHost;
       mountRoot.appendChild(pinsHost);
     }
-    pinsHost.textContent = '';
+    return pinsRoot;
+  };
+
+  const closePopover = () => {
+    activePopoverPin = null;
+    if (popoverEl && popoverEl.parentNode) {
+      popoverEl.parentNode.removeChild(popoverEl);
+    }
+    popoverEl = null;
+  };
+
+  const positionPopoverNearRect = (card, r, inv) => {
+    const cardW = 316;
+    const cardH = 138;
+    const vw = window.innerWidth || 800;
+    const vh = window.innerHeight || 600;
+    const effW = cardW * inv;
+    const effH = cardH * inv;
+    let top = r.bottom + 8 * inv;
+    if (top + effH > vh - 10 && r.top - effH - 8 * inv >= 8) {
+      top = r.top - effH - 8 * inv;
+    } else if (top + effH > vh - 10) {
+      top = Math.max(8, vh - effH - 10);
+    }
+    const left = Math.max(8, Math.min(vw - effW - 8, r.left));
+    card.style.left = `${Math.round(left)}px`;
+    card.style.top = `${Math.round(top)}px`;
+    card.style.transformOrigin = 'top left';
+    card.style.transform = `scale(${inv})`;
+  };
+
+  const openCodexCommentPopover = (pinInfo) => {
+    const root = ensurePinsRoot();
+    if (!root || screenshotCleanMode) return;
+    closePopover();
+    activePopoverPin = pinInfo;
+    let targetEl = null;
+    try { targetEl = document.querySelector(pinInfo.selector); } catch (_) {}
+    const r = targetEl ? targetEl.getBoundingClientRect() : { left: 24, top: 64, right: 200, bottom: 96, width: 176, height: 32 };
+    const inv = uiInverseScale();
+
+    const card = document.createElement('div');
+    card.style.cssText = 'position:fixed;width:316px;padding:10px 11px;border-radius:12px;background:rgba(255,255,255,0.98);color:#0f172a;border:1px solid rgba(15,23,42,0.12);box-shadow:0 16px 40px rgba(15,23,42,0.22),0 2px 8px rgba(15,23,42,0.08);font:400 12px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;pointer-events:auto;box-sizing:border-box;display:flex;flex-direction:column;gap:8px;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);';
+    stopHostBubble(card);
+
+    const header = document.createElement('div');
+    header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;';
+    const leftMeta = document.createElement('div');
+    leftMeta.style.cssText = 'display:flex;align-items:center;gap:6px;min-width:0;flex:1;';
+    const numBadge = document.createElement('span');
+    numBadge.textContent = `#${pinInfo.index || 1}`;
+    numBadge.style.cssText = 'padding:1px 6px;border-radius:999px;background:#2563eb;color:#ffffff;font:700 10.5px/1.4 -apple-system,sans-serif;flex:none;white-space:nowrap;';
+    const tagTxt = document.createElement('span');
+    tagTxt.textContent = pinInfo.component ? `${pinInfo.component} · <${pinInfo.tag || 'el'}>` : `<${pinInfo.tag || 'element'}>`;
+    tagTxt.style.cssText = 'font:600 11px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;color:#334155;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    leftMeta.appendChild(numBadge);
+    leftMeta.appendChild(tagTxt);
+
+    const rightActs = document.createElement('div');
+    rightActs.style.cssText = 'display:flex;align-items:center;gap:4px;flex:none;';
+    const pickMoreBtn = document.createElement('button');
+    pickMoreBtn.type = 'button';
+    pickMoreBtn.textContent = '+ 点选';
+    pickMoreBtn.title = '保留当前标注并继续点选页面其他元素';
+    pickMoreBtn.style.cssText = 'border:1px solid rgba(15,23,42,0.10);background:#f8fafc;color:#475569;border-radius:6px;padding:2px 7px;font:500 11px/1.35 -apple-system,sans-serif;cursor:pointer;white-space:nowrap;flex-shrink:0;';
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.textContent = '×';
+    delBtn.title = '移除此标注 (Esc)';
+    delBtn.style.cssText = 'border:none;background:transparent;color:#64748b;font:600 15px/1 sans-serif;cursor:pointer;padding:0 3px;flex-shrink:0;';
+    rightActs.appendChild(pickMoreBtn);
+    rightActs.appendChild(delBtn);
+    header.appendChild(leftMeta);
+    header.appendChild(rightActs);
+
+    const ta = document.createElement('textarea');
+    ta.rows = 2;
+    ta.value = pinInfo.note || '';
+    ta.placeholder = '描述修改要求，按 Enter 直接交给 AI 修改…';
+    ta.style.cssText = 'width:100%;min-height:48px;max-height:110px;resize:none;box-sizing:border-box;padding:7px 9px;border-radius:8px;border:1px solid rgba(37,99,235,0.35);background:#f8fafc;color:#0f172a;font:400 12px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;outline:none;';
+
+    const footer = document.createElement('div');
+    footer.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;';
+    const hint = document.createElement('span');
+    hint.textContent = '↵ 发送 · ⇧↵ 换行';
+    hint.style.cssText = 'font:400 10.5px/1.3 -apple-system,sans-serif;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+
+    const btnGroup = document.createElement('div');
+    btnGroup.style.cssText = 'display:flex;align-items:center;gap:5px;flex:none;flex-shrink:0;';
+    const attachBtn = document.createElement('button');
+    attachBtn.type = 'button';
+    attachBtn.textContent = '加入对话';
+    attachBtn.style.cssText = 'border:1px solid rgba(15,23,42,0.12);background:#ffffff;color:#334155;border-radius:7px;padding:4px 9px;font:500 11.5px/1.3 -apple-system,sans-serif;cursor:pointer;white-space:nowrap;flex-shrink:0;';
+    const sendBtn = document.createElement('button');
+    sendBtn.type = 'button';
+    sendBtn.textContent = '发送修改 ↵';
+    sendBtn.style.cssText = 'border:none;background:#0f172a;color:#ffffff;border-radius:7px;padding:4px 10px;font:600 11.5px/1.3 -apple-system,sans-serif;cursor:pointer;white-space:nowrap;flex-shrink:0;';
+    btnGroup.appendChild(attachBtn);
+    btnGroup.appendChild(sendBtn);
+    footer.appendChild(hint);
+    footer.appendChild(btnGroup);
+
+    const syncNote = () => {
+      const val = ta.value || '';
+      pinInfo.note = val;
+      for (const p of activePins) {
+        if (p.selector === pinInfo.selector) p.note = val;
+      }
+      post({ kind: 'annotation_note_updated', selector: pinInfo.selector, note: val });
+    };
+
+    const dispatchNow = (submitImmediately) => {
+      const val = ta.value || '';
+      pinInfo.note = val;
+      screenshotCleanMode = true;
+      closePopover();
+      renderPinsNow();
+      requestAnimationFrame(() => {
+        post({
+          kind: 'annotation_dispatch',
+          submit_immediately: !!submitImmediately,
+          selector: pinInfo.selector,
+          note: val
+        });
+        setTimeout(() => {
+          screenshotCleanMode = false;
+          renderPinsNow();
+        }, 320);
+      });
+    };
+
+    ta.addEventListener('input', syncNote);
+    ta.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.isComposing) return;
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        dispatchNow(true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closePopover();
+        renderPinsNow();
+      }
+    });
+    pickMoreBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      syncNote();
+      closePopover();
+      post({ kind: 'annotation_pick_more' });
+      setInspectMode(true);
+    });
+    delBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const sel = pinInfo.selector;
+      closePopover();
+      post({ kind: 'annotation_removed', selector: sel });
+    });
+    attachBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dispatchNow(false);
+    });
+    sendBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dispatchNow(true);
+    });
+
+    card.appendChild(header);
+    card.appendChild(ta);
+    card.appendChild(footer);
+    positionPopoverNearRect(card, r, inv);
+    popoverEl = card;
+    root.appendChild(card);
+    requestAnimationFrame(() => {
+      try {
+        ta.focus({ preventScroll: true });
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      } catch (_) {}
+    });
+  };
+
+  const renderPinsNow = () => {
+    pinsRaf = 0;
+    if (!activePins.length && !popoverEl) {
+      if (pinsHost && pinsHost.parentNode) pinsHost.parentNode.removeChild(pinsHost);
+      pinsHost = null;
+      pinsRoot = null;
+      return;
+    }
+    const root = ensurePinsRoot();
+    if (!root) return;
+    for (const child of _ArrayFrom(root.childNodes)) {
+      if (child !== popoverEl) root.removeChild(child);
+    }
     const inv = uiInverseScale();
     for (const pin of activePins) {
       let el = null;
@@ -1139,19 +1410,92 @@ pub const BRIDGE_INIT_JS: &str = r#"
       if (r.width === 0 && r.height === 0) continue;
       const ring = document.createElement('div');
       const bw = Math.max(1.5, 2 * inv);
-      ring.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${Math.max(r.width, 4)}px;height:${Math.max(r.height, 4)}px;border:${bw}px dashed rgba(37,99,235,0.85);background:rgba(37,99,235,0.06);border-radius:4px;box-sizing:border-box;pointer-events:none;`;
-      const chip = document.createElement('div');
-      chip.textContent = pin.note ? `${pin.index} · ${clampStr(pin.note, 22)}` : String(pin.index);
+      ring.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${Math.max(r.width, 4)}px;height:${Math.max(r.height, 4)}px;border:${bw}px solid #2563eb;background:rgba(37,99,235,0.06);border-radius:6px;box-sizing:border-box;pointer-events:none;`;
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.textContent = pin.note ? `${pin.index} · ${clampStr(pin.note, 20)}` : String(pin.index);
       const topPos = Math.max(4, r.top - 12 * inv);
       const leftPos = Math.max(4, Math.min(window.innerWidth - 40 * inv, r.left - 4 * inv));
-      chip.style.cssText = `position:fixed;left:${leftPos}px;top:${topPos}px;padding:2px 7px;border-radius:999px;background:#2563eb;color:#ffffff;font:700 11px/1.35 -apple-system,BlinkMacSystemFont,sans-serif;box-shadow:0 3px 10px rgba(37,99,235,0.45);border:1.5px solid #ffffff;white-space:nowrap;pointer-events:none;transform-origin:top left;transform:scale(${inv});`;
-      pinsHost.appendChild(ring);
-      pinsHost.appendChild(chip);
+      chip.style.cssText = `position:fixed;left:${leftPos}px;top:${topPos}px;padding:2px 8px;border-radius:999px;background:#2563eb;color:#ffffff;font:700 11px/1.35 -apple-system,BlinkMacSystemFont,sans-serif;box-shadow:0 4px 12px rgba(37,99,235,0.38);border:1.5px solid #ffffff;white-space:nowrap;pointer-events:auto;cursor:pointer;transform-origin:top left;transform:scale(${inv});`;
+      stopHostBubble(chip);
+      chip.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openCodexCommentPopover({
+          index: pin.index,
+          selector: pin.selector,
+          tag: pin.tag || 'element',
+          component: pin.component || '',
+          note: pin.note || ''
+        });
+      });
+      root.appendChild(ring);
+      root.appendChild(chip);
+    }
+
+    if (popoverEl && activePopoverPin) {
+      let anchorEl = null;
+      try { anchorEl = document.querySelector(activePopoverPin.selector); } catch (_) {}
+      if (anchorEl) {
+        positionPopoverNearRect(popoverEl, anchorEl.getBoundingClientRect(), inv);
+      }
+    } else if (activePins.length > 0 && !inspectActive && !screenshotCleanMode) {
+      const dock = document.createElement('div');
+      dock.style.cssText = `position:fixed;right:14px;bottom:14px;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,0.94);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#f8fafc;font:500 11.5px/1.3 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;display:flex;align-items:center;gap:6px;box-shadow:0 10px 28px rgba(0,0,0,0.28);border:1px solid rgba(255,255,255,0.14);pointer-events:auto;transform-origin:bottom right;transform:scale(${inv});`;
+      stopHostBubble(dock);
+      const lbl = document.createElement('span');
+      lbl.textContent = `已标注 ${activePins.length} 处`;
+      lbl.style.cssText = 'padding:0 4px;font-weight:600;';
+      const addMore = document.createElement('button');
+      addMore.type = 'button';
+      addMore.textContent = '+ 继续点选';
+      addMore.style.cssText = 'border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.08);color:#f8fafc;border-radius:999px;padding:3px 8px;font:500 11px/1.3 -apple-system,sans-serif;cursor:pointer;';
+      addMore.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        post({ kind: 'annotation_pick_more' });
+        setInspectMode(true);
+      });
+      const sendAll = document.createElement('button');
+      sendAll.type = 'button';
+      sendAll.textContent = '发送修改 ↵';
+      sendAll.style.cssText = 'border:none;background:#3b82f6;color:#ffffff;border-radius:999px;padding:3px 10px;font:600 11px/1.3 -apple-system,sans-serif;cursor:pointer;';
+      sendAll.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        screenshotCleanMode = true;
+        renderPinsNow();
+        requestAnimationFrame(() => {
+          post({ kind: 'annotation_dispatch', submit_immediately: true, selector: '', note: '' });
+          setTimeout(() => {
+            screenshotCleanMode = false;
+            renderPinsNow();
+          }, 320);
+        });
+      });
+      const clr = document.createElement('button');
+      clr.type = 'button';
+      clr.textContent = '×';
+      clr.title = '清空全部标注';
+      clr.style.cssText = 'border:none;background:transparent;color:rgba(248,250,252,0.72);font:600 14px/1 sans-serif;cursor:pointer;padding:0 3px;';
+      clr.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        closePopover();
+        activePins = [];
+        renderPinsNow();
+        post({ kind: 'annotation_clear_all' });
+      });
+      dock.appendChild(lbl);
+      dock.appendChild(addMore);
+      dock.appendChild(sendAll);
+      dock.appendChild(clr);
+      root.appendChild(dock);
     }
   };
 
   const schedulePinsRepaint = () => {
-    if (!activePins.length || pinsRaf) return;
+    if ((!activePins.length && !popoverEl) || pinsRaf) return;
     pinsRaf = requestAnimationFrame(renderPinsNow);
   };
   window.addEventListener('scroll', schedulePinsRepaint, true);
@@ -1159,6 +1503,14 @@ pub const BRIDGE_INIT_JS: &str = r#"
 
   const syncPins = function(pinsList) {
     activePins = Array.isArray(pinsList) ? pinsList : [];
+    if (!activePins.length) {
+      closePopover();
+    } else if (activePopoverPin) {
+      const matched = activePins.find((p) => p.selector === activePopoverPin.selector);
+      if (matched) {
+        activePopoverPin.index = matched.index;
+      }
+    }
     renderPinsNow();
     return activePins.length;
   };
@@ -1168,7 +1520,11 @@ pub const BRIDGE_INIT_JS: &str = r#"
     if (Number.isFinite(n) && n > 0.1) {
       hostZoom = n;
       if (hoveredEl && inspectActive) updateHover(hoveredEl);
-      if (activePins.length) renderPinsNow();
+      if (hudEl) {
+        const inv = uiInverseScale();
+        hudEl.style.transform = `translateX(-50%) scale(${inv})`;
+      }
+      if (activePins.length || popoverEl) renderPinsNow();
     }
   };
 
@@ -1186,6 +1542,9 @@ pub const BRIDGE_INIT_JS: &str = r#"
     ensureOverlay();
     if (!boxEl || !badgeEl) return;
     const inv = uiInverseScale();
+    if (hudEl) {
+      hudEl.style.transform = `translateX(-50%) scale(${inv})`;
+    }
     const r = target.getBoundingClientRect();
     boxEl.style.display = 'block';
     boxEl.style.borderWidth = `${Math.max(1.5, 2 * inv)}px`;
@@ -1200,7 +1559,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     const idPart = tid ? ('#' + tid) : '';
     const classes = safeClassesOf(target).slice(0, 2);
     const clsPart = classes.length ? ('.' + classes.join('.')) : '';
-    const prefix = comp ? `[${comp}] ` : '';
+    const prefix = comp ? `${comp} · ` : '';
     badgeEl.textContent = `${prefix}${tag}${idPart}${clsPart}  ${Math.round(r.width)}×${Math.round(r.height)}`;
     badgeEl.style.display = 'block';
     badgeEl.style.transform = `scale(${inv})`;
@@ -1214,6 +1573,9 @@ pub const BRIDGE_INIT_JS: &str = r#"
   const resolveDeepTarget = (ev) => {
     if (typeof ev.composedPath === 'function') {
       const path = ev.composedPath();
+      for (const n of path) {
+        if (n === overlayHost || n === pinsHost) return null;
+      }
       for (const n of path) {
         if (n && n.nodeType === 1 && !isInternalNode(n)) {
           return n;
@@ -1231,6 +1593,10 @@ pub const BRIDGE_INIT_JS: &str = r#"
 
   const onClick = (ev) => {
     if (!inspectActive) return;
+    if (typeof ev.composedPath === 'function') {
+      const path = ev.composedPath();
+      if (path.includes(overlayHost) || path.includes(pinsHost)) return;
+    }
     ev.preventDefault();
     ev.stopPropagation();
     ev.stopImmediatePropagation();
@@ -1263,18 +1629,30 @@ pub const BRIDGE_INIT_JS: &str = r#"
     const tagLabel = el.tagName.toLowerCase()
       + (tid ? '#' + tid : '')
       + (classes.length ? '.' + classes.join('.') : '');
+    const selector = cssSelectorFor(el);
+    const compName = componentNameFor(el);
+    const existingPin = activePins.find((p) => p.selector === selector);
+    const nextIdx = existingPin ? existingPin.index : (activePins.length + 1);
 
     post({
       kind: 'element_picked',
       url: safeWellFormed(location.href || ''),
       title: safeWellFormed(document.title || ''),
-      selector: cssSelectorFor(el),
+      selector,
       tag_name: tagLabel,
-      component_name: componentNameFor(el),
+      component_name: compName,
       text_excerpt: text,
       html_snippet: html,
       bounds_summary: `x=${Math.round(r.left)}, y=${Math.round(r.top)}, w=${Math.round(r.width)}px, h=${Math.round(r.height)}px`,
       computed_styles: clampStr(stylePairs, 420)
+    });
+
+    openCodexCommentPopover({
+      index: nextIdx,
+      selector,
+      tag: tagLabel,
+      component: compName,
+      note: existingPin ? (existingPin.note || '') : ''
     });
   };
 
@@ -1291,16 +1669,23 @@ pub const BRIDGE_INIT_JS: &str = r#"
   const setInspectMode = function(active) {
     inspectActive = !!active;
     if (inspectActive) {
+      closePopover();
       ensureOverlay();
+      if (hudEl) {
+        const inv = uiInverseScale();
+        hudEl.style.transform = `translateX(-50%) scale(${inv})`;
+      }
       if (document.documentElement) document.documentElement.style.cursor = 'crosshair';
       window.addEventListener('mousemove', onMove, true);
       window.addEventListener('click', onClick, true);
       window.addEventListener('keydown', onKeyDown, true);
+      renderPinsNow();
     } else {
       window.removeEventListener('mousemove', onMove, true);
       window.removeEventListener('click', onClick, true);
       window.removeEventListener('keydown', onKeyDown, true);
       teardownOverlay();
+      renderPinsNow();
     }
     return inspectActive;
   };
@@ -1609,6 +1994,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     ['__kwrokSetInspectMode', setInspectMode],
     ['__kwrokSetHostZoom', setHostZoom],
     ['__kwrokSyncPins', syncPins],
+    ['__kwrokReportState', reportStateNow],
     ['__kwrokFind', findInPage],
     ['__kwrokClearFind', clearFindHighlights],
     ['__kwrokSnapshotDom', snapshotDom],
@@ -2024,6 +2410,17 @@ mod native {
             }
         }
 
+        pub fn set_canvas_dark(&self, dark: bool) {
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::sync_under_page_bg(&self.inner, dark);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = dark;
+            }
+        }
+
         pub fn is_focused(&self) -> bool {
             #[cfg(target_os = "macos")]
             {
@@ -2139,7 +2536,7 @@ mod native {
         {
             #[cfg(target_os = "macos")]
             {
-                capture_macos_wkwebview_png(&self.inner, None, true, callback);
+                capture_macos_wkwebview_png(&self.inner, None, true, false, callback);
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -2149,14 +2546,16 @@ mod native {
             }
         }
 
-        /// Full-Retina non-blocking compositor snapshot for modal/overlay backing (`afterScreenUpdates = false`).
+        /// Zero-compression `<1ms` BGRA8 compositor snapshot for 120fps GPUI backing (`afterScreenUpdates = false`).
         pub fn capture_snapshot_png_fast_backing<F>(&self, callback: F)
         where
             F: FnOnce(Result<CapturedSnapshot, String>) + Send + 'static,
         {
             #[cfg(target_os = "macos")]
             {
-                capture_macos_wkwebview_png(&self.inner, None, false, callback);
+                use wry::WebViewExtMacOS;
+                let logical_w = self.inner.webview().bounds().size.width.clamp(120.0, 1440.0);
+                capture_macos_wkwebview_png(&self.inner, Some(logical_w), false, true, callback);
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -2211,8 +2610,8 @@ mod native {
             sel,
         };
         use objc2_app_kit::{
-            NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-            NSView,
+            NSAutoresizingMaskOptions, NSColor, NSEvent, NSEventMask, NSEventModifierFlags,
+            NSEventType, NSView,
         };
         use objc2_foundation::{
             MainThreadMarker, NSArray, NSData, NSError, NSHTTPURLResponse, NSJSONSerialization,
@@ -2513,6 +2912,19 @@ mod native {
 
                 #[unsafe(method(webView:didCommitNavigation:))]
                 fn did_commit(&self, webview: &WKWebView, navigation: Option<&WKNavigation>) {
+                    let url_str = unsafe {
+                        webview
+                            .URL()
+                            .and_then(|u| u.absoluteString())
+                            .map(|s| s.to_string())
+                            .unwrap_or_default()
+                    };
+                    if !url_str.starts_with("about:blank") {
+                        unsafe {
+                            let yes = NSNumber::numberWithBool(true);
+                            webview.setValue_forKey(Some(&yes), ns_string!("drawsBackground"));
+                        }
+                    }
                     if let Some(ref orig) = self.ivars().orig {
                         unsafe {
                             orig.webView_didCommitNavigation(webview, navigation);
@@ -2959,6 +3371,11 @@ mod native {
                 // Keep trackpad pinch magnification disabled so `pageZoom` is the sole crisp vector
                 // scaling factor and never leaves shrunk/cropped margins inside the pane.
                 wk.setAllowsMagnification(false);
+                // Keep `about:blank` transparent while initial provisional navigation connects so
+                // Dark Mode never flashes blinding `#FFFFFF` white; `did_commit` enables `drawsBackground`
+                // as soon as real document bytes arrive.
+                let no = NSNumber::numberWithBool(false);
+                wk.setValue_forKey(Some(&no), ns_string!("drawsBackground"));
                 // Allow local `file://` bundles (e.g. `dist/index.html` with `<script type="module">` or
                 // `fetch('./data.json')`) to read sibling assets inside the directory granted to
                 // `loadFileURL_allowingReadAccessToURL`.
@@ -3009,6 +3426,20 @@ mod native {
                 wk.setUIDelegate(Some(ProtocolObject::from_ref(&*proxy)));
             }
             proxy
+        }
+
+        pub fn sync_under_page_bg(webview: &WebView, dark: bool) {
+            let wk = webview.webview();
+            unsafe {
+                if wk.respondsToSelector(sel!(setUnderPageBackgroundColor:)) {
+                    let color = if dark {
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.078, 0.086, 0.102, 1.0)
+                    } else {
+                        NSColor::colorWithSRGBRed_green_blue_alpha(0.980, 0.982, 0.988, 1.0)
+                    };
+                    wk.setUnderPageBackgroundColor(Some(&color));
+                }
+            }
         }
 
         pub fn safe_load_url(webview: &WebView, url: &str) -> Result<(), String> {
@@ -3314,12 +3745,13 @@ mod native {
         webview: &WebView,
         max_width_pts: Option<f64>,
         after_updates: bool,
+        raw_bgra_only: bool,
         callback: F,
     ) where
         F: FnOnce(Result<CapturedSnapshot, String>) + Send + 'static,
     {
         use block2::RcBlock;
-        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
+        use objc2_app_kit::{NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSImage};
         use objc2_foundation::{MainThreadMarker, NSDictionary, NSError, NSNumber};
         use objc2_web_kit::WKSnapshotConfiguration;
         use wry::WebViewExtMacOS;
@@ -3358,8 +3790,82 @@ mod native {
                     done(Err("Failed to decode NSBitmapImageRep".into()));
                     return;
                 };
-                let width = rep.pixelsWide().max(1) as u32;
-                let height = rep.pixelsHigh().max(1) as u32;
+                let w_px = rep.pixelsWide().max(1) as usize;
+                let h_px = rep.pixelsHigh().max(1) as usize;
+                let width = w_px as u32;
+                let height = h_px as u32;
+
+                if raw_bgra_only {
+                    let bpp = rep.bitsPerPixel() as usize;
+                    let spp = rep.samplesPerPixel() as usize;
+                    let stride = rep.bytesPerRow() as usize;
+                    let ptr = rep.bitmapData();
+                    if !rep.isPlanar()
+                        && !ptr.is_null()
+                        && (bpp == 32 || bpp == 24)
+                        && stride >= w_px * (bpp / 8)
+                    {
+                        let fmt = rep.bitmapFormat();
+                        let alpha_first = fmt.contains(NSBitmapFormat::AlphaFirst);
+                        let little_32 = fmt.contains(NSBitmapFormat::ThirtyTwoBitLittleEndian);
+                        let mut bgra = vec![0u8; w_px * h_px * 4];
+                        let total_src = stride.saturating_mul(h_px);
+                        let src_all = std::slice::from_raw_parts(ptr, total_src);
+                        for y in 0..h_px {
+                            let row = &src_all[y * stride..];
+                            let dst_row = &mut bgra[y * w_px * 4..(y + 1) * w_px * 4];
+                            if bpp == 32 && spp >= 4 {
+                                if little_32 && alpha_first {
+                                    // Native BGRA in memory
+                                    dst_row.copy_from_slice(&row[..w_px * 4]);
+                                } else if alpha_first {
+                                    // ARGB -> BGRA
+                                    for x in 0..w_px {
+                                        let a = row[x * 4];
+                                        let r = row[x * 4 + 1];
+                                        let g = row[x * 4 + 2];
+                                        let b = row[x * 4 + 3];
+                                        dst_row[x * 4] = b;
+                                        dst_row[x * 4 + 1] = g;
+                                        dst_row[x * 4 + 2] = r;
+                                        dst_row[x * 4 + 3] = a;
+                                    }
+                                } else {
+                                    // Standard RGBA -> BGRA
+                                    for x in 0..w_px {
+                                        let r = row[x * 4];
+                                        let g = row[x * 4 + 1];
+                                        let b = row[x * 4 + 2];
+                                        let a = row[x * 4 + 3];
+                                        dst_row[x * 4] = b;
+                                        dst_row[x * 4 + 1] = g;
+                                        dst_row[x * 4 + 2] = r;
+                                        dst_row[x * 4 + 3] = a;
+                                    }
+                                }
+                            } else {
+                                // 24-bit RGB -> BGRA
+                                for x in 0..w_px {
+                                    let r = row[x * 3];
+                                    let g = row[x * 3 + 1];
+                                    let b = row[x * 3 + 2];
+                                    dst_row[x * 4] = b;
+                                    dst_row[x * 4 + 1] = g;
+                                    dst_row[x * 4 + 2] = r;
+                                    dst_row[x * 4 + 3] = 255;
+                                }
+                            }
+                        }
+                        done(Ok(CapturedSnapshot {
+                            png_bytes: Vec::new(),
+                            bgra_bytes: Some(bgra),
+                            width,
+                            height,
+                        }));
+                        return;
+                    }
+                }
+
                 let props = NSDictionary::new();
                 let Some(png_data) = rep
                     .representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
@@ -3369,6 +3875,7 @@ mod native {
                 };
                 CapturedSnapshot {
                     png_bytes: png_data.to_vec(),
+                    bgra_bytes: None,
                     width,
                     height,
                 }
@@ -3475,6 +3982,7 @@ mod native {
             1.0
         }
         pub fn set_zoom(&self, _factor: f64) {}
+        pub fn set_canvas_dark(&self, _dark: bool) {}
         pub fn is_focused(&self) -> bool {
             false
         }

@@ -525,6 +525,10 @@ impl Editor {
         self.anchor = 0;
         self.select(self.value.len(), true, w, cx)
     }
+    pub fn set_cursor(&mut self, offset: usize, w: &Window, cx: &mut Context<Self>) {
+        let clamped = self.value.floor_char_boundary(offset.min(self.value.len()));
+        self.select(clamped, false, w, cx)
+    }
     fn normalize(&self, s: &str) -> String {
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         if self.mode.multiline() {

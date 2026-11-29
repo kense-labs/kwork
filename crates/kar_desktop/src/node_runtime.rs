@@ -324,14 +324,127 @@ pub(crate) fn save_dsh_api_key(api_key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Save a quick OpenAI-compatible provider block to Kwork's built-in runtime config (`~/.aster/config.acl`).
-pub(crate) fn save_builtin_model_config(
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BuiltinModelConfigSnapshot {
+    pub provider_slug: String,
+    pub base_url: String,
+    pub model_id: String,
+    pub has_api_key: bool,
+}
+
+fn parse_quoted_acl_field(line: &str, key: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('#') {
+        return None;
+    }
+    let rest = trimmed.strip_prefix(key)?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn parse_builtin_acl_text(raw: &str) -> Option<(BuiltinModelConfigSnapshot, Option<String>)> {
+    let mut default_model = None;
+    let mut first_slug = None;
+    let mut current_slug: Option<String> = None;
+    let mut providers: std::collections::BTreeMap<
+        String,
+        (String, Option<String>, Option<String>),
+    > = std::collections::BTreeMap::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if default_model.is_none()
+            && let Some(dm) = parse_quoted_acl_field(trimmed, "default_model")
+        {
+            default_model = Some(dm);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("providers") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('"')
+                && let Some(end) = rest.find('"')
+            {
+                let slug = rest[..end].trim().to_owned();
+                if !slug.is_empty() {
+                    if first_slug.is_none() {
+                        first_slug = Some(slug.clone());
+                    }
+                    providers.entry(slug.clone()).or_default();
+                    current_slug = Some(slug);
+                }
+            }
+            continue;
+        }
+        if let Some(slug) = current_slug.as_ref() {
+            let entry = providers.entry(slug.clone()).or_default();
+            if let Some(url) = parse_quoted_acl_field(trimmed, "base_url") {
+                entry.0 = url;
+            } else if let Some(key) = parse_quoted_acl_field(trimmed, "api_key") {
+                let k = key.trim();
+                if !k.is_empty() && k != "sk-..." {
+                    entry.1 = Some(k.to_owned());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("models") {
+                let rest = rest.trim_start();
+                if let Some(rest) = rest.strip_prefix('"')
+                    && let Some(end) = rest.find('"')
+                    && entry.2.is_none()
+                {
+                    entry.2 = Some(rest[..end].trim().to_owned());
+                }
+            }
+        }
+    }
+
+    let (chosen_slug, model_from_default) = if let Some(dm) = default_model.as_deref() {
+        if let Some((s, m)) = dm.split_once('/') {
+            (Some(s.trim().to_owned()), Some(m.trim().to_owned()))
+        } else {
+            (first_slug.clone(), Some(dm.trim().to_owned()))
+        }
+    } else {
+        (first_slug.clone(), None)
+    };
+
+    let slug = chosen_slug.or(first_slug)?;
+    let (base_url, saved_key, first_model) = providers.remove(&slug).unwrap_or_default();
+    let model_id = model_from_default
+        .filter(|m| !m.is_empty())
+        .or(first_model)
+        .unwrap_or_default();
+    if slug.is_empty() && base_url.is_empty() && model_id.is_empty() {
+        return None;
+    }
+    Some((
+        BuiltinModelConfigSnapshot {
+            provider_slug: slug,
+            base_url,
+            model_id,
+            has_api_key: saved_key.is_some(),
+        },
+        saved_key,
+    ))
+}
+
+/// Read the active built-in Aster Harness configuration (`~/.aster/config.acl`) without exposing raw keys.
+pub(crate) fn read_builtin_model_config() -> Option<BuiltinModelConfigSnapshot> {
+    let path = crate::aster::config_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_builtin_acl_text(&raw).map(|(snap, _)| snap)
+}
+
+pub(crate) fn save_builtin_model_config_at(
+    path: &std::path::Path,
     provider_slug: &str,
     base_url: &str,
     api_key: &str,
     model_id: &str,
-) -> Result<PathBuf> {
-    let path = crate::aster::config_path().context("未找到内置模型配置文件路径")?;
+) -> Result<()> {
     let slug: String = provider_slug
         .trim()
         .chars()
@@ -343,12 +456,23 @@ pub(crate) fn save_builtin_model_config(
         slug.to_ascii_lowercase()
     };
     let base_url = base_url.trim();
-    let api_key = api_key.trim();
+    let provided_key = api_key.trim();
     let model_id = model_id.trim();
     ensure!(!base_url.is_empty(), "请填写服务地址 (Base URL)");
-    ensure!(!api_key.is_empty(), "请填写 API Key");
     ensure!(!model_id.is_empty(), "请填写默认模型名称");
-    for field in [base_url, api_key, model_id] {
+
+    let resolved_key = if !provided_key.is_empty() {
+        provided_key.to_owned()
+    } else if let Ok(existing_raw) = std::fs::read_to_string(path)
+        && let Some((snap, Some(saved_key))) = parse_builtin_acl_text(&existing_raw)
+        && snap.provider_slug == slug
+    {
+        saved_key
+    } else {
+        bail!("请填写 API Key");
+    };
+
+    for field in [base_url, resolved_key.as_str(), model_id] {
         ensure!(
             !field.contains(['"', '\\', '\n', '\r']),
             "配置字段不能包含引号、反斜杠或换行"
@@ -358,17 +482,29 @@ pub(crate) fn save_builtin_model_config(
         .strip_prefix(&format!("{slug}/"))
         .unwrap_or(model_id);
     let acl = format!(
-        "default_model = \"{slug}/{clean_model}\"\n\nproviders \"{slug}\" {{\n  base_url = \"{base_url}\"\n  api_key = \"{api_key}\"\n  models \"{clean_model}\" {{\n  }}\n}}\n"
+        "default_model = \"{slug}/{clean_model}\"\n\nproviders \"{slug}\" {{\n  base_url = \"{base_url}\"\n  api_key = \"{resolved_key}\"\n  models \"{clean_model}\" {{\n  }}\n}}\n"
     );
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, acl.as_bytes())?;
+    std::fs::write(path, acl.as_bytes())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
     }
+    Ok(())
+}
+
+/// Save a quick OpenAI-compatible provider block to Kwork's built-in Aster Harness config (`~/.aster/config.acl`).
+pub(crate) fn save_builtin_model_config(
+    provider_slug: &str,
+    base_url: &str,
+    api_key: &str,
+    model_id: &str,
+) -> Result<PathBuf> {
+    let path = crate::aster::config_path().context("未找到内置模型配置文件路径")?;
+    save_builtin_model_config_at(&path, provider_slug, base_url, api_key, model_id)?;
     Ok(path)
 }
 
@@ -470,5 +606,40 @@ mod tests {
 
         let cursor_msg = humanize_agent_error("Could not start a verified native executable");
         assert!(cursor_msg.contains("未能启动已验证的命令行程序"));
+    }
+
+    #[test]
+    fn builtin_aster_acl_roundtrip_and_key_preservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.acl");
+
+        save_builtin_model_config_at(
+            &path,
+            "deepseek",
+            "https://api.deepseek.com/v1",
+            "sk-test-123456",
+            "deepseek-chat",
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let (snap, _) = parse_builtin_acl_text(&raw).unwrap();
+        assert_eq!(snap.provider_slug, "deepseek");
+        assert_eq!(snap.base_url, "https://api.deepseek.com/v1");
+        assert_eq!(snap.model_id, "deepseek-chat");
+        assert!(snap.has_api_key);
+
+        // Switching model without re-entering API key preserves the saved key for the same provider.
+        save_builtin_model_config_at(
+            &path,
+            "deepseek",
+            "https://api.deepseek.com/v1",
+            "",
+            "deepseek-reasoner",
+        )
+        .unwrap();
+        let raw2 = std::fs::read_to_string(&path).unwrap();
+        let (snap2, key2) = parse_builtin_acl_text(&raw2).unwrap();
+        assert_eq!(snap2.model_id, "deepseek-reasoner");
+        assert_eq!(key2.as_deref(), Some("sk-test-123456"));
     }
 }
