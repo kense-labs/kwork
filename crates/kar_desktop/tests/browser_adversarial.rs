@@ -505,7 +505,116 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
         }
     }
 
-    // 3. Verify Zoom In (`+0.15`), Zoom Out (`-0.15`), Clamping, and Reset (`None` -> `1.0`)
+    // 2b. REAL Mouse Click + Typing on the Omnibox URL while WKWebView holds `firstResponder`!
+    // (Catches GPUI root `track_focus` focus-stealing & `.size(px(0.))` hitbox regressions!)
+    let saved_portal_url = wb_ent.read(cx).browser.active_tab().unwrap().url.clone();
+    wb_ent.update(cx, |wb, cx| {
+        if let Some(tab) = wb.browser.active_tab()
+            && let Some(ref wv) = tab.webview
+        {
+            wv.focus();
+        }
+        cx.notify();
+    });
+    win.refresh();
+    win.draw(cx).clear(cx);
+    {
+        let wb = wb_ent.read(cx);
+        let vp_w = f32::from(win.viewport_size().width);
+        let divider_x = wb.document_divider_x(vp_w);
+        // Subtab strip (34px) + dock header (38px) = 72px; Toolbar sits at y = 72..112px -> Omnibox center y = 92px
+        let omnibox_pt = point(px(divider_x + 210.0), px(92.0));
+        win.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: omnibox_pt,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+        win.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position: omnibox_pt,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        win.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                position: omnibox_pt,
+                button: MouseButton::Left,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    }
+    win.refresh();
+    win.draw(cx).clear(cx);
+    {
+        let wb = wb_ent.read(cx);
+        if !wb.is_browser_address_effectively_focused(win, cx) {
+            return Err(
+                "Clicking Omnibox URL with mouse failed to focus address_editor (or focus was stolen by root track_focus)!"
+                    .into(),
+            );
+        }
+        if let Some(tab) = wb.browser.active_tab()
+            && let Some(ref wv) = tab.webview
+            && wv.is_focused()
+        {
+            return Err("Clicking Omnibox URL left AppKit firstResponder on WKWebView!".into());
+        }
+    }
+    // Press Backspace via real KeyDown -> because the first click selected the entire URL,
+    // Backspace MUST wipe the entire selected URL to "", then IME/character input inserts "github.com"!
+    win.dispatch_event(
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke::parse("backspace").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        }),
+        cx,
+    );
+    win.refresh();
+    win.draw(cx).clear(cx);
+    {
+        let cleared = wb_ent.read(cx).browser.address_editor.read(cx).value().to_owned();
+        if !cleared.is_empty() {
+            return Err(format!(
+                "Clicking Omnibox URL + pressing Backspace did not clear selected URL: got {cleared:?}"
+            ));
+        }
+    }
+    let addr_ed = wb_ent.read(cx).browser.address_editor.clone();
+    addr_ed.update(cx, |ed, cx| {
+        gpui::EntityInputHandler::replace_text_in_range(ed, None, "github.com", win, cx);
+    });
+    win.refresh();
+    win.draw(cx).clear(cx);
+    {
+        let typed_val = wb_ent.read(cx).browser.address_editor.read(cx).value().to_owned();
+        if typed_val != "github.com" {
+            return Err(format!(
+                "Typing into clicked Omnibox URL failed: expected \"github.com\", got {typed_val:?}"
+            ));
+        }
+    }
+    // Restore active URL after verifying real mouse click + Backspace + IME text entry
+    addr_ed.update(cx, |ed, cx| {
+        ed.set_value(saved_portal_url.clone(), win, cx);
+    });
+    wb_ent.update(cx, |wb, cx| {
+        wb.focus_handle.focus(win, cx);
+    });
+    win.refresh();
+    win.draw(cx).clear(cx);
+
+    // 3. Verify Zoom In (`+0.15`), Zoom Out (`-0.15`), Trackpad Pinch / Mouse Wheel `scale_browser_zoom_by`,
+    // Smart Double-Tap Zoom, Clamping, and Reset (`None` -> `1.0`)
     wb_ent.update(cx, |wb, cx| {
         wb.adjust_browser_zoom(Some(0.25), cx);
         wb.adjust_browser_zoom(Some(99.0), cx);
@@ -518,10 +627,50 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
     }
     wb_ent.update(cx, |wb, cx| wb.adjust_browser_zoom(None, cx));
     {
+        let active_tid = wb_ent.read(cx).browser.active_tab().unwrap().id;
+        wb_ent.update(cx, |wb, cx| {
+            wb.scale_browser_zoom_by(active_tid, 1.25, cx);
+        });
+        let z_pinch = wb_ent.read(cx).browser.active_tab().unwrap().zoom;
+        if (z_pinch - 1.25).abs() > 0.005 {
+            return Err(format!("trackpad/wheel zoom scale_browser_zoom_by failed: got {z_pinch}"));
+        }
+        wb_ent.update(cx, |wb, cx| {
+            wb.toggle_browser_smart_zoom(active_tid, cx);
+        });
+        let z_reset = wb_ent.read(cx).browser.active_tab().unwrap().zoom;
+        if (z_reset - 1.0).abs() > 0.005 {
+            return Err(format!("smart zoom reset failed: got {z_reset}"));
+        }
+        wb_ent.update(cx, |wb, cx| {
+            wb.toggle_browser_smart_zoom(active_tid, cx);
+        });
+        let z_smart_in = wb_ent.read(cx).browser.active_tab().unwrap().zoom;
+        if (z_smart_in - 1.5).abs() > 0.005 {
+            return Err(format!("smart zoom 150% toggle failed: got {z_smart_in}"));
+        }
+        wb_ent.update(cx, |wb, cx| wb.adjust_browser_zoom(None, cx));
         let z = wb_ent.read(cx).browser.active_tab().unwrap().zoom;
         if (z - 1.0).abs() > 0.001 {
             return Err(format!("zoom reset failed: got {z}"));
         }
+    }
+    // Also verify default-open Subtab Strip: even with 1 tab open, WKWebView sits below
+    // dock header (38px) + subtab strip (34px) + toolbar (40px) = ~112px, with 0px jump when a 2nd tab opens!
+    win.refresh();
+    win.draw(cx).clear(cx);
+    let single_tab_y = wb_ent
+        .read(cx)
+        .browser
+        .active_tab()
+        .and_then(|t| t.webview.as_ref())
+        .and_then(|wv| wv.native_bounds())
+        .ok_or("missing native_bounds for single-tab y check")?
+        .y;
+    if single_tab_y < 108.0 {
+        return Err(format!(
+            "Browser subtab strip is not open by default when 1 tab is active! single_tab_y={single_tab_y}"
+        ));
     }
 
     // 3b. Regression Torture for Live Window Stretching / Shrinking + Snapshot-Cached 100% Fill!

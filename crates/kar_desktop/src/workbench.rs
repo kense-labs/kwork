@@ -7763,6 +7763,8 @@ impl Render for KarWorkbench {
                         && !this.handoff_sheet_open
                         && !this.side_question_open
                         && !this.github_issue_sheet.open
+                        && !this.browser.address_editor.read(cx).focus.is_focused(window)
+                        && !this.browser.find_editor.read(cx).focus.is_focused(window)
                     {
                         this.set_sidebar_open(false, cx);
                         cx.stop_propagation();

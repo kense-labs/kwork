@@ -1074,13 +1074,30 @@ impl KarWorkbench {
         }
     }
 
+    pub fn is_browser_address_effectively_focused(&self, window: &Window, cx: &App) -> bool {
+        let webview_owns_responder = self
+            .browser
+            .active_tab()
+            .and_then(|t| t.webview.as_ref())
+            .is_some_and(|wv| wv.is_focused());
+        self.browser.address_editor.read(cx).focus.is_focused(window) && !webview_owns_responder
+    }
+
     pub fn focus_browser_address_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.browser.active_tab()
-            && let Some(ref wv) = tab.webview
-        {
-            wv.focus_parent();
-        }
+        let fallback_url = if let Some(tab) = self.browser.active_tab() {
+            if let Some(ref wv) = tab.webview {
+                wv.focus_parent();
+            }
+            (!tab.url.is_empty()).then(|| tab.url.clone())
+        } else {
+            None
+        };
         self.browser.address_editor.update(cx, |ed, cx| {
+            if ed.value().trim().is_empty()
+                && let Some(u) = fallback_url
+            {
+                ed.set_value(u, window, cx);
+            }
             ed.focus(window, cx);
             ed.select_all(window, cx);
         });
@@ -1257,6 +1274,46 @@ impl KarWorkbench {
             }
         }
         cx.notify();
+    }
+
+    /// Smooth continuous multiplicative zoom driven by trackpad two-finger pinch or `⌘`/`Ctrl` + mouse wheel.
+    pub fn scale_browser_zoom_by(
+        &mut self,
+        tab_id: u64,
+        factor: f64,
+        cx: &mut Context<Self>,
+    ) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+            let next = (tab.zoom * factor).clamp(0.4, 2.5);
+            if (next - tab.zoom).abs() < 0.001 {
+                return;
+            }
+            tab.zoom = next;
+            let eff = tab.effective_zoom();
+            if let Some(ref wv) = tab.webview {
+                wv.set_zoom(eff);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Two-finger double-tap smart zoom toggle (`100% <-> 150%`).
+    pub fn toggle_browser_smart_zoom(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+            tab.zoom = if (tab.zoom - 1.0).abs() < 0.08 {
+                1.5
+            } else {
+                1.0
+            };
+            let eff = tab.effective_zoom();
+            if let Some(ref wv) = tab.webview {
+                wv.set_zoom(eff);
+            }
+            cx.notify();
+        }
     }
 
     pub fn set_browser_viewport(
@@ -1478,6 +1535,15 @@ impl KarWorkbench {
                     wv.focus();
                 }
             }
+        }
+        // Keep GPUI focus in sync with AppKit `firstResponder`: when `WKWebView` takes focus after
+        // submitting an address, blur `address_editor` so clicking the URL later always re-focuses cleanly.
+        if focus_webview
+            && !composer_focused
+            && !suppressed
+            && self.browser.address_editor.read(cx).focus.is_focused(window)
+        {
+            self.focus_handle.focus(window, cx);
         }
         if let Some((tid, seq)) = watch_info {
             self.spawn_browser_loading_watchdog(tid, seq, window, cx);
@@ -2109,14 +2175,7 @@ impl KarWorkbench {
                             tab.can_go_forward = wv.can_go_forward();
                         }
                     }
-                    if is_active
-                        && !self
-                            .browser
-                            .address_editor
-                            .read(cx)
-                            .focus
-                            .is_focused(window)
-                    {
+                    if is_active && !self.is_browser_address_effectively_focused(window, cx) {
                         self.browser
                             .address_editor
                             .update(cx, |ed, cx| ed.set_value(url, window, cx));
@@ -2154,12 +2213,7 @@ impl KarWorkbench {
                 if is_active
                     && !url.is_empty()
                     && !url.starts_with("about:blank")
-                    && !self
-                        .browser
-                        .address_editor
-                        .read(cx)
-                        .focus
-                        .is_focused(window)
+                    && !self.is_browser_address_effectively_focused(window, cx)
                 {
                     self.browser
                         .address_editor
@@ -2187,12 +2241,7 @@ impl KarWorkbench {
                 if is_active
                     && !url.is_empty()
                     && !url.starts_with("about:blank")
-                    && !self
-                        .browser
-                        .address_editor
-                        .read(cx)
-                        .focus
-                        .is_focused(window)
+                    && !self.is_browser_address_effectively_focused(window, cx)
                 {
                     self.browser
                         .address_editor
@@ -2215,12 +2264,7 @@ impl KarWorkbench {
                 if is_active
                     && !url.is_empty()
                     && !url.starts_with("about:blank")
-                    && !self
-                        .browser
-                        .address_editor
-                        .read(cx)
-                        .focus
-                        .is_focused(window)
+                    && !self.is_browser_address_effectively_focused(window, cx)
                 {
                     self.browser
                         .address_editor
@@ -2315,6 +2359,14 @@ impl KarWorkbench {
                     );
                 }
             }
+            WebViewEvent::ZoomBy(factor) => {
+                self.scale_browser_zoom_by(tab_id, factor, cx);
+                return;
+            }
+            WebViewEvent::ZoomToggleSmart => {
+                self.toggle_browser_smart_zoom(tab_id, cx);
+                return;
+            }
             WebViewEvent::Ipc(ipc) => match ipc {
                 BrowserIpcEvent::State {
                     url,
@@ -2392,17 +2444,16 @@ impl KarWorkbench {
                         && is_active
                         && !url.is_empty()
                         && !url.starts_with("about:blank")
-                        && !self
-                            .browser
-                            .address_editor
-                            .read(cx)
-                            .focus
-                            .is_focused(window)
+                        && !self.is_browser_address_effectively_focused(window, cx)
                     {
                         self.browser
                             .address_editor
                             .update(cx, |ed, cx| ed.set_value(url, window, cx));
                     }
+                }
+                BrowserIpcEvent::ZoomBy { factor } => {
+                    self.scale_browser_zoom_by(tab_id, factor, cx);
+                    return;
                 }
                 BrowserIpcEvent::Console {
                     level,
@@ -2755,9 +2806,9 @@ impl KarWorkbench {
         rows.push(
             menu_caption(
                 if zh {
-                    format!("内容缩放：{zoom_pct}%（当前视口适配比例 {fit_pct}%）")
+                    format!("内容缩放 {zoom_pct}% · 适配 {fit_pct}%（双指捏合 / ⌘+滚轮）")
                 } else {
-                    format!("Page Zoom: {zoom_pct}% (Fit ratio {fit_pct}%)")
+                    format!("Zoom {zoom_pct}% · Fit {fit_pct}% (Pinch / ⌘+Scroll)")
                 },
                 s,
             )
@@ -2772,7 +2823,6 @@ impl KarWorkbench {
             )
             .child(menu_hint("⌘+", s))
             .on_press(cx, |wb, _, cx| {
-                wb.open_menu = None;
                 wb.adjust_browser_zoom(Some(0.15), cx);
             })
             .into_any_element(),
@@ -2786,7 +2836,6 @@ impl KarWorkbench {
             )
             .child(menu_hint("⌘-", s))
             .on_press(cx, |wb, _, cx| {
-                wb.open_menu = None;
                 wb.adjust_browser_zoom(Some(-0.15), cx);
             })
             .into_any_element(),
@@ -2977,9 +3026,8 @@ impl KarWorkbench {
         let has_live_page = !active_url.is_empty();
         let compact_toolbar = pane_w < 700.;
 
-        // ── 1. Uniform-Width Multi-Tab Strip (sliding pill indicator + equal tab widths) ─
-        let show_subtabs = tab_count > 1;
-        let subtab_strip_el = show_subtabs.then(|| {
+        // ── 1. Always-Visible Uniform-Width Tab Strip (open by default even with 1 tab) ─
+        let subtab_strip = {
             let avail_w = (pane_w - 52.).max(140.);
             let gap_total = 4.0 * (tab_count.saturating_sub(1) as f32);
             let uniform_tab_w = ((avail_w - gap_total) / (tab_count as f32))
@@ -3014,6 +3062,7 @@ impl KarWorkbench {
                 let tid = t.id;
                 let title = t.display_title(zh);
                 let loading = t.loading;
+                let show_close = tab_count > 1 || !t.url.is_empty();
                 let group_name = SharedString::from(format!("browser-subtab-grp-{tid}"));
                 let icon_el = if loading {
                     spinner(11., s.pro.accent_info, window, cx).into_any_element()
@@ -3058,7 +3107,7 @@ impl KarWorkbench {
                                 .w_full()
                                 .h_full()
                                 .pl(px(8.))
-                                .pr(px(24.))
+                                .pr(px(if show_close { 24. } else { 8. }))
                                 .radius(R_SM)
                                 .gap(px(5.))
                                 .ink(if selected { s.ink } else { s.muted }, s.ink)
@@ -3081,16 +3130,20 @@ impl KarWorkbench {
                                     wb.select_browser_subtab(idx, win, cx);
                                 }),
                         )
-                        .child(
-                            div()
-                                .absolute()
-                                .right(px(4.))
-                                .top(px(4.))
-                                .when(!selected, |d| {
-                                    d.opacity(0.).group_hover(group_name, |st| st.opacity(1.))
-                                })
-                                .child(close_btn),
-                        ),
+                        .when(show_close, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .right(px(4.))
+                                    .top(px(4.))
+                                    .when(!selected, |st_div| {
+                                        st_div
+                                            .opacity(0.)
+                                            .group_hover(group_name, |st| st.opacity(1.))
+                                    })
+                                    .child(close_btn),
+                            )
+                        }),
                 );
             }
 
@@ -3116,24 +3169,21 @@ impl KarWorkbench {
                     .on_press(cx, |wb, win, cx| wb.new_browser_subtab(win, cx)),
                 )
                 .into_any_element()
-        });
-        let live_native_wv = has_live_page && !active_failed;
-        let subtab_fold = if live_native_wv {
-            subtab_strip_el.unwrap_or_else(|| div().into_any_element())
-        } else {
-            pro_fold(
-                "browser-subtabs-fold",
-                show_subtabs,
-                34.,
-                0.,
-                move || subtab_strip_el.unwrap_or_else(|| div().into_any_element()),
-            )
-            .into_any_element()
         };
+        let live_native_wv = has_live_page && !active_failed;
 
         // ── 2. Navigation, Omnibox, Codex Annotate, Viewport & DevTools Bar ───
+        let webview_focused = self
+            .browser
+            .tabs
+            .get(active_idx)
+            .and_then(|t| t.webview.as_ref())
+            .is_some_and(|wv| wv.is_focused());
+        if webview_focused && self.browser.address_editor.read(cx).focus.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
         let addr_ent = self.browser.address_editor.clone();
-        let addr_focused = addr_ent.read(cx).focus.is_focused(window);
+        let addr_focused = addr_ent.read(cx).focus.is_focused(window) && !webview_focused;
         let addr_focus_t = pro_spring_f32(
             "browser-omnibox-focus-spring",
             f32::from(addr_focused),
@@ -3161,6 +3211,60 @@ impl KarWorkbench {
             addr_focus_t,
         );
 
+        let omnibox_actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .when(addr_focused && !addr_val.is_empty(), |bar| {
+                let clear_ent = addr_ent.clone();
+                bar.child(
+                    Tactile::ghost("browser-clear-omnibox", s)
+                        .size(px(18.))
+                        .justify_center()
+                        .tip_above(loc.pick("清空输入", "Clear"))
+                        .child(pro_icon(ProIcon::Close, 10.5, s.muted))
+                        .on_press(cx, move |wb, win, cx| {
+                            wb.blur_active_browser_webview();
+                            clear_ent.update(cx, |ed, cx| {
+                                ed.set_value("", win, cx);
+                                ed.focus(win, cx);
+                            });
+                        }),
+                )
+            })
+            .when(show_go_btn, |bar| {
+                let go_ent = addr_ent.clone();
+                bar.child(
+                    Tactile::ghost("browser-omnibox-go", s)
+                        .size(px(20.))
+                        .justify_center()
+                        .tip_above(loc.pick("前往 ↵", "Go ↵"))
+                        .child(pro_icon(ProIcon::ArrowRight, 12., s.pro.accent_info))
+                        .on_press(cx, move |wb, win, cx| {
+                            let raw = go_ent.read(cx).value().to_owned();
+                            wb.navigate_active_browser(&raw, win, cx);
+                        }),
+                )
+            })
+            .when(has_live_page && !show_go_btn && !addr_focused, |bar| {
+                let copy_url = active_url.clone();
+                bar.child(
+                    Tactile::ghost("browser-copy-url", s)
+                        .size(px(20.))
+                        .justify_center()
+                        .tip_above(loc.pick("复制网址", "Copy URL"))
+                        .child(pro_icon(ProIcon::Copy, 11.5, s.muted))
+                        .on_press(cx, move |wb, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                            wb.notify_toast(loc.pick("已复制网址", "URL copied"), cx);
+                        }),
+                )
+            });
+
         let omnibox = div()
             .id("browser-omnibox")
             .flex_1()
@@ -3177,8 +3281,13 @@ impl KarWorkbench {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|wb, _, win, cx| {
-                    wb.focus_browser_address_bar(win, cx);
+                cx.listener(move |wb, _, win, cx| {
+                    if !addr_focused {
+                        wb.focus_browser_address_bar(win, cx);
+                    } else {
+                        wb.blur_active_browser_webview();
+                    }
+                    cx.stop_propagation();
                 }),
             )
             .child(if is_local_url {
@@ -3218,81 +3327,54 @@ impl KarWorkbench {
                     if is_https { s.pro.green_ink } else { s.muted },
                 )
             })
-            .child(if addr_focused || !has_live_page {
+            .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .h(px(20.))
                     .overflow_hidden()
-                    .child(self.browser.address_editor.clone())
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
                     .child(
                         div()
-                            .size(px(0.))
-                            .overflow_hidden()
+                            .size_full()
+                            .when(!addr_focused && has_live_page, |d| d.opacity(0.))
                             .child(self.browser.address_editor.clone()),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(s.font_size(FS_CONTROL))
-                            .text_color(s.ink)
-                            .child(compact_url_display(&active_url)),
-                    )
-                    .into_any_element()
-            })
-            .when(addr_focused && !addr_val.is_empty(), |bar| {
-                let clear_ent = addr_ent.clone();
-                bar.child(
-                    Tactile::ghost("browser-clear-omnibox", s)
-                        .size(px(18.))
-                        .justify_center()
-                        .tip_above(loc.pick("清空输入", "Clear"))
-                        .child(pro_icon(ProIcon::Close, 10.5, s.muted))
-                        .on_press(cx, move |_, win, cx| {
-                            clear_ent.update(cx, |ed, cx| {
-                                ed.set_value("", win, cx);
-                                ed.focus(win, cx);
-                            });
-                        }),
-                )
-            })
-            .when(show_go_btn, |bar| {
-                let go_ent = addr_ent.clone();
-                bar.child(
-                    Tactile::ghost("browser-omnibox-go", s)
-                        .size(px(20.))
-                        .justify_center()
-                        .tip_above(loc.pick("前往 ↵", "Go ↵"))
-                        .child(pro_icon(ProIcon::ArrowRight, 12., s.pro.accent_info))
-                        .on_press(cx, move |wb, win, cx| {
-                            let raw = go_ent.read(cx).value().to_owned();
-                            wb.navigate_active_browser(&raw, win, cx);
-                        }),
-                )
-            })
-            .when(has_live_page && !show_go_btn && !addr_focused, |bar| {
-                let copy_url = active_url.clone();
-                bar.child(
-                    Tactile::ghost("browser-copy-url", s)
-                        .size(px(20.))
-                        .justify_center()
-                        .tip_above(loc.pick("复制网址", "Copy URL"))
-                        .child(pro_icon(ProIcon::Copy, 11.5, s.muted))
-                        .on_press(cx, move |wb, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                            wb.notify_toast(loc.pick("已复制网址", "URL copied"), cx);
-                        }),
-                )
-            });
+                    .when(!addr_focused, |slot| {
+                        // First click on an unfocused address bar cleanly reclaims AppKit
+                        // `firstResponder` from `WKWebView`, focuses `address_editor`, selects the
+                        // entire URL (like Chrome/Safari), and stops root `track_focus` bubbling!
+                        slot.child(
+                            div()
+                                .id("browser-omnibox-focus-catcher")
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .cursor_text()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|wb, _, win, cx| {
+                                        wb.focus_browser_address_bar(win, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .when(has_live_page, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(s.font_size(FS_CONTROL))
+                                            .text_color(s.ink)
+                                            .child(compact_url_display(&active_url)),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .child(omnibox_actions);
 
         let ann_count = annotations.len();
         let inspect_active_or_has_pins = inspect_on || ann_count > 0;
@@ -3530,96 +3612,6 @@ impl KarWorkbench {
             .child(viewport_menu)
             .child(console_btn)
             .child(more_menu);
-
-        // ── 2b. Omnibox Live Quick-Jump Strip (smooth spring disclosure) ──────
-        let show_quick_strip = addr_focused
-            && has_live_page
-            && (!self.detected_dev_ports.is_empty() || !self.browser.recent_urls.is_empty());
-        let omnibox_quick_strip = show_quick_strip.then(|| {
-            let filter_q = addr_val.to_ascii_lowercase();
-            let mut strip = div()
-                .id("browser-omnibox-quick-strip")
-                .h(px(31.))
-                .px(px(10.))
-                .border_b_1()
-                .border_color(s.line_soft)
-                .bg(s.tray)
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .overflow_x_scroll();
-
-            for &port in &self.detected_dev_ports {
-                let target = format!("http://localhost:{port}");
-                strip = strip.child(
-                    Tactile::soft(("browser-quick-port", port as usize), s)
-                        .h(px(22.))
-                        .px(px(7.))
-                        .radius(R_PILL)
-                        .gap(px(4.))
-                        .fills(s.pro.green_soft, s.pro.green_soft)
-                        .font_family(mono_font(cx))
-                        .text_size(px(10.5))
-                        .text_color(s.pro.green_ink)
-                        .child(div().size(px(5.)).rounded_full().bg(s.pro.green))
-                        .child(format!(":{port}"))
-                        .on_press(cx, move |wb, win, cx| {
-                            wb.navigate_active_browser(&target, win, cx);
-                        }),
-                );
-            }
-
-            for (ix, rec) in self
-                .browser
-                .recent_urls
-                .iter()
-                .filter(|u| {
-                    *u != &active_url
-                        && (filter_q.is_empty()
-                            || filter_q == active_url.to_ascii_lowercase()
-                            || u.to_ascii_lowercase().contains(&filter_q))
-                })
-                .take(4)
-                .cloned()
-                .enumerate()
-            {
-                let label = compact_url_display(&rec);
-                strip = strip.child(
-                    Tactile::ghost(("browser-quick-recent", ix), s)
-                        .h(px(22.))
-                        .px(px(7.))
-                        .radius(R_SM)
-                        .gap(px(4.))
-                        .child(pro_icon(ProIcon::Globe, 11., s.muted))
-                        .child(
-                            div()
-                                .max_w(px(160.))
-                                .truncate()
-                                .font_family(mono_font(cx))
-                                .text_size(px(10.5))
-                                .text_color(s.text)
-                                .child(label),
-                        )
-                        .on_press(cx, move |wb, win, cx| {
-                            wb.navigate_active_browser(&rec, win, cx);
-                        }),
-                );
-            }
-            strip.into_any_element()
-        });
-        let quick_strip_fold = if live_native_wv {
-            omnibox_quick_strip.unwrap_or_else(|| div().into_any_element())
-        } else {
-            pro_fold(
-                "browser-quick-strip-fold",
-                show_quick_strip,
-                31.,
-                0.,
-                move || omnibox_quick_strip.unwrap_or_else(|| div().into_any_element()),
-            )
-            .into_any_element()
-        };
 
         // ── 2c. In-Page Find Bar (`⌘F`, smooth spring disclosure) ──────────────
         let show_find_bar = self.browser.find_open && has_live_page;
@@ -4614,9 +4606,8 @@ impl KarWorkbench {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(subtab_fold)
+            .child(subtab_strip)
             .child(toolbar)
-            .child(quick_strip_fold)
             .child(find_bar_fold)
             .child(annotate_fold)
             .child(error_strip_fold)

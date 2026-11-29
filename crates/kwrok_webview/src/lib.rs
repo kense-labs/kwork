@@ -122,6 +122,9 @@ pub enum BrowserIpcEvent {
         #[serde(default)]
         alt: bool,
     },
+    ZoomBy {
+        factor: f64,
+    },
     InspectCancelled,
     CloseRequested,
 }
@@ -154,6 +157,10 @@ pub enum WebViewEvent {
         path: Option<PathBuf>,
         success: bool,
     },
+    /// Smooth multiplicative zoom factor from trackpad pinch or `⌘`/`Ctrl` + mouse scroll wheel.
+    ZoomBy(f64),
+    /// Two-finger double-tap smart zoom toggle (`100% <-> 150%`).
+    ZoomToggleSmart,
     Ipc(BrowserIpcEvent),
 }
 
@@ -864,6 +871,18 @@ pub const BRIDGE_INIT_JS: &str = r#"
     ev.stopPropagation();
     post({ kind: 'shortcut', key: k === '_' ? '-' : k, shift, alt });
   }, true);
+
+  // Cross-platform Ctrl/Cmd + mouse wheel & WebView2 pinch-wheel zoom fallback
+  // (on macOS, native NSEvent local monitor intercepts Magnify & Cmd/Ctrl+ScrollWheel at 120Hz before DOM).
+  window.addEventListener('wheel', (ev) => {
+    if (!ev.ctrlKey && !ev.metaKey) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const dy = Number(ev.deltaY) || 0;
+    if (Math.abs(dy) < 0.01) return;
+    const step = ev.deltaMode === 1 ? (dy > 0 ? 0.91 : 1.10) : Math.max(0.84, Math.min(1.18, 1 - dy * 0.0045));
+    post({ kind: 'zoom_by', factor: step });
+  }, { capture: true, passive: false });
 
   // 2. Coalesced Page State, Content-Width Probe, SPA Router & BFCache (`pageshow`) Observer
   let stateScheduled = false;
@@ -1625,6 +1644,8 @@ mod native {
         _ui_proxy: objc2::rc::Retained<macos_delegates::KwrokUIDelegateProxy>,
         #[cfg(target_os = "macos")]
         edge_passthrough: objc2::rc::Retained<macos_delegates::KwrokEdgePassthroughView>,
+        #[cfg(target_os = "macos")]
+        zoom_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
     }
 
     pub(crate) fn sanitize_url_for_load(raw: &str) -> Result<String, String> {
@@ -1676,6 +1697,8 @@ mod native {
         pub fn build(window: &impl HasWindowHandle, init: WebViewInit) -> Result<Self, String> {
             let cb_nav = init.on_event.clone();
             let cb_ui = init.on_event.clone();
+            #[cfg(target_os = "macos")]
+            let cb_zoom = init.on_event.clone();
             let cb_title = init.on_event.clone();
             let cb_load = init.on_event.clone();
             let cb_new_win = init.on_event.clone();
@@ -1767,6 +1790,8 @@ mod native {
             #[cfg(target_os = "macos")]
             let edge_passthrough =
                 macos_delegates::install_edge_passthrough(&inner, init.bounds, init.visible);
+            #[cfg(target_os = "macos")]
+            let zoom_monitor = macos_delegates::install_zoom_gesture_monitor(&inner, cb_zoom);
 
             let view = Self {
                 inner,
@@ -1776,6 +1801,8 @@ mod native {
                 _ui_proxy: ui_proxy,
                 #[cfg(target_os = "macos")]
                 edge_passthrough,
+                #[cfg(target_os = "macos")]
+                zoom_monitor,
             };
 
             if let Some(url) = pending_initial_url {
@@ -2144,7 +2171,11 @@ mod native {
         fn drop(&mut self) {
             #[cfg(target_os = "macos")]
             {
-                macos_delegates::teardown_before_drop(&self.inner, &self.edge_passthrough);
+                macos_delegates::teardown_before_drop(
+                    &self.inner,
+                    &self.edge_passthrough,
+                    self.zoom_monitor.take(),
+                );
             }
         }
     }
@@ -2165,6 +2196,7 @@ mod native {
         use std::cell::{Cell, RefCell};
         use std::collections::HashMap;
         use std::path::PathBuf;
+        use std::ptr::NonNull;
         use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
         use super::{
@@ -2178,7 +2210,10 @@ mod native {
             runtime::{AnyObject, Bool, NSObject, ProtocolObject},
             sel,
         };
-        use objc2_app_kit::{NSAutoresizingMaskOptions, NSView};
+        use objc2_app_kit::{
+            NSAutoresizingMaskOptions, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+            NSView,
+        };
         use objc2_foundation::{
             MainThreadMarker, NSArray, NSData, NSError, NSHTTPURLResponse, NSJSONSerialization,
             NSJSONWritingOptions, NSNumber, NSObjectNSKeyValueCoding, NSObjectProtocol, NSPoint,
@@ -2806,6 +2841,111 @@ mod native {
             edge
         }
 
+        /// Install a native 120Hz AppKit `NSEvent` local monitor for:
+        /// 1. Trackpad two-finger pinch-to-zoom (`NSEventType::Magnify`)
+        /// 2. Trackpad / Magic Mouse two-finger double-tap (`NSEventType::SmartMagnify`)
+        /// 3. Mouse scroll wheel / trackpad scroll with `⌘` or `⌃` (`NSEventType::ScrollWheel`)
+        ///
+        /// Driving vector `pageZoom` directly keeps the webpage 100% full-bleed inside its pane
+        /// (zero shrunk margins) while giving users native Safari/Chrome gesture responsiveness.
+        pub fn install_zoom_gesture_monitor(
+            webview: &WebView,
+            on_event: WebViewEventCallback,
+        ) -> Option<Retained<AnyObject>> {
+            let wk = webview.webview();
+            let weak_wk = objc2::rc::Weak::from_retained(&wk);
+            let mask =
+                NSEventMask::Magnify | NSEventMask::SmartMagnify | NSEventMask::ScrollWheel;
+            let handler = RcBlock::new(move |ev_nn: NonNull<NSEvent>| -> *mut NSEvent {
+                let ev_ptr = ev_nn.as_ptr();
+                let ev = unsafe { &*ev_ptr };
+                let Some(wk) = weak_wk.load() else {
+                    return ev_ptr;
+                };
+                if wk.isHidden() {
+                    return ev_ptr;
+                }
+                let Some(wk_win) = wk.window() else {
+                    return ev_ptr;
+                };
+                if ev.windowNumber() != wk_win.windowNumber() {
+                    return ev_ptr;
+                }
+                let loc_in_win = ev.locationInWindow();
+                let loc_in_wk = wk.convertPoint_fromView(loc_in_win, None);
+                let b = wk.bounds();
+                let inside = loc_in_wk.x >= b.origin.x + SPLIT_EDGE_PASSTHROUGH_WIDTH
+                    && loc_in_wk.x <= b.origin.x + b.size.width
+                    && loc_in_wk.y >= b.origin.y
+                    && loc_in_wk.y <= b.origin.y + b.size.height;
+                if !inside {
+                    return ev_ptr;
+                }
+
+                match ev.r#type() {
+                    NSEventType::Magnify => {
+                        let mag = ev.magnification();
+                        if mag.is_finite() && mag.abs() > 0.0004 {
+                            let scale = (1.0 + mag).clamp(0.75, 1.35);
+                            on_event(WebViewEvent::ZoomBy(scale));
+                        }
+                        std::ptr::null_mut()
+                    }
+                    NSEventType::SmartMagnify => {
+                        on_event(WebViewEvent::ZoomToggleSmart);
+                        std::ptr::null_mut()
+                    }
+                    NSEventType::ScrollWheel => {
+                        let mods = ev.modifierFlags();
+                        let zoom_mod = mods.contains(NSEventModifierFlags::Command)
+                            || mods.contains(NSEventModifierFlags::Control);
+                        if !zoom_mod {
+                            return ev_ptr;
+                        }
+                        // Consume post-release inertia phases without runaway zooming.
+                        if !ev.momentumPhase().is_empty() {
+                            return std::ptr::null_mut();
+                        }
+                        let precise = ev.hasPreciseScrollingDeltas();
+                        let raw_dy = if precise {
+                            ev.scrollingDeltaY()
+                        } else {
+                            let d = ev.deltaY();
+                            if d.abs() > 0.0001 {
+                                d
+                            } else {
+                                ev.scrollingDeltaY()
+                            }
+                        };
+                        let physical_up = if ev.isDirectionInvertedFromDevice() {
+                            -raw_dy
+                        } else {
+                            raw_dy
+                        };
+                        if physical_up.is_finite() && physical_up.abs() > 0.0005 {
+                            let scale = if precise {
+                                (1.0 + physical_up * 0.0055).clamp(0.84, 1.18)
+                            } else {
+                                (1.0 + physical_up.signum()
+                                    * (physical_up.abs().clamp(0.7, 2.5) * 0.09))
+                                    .clamp(0.80, 1.25)
+                            };
+                            on_event(WebViewEvent::ZoomBy(scale));
+                        }
+                        std::ptr::null_mut()
+                    }
+                    _ => ev_ptr,
+                }
+            });
+            unsafe {
+                msg_send![
+                    objc2::class!(NSEvent),
+                    addLocalMonitorForEventsMatchingMask: mask,
+                    handler: &*handler
+                ]
+            }
+        }
+
         pub fn install_navigation_proxy(
             webview: &WebView,
             on_event: WebViewEventCallback,
@@ -3143,7 +3283,16 @@ mod native {
             }
         }
 
-        pub fn teardown_before_drop(webview: &WebView, edge: &KwrokEdgePassthroughView) {
+        pub fn teardown_before_drop(
+            webview: &WebView,
+            edge: &KwrokEdgePassthroughView,
+            zoom_monitor: Option<Retained<AnyObject>>,
+        ) {
+            if let Some(monitor) = zoom_monitor {
+                unsafe {
+                    NSEvent::removeMonitor(&monitor);
+                }
+            }
             if is_webview_focused(webview) {
                 let _ = webview.focus_parent();
             }
