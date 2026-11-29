@@ -1107,14 +1107,7 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loc = self.ui_locale;
-        let compact = pane_w < 460.;
-
-        let mut blank_row = div()
-            .w_full()
-            .flex()
-            .gap(px(8.))
-            .when(compact, |d| d.flex_col());
-        for (i, (kind, title, tag)) in [
+        let doc_cards = [
             (
                 OfficeKind::Word,
                 loc.pick("文本文档", "Document"),
@@ -1135,50 +1128,76 @@ impl KarWorkbench {
                 loc.pick("Markdown", "Markdown"),
                 "MD",
             ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            blank_row = blank_row.child(
-                Tactile::soft(("dock-new-office", i), s)
-                    .fills(s.card, s.hover)
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(if compact { 44. } else { 68. }))
-                    .px(px(12.))
-                    .radius(R_CARD)
-                    .gap(px(8.))
-                    .when(!compact, |b| b.flex_col().items_start().justify_center().py(px(10.)))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(render_doc_outline_icon(kind, 16., s.ink))
-                            .child(
-                                div()
-                                    .font_family(mono_font(cx))
-                                    .text_size(px(9.5))
-                                    .text_color(s.faint)
-                                    .child(tag),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(s.font_size(FS_META))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(s.ink)
-                            .child(title),
-                    )
-                    .on_press(cx, move |this, win, cx| {
-                        this.open_blank_office_tab(kind, win, cx);
-                    }),
-            );
-        }
+        ];
+
+        let make_card = |i: usize,
+                         kind: OfficeKind,
+                         title: &'static str,
+                         tag: &'static str,
+                         cx: &mut Context<Self>| {
+            Tactile::soft(("dock-new-office", i), s)
+                .fills(s.card, s.hover)
+                .flex_1()
+                .min_w_0()
+                .h(px(68.))
+                .px(px(10.))
+                .py(px(10.))
+                .radius(R_CARD)
+                .gap(px(8.))
+                .flex_col()
+                .items_start()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .child(render_doc_outline_icon(kind, 16., s.ink))
+                        .child(
+                            div()
+                                .font_family(mono_font(cx))
+                                .text_size(px(9.5))
+                                .text_color(s.faint)
+                                .child(tag),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(s.font_size(FS_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.ink)
+                        .child(title),
+                )
+                .on_press(cx, move |this, win, cx| {
+                    this.open_blank_office_tab(kind, win, cx);
+                })
+        };
+
+        // Keep the original 1×4 vertical card row unchanged across normal & narrowed split widths
+        // (`DOC_MIN_W = 380.0` down to `330.0`), and fall back to a symmetric 2×2 grid of the
+        // exact same vertical cards only on extreme ultra-narrow sub-330px panes.
+        let blank_row = if pane_w < 330. {
+            let mut top = div().w_full().flex().gap(px(8.));
+            for (i, (kind, title, tag)) in doc_cards[..2].iter().copied().enumerate() {
+                top = top.child(make_card(i, kind, title, tag, cx));
+            }
+            let mut bottom = div().w_full().flex().gap(px(8.));
+            for (offset, (kind, title, tag)) in doc_cards[2..].iter().copied().enumerate() {
+                bottom = bottom.child(make_card(2 + offset, kind, title, tag, cx));
+            }
+            div().w_full().flex().flex_col().gap(px(8.)).child(top).child(bottom)
+        } else {
+            let mut row = div().w_full().flex().gap(px(7.));
+            for (i, (kind, title, tag)) in doc_cards.into_iter().enumerate() {
+                row = row.child(make_card(i, kind, title, tag, cx));
+            }
+            row
+        };
 
         let mut surface_list = div().w_full().flex().flex_col().gap(px(4.));
         for (i, (surface, icon, label, hint)) in [
@@ -1284,7 +1303,7 @@ impl KarWorkbench {
             .id("office-dock-launcher-scroll")
             .size_full()
             .overflow_y_scroll()
-            .px(px(20.))
+            .px(px(16.))
             .py(px(28.))
             .flex()
             .flex_col()
@@ -1293,7 +1312,7 @@ impl KarWorkbench {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(380.))
+                    .max_w(px(400.))
                     .flex()
                     .flex_col()
                     .gap(px(18.))

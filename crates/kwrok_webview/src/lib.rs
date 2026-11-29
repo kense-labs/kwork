@@ -73,6 +73,8 @@ pub enum BrowserIpcEvent {
         #[serde(default)]
         content_width: u32,
         #[serde(default)]
+        scroll_width: u32,
+        #[serde(default)]
         inner_width: u32,
         #[serde(default)]
         favicon_url: String,
@@ -188,12 +190,22 @@ pub enum WebViewEvent {
 
 pub type WebViewEventCallback = Arc<dyn Fn(WebViewEvent) + Send + Sync + 'static>;
 
+/// Device User-Agent & content-mode emulation profile for responsive viewport presets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WebDeviceEmulation {
+    #[default]
+    Desktop,
+    Mobile,
+    Tablet,
+}
+
 /// Initialization parameters for mounting a child `BrowserWebView` inside a GPUI window.
 pub struct WebViewInit {
     pub initial_url: Option<String>,
     pub initial_html: Option<String>,
     pub bounds: LogicalRect,
     pub visible: bool,
+    pub device_emulation: WebDeviceEmulation,
     pub on_event: WebViewEventCallback,
 }
 
@@ -624,9 +636,12 @@ pub const BRIDGE_INIT_JS: &str = r#"
   const _cssEscape = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
     ? CSS.escape.bind(CSS)
     : (s) => String(s).replace(/([^\w-])/g, '\\$1');
-  const _rawPost = (window.ipc && typeof window.ipc.postMessage === 'function')
-    ? window.ipc.postMessage.bind(window.ipc)
+  const _webkitPost = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kwrokIpc && typeof window.webkit.messageHandlers.kwrokIpc.postMessage === 'function')
+    ? window.webkit.messageHandlers.kwrokIpc.postMessage.bind(window.webkit.messageHandlers.kwrokIpc)
     : null;
+  const _rawPost = _webkitPost || ((window.ipc && typeof window.ipc.postMessage === 'function')
+    ? window.ipc.postMessage.bind(window.ipc)
+    : null);
 
   try {
     _defProp(window, '__kwrokBridgeInstalled', { value: true, configurable: false, enumerable: false, writable: false });
@@ -926,7 +941,9 @@ pub const BRIDGE_INIT_JS: &str = r#"
   // 2. Coalesced Page State, Idle Content-Width Probe, SPA Router & BFCache (`pageshow`) Observer
   let stateScheduled = false;
   let overflowTimer = 0;
+  let overflowDueAt = 0;
   let cachedContentWidth = 0;
+  let cachedOverflowWidth = 0;
   let pageUnloading = false;
   window.addEventListener('beforeunload', () => { pageUnloading = true; });
   window.addEventListener('pagehide', () => { pageUnloading = true; });
@@ -966,15 +983,13 @@ pub const BRIDGE_INIT_JS: &str = r#"
           }
         }
       }
-      if (!hasResponsiveViewportMeta()) {
-        return Math.min(1920, Math.max(1280, Math.ceil(sw)));
-      }
-      if (iw > 0 && sw > iw + 6) {
-        return Math.min(1920, Math.ceil(sw));
-      }
-      return 0;
+      const overflowW = (iw > 0 && sw > iw + 6) ? Math.min(1920, Math.ceil(sw)) : 0;
+      const contentW = !hasResponsiveViewportMeta()
+        ? Math.min(1920, Math.max(1280, Math.ceil(sw)))
+        : overflowW;
+      return { contentW, overflowW };
     } catch (_) {
-      return 0;
+      return { contentW: 0, overflowW: 0 };
     }
   };
 
@@ -1017,7 +1032,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     }
   };
 
-  const postStatePayload = (cw) => {
+  const postStatePayload = (cw, ow) => {
     if (pageUnloading) return;
     const navApi = window.navigation;
     post({
@@ -1027,7 +1042,8 @@ pub const BRIDGE_INIT_JS: &str = r#"
       ready_state: safeWellFormed(document.readyState || ''),
       can_go_back: !!(navApi && navApi.canGoBack),
       can_go_forward: !!(navApi && navApi.canGoForward),
-      content_width: cw,
+      content_width: cw || 0,
+      scroll_width: ow || 0,
       inner_width: Math.max(0, Math.round(window.innerWidth || 0)),
       favicon_url: extractFaviconUrl()
     });
@@ -1036,7 +1052,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
   // Zero-layout fast state report (never touches scrollWidth or getComputedStyle during page load!)
   const reportStateNow = () => {
     stateScheduled = false;
-    postStatePayload(cachedContentWidth);
+    postStatePayload(cachedContentWidth, cachedOverflowWidth);
   };
   const scheduleReportState = () => {
     if (stateScheduled) return;
@@ -1044,17 +1060,25 @@ pub const BRIDGE_INIT_JS: &str = r#"
     setTimeout(reportStateNow, 32);
   };
 
-  // Deferred layout-safe overflow measurement (runs only after load/resize settles)
+  // Deferred layout-safe overflow measurement (runs only after load/resize settles;
+  // never lets a slower resize debounce push back an already-scheduled faster probe!)
   const scheduleOverflowProbe = (delayMs) => {
+    const d = delayMs || 56;
+    const due = Date.now() + d;
+    if (overflowTimer && overflowDueAt <= due) return;
     if (overflowTimer) clearTimeout(overflowTimer);
+    overflowDueAt = due;
     overflowTimer = setTimeout(() => {
       overflowTimer = 0;
+      overflowDueAt = 0;
       if (pageUnloading) return;
-      cachedContentWidth = measureDesktopOverflowWidth();
-      postStatePayload(cachedContentWidth);
-    }, delayMs || 160);
+      const m = measureDesktopOverflowWidth();
+      cachedContentWidth = m.contentW;
+      cachedOverflowWidth = m.overflowW;
+      postStatePayload(cachedContentWidth, cachedOverflowWidth);
+    }, d);
   };
-  window.__kwrokReportState = () => scheduleOverflowProbe(40);
+  window.__kwrokReportState = () => scheduleOverflowProbe(24);
 
   ['pushState', 'replaceState'].forEach((fn) => {
     const orig = history[fn];
@@ -1074,15 +1098,15 @@ pub const BRIDGE_INIT_JS: &str = r#"
   });
   window.addEventListener('popstate', scheduleReportState);
   window.addEventListener('hashchange', scheduleReportState);
-  window.addEventListener('resize', () => scheduleOverflowProbe(160));
+  window.addEventListener('resize', () => scheduleOverflowProbe(64));
   window.addEventListener('pageshow', () => {
     pageUnloading = false;
     reportStateNow();
-    scheduleOverflowProbe(120);
+    scheduleOverflowProbe(48);
   });
   window.addEventListener('DOMContentLoaded', () => {
     reportStateNow();
-    scheduleOverflowProbe(120);
+    scheduleOverflowProbe(40);
     const titleEl = document.querySelector('title');
     if (titleEl && typeof MutationObserver === 'function') {
       new MutationObserver(scheduleReportState).observe(titleEl, { subtree: true, childList: true, characterData: true });
@@ -1090,11 +1114,11 @@ pub const BRIDGE_INIT_JS: &str = r#"
   });
   window.addEventListener('load', () => {
     reportStateNow();
-    scheduleOverflowProbe(180);
+    scheduleOverflowProbe(56);
   });
   if (document.readyState === 'interactive' || document.readyState === 'complete') {
     scheduleReportState();
-    scheduleOverflowProbe(140);
+    scheduleOverflowProbe(48);
   }
 
   // Helper: Safe element class list (works for both HTMLElement and SVGElement)
@@ -2108,6 +2132,16 @@ mod native {
     };
 
     const SAFARI_DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15";
+    const SAFARI_IPHONE_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1";
+    const SAFARI_IPAD_USER_AGENT: &str = "Mozilla/5.0 (iPad; CPU OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1";
+
+    fn user_agent_for_emulation(mode: WebDeviceEmulation) -> &'static str {
+        match mode {
+            WebDeviceEmulation::Desktop => SAFARI_DESKTOP_USER_AGENT,
+            WebDeviceEmulation::Mobile => SAFARI_IPHONE_USER_AGENT,
+            WebDeviceEmulation::Tablet => SAFARI_IPAD_USER_AGENT,
+        }
+    }
 
     pub struct BrowserWebView {
         inner: WebView,
@@ -2115,6 +2149,8 @@ mod native {
         _nav_proxy: objc2::rc::Retained<macos_delegates::KwrokNavDelegateProxy>,
         #[cfg(target_os = "macos")]
         _ui_proxy: objc2::rc::Retained<macos_delegates::KwrokUIDelegateProxy>,
+        #[cfg(target_os = "macos")]
+        _ipc_proxy: objc2::rc::Retained<macos_delegates::KwrokScriptMessageHandler>,
         #[cfg(target_os = "macos")]
         edge_passthrough: objc2::rc::Retained<macos_delegates::KwrokEdgePassthroughView>,
         #[cfg(target_os = "macos")]
@@ -2186,10 +2222,12 @@ mod native {
             let cb_ipc = init.on_event;
 
             let rect = to_wry_rect(init.bounds);
+            let initial_ua = user_agent_for_emulation(init.device_emulation);
+            #[cfg_attr(target_os = "macos", allow(unused_mut))]
             let mut builder = WebViewBuilder::new()
                 .with_bounds(rect)
                 .with_visible(init.visible)
-                .with_user_agent(SAFARI_DESKTOP_USER_AGENT)
+                .with_user_agent(initial_ua)
                 .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
                 .with_devtools(true)
                 .with_hotkeys_zoom(false)
@@ -2232,27 +2270,28 @@ mod native {
                 })
                 .with_download_completed_handler(move |url, path, success| {
                     cb_dl_done(WebViewEvent::DownloadCompleted { url, path, success });
-                })
-                .with_ipc_handler(move |req| {
-                    if let Ok(parsed) = serde_json::from_str::<BrowserIpcEvent>(req.body()) {
-                        cb_ipc(WebViewEvent::Ipc(parsed));
-                    }
                 });
 
             #[cfg(not(target_os = "macos"))]
             {
                 let cb_win_nav = cb_nav.clone();
-                builder = builder.with_navigation_handler(move |url| {
-                    if is_dangerous_script_scheme(&url) {
-                        return false;
-                    }
-                    cb_win_nav(WebViewEvent::Navigated(url));
-                    true
-                });
+                builder = builder
+                    .with_ipc_handler(move |req| {
+                        if let Ok(parsed) = serde_json::from_str::<BrowserIpcEvent>(req.body()) {
+                            cb_ipc(WebViewEvent::Ipc(parsed));
+                        }
+                    })
+                    .with_navigation_handler(move |url| {
+                        if is_dangerous_script_scheme(&url) {
+                            return false;
+                        }
+                        cb_win_nav(WebViewEvent::Navigated(url));
+                        true
+                    });
             }
 
-            let pending_initial_url = if let Some(html) = init.initial_html {
-                builder = builder.with_html(html);
+            let pending_initial_html = init.initial_html;
+            let pending_initial_url = if pending_initial_html.is_some() {
                 None
             } else {
                 init.initial_url
@@ -2267,12 +2306,16 @@ mod native {
             #[cfg(target_os = "macos")]
             let ui_proxy = macos_delegates::install_ui_proxy(mtm, &inner, cb_ui);
             #[cfg(target_os = "macos")]
+            let ipc_proxy = macos_delegates::install_ipc_handler(mtm, &inner, cb_ipc);
+            #[cfg(target_os = "macos")]
             let edge_passthrough =
                 macos_delegates::install_edge_passthrough(mtm, &inner, init.bounds, init.visible);
             #[cfg(target_os = "macos")]
             let zoom_monitor = macos_delegates::install_zoom_gesture_monitor(&inner, cb_zoom);
             #[cfg(target_os = "macos")]
             let initial_scale = macos_delegates::read_backing_scale(&inner);
+            #[cfg(target_os = "macos")]
+            macos_delegates::safe_set_device_emulation(&inner, init.device_emulation, initial_ua);
 
             let view = Self {
                 inner,
@@ -2281,6 +2324,8 @@ mod native {
                 #[cfg(target_os = "macos")]
                 _ui_proxy: ui_proxy,
                 #[cfg(target_os = "macos")]
+                _ipc_proxy: ipc_proxy,
+                #[cfg(target_os = "macos")]
                 edge_passthrough,
                 #[cfg(target_os = "macos")]
                 zoom_monitor,
@@ -2288,7 +2333,9 @@ mod native {
                 last_backing_scale: std::cell::Cell::new(initial_scale),
             };
 
-            if let Some(url) = pending_initial_url {
+            if let Some(html) = pending_initial_html {
+                view.load_html(&html)?;
+            } else if let Some(url) = pending_initial_url {
                 view.load_url(&url)?;
             }
 
@@ -2537,6 +2584,18 @@ mod native {
             }
         }
 
+        pub fn set_device_emulation(&self, mode: WebDeviceEmulation) {
+            let ua = user_agent_for_emulation(mode);
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::safe_set_device_emulation(&self.inner, mode, ua);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (mode, ua);
+            }
+        }
+
         pub fn is_focused(&self) -> bool {
             #[cfg(target_os = "macos")]
             {
@@ -2739,10 +2798,50 @@ mod native {
             WKDownload, WKDownloadDelegate, WKDownloadPlaceholderPolicy, WKFrameInfo,
             WKMediaCaptureType, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
             WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy,
-            WKOpenPanelParameters, WKPermissionDecision, WKSecurityOrigin, WKUIDelegate, WKWebView,
+            WKOpenPanelParameters, WKPermissionDecision, WKScriptMessage, WKScriptMessageHandler,
+            WKSecurityOrigin, WKUIDelegate, WKUserContentController, WKWebView,
             WKWebViewConfiguration, WKWindowFeatures,
         };
         use wry::{WebView, WebViewExtMacOS};
+
+        pub struct KwrokScriptMessageIvars {
+            on_event: WebViewEventCallback,
+        }
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[thread_kind = MainThreadOnly]
+            #[ivars = KwrokScriptMessageIvars]
+            pub struct KwrokScriptMessageHandler;
+
+            unsafe impl NSObjectProtocol for KwrokScriptMessageHandler {}
+
+            unsafe impl WKScriptMessageHandler for KwrokScriptMessageHandler {
+                #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+                fn did_receive(
+                    &self,
+                    _controller: Option<&WKUserContentController>,
+                    msg: Option<&WKScriptMessage>,
+                ) {
+                    let Some(msg) = msg else {
+                        return;
+                    };
+                    // Null-safe & scheme-agnostic (`http://`, `https://`, `file:///`, `data:`, `about:blank`):
+                    // never calls `msg.frameInfo().request().URL().unwrap()` or `http::Uri::try_from`.
+                    let body_opt: Option<Retained<AnyObject>> = unsafe { msg_send![msg, body] };
+                    let Some(body) = body_opt else {
+                        return;
+                    };
+                    let Some(ns_str) = body.downcast_ref::<NSString>() else {
+                        return;
+                    };
+                    let raw = ns_str.to_string();
+                    if let Ok(parsed) = serde_json::from_str::<BrowserIpcEvent>(&raw) {
+                        (self.ivars().on_event)(WebViewEvent::Ipc(parsed));
+                    }
+                }
+            }
+        );
 
         pub struct KwrokDownloadDelegateIvars {
             on_event: WebViewEventCallback,
@@ -2753,6 +2852,7 @@ mod native {
             orig: Option<Retained<ProtocolObject<dyn WKNavigationDelegate>>>,
             download_delegate: Retained<KwrokDownloadDelegate>,
             on_event: WebViewEventCallback,
+            last_ats_upgraded_url: RefCell<Option<String>>,
         }
 
         pub struct KwrokUIDelegateIvars {
@@ -2790,8 +2890,10 @@ mod native {
         }
 
         fn extract_failing_url(webview: &WKWebView, error: &NSError) -> String {
-            let info = error.userInfo();
-            if let Some(val) = info.objectForKey(ns_string!("NSErrorFailingURLStringKey"))
+            let info_opt: Option<Retained<objc2_foundation::NSDictionary>> =
+                unsafe { msg_send![error, userInfo] };
+            if let Some(info) = info_opt
+                && let Some(val) = info.objectForKey(ns_string!("NSErrorFailingURLStringKey"))
                 && let Ok(ns_str) = val.downcast::<NSString>()
             {
                 let s = ns_str.to_string();
@@ -2806,6 +2908,12 @@ mod native {
                     .map(|s| s.to_string())
                     .unwrap_or_default()
             }
+        }
+
+        fn is_local_cleartext_url(url: &str) -> bool {
+            url.starts_with("http://localhost")
+                || url.starts_with("http://127.0.0.1")
+                || url.starts_with("http://[::1]")
         }
 
         fn handle_navigation_failure(
@@ -2836,7 +2944,33 @@ mod native {
                 }
                 return;
             }
-            let message = error.localizedDescription().to_string();
+
+            // Safari-style automatic HTTPS upgrade when App Transport Security (`-1022`) blocks a
+            // cleartext `http://` link (e.g. `http://news.baidu.com/`).
+            if code == -1022 && url.starts_with("http://") && !is_local_cleartext_url(&url) {
+                let https_url = format!("https://{}", &url["http://".len()..]);
+                let already_tried = ivars
+                    .last_ats_upgraded_url
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|prev| prev == https_url);
+                if !already_tried {
+                    *ivars.last_ats_upgraded_url.borrow_mut() = Some(https_url.clone());
+                    let ns_str = NSString::from_str(&https_url);
+                    if let Some(ns_url) = NSURL::URLWithString(&ns_str) {
+                        (ivars.on_event)(WebViewEvent::Navigated(https_url));
+                        let req = NSURLRequest::requestWithURL(&ns_url);
+                        unsafe {
+                            webview.loadRequest(&req);
+                        }
+                        return;
+                    }
+                }
+            }
+
+            let desc_opt: Option<Retained<NSString>> =
+                unsafe { msg_send![error, localizedDescription] };
+            let message = desc_opt.map_or_else(String::new, |s| s.to_string());
             (ivars.on_event)(WebViewEvent::LoadFailed { url, code, message });
         }
 
@@ -2844,16 +2978,18 @@ mod native {
             let Some(http_resp) = response.downcast_ref::<NSHTTPURLResponse>() else {
                 return false;
             };
-            let headers = http_resp.allHeaderFields();
-            headers
-                .valueForKey(ns_string!("Content-Disposition"))
-                .and_then(|val| val.downcast::<NSString>().ok())
-                .is_some_and(|disp| {
-                    disp.to_string()
-                        .split(';')
-                        .next()
-                        .is_some_and(|k| k.trim().eq_ignore_ascii_case("attachment"))
-                })
+            let disp_opt: Option<Retained<NSString>> = unsafe {
+                msg_send![
+                    http_resp,
+                    valueForHTTPHeaderField: ns_string!("Content-Disposition")
+                ]
+            };
+            disp_opt.is_some_and(|disp| {
+                disp.to_string()
+                    .split(';')
+                    .next()
+                    .is_some_and(|k| k.trim().eq_ignore_ascii_case("attachment"))
+            })
         }
 
         fn download_request_url(download: &WKDownload) -> String {
@@ -2879,7 +3015,7 @@ mod native {
                 #[unsafe(method(download:decidePlaceholderPolicy:))]
                 fn decide_placeholder_policy(
                     &self,
-                    _download: &WKDownload,
+                    _download: Option<&WKDownload>,
                     completion_handler: &block2::DynBlock<
                         dyn Fn(WKDownloadPlaceholderPolicy, *mut NSURL),
                     >,
@@ -2891,24 +3027,28 @@ mod native {
                 #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
                 fn decide_destination(
                     &self,
-                    download: &WKDownload,
-                    _response: &NSURLResponse,
-                    suggested_filename: &NSString,
+                    download: Option<&WKDownload>,
+                    _response: Option<&NSURLResponse>,
+                    suggested_filename: Option<&NSString>,
                     completion_handler: &block2::DynBlock<dyn Fn(*mut NSURL)>,
                 ) {
-                    let url = download_request_url(download);
+                    let url = download.map_or_else(String::new, download_request_url);
                     let dl_dir = default_downloads_dir();
-                    let target = unique_download_destination(&dl_dir, &suggested_filename.to_string());
+                    let raw_suggested = suggested_filename
+                        .map_or_else(|| "download.bin".to_owned(), |s| s.to_string());
+                    let target = unique_download_destination(&dl_dir, &raw_suggested);
                     let file_name = target
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("download.bin")
                         .to_owned();
-                    let key = (download as *const WKDownload) as usize;
-                    self.ivars()
-                        .active_paths
-                        .borrow_mut()
-                        .insert(key, target.clone());
+                    if let Some(dl) = download {
+                        let key = (dl as *const WKDownload) as usize;
+                        self.ivars()
+                            .active_paths
+                            .borrow_mut()
+                            .insert(key, target.clone());
+                    }
                     (self.ivars().on_event)(WebViewEvent::DownloadStarted { url, file_name });
                     let path_ns = NSString::from_str(&target.to_string_lossy());
                     let ns_url = NSURL::fileURLWithPath_isDirectory(&path_ns, false);
@@ -2917,10 +3057,12 @@ mod native {
                 }
 
                 #[unsafe(method(downloadDidFinish:))]
-                fn did_finish(&self, download: &WKDownload) {
-                    let url = download_request_url(download);
-                    let key = (download as *const WKDownload) as usize;
-                    let path = self.ivars().active_paths.borrow_mut().remove(&key);
+                fn did_finish(&self, download: Option<&WKDownload>) {
+                    let url = download.map_or_else(String::new, download_request_url);
+                    let path = download.and_then(|dl| {
+                        let key = (dl as *const WKDownload) as usize;
+                        self.ivars().active_paths.borrow_mut().remove(&key)
+                    });
                     (self.ivars().on_event)(WebViewEvent::DownloadCompleted {
                         url,
                         path,
@@ -2931,13 +3073,15 @@ mod native {
                 #[unsafe(method(download:didFailWithError:resumeData:))]
                 fn did_fail(
                     &self,
-                    download: &WKDownload,
-                    _error: &NSError,
+                    download: Option<&WKDownload>,
+                    _error: Option<&NSError>,
                     _resume_data: Option<&NSData>,
                 ) {
-                    let url = download_request_url(download);
-                    let key = (download as *const WKDownload) as usize;
-                    let path = self.ivars().active_paths.borrow_mut().remove(&key);
+                    let url = download.map_or_else(String::new, download_request_url);
+                    let path = download.and_then(|dl| {
+                        let key = (dl as *const WKDownload) as usize;
+                        self.ivars().active_paths.borrow_mut().remove(&key)
+                    });
                     (self.ivars().on_event)(WebViewEvent::DownloadCompleted {
                         url,
                         path,
@@ -2959,17 +3103,21 @@ mod native {
                 #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
                 fn decide_action(
                     &self,
-                    webview: &WKWebView,
-                    action: &WKNavigationAction,
+                    webview: Option<&WKWebView>,
+                    action: Option<&WKNavigationAction>,
                     handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
                 ) {
-                    let url = unsafe {
-                        action
-                            .request()
-                            .URL()
+                    let Some(action) = action else {
+                        handler.call((WKNavigationActionPolicy::Cancel,));
+                        return;
+                    };
+                    let req_opt: Option<Retained<NSURLRequest>> =
+                        unsafe { msg_send![action, request] };
+                    let url = req_opt.and_then(|req| {
+                        req.URL()
                             .and_then(|u| u.absoluteString())
                             .map(|s| s.to_string())
-                    };
+                    });
                     let Some(url_str) = url else {
                         handler.call((WKNavigationActionPolicy::Cancel,));
                         return;
@@ -2999,10 +3147,10 @@ mod native {
                         (self.ivars().on_event)(WebViewEvent::Navigated(url_str));
                     }
 
-                    if let Some(ref orig) = self.ivars().orig {
+                    if let (Some(orig), Some(wv)) = (self.ivars().orig.as_ref(), webview) {
                         unsafe {
                             orig.webView_decidePolicyForNavigationAction_decisionHandler(
-                                webview, action, handler,
+                                wv, action, handler,
                             );
                         }
                     } else {
@@ -3013,13 +3161,23 @@ mod native {
                 #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
                 fn decide_response(
                     &self,
-                    _webview: &WKWebView,
-                    response: &WKNavigationResponse,
+                    _webview: Option<&WKWebView>,
+                    response: Option<&WKNavigationResponse>,
                     handler: &block2::DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
                 ) {
+                    let Some(response) = response else {
+                        handler.call((WKNavigationResponsePolicy::Allow,));
+                        return;
+                    };
+                    // CRITICAL: `-[WKNavigationResponse response]` CAN return `nil` at runtime even
+                    // though Apple's header marks it `nonnull`! Always query as `Option<Retained<NSURLResponse>>`
+                    // so `objc2` never aborts with `unexpected NULL returned from -[WKNavigationResponse response]`.
                     let can_show = unsafe { response.canShowMIMEType() };
-                    let ns_resp = unsafe { response.response() };
-                    if !can_show || is_attachment_response(&ns_resp) {
+                    let is_main_frame: bool = unsafe { msg_send![response, isForMainFrame] };
+                    let ns_resp: Option<Retained<NSURLResponse>> =
+                        unsafe { msg_send![response, response] };
+                    let is_attachment = ns_resp.as_deref().is_some_and(is_attachment_response);
+                    if is_attachment || (!can_show && is_main_frame && ns_resp.is_some()) {
                         handler.call((WKNavigationResponsePolicy::Download,));
                         return;
                     }
@@ -3027,7 +3185,14 @@ mod native {
                 }
 
                 #[unsafe(method(webView:didCommitNavigation:))]
-                fn did_commit(&self, webview: &WKWebView, navigation: Option<&WKNavigation>) {
+                fn did_commit(
+                    &self,
+                    webview: Option<&WKWebView>,
+                    navigation: Option<&WKNavigation>,
+                ) {
+                    let Some(webview) = webview else {
+                        return;
+                    };
                     let url_str = unsafe {
                         webview
                             .URL()
@@ -3043,17 +3208,36 @@ mod native {
                     }
                     if let Some(ref orig) = self.ivars().orig {
                         unsafe {
+                            let saved_zoom = webview.pageZoom();
                             orig.webView_didCommitNavigation(webview, navigation);
+                            if (webview.pageZoom() - saved_zoom).abs() > 0.001 {
+                                webview.setPageZoom(saved_zoom);
+                            }
                         }
                     }
                     emit_history_state(webview, &self.ivars().on_event);
                 }
 
                 #[unsafe(method(webView:didFinishNavigation:))]
-                fn did_finish(&self, webview: &WKWebView, navigation: Option<&WKNavigation>) {
+                fn did_finish(
+                    &self,
+                    webview: Option<&WKWebView>,
+                    navigation: Option<&WKNavigation>,
+                ) {
+                    let Some(webview) = webview else {
+                        return;
+                    };
                     if let Some(ref orig) = self.ivars().orig {
                         unsafe {
+                            // CRITICAL: `wry`'s `WryNavigationDelegate::did_finish_navigation`
+                            // calls `webview.setPageZoom(1.0)` on every navigation finish, which
+                            // clobbers Kwork's Mobile/Tablet/AutoFit `pageZoom`! Preserve and
+                            // immediately restore `saved_zoom` across `orig`.
+                            let saved_zoom = webview.pageZoom();
                             orig.webView_didFinishNavigation(webview, navigation);
+                            if (webview.pageZoom() - saved_zoom).abs() > 0.001 {
+                                webview.setPageZoom(saved_zoom);
+                            }
                         }
                     }
                     emit_history_state(webview, &self.ivars().on_event);
@@ -3062,55 +3246,70 @@ mod native {
                 #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
                 fn did_fail_provisional(
                     &self,
-                    webview: &WKWebView,
+                    webview: Option<&WKWebView>,
                     _navigation: Option<&WKNavigation>,
-                    error: &NSError,
+                    error: Option<&NSError>,
                 ) {
-                    handle_navigation_failure(self.ivars(), webview, error);
+                    if let (Some(wv), Some(err)) = (webview, error) {
+                        handle_navigation_failure(self.ivars(), wv, err);
+                    }
                 }
 
                 #[unsafe(method(webView:didFailNavigation:withError:))]
                 fn did_fail_navigation(
                     &self,
-                    webview: &WKWebView,
+                    webview: Option<&WKWebView>,
                     _navigation: Option<&WKNavigation>,
-                    error: &NSError,
+                    error: Option<&NSError>,
                 ) {
-                    handle_navigation_failure(self.ivars(), webview, error);
+                    if let (Some(wv), Some(err)) = (webview, error) {
+                        handle_navigation_failure(self.ivars(), wv, err);
+                    }
                 }
 
                 #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
                 fn action_download(
                     &self,
-                    webview: &WKWebView,
-                    _action: &WKNavigationAction,
-                    download: &WKDownload,
+                    webview: Option<&WKWebView>,
+                    _action: Option<&WKNavigationAction>,
+                    download: Option<&WKDownload>,
                 ) {
-                    unsafe {
-                        download.setDelegate(Some(ProtocolObject::from_ref(
-                            &*self.ivars().download_delegate,
-                        )));
+                    if let Some(dl) = download {
+                        unsafe {
+                            dl.setDelegate(Some(ProtocolObject::from_ref(
+                                &*self.ivars().download_delegate,
+                            )));
+                        }
                     }
-                    emit_history_state(webview, &self.ivars().on_event);
+                    if let Some(wv) = webview {
+                        emit_history_state(wv, &self.ivars().on_event);
+                    }
                 }
 
                 #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
                 fn response_download(
                     &self,
-                    webview: &WKWebView,
-                    _response: &WKNavigationResponse,
-                    download: &WKDownload,
+                    webview: Option<&WKWebView>,
+                    _response: Option<&WKNavigationResponse>,
+                    download: Option<&WKDownload>,
                 ) {
-                    unsafe {
-                        download.setDelegate(Some(ProtocolObject::from_ref(
-                            &*self.ivars().download_delegate,
-                        )));
+                    if let Some(dl) = download {
+                        unsafe {
+                            dl.setDelegate(Some(ProtocolObject::from_ref(
+                                &*self.ivars().download_delegate,
+                            )));
+                        }
                     }
-                    emit_history_state(webview, &self.ivars().on_event);
+                    if let Some(wv) = webview {
+                        emit_history_state(wv, &self.ivars().on_event);
+                    }
                 }
 
                 #[unsafe(method(webViewWebContentProcessDidTerminate:))]
-                fn process_terminated(&self, webview: &WKWebView) {
+                fn process_terminated(&self, webview: Option<&WKWebView>) {
+                    let Some(webview) = webview else {
+                        return;
+                    };
                     if let Some(ref orig) = self.ivars().orig {
                         unsafe {
                             orig.webViewWebContentProcessDidTerminate(webview);
@@ -3144,62 +3343,65 @@ mod native {
                 #[unsafe(method_id(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))]
                 fn create_webview(
                     &self,
-                    _webview: &WKWebView,
-                    _configuration: &WKWebViewConfiguration,
-                    action: &WKNavigationAction,
-                    _window_features: &WKWindowFeatures,
+                    _webview: Option<&WKWebView>,
+                    _configuration: Option<&WKWebViewConfiguration>,
+                    action: Option<&WKNavigationAction>,
+                    _window_features: Option<&WKWindowFeatures>,
                 ) -> Option<Retained<WKWebView>> {
-                    // Safely extract target URL without wry's `.unwrap()` calls on `URL()`, `window()`, or `screen()`.
-                    let url = unsafe {
-                        action
-                            .request()
-                            .URL()
-                            .and_then(|u| u.absoluteString())
-                            .map(|s| s.to_string())
-                    };
-                    if let Some(url_str) = url
-                        && !url_str.is_empty()
-                        && !url_str.starts_with("about:blank")
-                        && is_supported_web_scheme(&url_str)
-                    {
-                        let now = Instant::now();
-                        let reset = self
-                            .ivars()
-                            .popup_window_start
-                            .get()
-                            .is_none_or(|t| now.duration_since(t).as_secs_f32() > 2.0);
-                        if reset {
-                            self.ivars().popup_window_start.set(Some(now));
-                            self.ivars().popups_in_window.set(0);
-                        }
-                        let count = self.ivars().popups_in_window.get();
-                        if count < 4 {
-                            self.ivars().popups_in_window.set(count + 1);
-                            (self.ivars().on_event)(WebViewEvent::NewWindowRequested(url_str));
+                    if let Some(action) = action {
+                        // Safely extract target URL with nullable `request` (`Option<Retained<NSURLRequest>>`).
+                        let req_opt: Option<Retained<NSURLRequest>> =
+                            unsafe { msg_send![action, request] };
+                        let url = req_opt.and_then(|req| {
+                            req.URL()
+                                .and_then(|u| u.absoluteString())
+                                .map(|s| s.to_string())
+                        });
+                        if let Some(url_str) = url
+                            && !url_str.is_empty()
+                            && !url_str.starts_with("about:blank")
+                            && is_supported_web_scheme(&url_str)
+                        {
+                            let now = Instant::now();
+                            let reset = self
+                                .ivars()
+                                .popup_window_start
+                                .get()
+                                .is_none_or(|t| now.duration_since(t).as_secs_f32() > 2.0);
+                            if reset {
+                                self.ivars().popup_window_start.set(Some(now));
+                                self.ivars().popups_in_window.set(0);
+                            }
+                            let count = self.ivars().popups_in_window.get();
+                            if count < 4 {
+                                self.ivars().popups_in_window.set(count + 1);
+                                (self.ivars().on_event)(WebViewEvent::NewWindowRequested(url_str));
+                            }
                         }
                     }
                     None
                 }
 
                 #[unsafe(method(webViewDidClose:))]
-                fn did_close(&self, _webview: &WKWebView) {
+                fn did_close(&self, _webview: Option<&WKWebView>) {
                     (self.ivars().on_event)(WebViewEvent::CloseRequested);
                 }
 
                 #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
                 fn run_alert(
                     &self,
-                    _webview: &WKWebView,
-                    message: &NSString,
-                    _frame: &WKFrameInfo,
+                    _webview: Option<&WKWebView>,
+                    message: Option<&NSString>,
+                    _frame: Option<&WKFrameInfo>,
                     completion_handler: &block2::DynBlock<dyn Fn()>,
                 ) {
                     let ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_millis() as u64);
+                    let msg_text = message.map_or_else(String::new, |m| m.to_string());
                     (self.ivars().on_event)(WebViewEvent::Ipc(BrowserIpcEvent::Console {
                         level: ConsoleLevel::Info,
-                        message: format!("[alert] {message}"),
+                        message: format!("[alert] {msg_text}"),
                         source: "window.alert".into(),
                         timestamp_ms: ts,
                     }));
@@ -3209,17 +3411,18 @@ mod native {
                 #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
                 fn run_confirm(
                     &self,
-                    _webview: &WKWebView,
-                    message: &NSString,
-                    _frame: &WKFrameInfo,
+                    _webview: Option<&WKWebView>,
+                    message: Option<&NSString>,
+                    _frame: Option<&WKFrameInfo>,
                     completion_handler: &block2::DynBlock<dyn Fn(Bool)>,
                 ) {
                     let ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_millis() as u64);
+                    let msg_text = message.map_or_else(String::new, |m| m.to_string());
                     (self.ivars().on_event)(WebViewEvent::Ipc(BrowserIpcEvent::Console {
                         level: ConsoleLevel::Info,
-                        message: format!("[confirm → true] {message}"),
+                        message: format!("[confirm → true] {msg_text}"),
                         source: "window.confirm".into(),
                         timestamp_ms: ts,
                     }));
@@ -3229,18 +3432,19 @@ mod native {
                 #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
                 fn run_prompt(
                     &self,
-                    _webview: &WKWebView,
-                    prompt: &NSString,
+                    _webview: Option<&WKWebView>,
+                    prompt: Option<&NSString>,
                     default_text: Option<&NSString>,
-                    _frame: &WKFrameInfo,
+                    _frame: Option<&WKFrameInfo>,
                     completion_handler: &block2::DynBlock<dyn Fn(*mut NSString)>,
                 ) {
                     let ts = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |d| d.as_millis() as u64);
+                    let prompt_text = prompt.map_or_else(String::new, |p| p.to_string());
                     (self.ivars().on_event)(WebViewEvent::Ipc(BrowserIpcEvent::Console {
                         level: ConsoleLevel::Info,
-                        message: format!("[prompt] {prompt}"),
+                        message: format!("[prompt] {prompt_text}"),
                         source: "window.prompt".into(),
                         timestamp_ms: ts,
                     }));
@@ -3253,16 +3457,18 @@ mod native {
                 #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
                 fn request_media_permission(
                     &self,
-                    webview: &WKWebView,
-                    origin: &WKSecurityOrigin,
-                    frame: &WKFrameInfo,
+                    webview: Option<&WKWebView>,
+                    origin: Option<&WKSecurityOrigin>,
+                    frame: Option<&WKFrameInfo>,
                     capture_type: WKMediaCaptureType,
                     decision_handler: &block2::DynBlock<dyn Fn(WKPermissionDecision)>,
                 ) {
-                    if let Some(ref orig) = self.ivars().orig {
+                    if let (Some(orig), Some(wv), Some(org), Some(fr)) =
+                        (self.ivars().orig.as_ref(), webview, origin, frame)
+                    {
                         unsafe {
                             orig.webView_requestMediaCapturePermissionForOrigin_initiatedByFrame_type_decisionHandler(
-                                webview, origin, frame, capture_type, decision_handler,
+                                wv, org, fr, capture_type, decision_handler,
                             );
                         }
                     } else {
@@ -3273,15 +3479,17 @@ mod native {
                 #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
                 fn run_open_panel(
                     &self,
-                    webview: &WKWebView,
-                    parameters: &WKOpenPanelParameters,
-                    frame: &WKFrameInfo,
+                    webview: Option<&WKWebView>,
+                    parameters: Option<&WKOpenPanelParameters>,
+                    frame: Option<&WKFrameInfo>,
                     completion_handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
                 ) {
-                    if let Some(ref orig) = self.ivars().orig {
+                    if let (Some(orig), Some(wv), Some(params), Some(fr)) =
+                        (self.ivars().orig.as_ref(), webview, parameters, frame)
+                    {
                         unsafe {
                             orig.webView_runOpenPanelWithParameters_initiatedByFrame_completionHandler(
-                                webview, parameters, frame, completion_handler,
+                                wv, params, fr, completion_handler,
                             );
                         }
                     } else {
@@ -3574,6 +3782,7 @@ mod native {
                     orig,
                     download_delegate,
                     on_event,
+                    last_ats_upgraded_url: RefCell::new(None),
                 });
             let proxy: Retained<KwrokNavDelegateProxy> = unsafe { msg_send![super(alloc), init] };
             unsafe {
@@ -3602,6 +3811,43 @@ mod native {
                 wk.setUIDelegate(Some(ProtocolObject::from_ref(&*proxy)));
             }
             proxy
+        }
+
+        pub fn install_ipc_handler(
+            mtm: MainThreadMarker,
+            webview: &WebView,
+            on_event: WebViewEventCallback,
+        ) -> Retained<KwrokScriptMessageHandler> {
+            let wk = webview.webview();
+            let alloc = mtm
+                .alloc::<KwrokScriptMessageHandler>()
+                .set_ivars(KwrokScriptMessageIvars { on_event });
+            let handler: Retained<KwrokScriptMessageHandler> =
+                unsafe { msg_send![super(alloc), init] };
+            unsafe {
+                let ucc = wk.configuration().userContentController();
+                ucc.removeScriptMessageHandlerForName(ns_string!("kwrokIpc"));
+                ucc.addScriptMessageHandler_name(
+                    ProtocolObject::from_ref(&*handler),
+                    ns_string!("kwrokIpc"),
+                );
+            }
+            handler
+        }
+
+        pub fn safe_set_device_emulation(
+            webview: &WebView,
+            _mode: super::WebDeviceEmulation,
+            user_agent: &str,
+        ) {
+            if MainThreadMarker::new().is_none() {
+                return;
+            }
+            let wk = webview.webview();
+            let ua_ns = NSString::from_str(user_agent);
+            unsafe {
+                wk.setCustomUserAgent(Some(&ua_ns));
+            }
         }
 
         pub fn sync_under_page_bg(webview: &WebView, dark: bool) {
@@ -3756,19 +4002,11 @@ mod native {
                 return;
             }
             let wk = webview.webview();
-            if !visible {
-                if !wk.isHidden() {
-                    if is_webview_focused(webview) {
-                        let _ = webview.focus_parent();
-                    }
+            let Some(parent) = (unsafe { wk.superview() }) else {
+                if !visible {
                     wk.setHidden(true);
-                }
-                if !edge.isHidden() {
                     edge.setHidden(true);
                 }
-                return;
-            }
-            let Some(parent) = (unsafe { wk.superview() }) else {
                 return;
             };
             let target = target_ns_rect(&parent, rect);
@@ -3802,6 +4040,23 @@ mod native {
                         safe_eval_fire_and_forget(webview, &js);
                     }
                 }
+            }
+
+            if !visible {
+                if frame_changed || scale_changed {
+                    wk.setFrame(target);
+                    edge.setFrame(edge_target);
+                }
+                if !was_hidden {
+                    if is_webview_focused(webview) {
+                        let _ = webview.focus_parent();
+                    }
+                    wk.setHidden(true);
+                }
+                if !edge.isHidden() {
+                    edge.setHidden(true);
+                }
+                return;
             }
 
             if was_hidden {
@@ -3908,7 +4163,12 @@ mod native {
                     return;
                 };
                 if !err.is_null() {
-                    let msg = unsafe { (*err).localizedDescription().to_string() };
+                    let desc_opt: Option<Retained<NSString>> =
+                        unsafe { msg_send![err, localizedDescription] };
+                    let msg = desc_opt.map_or_else(
+                        || "JavaScript evaluation error".to_owned(),
+                        |s| s.to_string(),
+                    );
                     let err_json = serde_json::json!({
                         "ok": false,
                         "error": msg,
@@ -3921,27 +4181,56 @@ mod native {
                     done("null".into());
                     return;
                 }
-                let serialized = unsafe {
-                    let obj = &*val;
-                    if let Some(ns_str) = obj.downcast_ref::<NSString>() {
-                        serde_json::to_string(&ns_str.to_string())
-                            .unwrap_or_else(|_| "null".into())
-                    } else if let Ok(data) = NSJSONSerialization::dataWithJSONObject_options_error(
-                        obj,
-                        NSJSONWritingOptions::FragmentsAllowed,
-                    ) && let Some(json_ns) =
-                        NSString::initWithData_encoding(NSString::alloc(), &data, NSUTF8StringEncoding)
-                    {
-                        json_ns.to_string()
-                    } else {
-                        let desc: Retained<NSString> = msg_send![obj, description];
-                        serde_json::to_string(&desc.to_string()).unwrap_or_else(|_| "null".into())
-                    }
-                };
+                let serialized = unsafe { serialize_objc_js_result(&*val) };
                 done(serialized);
             });
             unsafe {
                 wk.evaluateJavaScript_completionHandler(&NSString::from_str(js), Some(&handler));
+            }
+        }
+
+        pub unsafe fn serialize_objc_js_result(obj: &AnyObject) -> String {
+            let is_nsnull: bool = unsafe { msg_send![obj, isKindOfClass: objc2::class!(NSNull)] };
+            if is_nsnull {
+                "null".to_owned()
+            } else if let Some(ns_str) = obj.downcast_ref::<NSString>() {
+                serde_json::to_string(&ns_str.to_string()).unwrap_or_else(|_| "null".into())
+            } else if let Some(ns_num) = obj.downcast_ref::<NSNumber>() {
+                // Guard against NaN / Infinity (which cause `NSJSONSerialization` to throw `NSInvalidArgumentException`!)
+                let enc_byte = unsafe { *ns_num.objCType().as_ptr().cast::<u8>() };
+                let is_bool = matches!(enc_byte, b'B' | b'c');
+                if is_bool {
+                    if ns_num.boolValue() {
+                        "true".to_owned()
+                    } else {
+                        "false".to_owned()
+                    }
+                } else {
+                    let f = ns_num.doubleValue();
+                    if !f.is_finite() {
+                        "null".to_owned()
+                    } else if f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64)
+                    {
+                        (f as i64).to_string()
+                    } else {
+                        serde_json::to_string(&f).unwrap_or_else(|_| "null".into())
+                    }
+                }
+            } else if unsafe { NSJSONSerialization::isValidJSONObject(obj) }
+                && let Ok(data) = unsafe {
+                    NSJSONSerialization::dataWithJSONObject_options_error(
+                        obj,
+                        NSJSONWritingOptions::FragmentsAllowed,
+                    )
+                }
+                && let Some(json_ns) =
+                    NSString::initWithData_encoding(NSString::alloc(), &data, NSUTF8StringEncoding)
+            {
+                json_ns.to_string()
+            } else {
+                let desc_opt: Option<Retained<NSString>> = unsafe { msg_send![obj, description] };
+                let desc = desc_opt.map_or_else(String::new, |s| s.to_string());
+                serde_json::to_string(&desc).unwrap_or_else(|_| "null".into())
             }
         }
 
@@ -3971,10 +4260,250 @@ mod native {
             wk.setHidden(true);
             unsafe {
                 wk.stopLoading();
+                wk.configuration()
+                    .userContentController()
+                    .removeScriptMessageHandlerForName(ns_string!("kwrokIpc"));
                 wk.setNavigationDelegate(None);
                 wk.setUIDelegate(None);
                 wk.loadHTMLString_baseURL(ns_string!(""), None);
             }
+        }
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[thread_kind = MainThreadOnly]
+            pub struct KwrokMockNilWebKitObject;
+
+            impl KwrokMockNilWebKitObject {
+                #[unsafe(method(canShowMIMEType))]
+                fn can_show_mime_type(&self) -> bool {
+                    true
+                }
+
+                #[unsafe(method(response))]
+                fn response(&self) -> *mut NSURLResponse {
+                    std::ptr::null_mut()
+                }
+
+                #[unsafe(method(isForMainFrame))]
+                fn is_for_main_frame(&self) -> bool {
+                    true
+                }
+
+                #[unsafe(method(request))]
+                fn request(&self) -> *mut NSURLRequest {
+                    std::ptr::null_mut()
+                }
+
+                #[unsafe(method(targetFrame))]
+                fn target_frame(&self) -> *mut WKFrameInfo {
+                    std::ptr::null_mut()
+                }
+
+                #[unsafe(method(body))]
+                fn body(&self) -> *mut AnyObject {
+                    std::ptr::null_mut()
+                }
+            }
+        );
+
+        pub fn verify_delegate_and_json_null_safety() -> Result<(), String> {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return Err("verify_delegate_and_json_null_safety must run on OS main thread".into());
+            };
+            let noop_cb: WebViewEventCallback = std::sync::Arc::new(|_| {});
+            let dl_alloc = mtm
+                .alloc::<KwrokDownloadDelegate>()
+                .set_ivars(KwrokDownloadDelegateIvars {
+                    on_event: noop_cb.clone(),
+                    active_paths: RefCell::new(HashMap::new()),
+                });
+            let download_delegate: Retained<KwrokDownloadDelegate> =
+                unsafe { msg_send![super(dl_alloc), init] };
+
+            let nav_alloc = mtm
+                .alloc::<KwrokNavDelegateProxy>()
+                .set_ivars(KwrokNavDelegateIvars {
+                    orig: None,
+                    download_delegate,
+                    on_event: noop_cb.clone(),
+                    last_ats_upgraded_url: RefCell::new(None),
+                });
+            let nav_proxy: Retained<KwrokNavDelegateProxy> =
+                unsafe { msg_send![super(nav_alloc), init] };
+
+            let ui_alloc = mtm
+                .alloc::<KwrokUIDelegateProxy>()
+                .set_ivars(KwrokUIDelegateIvars {
+                    orig: None,
+                    on_event: noop_cb,
+                    popup_window_start: Cell::new(None),
+                    popups_in_window: Cell::new(0),
+                });
+            let ui_proxy: Retained<KwrokUIDelegateProxy> =
+                unsafe { msg_send![super(ui_alloc), init] };
+
+            let mock_alloc = mtm.alloc::<KwrokMockNilWebKitObject>().set_ivars(());
+            let mock_nil_obj: Retained<KwrokMockNilWebKitObject> =
+                unsafe { msg_send![super(mock_alloc), init] };
+            let mock_ptr: *const KwrokMockNilWebKitObject = &*mock_nil_obj;
+
+            // 1. Exact crash reproduction from `Kwork-2026-11-29-234757.ips`:
+            //    `WKNavigationResponse` where `-[WKNavigationResponse response]` returns `nil` (`NULL`),
+            //    AND `decidePolicyForNavigationResponse:` where `navigationResponse` itself is `nil`.
+            let resp_decisions = std::rc::Rc::new(Cell::new(0usize));
+            let rd1 = resp_decisions.clone();
+            let resp_block = RcBlock::new(move |policy: WKNavigationResponsePolicy| {
+                if policy == WKNavigationResponsePolicy::Allow {
+                    rd1.set(rd1.get() + 1);
+                }
+            });
+            let null_wk: Option<&WKWebView> = None;
+            let null_resp: Option<&WKNavigationResponse> = None;
+            unsafe {
+                let _: () = msg_send![
+                    &*nav_proxy,
+                    webView: null_wk,
+                    decidePolicyForNavigationResponse: null_resp,
+                    decisionHandler: &*resp_block
+                ];
+                let inner_ns: Option<Retained<NSURLResponse>> = msg_send![&*mock_nil_obj, response];
+                if inner_ns.is_some() {
+                    return Err("Expected mock WKNavigationResponse.response to be nil".into());
+                }
+                let mock_resp_ref: &WKNavigationResponse = &*mock_ptr.cast::<WKNavigationResponse>();
+                let _: () = msg_send![
+                    &*nav_proxy,
+                    webView: null_wk,
+                    decidePolicyForNavigationResponse: Some(mock_resp_ref),
+                    decisionHandler: &*resp_block
+                ];
+            }
+            if resp_decisions.get() < 2 {
+                return Err(format!(
+                    "Null WKNavigationResponse decisionHandler not invoked cleanly (count={})",
+                    resp_decisions.get()
+                ));
+            }
+
+            // 2. Null & nil-request `WKNavigationAction` (`-[WKNavigationAction request]` == `nil`)
+            //    across both `KwrokNavDelegateProxy` and `KwrokUIDelegateProxy`.
+            let act_decisions = std::rc::Rc::new(Cell::new(0usize));
+            let ad1 = act_decisions.clone();
+            let act_block = RcBlock::new(move |policy: WKNavigationActionPolicy| {
+                if policy == WKNavigationActionPolicy::Cancel {
+                    ad1.set(ad1.get() + 1);
+                }
+            });
+            let null_act: Option<&WKNavigationAction> = None;
+            let mock_act_ref: &WKNavigationAction = unsafe { &*mock_ptr.cast::<WKNavigationAction>() };
+            unsafe {
+                let _: () = msg_send![
+                    &*nav_proxy,
+                    webView: null_wk,
+                    decidePolicyForNavigationAction: null_act,
+                    decisionHandler: &*act_block
+                ];
+                let _: () = msg_send![
+                    &*nav_proxy,
+                    webView: null_wk,
+                    decidePolicyForNavigationAction: Some(mock_act_ref),
+                    decisionHandler: &*act_block
+                ];
+            }
+            if act_decisions.get() < 2 {
+                return Err(format!(
+                    "Null WKNavigationAction decisionHandler not invoked cleanly (count={})",
+                    act_decisions.get()
+                ));
+            }
+
+            let null_cfg: Option<&WKWebViewConfiguration> = None;
+            let null_feat: Option<&WKWindowFeatures> = None;
+            let created: Option<Retained<WKWebView>> = unsafe {
+                msg_send![
+                    &*ui_proxy,
+                    webView: null_wk,
+                    createWebViewWithConfiguration: null_cfg,
+                    forNavigationAction: Some(mock_act_ref),
+                    windowFeatures: null_feat
+                ]
+            };
+            if created.is_some() {
+                return Err("createWebViewWithConfiguration should return None".into());
+            }
+
+            let null_nav: Option<&WKNavigation> = None;
+            let null_err: Option<&NSError> = None;
+            unsafe {
+                let _: () = msg_send![
+                    &*nav_proxy,
+                    webView: null_wk,
+                    didFailProvisionalNavigation: null_nav,
+                    withError: null_err
+                ];
+                let _: () = msg_send![
+                    &*nav_proxy,
+                    webView: null_wk,
+                    didFailNavigation: null_nav,
+                    withError: null_err
+                ];
+            }
+
+            // 2b. Null & nil-body `WKScriptMessage` (`KwrokScriptMessageHandler`)
+            let ipc_alloc = mtm
+                .alloc::<KwrokScriptMessageHandler>()
+                .set_ivars(KwrokScriptMessageIvars {
+                    on_event: std::sync::Arc::new(|_| {}),
+                });
+            let ipc_proxy: Retained<KwrokScriptMessageHandler> =
+                unsafe { msg_send![super(ipc_alloc), init] };
+            let null_ucc: Option<&WKUserContentController> = None;
+            let null_msg: Option<&WKScriptMessage> = None;
+            let mock_msg_ref: &WKScriptMessage = unsafe { &*mock_ptr.cast::<WKScriptMessage>() };
+            unsafe {
+                let _: () = msg_send![
+                    &*ipc_proxy,
+                    userContentController: null_ucc,
+                    didReceiveScriptMessage: null_msg
+                ];
+                let _: () = msg_send![
+                    &*ipc_proxy,
+                    userContentController: null_ucc,
+                    didReceiveScriptMessage: Some(mock_msg_ref)
+                ];
+            }
+
+            // 3. `serialize_objc_js_result` must never throw `NSInvalidArgumentException` on
+            //    `NaN`, `Infinity`, `NSNull`, booleans, or non-JSON Cocoa objects (`NSURL`).
+            let nan_num = NSNumber::numberWithDouble(f64::NAN);
+            let inf_num = NSNumber::numberWithDouble(f64::INFINITY);
+            let bool_num = NSNumber::numberWithBool(true);
+            let int_num = NSNumber::numberWithInt(42);
+            let ns_null: Retained<AnyObject> = unsafe { msg_send![objc2::class!(NSNull), null] };
+            if unsafe { serialize_objc_js_result((&*nan_num).as_ref()) } != "null" {
+                return Err("NaN NSNumber should serialize to JSON null".into());
+            }
+            if unsafe { serialize_objc_js_result((&*inf_num).as_ref()) } != "null" {
+                return Err("Infinity NSNumber should serialize to JSON null".into());
+            }
+            if unsafe { serialize_objc_js_result(&ns_null) } != "null" {
+                return Err("NSNull should serialize to JSON null".into());
+            }
+            if unsafe { serialize_objc_js_result((&*bool_num).as_ref()) } != "true" {
+                return Err("Bool NSNumber should serialize to JSON true".into());
+            }
+            if unsafe { serialize_objc_js_result((&*int_num).as_ref()) } != "42" {
+                return Err("Int NSNumber should serialize to JSON 42".into());
+            }
+            if let Some(sample_url) = NSURL::URLWithString(ns_string!("https://example.com/ok")) {
+                let raw = unsafe { serialize_objc_js_result((&*sample_url).as_ref()) };
+                if raw != "\"https://example.com/ok\"" {
+                    return Err(format!("Non-JSON NSURL fallback failed: {raw}"));
+                }
+            }
+
+            Ok(())
         }
     }
 
@@ -4010,7 +4539,9 @@ mod native {
                 return;
             };
             if !error.is_null() {
-                let msg = unsafe { (*error).localizedDescription().to_string() };
+                let desc_opt: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
+                    unsafe { objc2::msg_send![error, localizedDescription] };
+                let msg = desc_opt.map_or_else(|| "snapshot error".into(), |s| s.to_string());
                 done(Err(format!("WKWebView snapshot failed: {msg}")));
                 return;
             }
@@ -4119,6 +4650,16 @@ mod native {
             wk.takeSnapshotWithConfiguration_completionHandler(cfg.as_deref(), &block);
         }
     }
+
+    #[cfg(target_os = "macos")]
+    pub fn verify_macos_delegate_null_safety() -> Result<(), String> {
+        macos_delegates::verify_delegate_and_json_null_safety()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn verify_macos_delegate_null_safety() -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -4217,6 +4758,7 @@ mod native {
         pub fn set_user_zoom(&self, _fit_scale: f64, _user_zoom: f64) {}
         pub fn set_zoom(&self, _factor: f64) {}
         pub fn set_canvas_dark(&self, _dark: bool) {}
+        pub fn set_device_emulation(&self, _mode: WebDeviceEmulation) {}
         pub fn is_focused(&self) -> bool {
             false
         }
@@ -4261,9 +4803,12 @@ mod native {
             ));
         }
     }
+    pub fn verify_macos_delegate_null_safety() -> Result<(), String> {
+        Ok(())
+    }
 }
 
-pub use native::BrowserWebView;
+pub use native::{BrowserWebView, verify_macos_delegate_null_safety};
 
 #[cfg(test)]
 mod tests {

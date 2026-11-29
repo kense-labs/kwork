@@ -254,6 +254,7 @@ fn run_macos_adversarial_suite() {
     let (ready_tx, ready_rx) =
         std::sync::mpsc::channel::<(std::net::SocketAddr, String, String)>();
     let (done_tx, done_rx) = async_channel::bounded::<Result<(), String>>(1);
+    let (stop_http_tx, stop_http_rx) = async_channel::bounded::<()>(1);
 
     let dl_marker_name = format!("kwork_adv_dl_{}.txt", std::process::id());
     let dl_clean_name = dl_marker_name.clone();
@@ -351,8 +352,9 @@ fn run_macos_adversarial_suite() {
             )
             .await;
             served.close().await;
-            http_task.abort();
             let _ = done_tx.send(outcome).await;
+            let _ = stop_http_rx.recv().await;
+            http_task.abort();
         });
     });
 
@@ -413,14 +415,109 @@ fn run_macos_adversarial_suite() {
                 .unwrap_or_else(|e| Err(e.to_string()));
 
             // Phase B: Direct UI / Focus / Zoom / Viewport / Rapid Subtab & Teardown Torture on Main Thread!
-            let ui_outcome = mcp_outcome
+            let mut ui_outcome = mcp_outcome
+                .and_then(|()| kwrok_webview::verify_macos_delegate_null_safety())
                 .and_then(|()| {
                     let mut res: Result<(), String> = Ok(());
                     let _ = window.update(cx, |_, win, cx| {
                         res = verify_ui_focus_zoom_subtabs_and_teardown(&wb_ui, http_addr, win, cx);
                     });
                     res
-                })
+                });
+
+            // Phase B1.5: Verify Mobile 390 iPhone Safari User-Agent + 1250px fixed-width PC shrink-to-fit!
+            if ui_outcome.is_ok() {
+                let _ = window.update(cx, |_, win, cx| {
+                    wb_ui.update(cx, |wb, cx| {
+                        wb.set_layout_mode(WorkspaceLayoutMode::Split, cx);
+                        wb.open_browser_dock_tab(cx);
+                        wb.navigate_active_browser(
+                            &format!("http://{http_addr}/wide-desktop"),
+                            win,
+                            cx,
+                        );
+                        wb.set_browser_viewport(BrowserViewportPreset::Mobile, cx);
+                    });
+                    win.refresh();
+                    win.draw(cx).clear(cx);
+                });
+                for _ in 0..12 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                    let mut ready = false;
+                    let _ = window.update(cx, |_, win, cx| {
+                        win.refresh();
+                        win.draw(cx).clear(cx);
+                        if let Some(tab) = wb_ui.read(cx).browser.active_tab()
+                            && tab.effective_detected_width().unwrap_or(0.0) >= 1200.0
+                        {
+                            ready = true;
+                        }
+                    });
+                    if ready {
+                        break;
+                    }
+                }
+                let (ua_tx, ua_rx) = async_channel::bounded::<String>(1);
+                let _ = window.update(cx, |_, win, cx| {
+                    win.refresh();
+                    win.draw(cx).clear(cx);
+                    if let Some(wv) = wb_ui
+                        .read(cx)
+                        .browser
+                        .active_tab()
+                        .and_then(|t| t.webview.as_ref())
+                    {
+                        let _ = wv.eval(
+                            "({ ua: navigator.userAgent, href: location.href, rs: document.readyState, iw: window.innerWidth, sw: document.documentElement ? document.documentElement.scrollWidth : -1 })",
+                            move |res| {
+                                let _ = ua_tx.try_send(res);
+                            },
+                        );
+                    } else {
+                        let _ = ua_tx.try_send(String::new());
+                    }
+                });
+                let ua_json = ua_rx.recv().await.unwrap_or_default();
+                let ua_val: Value = serde_json::from_str(&ua_json).unwrap_or(Value::Null);
+                let ua_str = ua_val["ua"].as_str().unwrap_or("");
+                if !ua_str.contains("iPhone") || !ua_str.contains("Mobile/") {
+                    ui_outcome = Err(format!(
+                        "Mobile 390 preset did not switch WKWebView User-Agent to iPhone Safari: {ua_json}"
+                    ));
+                } else {
+                    let _ = window.update(cx, |_, win, cx| {
+                        win.refresh();
+                        win.draw(cx).clear(cx);
+                        if let Some(tab) = wb_ui.read(cx).browser.active_tab()
+                            && let Some(ref wv) = tab.webview
+                            && let Some(nb) = wv.native_bounds()
+                        {
+                            let z = wv.effective_zoom() as f32;
+                            let virtual_w = nb.width / z.max(0.05);
+                            if tab.effective_detected_width().unwrap_or(0.0) < 1200.0
+                                || virtual_w < 1200.0
+                            {
+                                ui_outcome = Err(format!(
+                                    "Mobile 390 failed to shrink-to-fit 1250px desktop page: detected_w={:?}, content_w={:?}, nb={nb:?}, zoom={z}, virtual_w={virtual_w}, js={ua_json}",
+                                    tab.effective_detected_width(),
+                                    tab.detected_content_width,
+                                ));
+                            }
+                        }
+                    });
+                }
+                let _ = window.update(cx, |_, win, cx| {
+                    wb_ui.update(cx, |wb, cx| {
+                        wb.set_browser_viewport(BrowserViewportPreset::AutoFit, cx);
+                    });
+                    win.refresh();
+                    win.draw(cx).clear(cx);
+                });
+            }
+
+            let ui_outcome = ui_outcome
                 .and_then(|()| {
                     // Phase B2: Separate `window.update` cycle so `Effect::Emit(EditEvent::Submitted)`
                     // flushes across `App` effect boundary exactly like real macOS NSEvent dispatch!
@@ -569,6 +666,7 @@ fn run_macos_adversarial_suite() {
                 ui_outcome
             };
 
+            let _ = stop_http_tx.try_send(());
             let _ = bridge_tx.send(KarCommand::Shutdown).await;
             cx.background_executor()
                 .timer(Duration::from_millis(60))
@@ -1759,6 +1857,25 @@ async fn run_adversarial_mcp_attacks(
         return Err(format!(
             "Vector 16 FAILED capturing fetch + XHR failures in Network Inspector: {net_con}"
         ));
+    }
+
+    // ── Vector 17: Non-finite (`NaN`, `Infinity`) & `Date` JS eval serialization safety ──
+    for expr in [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "undefined",
+        "null",
+        "new Date(0)",
+        "({ bad: NaN, inf: Infinity, ok: 42 })",
+    ] {
+        let (_, eval_raw) = call_tool("browser_eval", json!({ "expression": expr }))?;
+        let parsed: Value = serde_json::from_str(&eval_raw).map_err(|e| {
+            format!("Vector 17 FAILED invalid JSON from browser_eval({expr}): {e} ({eval_raw})")
+        })?;
+        if expr.contains("ok: 42") && parsed["result"]["ok"].as_i64() != Some(42) {
+            return Err(format!("Vector 17 FAILED nested NaN object eval: {eval_raw}"));
+        }
     }
 
     // ── Vector 12: Codex-Style Interactive Element Picker (`__kwrokSetInspectMode(true)` -> Click -> Chat Pin + Focus) ──

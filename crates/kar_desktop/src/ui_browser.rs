@@ -23,8 +23,8 @@ use kui::{
     },
 };
 use kwrok_webview::{
-    BrowserIpcEvent, BrowserWebView, CapturedSnapshot, ConsoleLevel, LogicalRect, WebViewEvent,
-    WebViewInit, normalize_omnibox_input,
+    BrowserIpcEvent, BrowserWebView, CapturedSnapshot, ConsoleLevel, LogicalRect,
+    WebDeviceEmulation, WebViewEvent, WebViewInit, normalize_omnibox_input,
 };
 
 use crate::{
@@ -267,6 +267,16 @@ impl BrowserViewportPreset {
         }
     }
 
+    pub fn device_emulation(self) -> WebDeviceEmulation {
+        match self {
+            Self::Mobile => WebDeviceEmulation::Mobile,
+            Self::Tablet => WebDeviceEmulation::Tablet,
+            Self::AutoFit | Self::Desktop1280 | Self::Fluid | Self::Desktop1440 => {
+                WebDeviceEmulation::Desktop
+            }
+        }
+    }
+
     /// Compute `(optional_device_frame_size_pts, fit_scale)` so 100% of the target viewport
     /// fits cleanly inside `(stage_w, stage_h)` without clipping on any screen or split size.
     pub fn compute_fit_layout(
@@ -283,7 +293,14 @@ impl BrowserViewportPreset {
                 let fit = (avail_w / dev_w).min(avail_h / dev_h).min(1.0);
                 let fw = (dev_w * fit).round().max(64.);
                 let fh = (dev_h * fit).round().max(64.);
-                (Some((fw, fh)), f64::from(fit))
+                // iOS Mobile Safari shrink-to-fit: when a fixed-width desktop page (e.g. 1120px PC
+                // layout with no mobile stylesheet) is wider than `dev_w`, proportionally scale
+                // `pageZoom` so 100% of the page width fits cleanly inside `(fw, fh)` without clipping!
+                let content_scale = match detected_content_w {
+                    Some(cw) if cw > dev_w + 8.0 => dev_w / cw.clamp(dev_w, 1920.0),
+                    _ => 1.0,
+                };
+                (Some((fw, fh)), f64::from(fit * content_scale))
             }
             None => match self {
                 Self::AutoFit => {
@@ -417,6 +434,7 @@ pub struct BrowserTab {
     pub zoom: f64,
     pub last_fit_scale: f64,
     pub detected_content_width: Option<f32>,
+    pub detected_overflow_width: Option<f32>,
     pub stage_size: Option<(f32, f32)>,
     pub viewport: BrowserViewportPreset,
     pub device_landscape: bool,
@@ -442,6 +460,7 @@ pub struct BrowserTab {
     pub last_error_banner: Option<String>,
     pub page_load_failed: bool,
     pub nav_seq: u64,
+    pub wv_epoch: u64,
     pub custom_title_pinned: bool,
     pub opened_by_script: bool,
 }
@@ -459,6 +478,7 @@ impl BrowserTab {
             zoom: 1.0,
             last_fit_scale: 1.0,
             detected_content_width: None,
+            detected_overflow_width: None,
             stage_size: None,
             viewport: BrowserViewportPreset::AutoFit,
             device_landscape: false,
@@ -484,6 +504,7 @@ impl BrowserTab {
             last_error_banner: None,
             page_load_failed: false,
             nav_seq: 0,
+            wv_epoch: 0,
             custom_title_pinned: false,
             opened_by_script: false,
         }
@@ -506,6 +527,48 @@ impl BrowserTab {
 
     pub fn effective_zoom(&self) -> f64 {
         (self.last_fit_scale * self.zoom).clamp(0.18, 3.5)
+    }
+
+    pub fn effective_detected_width(&self) -> Option<f32> {
+        if self.viewport.base_device_size().is_some() {
+            self.detected_overflow_width
+        } else {
+            self.detected_content_width
+        }
+    }
+
+    pub fn clear_detected_widths(&mut self) {
+        self.detected_content_width = None;
+        self.detected_overflow_width = None;
+    }
+
+    pub fn flip_device_orientation(&mut self) {
+        self.device_landscape = !self.device_landscape;
+        if let Some((dev_w, _)) = self.viewport.device_dimensions(self.device_landscape)
+            && self.detected_overflow_width.is_some_and(|ow| ow <= dev_w + 8.0)
+        {
+            self.detected_overflow_width = None;
+        }
+        let (sw, sh) = self.stage_size.unwrap_or((
+            self.last_bounds.width.max(360.0),
+            self.last_bounds.height.max(480.0),
+        ));
+        let (_, fit) = self.viewport.compute_fit_layout(
+            sw,
+            sh,
+            self.effective_detected_width(),
+            self.device_landscape,
+        );
+        self.last_fit_scale = fit;
+        let uz = self.zoom;
+        if let Some(ref wv) = self.webview {
+            wv.set_user_zoom(fit, uz);
+            if let Err(err) = wv.eval_fire_and_forget(
+                "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 80); setTimeout(window.__kwrokReportState, 220); }",
+            ) {
+                log::debug!("report state after orientation flip skipped: {err}");
+            }
+        }
     }
 
     fn push_console(&mut self, item: BrowserConsoleItem) {
@@ -747,7 +810,7 @@ pub struct BrowserHost {
     pub tab_drag: Option<BrowserTabDrag>,
     pub hovered_tab_id: Option<u64>,
     pub(crate) workspace_html_cache: Option<WorkspaceHtmlCache>,
-    pub(crate) event_tx: async_channel::Sender<(u64, WebViewEvent)>,
+    pub(crate) event_tx: async_channel::Sender<(u64, u64, WebViewEvent)>,
     pub(crate) snapshot_tx:
         async_channel::Sender<(u64, SnapshotPurpose, Result<CapturedSnapshot, String>)>,
     pub(crate) was_occluded: bool,
@@ -757,7 +820,7 @@ pub struct BrowserHost {
 
 impl BrowserHost {
     pub fn new(window: &mut Window, cx: &mut Context<KarWorkbench>) -> Self {
-        let (event_tx, event_rx) = async_channel::unbounded::<(u64, WebViewEvent)>();
+        let (event_tx, event_rx) = async_channel::unbounded::<(u64, u64, WebViewEvent)>();
         let (snapshot_tx, snapshot_rx) =
             async_channel::bounded::<(u64, SnapshotPurpose, Result<CapturedSnapshot, String>)>(32);
 
@@ -913,16 +976,16 @@ impl BrowserHost {
         );
 
         cx.spawn_in(window, async move |weak, cx| {
-            while let Ok((first_tid, first_ev)) = event_rx.recv().await {
-                let mut batch = vec![(first_tid, first_ev)];
+            while let Ok(first_item) = event_rx.recv().await {
+                let mut batch = vec![first_item];
                 while batch.len() < 128
                     && let Ok(next_item) = event_rx.try_recv()
                 {
                     batch.push(next_item);
                 }
                 let Ok(()) = weak.update_in(cx, |wb, window, cx| {
-                    for (tab_id, event) in batch {
-                        wb.handle_browser_webview_event(tab_id, event, window, cx);
+                    for (tab_id, wv_epoch, event) in batch {
+                        wb.handle_browser_webview_event(tab_id, wv_epoch, event, window, cx);
                     }
                 }) else {
                     break;
@@ -1875,6 +1938,7 @@ impl KarWorkbench {
             {
                 wv.focus_parent();
             }
+            tab.wv_epoch = tab.wv_epoch.wrapping_add(1);
             tab.webview = None;
             tab.last_visible = false;
             tab.loading = false;
@@ -2192,6 +2256,7 @@ impl KarWorkbench {
                 tab.page_load_failed = false;
                 tab.last_error_banner = None;
                 tab.detected_content_width = None;
+                tab.detected_overflow_width = None;
                 let reload_res = if bypass_cache {
                     wv.reload_bypassing_cache()
                 } else {
@@ -2346,12 +2411,22 @@ impl KarWorkbench {
         self.open_menu = None;
         if let Some(tab) = self.browser.active_tab_mut() {
             let preset_changed = tab.viewport != preset;
+            let prev_emulation = tab.viewport.device_emulation();
+            let next_emulation = preset.device_emulation();
+            let emulation_changed = prev_emulation != next_emulation;
             tab.viewport = preset;
             if preset == BrowserViewportPreset::AutoFit {
                 tab.zoom = 1.0;
             }
-            if preset_changed {
-                tab.detected_content_width = None;
+            let is_remote_web = (tab.url.starts_with("https://") || tab.url.starts_with("http://"))
+                && !tab.url.starts_with("http://localhost")
+                && !tab.url.starts_with("http://127.0.0.1")
+                && !tab.url.starts_with("http://[::1]");
+            let will_reload = emulation_changed && is_remote_web;
+            if will_reload {
+                tab.clear_detected_widths();
+            } else if preset == BrowserViewportPreset::AutoFit && preset_changed {
+                tab.detected_overflow_width = None;
             }
             if !matches!(
                 preset,
@@ -2359,13 +2434,37 @@ impl KarWorkbench {
             ) {
                 tab.device_landscape = false;
             }
-            let fit = tab.last_fit_scale;
+            let (sw, sh) = tab.stage_size.unwrap_or((
+                tab.last_bounds.width.max(360.0),
+                tab.last_bounds.height.max(480.0),
+            ));
+            let (_, fit) = preset.compute_fit_layout(
+                sw,
+                sh,
+                tab.effective_detected_width(),
+                tab.device_landscape,
+            );
+            tab.last_fit_scale = fit;
             let uz = tab.zoom;
             if let Some(ref wv) = tab.webview {
+                if emulation_changed {
+                    wv.set_device_emulation(next_emulation);
+                }
                 wv.set_user_zoom(fit, uz);
-                if preset_changed
+                if will_reload {
+                    // Reload remote websites (e.g. baidu.com, taobao.com) with the new iPhone/iPad/Mac
+                    // User-Agent so server-side mobile/desktop templates switch authentically like Safari!
+                    tab.nav_seq = tab.nav_seq.wrapping_add(1);
+                    tab.loading = true;
+                    tab.page_load_failed = false;
+                    tab.last_error_banner = None;
+                    if let Err(err) = wv.reload() {
+                        log::warn!("viewport emulation reload failed for {}: {err}", tab.url);
+                        tab.loading = false;
+                    }
+                } else if preset_changed
                     && let Err(err) = wv.eval_fire_and_forget(
-                        "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 24); }",
+                        "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 80); setTimeout(window.__kwrokReportState, 220); }",
                     )
                 {
                     log::debug!("report state after viewport switch skipped: {err}");
@@ -2382,6 +2481,7 @@ impl KarWorkbench {
         self.browser.find_total = 0;
         if let Some(tab) = self.browser.active_tab_mut() {
             tab.nav_seq = tab.nav_seq.wrapping_add(1);
+            tab.wv_epoch = tab.wv_epoch.wrapping_add(1);
             tab.url.clear();
             tab.title.clear();
             tab.favicon_url.clear();
@@ -2392,7 +2492,7 @@ impl KarWorkbench {
             tab.inspect_mode = false;
             tab.annotations.clear();
             tab.selected_annotation_idx = None;
-            tab.detected_content_width = None;
+            tab.clear_detected_widths();
             tab.page_load_failed = false;
             tab.last_error_banner = None;
             tab.snapshot = None;
@@ -2482,7 +2582,7 @@ impl KarWorkbench {
             tab.inspect_mode = false;
             tab.annotations.clear();
             tab.selected_annotation_idx = None;
-            tab.detected_content_width = None;
+            tab.clear_detected_widths();
             tab.last_error_banner = None;
             tab.page_load_failed = false;
             tab.snapshot = None;
@@ -2557,7 +2657,7 @@ impl KarWorkbench {
                 tab.snapshot_dims = None;
                 tab.annotations.clear();
                 tab.selected_annotation_idx = None;
-                tab.detected_content_width = None;
+                tab.clear_detected_widths();
                 if tab.viewport == BrowserViewportPreset::AutoFit {
                     tab.last_fit_scale = 1.0;
                     let uz = tab.zoom;
@@ -3122,14 +3222,17 @@ impl KarWorkbench {
 
     pub fn prepare_for_offscreen_screenshot(&mut self) {
         self.browser.offscreen_capture_active = true;
-        if let Some(tab) = self.browser.active_tab()
-            && let Some(ref wv) = tab.webview
-        {
-            let tab_id = tab.id;
-            let tx = self.browser.snapshot_tx.clone();
-            wv.capture_snapshot_png(move |res| {
-                let _ = tx.try_send((tab_id, SnapshotPurpose::CacheOnly, res));
-            });
+        let tx = self.browser.snapshot_tx.clone();
+        if let Some(tab) = self.browser.active_tab_mut() {
+            // Clear any earlier pre-transition BGRA backing texture so `render_to_image()`
+            // paints the freshly captured settled PNG snapshot rather than an older backing frame.
+            tab.backing_image = None;
+            if let Some(ref wv) = tab.webview {
+                let tab_id = tab.id;
+                wv.capture_snapshot_png(move |res| {
+                    let _ = tx.try_send((tab_id, SnapshotPurpose::CacheOnly, res));
+                });
+            }
         }
     }
 
@@ -3339,6 +3442,7 @@ impl KarWorkbench {
             return;
         };
         let tab_id = tab.id;
+        let wv_epoch = tab.wv_epoch;
         tab.push_console(BrowserConsoleItem {
             level: ConsoleLevel::Info,
             message: format!("> {expr}"),
@@ -3373,6 +3477,7 @@ impl KarWorkbench {
                     };
                 if let Err(send_err) = tx.try_send((
                     tab_id,
+                    wv_epoch,
                     WebViewEvent::Ipc(BrowserIpcEvent::Console {
                         level,
                         message: format!("← {display}"),
@@ -3439,10 +3544,20 @@ impl KarWorkbench {
     fn handle_browser_webview_event(
         &mut self,
         tab_id: u64,
+        wv_epoch: u64,
         event: WebViewEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .browser
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_none_or(|t| t.wv_epoch != wv_epoch)
+        {
+            return;
+        }
         let is_active = self.browser.active_tab().is_some_and(|t| t.id == tab_id);
         match event {
             WebViewEvent::Navigated(url) => {
@@ -3454,9 +3569,12 @@ impl KarWorkbench {
                             tab.favicon_url.clear();
                             tab.annotations.clear();
                             tab.selected_annotation_idx = None;
-                            tab.detected_content_width = None;
+                            tab.clear_detected_widths();
                         }
                         tab.url.clone_from(&url);
+                        if tab.pending_navigation_url.is_some() {
+                            tab.pending_navigation_url = Some(url.clone());
+                        }
                         if let Some(ref wv) = tab.webview {
                             tab.can_go_back = wv.can_go_back();
                             tab.can_go_forward = wv.can_go_forward();
@@ -3677,6 +3795,7 @@ impl KarWorkbench {
                     can_go_back: _,
                     can_go_forward: _,
                     content_width,
+                    scroll_width,
                     inner_width: _,
                     favicon_url,
                 } => {
@@ -3704,22 +3823,39 @@ impl KarWorkbench {
                                 tab.title.clone_from(&title);
                             }
                             let mut fit_changed = false;
+                            let mut widths_updated = false;
                             if content_width > 0 {
                                 let cw = (content_width as f32).clamp(360.0, 1920.0);
                                 if tab.detected_content_width.is_none_or(|prev| cw > prev + 4.0) {
                                     tab.detected_content_width = Some(cw);
-                                    if tab.viewport.base_device_size().is_none()
-                                        && tab.last_bounds.width > 4.0
-                                    {
-                                        let (_, new_fit) = tab.viewport.compute_fit_layout(
-                                            tab.last_bounds.width,
-                                            tab.last_bounds.height,
-                                            tab.detected_content_width,
-                                            tab.device_landscape,
-                                        );
-                                        tab.last_fit_scale = new_fit;
-                                        fit_changed = true;
-                                    }
+                                    widths_updated = true;
+                                }
+                            }
+                            if scroll_width > 0 {
+                                let ow = (scroll_width as f32).clamp(360.0, 1920.0);
+                                if tab.detected_overflow_width.is_none_or(|prev| ow > prev + 4.0) {
+                                    tab.detected_overflow_width = Some(ow);
+                                    widths_updated = true;
+                                }
+                            }
+                            if widths_updated {
+                                let (sw, sh) = if tab.viewport.base_device_size().is_some() {
+                                    tab.stage_size.unwrap_or((
+                                        tab.last_bounds.width + 32.0,
+                                        tab.last_bounds.height + 62.0,
+                                    ))
+                                } else {
+                                    (tab.last_bounds.width, tab.last_bounds.height)
+                                };
+                                if sw > 4.0 {
+                                    let (_, new_fit) = tab.viewport.compute_fit_layout(
+                                        sw,
+                                        sh,
+                                        tab.effective_detected_width(),
+                                        tab.device_landscape,
+                                    );
+                                    tab.last_fit_scale = new_fit;
+                                    fit_changed = true;
                                 }
                             }
                             let dom_ready =
@@ -4156,15 +4292,7 @@ impl KarWorkbench {
                 .on_press(cx, |wb, _, cx| {
                     wb.open_menu = None;
                     if let Some(tab) = wb.browser.active_tab_mut() {
-                        tab.device_landscape = !tab.device_landscape;
-                        tab.detected_content_width = None;
-                        if let Some(ref wv) = tab.webview
-                            && let Err(err) = wv.eval_fire_and_forget(
-                                "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 24); }",
-                            )
-                        {
-                            log::debug!("report state after orientation flip skipped: {err}");
-                        }
+                        tab.flip_device_orientation();
                     }
                     cx.notify();
                 })
@@ -4520,7 +4648,7 @@ impl KarWorkbench {
         let device_landscape = active_tab_ref.device_landscape;
         let zoom = active_tab_ref.zoom;
         let last_fit_scale = active_tab_ref.last_fit_scale;
-        let detected_content_w = active_tab_ref.detected_content_width;
+        let detected_content_w = active_tab_ref.effective_detected_width();
         let known_stage = active_tab_ref.stage_size;
         let annotations = active_tab_ref.annotations.clone();
         let err_banner = active_tab_ref.last_error_banner.clone();
@@ -5850,7 +5978,9 @@ impl KarWorkbench {
                                             return;
                                         }
                                         if tab.webview.is_none() {
+                                            tab.wv_epoch = tab.wv_epoch.wrapping_add(1);
                                             let tid = tab.id;
+                                            let epoch = tab.wv_epoch;
                                             let show_initially = !hide_now;
                                             let init = WebViewInit {
                                                 initial_url: tab
@@ -5860,8 +5990,9 @@ impl KarWorkbench {
                                                 initial_html: tab.pending_html.take(),
                                                 bounds: rect,
                                                 visible: show_initially,
+                                                device_emulation: tab.viewport.device_emulation(),
                                                 on_event: Arc::new(move |ev| {
-                                                    let _ = tx.try_send((tid, ev));
+                                                    let _ = tx.try_send((tid, epoch, ev));
                                                 }),
                                             };
                                             match BrowserWebView::build(win, init) {
@@ -5930,7 +6061,8 @@ impl KarWorkbench {
                 );
 
             if let Some((dev_w, dev_h)) = viewport.device_dimensions(device_landscape) {
-                let pct = (device_fit_scale * 100.0).round() as i32;
+                let bezel_scale = constrained_box.map_or(1.0, |(fw, _)| fw / dev_w.max(1.0));
+                let pct = (bezel_scale * 100.0).round() as i32;
                 let bezel_header = div()
                     .h(px(26.))
                     .px(px(10.))
@@ -5982,15 +6114,7 @@ impl KarWorkbench {
                                             ))
                                             .on_press(cx, |wb, _, cx| {
                                                 if let Some(tab) = wb.browser.active_tab_mut() {
-                                                    tab.device_landscape = !tab.device_landscape;
-                                                    tab.detected_content_width = None;
-                                                    if let Some(ref wv) = tab.webview
-                                                        && let Err(err) = wv.eval_fire_and_forget(
-                                                            "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 24); }",
-                                                        )
-                                                    {
-                                                        log::debug!("bezel orientation report skipped: {err}");
-                                                    }
+                                                    tab.flip_device_orientation();
                                                 }
                                                 cx.notify();
                                             }),
@@ -7088,6 +7212,13 @@ mod tests {
         let (mw, mh) = mob_box.expect("mobile device box");
         assert!(mw <= 520.0 && mh <= 450.0);
         assert!(((mw / mob_scale as f32) - 390.0).abs() < 2.0);
+
+        // 2b. Wide 1170px PC-only page inside Mobile 390×844 shrinks `pageZoom` proportionally
+        //     (`390 / 1170`) while keeping the `390×844` device frame intact, preventing right-edge clipping!
+        let (mob_pc_box, mob_pc_scale) =
+            BrowserViewportPreset::Mobile.compute_fit_layout(600.0, 960.0, Some(1170.0), false);
+        assert_eq!(mob_pc_box, Some((390.0, 844.0)));
+        assert!((mob_pc_scale - (390.0 / 1170.0)).abs() < 1e-4);
         assert!(((mh / mob_scale as f32) - 844.0).abs() < 2.0);
 
         // Landscape rotation swaps 390×844 -> 844×390

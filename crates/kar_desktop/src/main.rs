@@ -93,7 +93,9 @@ struct CliOptions {
     open_provider_health: bool,
     open_settings_tab: Option<SettingsTab>,
     open_files_tab: bool,
+    open_office_launcher: bool,
     browser_mobile: bool,
+    browser_landscape: bool,
     browser_full: bool,
     browser_console: bool,
     browser_inspect: bool,
@@ -147,7 +149,9 @@ fn parse_cli() -> CliOptions {
     let mut open_provider_health = false;
     let mut open_settings_tab = None;
     let mut open_files_tab = false;
+    let mut open_office_launcher = false;
     let mut browser_mobile = false;
+    let mut browser_landscape = false;
     let mut browser_full = false;
     let mut browser_console = false;
     let mut browser_inspect = false;
@@ -253,6 +257,14 @@ fn parse_cli() -> CliOptions {
             "--browser-mobile" => {
                 wb.open_browser_tab = true;
                 browser_mobile = true;
+            }
+            "--browser-landscape" => {
+                wb.open_browser_tab = true;
+                browser_mobile = true;
+                browser_landscape = true;
+            }
+            "--open-office-launcher" => {
+                open_office_launcher = true;
             }
             "--browser-full" => {
                 wb.open_browser_tab = true;
@@ -494,7 +506,9 @@ fn parse_cli() -> CliOptions {
         open_provider_health,
         open_settings_tab,
         open_files_tab,
+        open_office_launcher,
         browser_mobile,
+        browser_landscape,
         browser_full,
         browser_console,
         browser_inspect,
@@ -607,7 +621,9 @@ fn main() {
         let open_prov = opts.open_provider_health;
         let open_set_tab = opts.open_settings_tab;
         let open_files = opts.open_files_tab;
+        let open_launcher = opts.open_office_launcher;
         let br_mobile = opts.browser_mobile;
+        let br_landscape = opts.browser_landscape;
         let br_full = opts.browser_full;
         let br_console = opts.browser_console;
         let br_inspect = opts.browser_inspect;
@@ -639,7 +655,9 @@ fn main() {
             || open_prov
             || open_set_tab.is_some()
             || open_files
+            || open_launcher
             || br_mobile
+            || br_landscape
             || br_full
             || br_console
             || br_inspect
@@ -661,7 +679,7 @@ fn main() {
         {
             let win_handle = window;
             let wb_entity = entity.clone();
-            let step_delay_ms = (opts.screenshot_delay_ms.saturating_sub(700)).clamp(850, 2400);
+            let step_delay_ms = (opts.screenshot_delay_ms / 3).clamp(550, 1150);
             cx.spawn(async move |cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(step_delay_ms))
@@ -751,11 +769,24 @@ fn main() {
                         if let Some(rev) = target_brief_rev {
                             wb.select_brief_revision(rev, cx);
                         }
+                        if open_launcher {
+                            wb.office_tabs.clear();
+                            wb.active_office_tab = None;
+                            wb.right_surface = kar_desktop::workbench::RightPaneSurface::Office;
+                            wb.set_layout_mode(WorkspaceLayoutMode::Split, cx);
+                            wb.set_split_ratio_immediate(0.60, cx);
+                        }
                         if br_mobile {
                             wb.set_browser_viewport(
                                 kar_desktop::ui_browser::BrowserViewportPreset::Mobile,
                                 cx,
                             );
+                        }
+                        if br_landscape
+                            && let Some(tab) = wb.browser.active_tab_mut()
+                        {
+                            tab.flip_device_orientation();
+                            cx.notify();
                         }
                         if br_full {
                             wb.set_browser_full_stage(true, cx);
