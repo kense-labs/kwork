@@ -565,11 +565,22 @@ impl SlidesView {
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = ev.delta.pixel_delta(window.line_height());
         if ev.modifiers.control || ev.modifiers.platform {
-            let dy = f32::from(delta.y);
-            if dy != 0.0 {
-                let f = if dy > 0.0 { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
-                self.set_zoom(self.zoom * f, Some(ev.position), cx);
-            }
+            let factor = match ev.delta {
+                ScrollDelta::Pixels(p) => {
+                    let dy = f32::from(p.y);
+                    if dy.abs() < 0.05 {
+                        return;
+                    }
+                    (1.0 + dy * 0.0045).clamp(0.84, 1.18)
+                }
+                ScrollDelta::Lines(l) => {
+                    if l.y == 0.0 {
+                        return;
+                    }
+                    if l.y > 0.0 { 1.10 } else { 1.0 / 1.10 }
+                }
+            };
+            self.set_zoom(self.zoom * factor, Some(ev.position), cx);
             return;
         }
         let (mut dx, mut dy) = (f32::from(delta.x), f32::from(delta.y));
@@ -581,6 +592,13 @@ impl SlidesView {
         self.scroll = self.placement().2;
         if self.scroll != before {
             cx.notify();
+        }
+    }
+
+    fn on_pinch(&mut self, ev: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if ev.delta.is_finite() && ev.delta.abs() > 0.0005 {
+            let factor = (1.0 + ev.delta).clamp(0.75, 1.35);
+            self.set_zoom(self.zoom * factor, Some(ev.position), cx);
         }
     }
 
@@ -2945,6 +2963,7 @@ impl Render for SlidesView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_pinch(cx.listener(Self::on_pinch))
             .child(canvas_el)
             .children(self.find.bar(cx))
             .context_menu({

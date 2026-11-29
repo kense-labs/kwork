@@ -1864,10 +1864,22 @@ impl DocsView {
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = ev.delta.pixel_delta(window.line_height());
         if ev.modifiers.control || ev.modifiers.platform {
-            let dy = f32::from(delta.y);
-            if dy != 0.0 {
-                self.zoom_by(if dy > 0.0 { ZOOM_STEP } else { 1.0 / ZOOM_STEP }, cx);
-            }
+            let factor = match ev.delta {
+                ScrollDelta::Pixels(p) => {
+                    let dy = f32::from(p.y);
+                    if dy.abs() < 0.05 {
+                        return;
+                    }
+                    (1.0 + dy * 0.0045).clamp(0.84, 1.18)
+                }
+                ScrollDelta::Lines(l) => {
+                    if l.y == 0.0 {
+                        return;
+                    }
+                    if l.y > 0.0 { 1.10 } else { 1.0 / 1.10 }
+                }
+            };
+            self.zoom_by(factor, cx);
             return;
         }
         let z = self.zoom();
@@ -1881,6 +1893,13 @@ impl DocsView {
         }
         self.clamp_scroll();
         cx.notify();
+    }
+
+    fn on_pinch(&mut self, ev: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if ev.delta.is_finite() && ev.delta.abs() > 0.0005 {
+            let factor = (1.0 + ev.delta).clamp(0.75, 1.35);
+            self.zoom_by(factor, cx);
+        }
     }
 
     /// Decode (through GPUI's asset cache) the pictures on visible pages.
@@ -2883,6 +2902,7 @@ impl Render for DocsView {
                 }),
             )
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_pinch(cx.listener(Self::on_pinch))
             .child(page)
             .children(layout_button)
             .children(card_elements)

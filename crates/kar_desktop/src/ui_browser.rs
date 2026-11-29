@@ -15,12 +15,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::{prelude::*, *};
 use kui::{
     components::pro_chrome::{
-        pro_ease, pro_fold, pro_mark_selected, pro_mix_color, pro_pill_indicator, pro_presence,
-        pro_selection_sensor, pro_spring_f32, pro_view_transition_fill,
+        pro_fold, pro_mark_selected, pro_mix_color, pro_pill_indicator, pro_selection_sensor,
+        pro_spring_f32, pro_view_transition_fill,
     },
     primitives::{
         editor::{EditEvent, Editor, InputMode},
-        family::disabled_motion,
         pro_icons::{ProIcon, pro_icon, pro_symbol},
     },
 };
@@ -32,10 +31,11 @@ use kwrok_webview::{
 use crate::{
     types::{OfficeKind, SelectionLocator, SelectionTarget},
     ui_motion::{
-        MenuPlacement, Tactile, close_button, icon_button_sm, menu_caption, menu_check,
-        menu_divider, menu_hint, menu_host, menu_icon_item, menu_item, primary_button_sm,
+        MenuPlacement, Tactile, close_button, icon_button_sm, isolated_spinner, menu_caption,
+        menu_check, menu_divider, menu_hint, menu_host, menu_icon_item, menu_item,
+        primary_button_sm,
         selection::{Group, Item, SelectionStrip},
-        soft_button_sm, spinner, text_button_sm,
+        soft_button_sm, text_button_sm,
     },
     ui_primitives::{
         CTRL_H, CTRL_SM_H, FS_CONTROL, FS_META, FS_SECTION, FS_TAG, FS_TITLE, FS_UI, ICON_SM,
@@ -706,9 +706,17 @@ impl BrowserHost {
         );
 
         cx.spawn_in(window, async move |weak, cx| {
-            while let Ok((tab_id, event)) = event_rx.recv().await {
+            while let Ok((first_tid, first_ev)) = event_rx.recv().await {
+                let mut batch = vec![(first_tid, first_ev)];
+                while batch.len() < 128
+                    && let Ok(next_item) = event_rx.try_recv()
+                {
+                    batch.push(next_item);
+                }
                 let Ok(()) = weak.update_in(cx, |wb, window, cx| {
-                    wb.handle_browser_webview_event(tab_id, event, window, cx);
+                    for (tab_id, event) in batch {
+                        wb.handle_browser_webview_event(tab_id, event, window, cx);
+                    }
                 }) else {
                     break;
                 };
@@ -1311,9 +1319,9 @@ impl KarWorkbench {
             }
             .clamp(0.4, 2.5);
             tab.zoom = next;
-            let eff = tab.effective_zoom();
+            let fit = tab.last_fit_scale;
             if let Some(ref wv) = tab.webview {
-                wv.set_zoom(eff);
+                wv.set_user_zoom(fit, next);
             }
         }
         cx.notify();
@@ -1331,13 +1339,13 @@ impl KarWorkbench {
         }
         if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
             let next = (tab.zoom * factor).clamp(0.4, 2.5);
-            if (next - tab.zoom).abs() < 0.001 {
+            if (next - tab.zoom).abs() < 0.002 {
                 return;
             }
             tab.zoom = next;
-            let eff = tab.effective_zoom();
+            let fit = tab.last_fit_scale;
             if let Some(ref wv) = tab.webview {
-                wv.set_zoom(eff);
+                wv.set_user_zoom(fit, next);
             }
             cx.notify();
         }
@@ -1346,14 +1354,15 @@ impl KarWorkbench {
     /// Two-finger double-tap smart zoom toggle (`100% <-> 150%`).
     pub fn toggle_browser_smart_zoom(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
-            tab.zoom = if (tab.zoom - 1.0).abs() < 0.08 {
+            let next = if (tab.zoom - 1.0).abs() < 0.08 {
                 1.5
             } else {
                 1.0
             };
-            let eff = tab.effective_zoom();
+            tab.zoom = next;
+            let fit = tab.last_fit_scale;
             if let Some(ref wv) = tab.webview {
-                wv.set_zoom(eff);
+                wv.set_user_zoom(fit, next);
             }
             cx.notify();
         }
@@ -1561,9 +1570,9 @@ impl KarWorkbench {
                 tab.detected_content_width = None;
                 if tab.viewport == BrowserViewportPreset::AutoFit {
                     tab.last_fit_scale = 1.0;
-                    let eff = tab.effective_zoom();
+                    let uz = tab.zoom;
                     if let Some(ref wv) = tab.webview {
-                        wv.set_zoom(eff);
+                        wv.set_user_zoom(1.0, uz);
                     }
                 }
             }
@@ -2430,6 +2439,16 @@ impl KarWorkbench {
                 self.toggle_browser_smart_zoom(tab_id, cx);
                 return;
             }
+            WebViewEvent::MagnificationSynced(mag) => {
+                if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                    let next = mag.clamp(1.0, 2.5);
+                    if (tab.zoom - next).abs() > 0.008 {
+                        tab.zoom = next;
+                        cx.notify();
+                    }
+                }
+                return;
+            }
             WebViewEvent::Ipc(ipc) => match ipc {
                 BrowserIpcEvent::State {
                     url,
@@ -2483,11 +2502,12 @@ impl KarWorkbench {
                                 tab.loading = false;
                                 tab.page_load_failed = false;
                             }
-                            let eff = tab.effective_zoom();
+                            let uz = tab.zoom;
+                            let fit = tab.last_fit_scale;
                             let need_warm_snap = dom_ready && (tab.snapshot.is_none() || fit_changed);
                             if let Some(ref wv) = tab.webview {
                                 if fit_changed {
-                                    wv.set_zoom(eff);
+                                    wv.set_user_zoom(fit, uz);
                                 }
                                 tab.can_go_back = wv.can_go_back();
                                 tab.can_go_forward = wv.can_go_forward();
@@ -2532,6 +2552,9 @@ impl KarWorkbench {
                             timestamp_ms,
                         });
                     }
+                    if !self.browser.console_open {
+                        return;
+                    }
                 }
                 BrowserIpcEvent::Network {
                     method,
@@ -2554,6 +2577,9 @@ impl KarWorkbench {
                             error,
                             timestamp_ms,
                         });
+                    }
+                    if !self.browser.console_open {
+                        return;
                     }
                 }
                 BrowserIpcEvent::FindResult {
@@ -3095,7 +3121,6 @@ impl KarWorkbench {
     ) -> AnyElement {
         let loc = self.ui_locale;
         let zh = loc == crate::ui_primitives::UiLocale::Zh;
-        let pane_dragging = self.is_pane_dragging();
         if self.browser.tabs.is_empty() {
             let id = self.browser.next_id;
             self.browser.next_id += 1;
@@ -3170,7 +3195,13 @@ impl KarWorkbench {
                 let show_close = tab_count > 1 || !t.url.is_empty();
                 let group_name = SharedString::from(format!("browser-subtab-grp-{tid}"));
                 let icon_el = if loading {
-                    spinner(11., s.pro.accent_info, window, cx).into_any_element()
+                    isolated_spinner(
+                        ("browser-subtab-spin", tid as usize),
+                        11.,
+                        s.pro.accent_info,
+                        window,
+                        cx,
+                    )
                 } else {
                     pro_icon(ProIcon::Globe, 12., if selected { s.ink } else { s.muted })
                 };
@@ -3634,21 +3665,23 @@ impl KarWorkbench {
                 )
             })
             .child(if active_loading {
-                Tactile::ghost("browser-loading-spin", s)
-                    .size(px(CTRL_SM_H))
-                    .justify_center()
-                    .tip_above(loc.pick("停止加载", "Stop loading"))
-                    .child(spinner(13., s.pro.accent_info, window, cx))
-                    .on_press(cx, |wb, _, cx| {
-                        if let Some(tab) = wb.browser.active_tab_mut() {
-                            tab.loading = false;
-                            if let Some(ref wv) = tab.webview {
-                                wv.stop_loading();
-                            }
+                icon_button_sm(
+                    "browser-stop-load",
+                    ProIcon::Close,
+                    loc.pick("停止加载", "Stop loading"),
+                    s,
+                )
+                .tip_above(loc.pick("停止加载", "Stop loading"))
+                .on_press(cx, |wb, _, cx| {
+                    if let Some(tab) = wb.browser.active_tab_mut() {
+                        tab.loading = false;
+                        if let Some(ref wv) = tab.webview {
+                            wv.stop_loading();
                         }
-                        cx.notify();
-                    })
-                    .into_any_element()
+                    }
+                    cx.notify();
+                })
+                .into_any_element()
             } else {
                 icon_button_sm(
                     "browser-reload",
@@ -3842,22 +3875,17 @@ impl KarWorkbench {
             .into_any_element()
         };
 
-        // Smooth animated 2px top progress glider during active page loads
+        // Zero-CPU subtle top hairline while loading (only the tab icon spins — no extra 60fps window redraw loop!)
         let accent_bar = s.pro.accent_info;
-        let loading_bar = pro_presence(
-            "browser-loading-bar-pres",
-            active_loading,
-            0.14,
-            0.22,
-            move |amt| {
-                BrowserLoadingBar {
-                    opacity: amt,
-                    color: accent_bar,
-                    paused: pane_dragging,
-                }
+        let loading_bar = if active_loading {
+            div()
+                .h(px(1.5))
+                .w_full()
+                .bg(accent_bar.opacity(0.65))
                 .into_any_element()
-            },
-        );
+        } else {
+            div().into_any_element()
+        };
 
         // ── 4. Spring-Animated & Drag-Resizable DevTools Inspector Height ─────
         let desired_dt_h = if self.browser.console_open {
@@ -4113,9 +4141,7 @@ impl KarWorkbench {
                                             )
                                             .1
                                     };
-                                    let eff_zoom = (live_fit_scale * user_zoom).clamp(0.18, 3.5);
-
-                                    // Fast path (99.99% of frames): atomic frame + visibility + vector `pageZoom`!
+                                    // Fast path (99.99% of frames): atomic frame + visibility + base `pageZoom` (leaving GPU `magnification` untouched)!
                                     if let Some(ref wv) = existing_wv {
                                         if last_dark_canvas != Some(theme_is_dark) {
                                             wv.set_canvas_dark(theme_is_dark);
@@ -4123,7 +4149,8 @@ impl KarWorkbench {
                                         wv.sync_viewport(
                                             rect,
                                             !suppressed,
-                                            eff_zoom,
+                                            live_fit_scale,
+                                            user_zoom,
                                             sync_js_zoom,
                                         );
                                         let _ = bench.update(cx, |wb, cx| {
@@ -4238,9 +4265,13 @@ impl KarWorkbench {
                                                     wv.sync_viewport(
                                                         rect,
                                                         show_initially,
-                                                        eff_zoom,
+                                                        live_fit_scale,
+                                                        user_zoom,
                                                         sync_js_zoom,
                                                     );
+                                                    if user_zoom > 1.001 {
+                                                        wv.set_user_zoom(live_fit_scale, user_zoom);
+                                                    }
                                                     tab.last_dark_canvas = Some(theme_is_dark);
                                                     tab.last_fit_scale = live_fit_scale;
                                                     tab.last_bounds = rect;
@@ -5376,71 +5407,6 @@ impl KarWorkbench {
                     .child(log_list)
                     .child(eval_bar),
             ))
-    }
-}
-
-#[derive(IntoElement)]
-struct BrowserLoadingBar {
-    opacity: f32,
-    color: Hsla,
-    paused: bool,
-}
-
-impl RenderOnce for BrowserLoadingBar {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let reduced = disabled_motion(cx) || self.paused;
-        if !reduced && self.opacity > 0.01 {
-            window.request_animation_frame();
-        }
-        let started = window.use_keyed_state("browser-loading-glider-clock", cx, |_, _| {
-            std::time::Instant::now()
-        });
-        let phase = if reduced {
-            0.35
-        } else {
-            let elapsed = started.read(cx).elapsed().as_secs_f32();
-            (elapsed / 1.25).fract()
-        };
-        let eased = pro_ease(phase);
-        let color = self.color;
-        let alpha = self.opacity.clamp(0., 1.);
-
-        div()
-            .h(px(2.))
-            .w_full()
-            .flex_none()
-            .opacity(alpha)
-            .bg(color.opacity(0.16))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, win, _| {
-                        let w = f32::from(bounds.size.width);
-                        let h = f32::from(bounds.size.height);
-                        if w <= 1.0 || h <= 0.5 {
-                            return;
-                        }
-                        let seg_w = (w * 0.36).max(48.0).min(w);
-                        let travel = w + seg_w;
-                        let start_x = -seg_w + travel * eased;
-                        let x0 = start_x.clamp(0.0, w);
-                        let x1 = (start_x + seg_w).clamp(0.0, w);
-                        if x1 > x0 + 0.5 {
-                            win.paint_quad(
-                                fill(
-                                    Bounds::new(
-                                        point(bounds.origin.x + px(x0), bounds.origin.y),
-                                        size(px(x1 - x0), bounds.size.height),
-                                    ),
-                                    color,
-                                )
-                                .corner_radii(px(1.)),
-                            );
-                        }
-                    },
-                )
-                .size_full(),
-            )
     }
 }
 

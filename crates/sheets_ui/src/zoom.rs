@@ -164,6 +164,8 @@ pub(crate) struct ZoomState {
     slider: Option<(Entity<SliderState>, Subscription)>,
     /// Pixel wheel travel not yet turned into a step.
     wheel: Rc<Cell<f32>>,
+    /// Continuous fractional percent state during trackpad pinch-to-zoom.
+    pinch: Rc<Cell<Option<f32>>>,
     pub(crate) dialog: Option<ZoomDialog>,
 }
 
@@ -554,10 +556,11 @@ impl SheetsView {
     pub(crate) fn render_wheel_zoom(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().downgrade();
         let wheel = self.zoom.wheel.clone();
+        let pinch = self.zoom.pinch.clone();
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                let view = view.clone();
+                let wheel_view = view.clone();
                 let wheel = wheel.clone();
                 window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture || !bounds.contains(&e.position) {
@@ -570,9 +573,34 @@ impl SheetsView {
                     if steps == 0 {
                         return;
                     }
-                    let _ = view.update(cx, |this, cx| {
+                    let _ = wheel_view.update(cx, |this, cx| {
                         let z = wheel_zoom(this.zoom_percent(cx), steps);
                         this.set_zoom_doc(z, window, cx);
+                    });
+                });
+                let pinch_view = view.clone();
+                let pinch = pinch.clone();
+                window.on_mouse_event(move |e: &PinchEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !bounds.contains(&e.position) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    if !e.delta.is_finite() || e.delta.abs() < 0.0005 {
+                        return;
+                    }
+                    let _ = pinch_view.update(cx, |this, cx| {
+                        let cur_pct = f32::from(this.zoom_percent(cx));
+                        let base = pinch
+                            .get()
+                            .filter(|v| (v - cur_pct).abs() < 6.0)
+                            .unwrap_or(cur_pct);
+                        let next_f = (base * (1.0 + e.delta).clamp(0.75, 1.35))
+                            .clamp(f32::from(SHEET_ZOOM_MIN), f32::from(SHEET_ZOOM_MAX));
+                        pinch.set(Some(next_f));
+                        let next_u16 = next_f.round() as u16;
+                        if next_u16 != this.zoom_percent(cx) {
+                            this.set_zoom_doc(next_u16, window, cx);
+                        }
                     });
                 });
             },

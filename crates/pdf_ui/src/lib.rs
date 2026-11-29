@@ -1348,11 +1348,23 @@ impl PdfView {
     fn on_scroll(&mut self, ev: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let delta = ev.delta.pixel_delta(window.line_height());
         if ev.modifiers.control || ev.modifiers.platform {
-            let dy = f32::from(delta.y);
-            if dy != 0.0 {
-                let z = self.zoom_value() * if dy > 0.0 { 1.1 } else { 1.0 / 1.1 };
-                self.set_zoom(Zoom::Percent(z), Some(ev.position), cx);
-            }
+            let factor = match ev.delta {
+                ScrollDelta::Pixels(p) => {
+                    let dy = f32::from(p.y);
+                    if dy.abs() < 0.05 {
+                        return;
+                    }
+                    (1.0 + dy * 0.0045).clamp(0.84, 1.18)
+                }
+                ScrollDelta::Lines(l) => {
+                    if l.y == 0.0 {
+                        return;
+                    }
+                    if l.y > 0.0 { 1.10 } else { 1.0 / 1.10 }
+                }
+            };
+            let z = self.zoom_value() * factor;
+            self.set_zoom(Zoom::Percent(z), Some(ev.position), cx);
             return;
         }
         let (mut dx, mut dy) = (f32::from(delta.x), f32::from(delta.y));
@@ -1361,6 +1373,14 @@ impl PdfView {
             dy = 0.0;
         }
         self.scroll_by(-dx, -dy, cx);
+    }
+
+    fn on_pinch(&mut self, ev: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if ev.delta.is_finite() && ev.delta.abs() > 0.0005 {
+            let factor = (1.0 + ev.delta).clamp(0.75, 1.35);
+            let z = self.zoom_value() * factor;
+            self.set_zoom(Zoom::Percent(z), Some(ev.position), cx);
+        }
     }
 
     // ── rendering ─────────────────────────────────────────────────────────
@@ -1516,6 +1536,7 @@ impl PdfView {
                 cx.listener(|this, _: &MouseUpEvent, _, _| this.press = None),
             )
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_pinch(cx.listener(Self::on_pinch))
             .on_drag_move::<ExternalPaths>(cx.listener(
                 |this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
                     this.stamp_drag_over(ev, cx);

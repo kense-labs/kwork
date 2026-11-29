@@ -57,6 +57,7 @@ pub struct MarkdownDocView {
     revision: u64,
     pub mode: MarkdownViewMode,
     pub outline_open: bool,
+    pub zoom: f32,
     headings: Vec<MarkdownHeadingItem>,
     status_msg: SharedString,
     preview_scroll: ScrollHandle,
@@ -128,6 +129,7 @@ impl MarkdownDocView {
             revision: 1,
             mode: default_mode,
             outline_open: false,
+            zoom: 1.0,
             headings,
             status_msg,
             preview_scroll: ScrollHandle::new(),
@@ -185,6 +187,30 @@ impl MarkdownDocView {
     pub fn toggle_outline(&mut self, cx: &mut Context<Self>) {
         self.outline_open = !self.outline_open;
         cx.notify();
+    }
+
+    pub fn set_zoom(&mut self, next: f32, cx: &mut Context<Self>) {
+        let clamped = next.clamp(0.55, 2.50);
+        if (clamped - self.zoom).abs() < 0.002 {
+            return;
+        }
+        self.zoom = clamped;
+        let scaled_ed_font = 14.0 * clamped;
+        self.editor.update(cx, |ed, cx| {
+            ed.font_size = scaled_ed_font;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if factor.is_finite() && factor > 0.0 {
+            self.set_zoom(self.zoom * factor, cx);
+        }
+    }
+
+    pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom(1.0, cx);
     }
 
     pub fn document_text(&self, cx: &App) -> String {
@@ -590,7 +616,27 @@ impl MarkdownDocView {
                             }),
                     ),
             )
-            .child(div().flex_none().child(mode_strip))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when((self.zoom - 1.0).abs() > 0.015, |row| {
+                        row.child(
+                            Tactile::soft("md-zoom-reset", s)
+                                .h(px(26.))
+                                .px(px(7.))
+                                .radius(R_SM)
+                                .text_size(s.font_size(FS_META))
+                                .font_weight(FontWeight::MEDIUM)
+                                .tip(loc.pick("点击重置为 100% 缩放 (⌘0)", "Click to reset to 100% zoom (⌘0)"))
+                                .child(format!("{}%", (self.zoom * 100.0).round() as i32))
+                                .on_press(cx, |v, _, cx| v.reset_zoom(cx)),
+                        )
+                    })
+                    .child(mode_strip),
+            )
     }
 
     fn render_outline_rail(&self, s: &StudioPalette, cx: &mut Context<Self>) -> Div {
@@ -696,8 +742,9 @@ impl MarkdownDocView {
     }
 
     fn render_gfm_preview(&self, s: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
+        let z = self.zoom;
         let mono = mono_font(cx);
-        let code_size = px(effective_code_font_size(cx));
+        let code_size = px(effective_code_font_size(cx) * z);
         let inline_ink = s.ink;
         let inline_bg = s.ink.opacity(if s.dark { 0.08 } else { 0.055 });
 
@@ -709,8 +756,8 @@ impl MarkdownDocView {
         table.overflow.x = Some(Overflow::Scroll);
 
         let base_style = TextViewStyle {
-            paragraph_gap: rems(0.88),
-            heading_base_font_size: s.font_size(FS_READ),
+            paragraph_gap: rems(0.88 * z),
+            heading_base_font_size: px(f32::from(s.font_size(FS_READ)) * z),
             highlight_theme: if s.dark {
                 HighlightTheme::default_dark()
             } else {
@@ -722,13 +769,14 @@ impl MarkdownDocView {
         let s_copy = *s;
         let style = base_style
             .heading_font_size(move |level, _| {
-                s_copy.font_size(match level {
+                let raw = match level {
                     1 => 23.,
                     2 => 19.,
                     3 => 16.5,
                     4 => 15.,
                     _ => FS_READ,
-                })
+                };
+                px(f32::from(s_copy.font_size(raw)) * z)
             })
             .inline_code(HighlightStyle {
                 color: Some(inline_ink),
@@ -831,8 +879,8 @@ impl MarkdownDocView {
                             .border_1()
                             .border_color(s.line_soft)
                     })
-                    .text_size(s.font_size(FS_READ))
-                    .line_height(s.line_height(LH_READ))
+                    .text_size(px(f32::from(s.font_size(FS_READ)) * z))
+                    .line_height(px(f32::from(s.line_height(LH_READ)) * z))
                     .text_color(s.ink)
                     .child(md_view),
             )
@@ -853,6 +901,7 @@ impl Render for MarkdownDocView {
             self.mode
         };
 
+        let z = self.zoom;
         let editor_pane = div()
             .id("md-editor-pane")
             .flex_1()
@@ -861,8 +910,8 @@ impl Render for MarkdownDocView {
             .bg(s.card)
             .p(px(18.))
             .font_family(mono_font(cx))
-            .text_size(s.font_size(FS_UI))
-            .line_height(px(23.))
+            .text_size(px(f32::from(s.font_size(FS_UI)) * z))
+            .line_height(px(23. * z))
             .text_color(s.ink)
             .child(self.editor.clone());
 
@@ -909,6 +958,52 @@ impl Render for MarkdownDocView {
                 .into_any_element(),
         };
 
+        let weak_self = cx.weak_entity();
+        let zoom_gesture_interceptor = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let wheel_weak = weak_self.clone();
+                window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture
+                        || !(e.modifiers.control || e.modifiers.platform)
+                        || !bounds.contains(&e.position)
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let factor = match e.delta {
+                        ScrollDelta::Pixels(p) => {
+                            let dy = f32::from(p.y);
+                            if dy.abs() < 0.05 {
+                                return;
+                            }
+                            (1.0 + dy * 0.0045).clamp(0.84, 1.18)
+                        }
+                        ScrollDelta::Lines(l) => {
+                            if l.y == 0.0 {
+                                return;
+                            }
+                            if l.y > 0.0 { 1.10 } else { 1.0 / 1.10 }
+                        }
+                    };
+                    let _ = wheel_weak.update(cx, |v, cx| v.zoom_by(factor, cx));
+                });
+                let pinch_weak = weak_self.clone();
+                window.on_mouse_event(move |e: &PinchEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || !bounds.contains(&e.position) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    if e.delta.is_finite() && e.delta.abs() > 0.0005 {
+                        let factor = (1.0 + e.delta).clamp(0.75, 1.35);
+                        let _ = pinch_weak.update(cx, |v, cx| v.zoom_by(factor, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
+
         div()
             .id("markdown-studio-root")
             .size_full()
@@ -917,7 +1012,7 @@ impl Render for MarkdownDocView {
             .overflow_hidden()
             .bg(s.card)
             .capture_key_down(cx.listener(|view, ev: &KeyDownEvent, win, cx| {
-                let cmd = ev.keystroke.modifiers.platform;
+                let cmd = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
                 let shift = ev.keystroke.modifiers.shift;
                 let alt = ev.keystroke.modifiers.alt;
                 if cmd && !alt {
@@ -930,6 +1025,18 @@ impl Render for MarkdownDocView {
                             view.apply_inline_wrap("*", "*", "斜体文本", win, cx);
                             cx.stop_propagation();
                         }
+                        "=" | "+" => {
+                            view.zoom_by(1.12, cx);
+                            cx.stop_propagation();
+                        }
+                        "-" | "_" => {
+                            view.zoom_by(1.0 / 1.12, cx);
+                            cx.stop_propagation();
+                        }
+                        "0" if !shift => {
+                            view.reset_zoom(cx);
+                            cx.stop_propagation();
+                        }
                         _ => {}
                     }
                 }
@@ -937,12 +1044,14 @@ impl Render for MarkdownDocView {
             .child(ribbon)
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .flex()
                     .flex_row()
                     .overflow_hidden()
+                    .child(zoom_gesture_interceptor)
                     .when_some(outline, |row, rail| row.child(rail))
                     .child(workspace_row),
             )

@@ -815,6 +815,42 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
         ));
     }
 
+    // 3e. Safari-Grade GPU Compositor `magnification` (`>= 1.0`) + Borderless Overview `pageZoom` (`< 1.0`)
+    wb_ent.update(cx, |wb, cx| {
+        wb.adjust_browser_zoom(Some(0.5), cx); // 150% via WKWebView.magnification
+    });
+    {
+        let wb = wb_ent.read(cx);
+        let tab = wb.browser.active_tab().ok_or("missing tab for GPU zoom")?;
+        let wv = tab.webview.as_ref().ok_or("missing webview for GPU zoom")?;
+        let expected = tab.last_fit_scale * 1.5;
+        let got = wv.effective_zoom();
+        if (got - expected).abs() > 0.025 {
+            return Err(format!(
+                "Safari GPU magnification 150% mismatch: expected {expected:.3}, got {got:.3}"
+            ));
+        }
+    }
+    wb_ent.update(cx, |wb, cx| {
+        wb.adjust_browser_zoom(None, cx); // Reset 100%
+        wb.adjust_browser_zoom(Some(-0.2), cx); // 80% borderless overview via pageZoom
+    });
+    {
+        let wb = wb_ent.read(cx);
+        let tab = wb.browser.active_tab().ok_or("missing tab for 80% zoom")?;
+        let wv = tab.webview.as_ref().ok_or("missing webview for 80% zoom")?;
+        let expected = tab.last_fit_scale * 0.8;
+        let got = wv.effective_zoom();
+        if (got - expected).abs() > 0.025 {
+            return Err(format!(
+                "Overview 80% zoom mismatch: expected {expected:.3}, got {got:.3}"
+            ));
+        }
+    }
+    wb_ent.update(cx, |wb, cx| {
+        wb.adjust_browser_zoom(None, cx);
+    });
+
     // 4. Rapid Subtab Stress: try creating 35 subtabs -> must cap cleanly at MAX_BROWSER_TABS (24)
     wb_ent.update(cx, |wb, cx| {
         for i in 0..35 {

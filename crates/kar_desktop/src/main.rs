@@ -103,6 +103,8 @@ struct CliOptions {
     open_doc_add_menu: bool,
     doc_tab_menu: bool,
     md_outline: bool,
+    md_zoom: bool,
+    browser_loading: bool,
     expand_git_diff: bool,
     enable_worktree_mode: bool,
     open_runtime_popover: bool,
@@ -155,6 +157,8 @@ fn parse_cli() -> CliOptions {
     let mut open_doc_add_menu = false;
     let mut doc_tab_menu = false;
     let mut md_outline = false;
+    let mut md_zoom = false;
+    let mut browser_loading = false;
     let mut expand_git_diff = false;
     let mut enable_worktree_mode = false;
     let mut open_runtime_popover = false;
@@ -282,6 +286,13 @@ fn parse_cli() -> CliOptions {
             }
             "--md-outline" => {
                 md_outline = true;
+            }
+            "--md-zoom" => {
+                md_zoom = true;
+            }
+            "--browser-loading" => {
+                wb.open_browser_tab = true;
+                browser_loading = true;
             }
             "--open-terminal-tab" => {
                 wb.open_terminal_tab = true;
@@ -493,6 +504,8 @@ fn parse_cli() -> CliOptions {
         open_doc_add_menu,
         doc_tab_menu,
         md_outline,
+        md_zoom,
+        browser_loading,
         expand_git_diff,
         enable_worktree_mode,
         open_runtime_popover,
@@ -604,6 +617,8 @@ fn main() {
         let doc_add_menu = opts.open_doc_add_menu;
         let open_doc_tab_menu = opts.doc_tab_menu;
         let open_md_outline = opts.md_outline;
+        let open_md_zoom = opts.md_zoom;
+        let br_loading = opts.browser_loading;
         let exp_git_diff = opts.expand_git_diff;
         let enable_wt = opts.enable_worktree_mode;
         let open_rt_pop = opts.open_runtime_popover;
@@ -631,9 +646,11 @@ fn main() {
             || br_inspect_pop
             || br_pin
             || br_multi
+            || br_loading
             || doc_add_menu
             || open_doc_tab_menu
             || open_md_outline
+            || open_md_zoom
             || exp_git_diff
             || enable_wt
             || open_rt_pop
@@ -852,6 +869,20 @@ fn main() {
                                 tab.view
                         {
                             md.update(cx, |doc, cx| doc.toggle_outline(cx));
+                        }
+                        if open_md_zoom
+                            && let Some(idx) = wb.active_office_tab
+                            && let Some(tab) = wb.office_tabs.get(idx)
+                            && let kar_desktop::office_host::OfficeEditorView::Markdown(ref md) =
+                                tab.view
+                        {
+                            md.update(cx, |doc, cx| doc.set_zoom(1.25, cx));
+                        }
+                        if br_loading
+                            && let Some(tab) = wb.browser.active_tab_mut()
+                        {
+                            tab.loading = true;
+                            cx.notify();
                         }
                     });
                     window.refresh();

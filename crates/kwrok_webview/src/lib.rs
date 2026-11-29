@@ -179,6 +179,8 @@ pub enum WebViewEvent {
     ZoomBy(f64),
     /// Two-finger double-tap smart zoom toggle (`100% <-> 150%`).
     ZoomToggleSmart,
+    /// Throttled readout of WebKit's native 120fps GPU compositor `magnification` (`>= 1.0`).
+    MagnificationSynced(f64),
     Ipc(BrowserIpcEvent),
 }
 
@@ -608,6 +610,11 @@ pub fn normalize_omnibox_input(raw: &str, workspace: Option<&Path>) -> Option<St
 ///    and crash-proof arbitrary JS evaluator (`window.__kwrokEval`).
 pub const BRIDGE_INIT_JS: &str = r#"
 (function() {
+  try {
+    if (window.self !== window.top) return;
+  } catch (_) {
+    return;
+  }
   if (window.__kwrokBridgeInstalled) return;
   const _defProp = Object.defineProperty;
   const _stringify = JSON.stringify;
@@ -746,12 +753,21 @@ pub const BRIDGE_INIT_JS: &str = r#"
 
   let lastBridgeCaughtAt = { ts: 0 };
 
+  const formatFastArg = (arg) => {
+    if (typeof arg === 'string') return safeWellFormed(arg);
+    if (arg == null || typeof arg === 'number' || typeof arg === 'boolean') return String(arg);
+    if (arg instanceof Error) return formatError(arg);
+    return Object.prototype.toString.call(arg);
+  };
+
   ['log', 'info', 'warn', 'error'].forEach((lvl) => {
     const orig = console[lvl];
     if (typeof orig === 'function') {
+      const deep = (lvl === 'warn' || lvl === 'error');
       console[lvl] = function(...args) {
         try {
-          emitConsole(lvl, args.map(formatArg).join(' '), 'console.' + lvl);
+          const msg = args.map(deep ? formatArg : formatFastArg).join(' ');
+          emitConsole(lvl, msg, 'console.' + lvl);
         } catch (_) {}
         return orig.apply(this, args);
       };
@@ -891,19 +907,24 @@ pub const BRIDGE_INIT_JS: &str = r#"
   }, true);
 
   // Cross-platform Ctrl/Cmd + mouse wheel & WebView2 pinch-wheel zoom fallback
-  // (on macOS, native NSEvent local monitor intercepts Magnify & Cmd/Ctrl+ScrollWheel at 120Hz before DOM).
-  window.addEventListener('wheel', (ev) => {
-    if (!ev.ctrlKey && !ev.metaKey) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    const dy = Number(ev.deltaY) || 0;
-    if (Math.abs(dy) < 0.01) return;
-    const step = ev.deltaMode === 1 ? (dy > 0 ? 0.91 : 1.10) : Math.max(0.84, Math.min(1.18, 1 - dy * 0.0045));
-    post({ kind: 'zoom_by', factor: step });
-  }, { capture: true, passive: false });
+  // (on macOS, native NSEvent local monitor handles Magnify & Cmd/Ctrl+ScrollWheel at 120Hz on the GPU compositor).
+  const isMacPlatform = !!(navigator.platform && navigator.platform.includes('Mac'));
+  if (!isMacPlatform) {
+    window.addEventListener('wheel', (ev) => {
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const dy = Number(ev.deltaY) || 0;
+      if (Math.abs(dy) < 0.01) return;
+      const step = ev.deltaMode === 1 ? (dy > 0 ? 0.91 : 1.10) : Math.max(0.84, Math.min(1.18, 1 - dy * 0.0045));
+      post({ kind: 'zoom_by', factor: step });
+    }, { capture: true, passive: false });
+  }
 
-  // 2. Coalesced Page State, Content-Width Probe, SPA Router & BFCache (`pageshow`) Observer
+  // 2. Coalesced Page State, Idle Content-Width Probe, SPA Router & BFCache (`pageshow`) Observer
   let stateScheduled = false;
+  let overflowTimer = 0;
+  let cachedContentWidth = 0;
   let pageUnloading = false;
   window.addEventListener('beforeunload', () => { pageUnloading = true; });
   window.addEventListener('pagehide', () => { pageUnloading = true; });
@@ -927,12 +948,11 @@ pub const BRIDGE_INIT_JS: &str = r#"
         de ? (de.scrollWidth || 0) : 0,
         body ? (body.scrollWidth || 0) : 0
       );
-      // Detect clipped semantic headers/headings when a site sets `overflow-x: hidden` on html/body
       if (iw > 0) {
         const keyNodes = document.querySelectorAll('header, nav, h1, h2, main > section:first-child');
         let checked = 0;
         for (const el of keyNodes) {
-          if (checked >= 16) break;
+          if (checked >= 12) break;
           checked += 1;
           if (!el || el.getAttribute('aria-hidden') === 'true') continue;
           const cs = window.getComputedStyle(el);
@@ -956,8 +976,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     }
   };
 
-  const reportStateNow = () => {
-    stateScheduled = false;
+  const postStatePayload = (cw) => {
     if (pageUnloading) return;
     const navApi = window.navigation;
     post({
@@ -967,15 +986,33 @@ pub const BRIDGE_INIT_JS: &str = r#"
       ready_state: safeWellFormed(document.readyState || ''),
       can_go_back: !!(navApi && navApi.canGoBack),
       can_go_forward: !!(navApi && navApi.canGoForward),
-      content_width: measureDesktopOverflowWidth(),
+      content_width: cw,
       inner_width: Math.max(0, Math.round(window.innerWidth || 0))
     });
+  };
+
+  // Zero-layout fast state report (never touches scrollWidth or getComputedStyle during page load!)
+  const reportStateNow = () => {
+    stateScheduled = false;
+    postStatePayload(cachedContentWidth);
   };
   const scheduleReportState = () => {
     if (stateScheduled) return;
     stateScheduled = true;
-    setTimeout(reportStateNow, 16);
+    setTimeout(reportStateNow, 32);
   };
+
+  // Deferred layout-safe overflow measurement (runs only after load/resize settles)
+  const scheduleOverflowProbe = (delayMs) => {
+    if (overflowTimer) clearTimeout(overflowTimer);
+    overflowTimer = setTimeout(() => {
+      overflowTimer = 0;
+      if (pageUnloading) return;
+      cachedContentWidth = measureDesktopOverflowWidth();
+      postStatePayload(cachedContentWidth);
+    }, delayMs || 160);
+  };
+  window.__kwrokReportState = () => scheduleOverflowProbe(40);
 
   ['pushState', 'replaceState'].forEach((fn) => {
     const orig = history[fn];
@@ -995,21 +1032,27 @@ pub const BRIDGE_INIT_JS: &str = r#"
   });
   window.addEventListener('popstate', scheduleReportState);
   window.addEventListener('hashchange', scheduleReportState);
-  window.addEventListener('resize', scheduleReportState);
-  window.addEventListener('pageshow', () => { pageUnloading = false; reportStateNow(); });
+  window.addEventListener('resize', () => scheduleOverflowProbe(160));
+  window.addEventListener('pageshow', () => {
+    pageUnloading = false;
+    reportStateNow();
+    scheduleOverflowProbe(120);
+  });
   window.addEventListener('DOMContentLoaded', () => {
     reportStateNow();
-    const titleEl = document.querySelector('title') || document.head;
+    scheduleOverflowProbe(120);
+    const titleEl = document.querySelector('title');
     if (titleEl && typeof MutationObserver === 'function') {
       new MutationObserver(scheduleReportState).observe(titleEl, { subtree: true, childList: true, characterData: true });
     }
   });
   window.addEventListener('load', () => {
     reportStateNow();
-    setTimeout(reportStateNow, 260);
+    scheduleOverflowProbe(180);
   });
   if (document.readyState === 'interactive' || document.readyState === 'complete') {
     scheduleReportState();
+    scheduleOverflowProbe(140);
   }
 
   // Helper: Safe element class list (works for both HTMLElement and SVGElement)
@@ -1382,8 +1425,10 @@ pub const BRIDGE_INIT_JS: &str = r#"
     root.appendChild(card);
     requestAnimationFrame(() => {
       try {
-        ta.focus({ preventScroll: true });
-        ta.setSelectionRange(ta.value.length, ta.value.length);
+        if (typeof document.hasFocus !== 'function' || document.hasFocus()) {
+          ta.focus({ preventScroll: true });
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
       } catch (_) {}
     });
   };
@@ -2358,15 +2403,20 @@ mod native {
             }
         }
 
-        /// Atomic single-pass reconciler for bounds, visibility, AND vector `pageZoom` (plus optional JS HUD zoom compensation).
+        /// Atomic single-pass reconciler for bounds, visibility, AND base `pageZoom` (leaving GPU `magnification` untouched for 120fps Safari pinch/scroll zoom).
         pub fn sync_viewport(
             &self,
             rect: LogicalRect,
             visible: bool,
-            effective_zoom: f64,
+            fit_scale: f64,
+            user_zoom: f64,
             sync_js_zoom: bool,
         ) {
-            let clamped = effective_zoom.clamp(0.15, 3.5);
+            let base_page_zoom = if user_zoom < 0.999 {
+                (fit_scale * user_zoom).clamp(0.15, 3.5)
+            } else {
+                fit_scale.clamp(0.15, 3.5)
+            };
             #[cfg(target_os = "macos")]
             {
                 macos_delegates::sync_bounds_and_visibility(
@@ -2374,7 +2424,7 @@ mod native {
                     &self.edge_passthrough,
                     rect,
                     visible,
-                    Some(clamped),
+                    Some(base_page_zoom),
                     sync_js_zoom,
                 );
             }
@@ -2383,18 +2433,30 @@ mod native {
                 let _ = sync_js_zoom;
                 let _ = self.inner.set_bounds(to_wry_rect(rect));
                 let _ = self.inner.set_visible(visible);
-                let _ = self.inner.zoom(clamped);
+                let _ = self.inner.zoom((fit_scale * user_zoom).clamp(0.15, 3.5));
             }
         }
 
         pub fn effective_zoom(&self) -> f64 {
             #[cfg(target_os = "macos")]
             {
-                macos_delegates::read_page_zoom(&self.inner)
+                macos_delegates::read_effective_zoom(&self.inner)
             }
             #[cfg(not(target_os = "macos"))]
             {
                 1.0
+            }
+        }
+
+        pub fn set_user_zoom(&self, fit_scale: f64, user_zoom: f64) {
+            let clamped_user = user_zoom.clamp(0.4, 2.5);
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::safe_set_user_zoom(&self.inner, fit_scale.clamp(0.15, 3.5), clamped_user);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = self.inner.zoom((fit_scale * clamped_user).clamp(0.15, 3.5));
             }
         }
 
@@ -2611,7 +2673,7 @@ mod native {
         };
         use objc2_app_kit::{
             NSAutoresizingMaskOptions, NSColor, NSEvent, NSEventMask, NSEventModifierFlags,
-            NSEventType, NSView,
+            NSEventPhase, NSEventType, NSView,
         };
         use objc2_foundation::{
             MainThreadMarker, NSArray, NSData, NSError, NSHTTPURLResponse, NSJSONSerialization,
@@ -3253,19 +3315,21 @@ mod native {
             edge
         }
 
-        /// Install a native 120Hz AppKit `NSEvent` local monitor for:
-        /// 1. Trackpad two-finger pinch-to-zoom (`NSEventType::Magnify`)
-        /// 2. Trackpad / Magic Mouse two-finger double-tap (`NSEventType::SmartMagnify`)
-        /// 3. Mouse scroll wheel / trackpad scroll with `⌘` or `⌃` (`NSEventType::ScrollWheel`)
-        ///
-        /// Driving vector `pageZoom` directly keeps the webpage 100% full-bleed inside its pane
-        /// (zero shrunk margins) while giving users native Safari/Chrome gesture responsiveness.
+        /// Install a native 120Hz AppKit `NSEvent` local monitor for Safari-grade GPU zoom:
+        /// 1. Trackpad two-finger pinch (`NSEventType::Magnify`): drives WebKit's Metal CoreAnimation
+        ///    `setMagnification:centeredAtPoint:` directly at 120fps (`0` DOM layout reflow, cursor-anchored,
+        ///    with native two-finger 2D panning!) for `>= 100%`, and throttled `pageZoom` for `< 100%` overview.
+        /// 2. Trackpad / Magic Mouse two-finger double-tap (`NSEventType::SmartMagnify`): instant GPU smart zoom.
+        /// 3. Mouse scroll wheel / trackpad scroll with `⌘` or `⌃` (`NSEventType::ScrollWheel`): drives
+        ///    `setMagnification:centeredAtPoint:` at 120fps centered right under the pointer!
         pub fn install_zoom_gesture_monitor(
             webview: &WebView,
             on_event: WebViewEventCallback,
         ) -> Option<Retained<AnyObject>> {
             let wk = webview.webview();
             let weak_wk = objc2::rc::Weak::from_retained(&wk);
+            let last_ui_sync: Cell<Option<Instant>> = Cell::new(None);
+            let last_overview_step: Cell<Option<Instant>> = Cell::new(None);
             let mask =
                 NSEventMask::Magnify | NSEventMask::SmartMagnify | NSEventMask::ScrollWheel;
             let handler = RcBlock::new(move |ev_nn: NonNull<NSEvent>| -> *mut NSEvent {
@@ -3294,17 +3358,56 @@ mod native {
                     return ev_ptr;
                 }
 
+                let now = Instant::now();
                 match ev.r#type() {
                     NSEventType::Magnify => {
-                        let mag = ev.magnification();
-                        if mag.is_finite() && mag.abs() > 0.0004 {
-                            let scale = (1.0 + mag).clamp(0.75, 1.35);
-                            on_event(WebViewEvent::ZoomBy(scale));
+                        let mag_delta = ev.magnification();
+                        let phase = ev.phase();
+                        let ended = phase.contains(NSEventPhase::Ended)
+                            || phase.contains(NSEventPhase::Cancelled);
+                        let cur_mag = unsafe { wk.magnification() };
+
+                        if cur_mag > 1.001 || mag_delta > 0.0 {
+                            let next_mag = if mag_delta.is_finite() {
+                                (cur_mag * (1.0 + mag_delta).clamp(0.70, 1.40)).clamp(1.0, 2.5)
+                            } else {
+                                cur_mag.clamp(1.0, 2.5)
+                            };
+                            unsafe {
+                                wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
+                            }
+                            let should_sync = ended
+                                || last_ui_sync.get().is_none_or(|t| {
+                                    now.saturating_duration_since(t).as_millis() >= 150
+                                });
+                            if should_sync {
+                                last_ui_sync.set(Some(now));
+                                on_event(WebViewEvent::MagnificationSynced(next_mag));
+                            }
+                        } else if mag_delta.is_finite() && mag_delta < -0.001 {
+                            let allow_step = last_overview_step.get().is_none_or(|t| {
+                                now.saturating_duration_since(t).as_millis() >= 55
+                            });
+                            if allow_step {
+                                last_overview_step.set(Some(now));
+                                let scale = (1.0 + mag_delta * 1.35).clamp(0.84, 0.99);
+                                on_event(WebViewEvent::ZoomBy(scale));
+                            }
                         }
                         std::ptr::null_mut()
                     }
                     NSEventType::SmartMagnify => {
-                        on_event(WebViewEvent::ZoomToggleSmart);
+                        let cur_mag = unsafe { wk.magnification() };
+                        let next_mag = if (cur_mag - 1.0).abs() < 0.08 {
+                            1.6
+                        } else {
+                            1.0
+                        };
+                        unsafe {
+                            wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
+                        }
+                        last_ui_sync.set(Some(now));
+                        on_event(WebViewEvent::MagnificationSynced(next_mag));
                         std::ptr::null_mut()
                     }
                     NSEventType::ScrollWheel => {
@@ -3314,7 +3417,6 @@ mod native {
                         if !zoom_mod {
                             return ev_ptr;
                         }
-                        // Consume post-release inertia phases without runaway zooming.
                         if !ev.momentumPhase().is_empty() {
                             return std::ptr::null_mut();
                         }
@@ -3342,7 +3444,28 @@ mod native {
                                     * (physical_up.abs().clamp(0.7, 2.5) * 0.09))
                                     .clamp(0.80, 1.25)
                             };
-                            on_event(WebViewEvent::ZoomBy(scale));
+                            let cur_mag = unsafe { wk.magnification() };
+                            if cur_mag > 1.001 || scale > 1.0 {
+                                let next_mag = (cur_mag * scale).clamp(1.0, 2.5);
+                                unsafe {
+                                    wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
+                                }
+                                let should_sync = last_ui_sync.get().is_none_or(|t| {
+                                    now.saturating_duration_since(t).as_millis() >= 140
+                                });
+                                if should_sync || (next_mag - 1.0).abs() < 0.002 {
+                                    last_ui_sync.set(Some(now));
+                                    on_event(WebViewEvent::MagnificationSynced(next_mag));
+                                }
+                            } else {
+                                let allow_step = last_overview_step.get().is_none_or(|t| {
+                                    now.saturating_duration_since(t).as_millis() >= 55
+                                });
+                                if allow_step {
+                                    last_overview_step.set(Some(now));
+                                    on_event(WebViewEvent::ZoomBy(scale));
+                                }
+                            }
                         }
                         std::ptr::null_mut()
                     }
@@ -3368,9 +3491,8 @@ mod native {
             // 100% deterministic pixel-exact positioning across live window stretching & zoom.
             wk.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
             unsafe {
-                // Keep trackpad pinch magnification disabled so `pageZoom` is the sole crisp vector
-                // scaling factor and never leaves shrunk/cropped margins inside the pane.
-                wk.setAllowsMagnification(false);
+                // Enable Safari-grade 120fps CoreAnimation GPU compositor magnification & 2D panning!
+                wk.setAllowsMagnification(true);
                 // Keep `about:blank` transparent while initial provisional navigation connects so
                 // Dark Mode never flashes blinding `#FFFFFF` white; `did_commit` enables `drawsBackground`
                 // as soon as real document bytes arrive.
@@ -3615,9 +3737,31 @@ mod native {
             }
         }
 
-        pub fn read_page_zoom(webview: &WebView) -> f64 {
+        pub fn read_effective_zoom(webview: &WebView) -> f64 {
             let wk = webview.webview();
-            unsafe { wk.pageZoom() }
+            unsafe { wk.pageZoom() * wk.magnification() }
+        }
+
+        pub fn safe_set_user_zoom(webview: &WebView, fit_scale: f64, user_zoom: f64) {
+            let wk = webview.webview();
+            let (target_page_z, target_mag) = if user_zoom >= 0.999 {
+                (fit_scale, user_zoom.clamp(1.0, 2.5))
+            } else {
+                ((fit_scale * user_zoom).clamp(0.15, 3.5), 1.0)
+            };
+            unsafe {
+                let cur_pz = wk.pageZoom();
+                if (cur_pz - target_page_z).abs() > 0.002 {
+                    wk.setPageZoom(target_page_z);
+                }
+                let cur_mag = wk.magnification();
+                if (cur_mag - target_mag).abs() > 0.002 {
+                    wk.setMagnification(target_mag);
+                }
+            }
+            let eff = target_page_z * target_mag;
+            let js = format!("if (window.__kwrokSetHostZoom) {{ window.__kwrokSetHostZoom({eff:.4}); }}");
+            safe_eval_fire_and_forget(webview, &js);
         }
 
         pub fn safe_set_zoom(webview: &WebView, factor: f64) {
@@ -3974,13 +4118,15 @@ mod native {
             &self,
             _rect: LogicalRect,
             _visible: bool,
-            _effective_zoom: f64,
+            _fit_scale: f64,
+            _user_zoom: f64,
             _sync_js_zoom: bool,
         ) {
         }
         pub fn effective_zoom(&self) -> f64 {
             1.0
         }
+        pub fn set_user_zoom(&self, _fit_scale: f64, _user_zoom: f64) {}
         pub fn set_zoom(&self, _factor: f64) {}
         pub fn set_canvas_dark(&self, _dark: bool) {}
         pub fn is_focused(&self) -> bool {

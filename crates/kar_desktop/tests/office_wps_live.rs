@@ -176,9 +176,19 @@ fn run_macos_e2e() {
                                 ));
                                 return;
                             }
-                            md_ent.update(cx, |doc, cx| doc.toggle_outline(cx));
-                            if !md_ent.read(cx).outline_open {
-                                ui_check = Err("toggle_outline did not open Markdown outline".into());
+                            md_ent.update(cx, |doc, cx| {
+                                doc.toggle_outline(cx);
+                                doc.zoom_by(1.25, cx);
+                            });
+                            if !md_ent.read(cx).outline_open
+                                || (md_ent.read(cx).zoom - 1.25).abs() > 0.01
+                            {
+                                ui_check = Err("Markdown outline/zoom update failed".into());
+                                return;
+                            }
+                            md_ent.update(cx, |doc, cx| doc.reset_zoom(cx));
+                            if (md_ent.read(cx).zoom - 1.0).abs() > 0.01 {
+                                ui_check = Err("Markdown reset_zoom failed".into());
                                 return;
                             }
                             let pinned = wb.office_tabs[md_idx].capture_selection(cx);

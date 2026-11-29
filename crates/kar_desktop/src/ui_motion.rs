@@ -1080,6 +1080,58 @@ pub fn spinner(side: f32, color: Hsla, window: &Window, cx: &App) -> AnyElement 
     glyph::spinner(turn, side, color).into_any_element()
 }
 
+struct IsolatedSpinner {
+    side: f32,
+    color: Hsla,
+}
+
+impl IsolatedSpinner {
+    fn new(side: f32, color: Hsla, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(28))
+                    .await;
+                let Ok(()) = weak.update(cx, |_, cx| cx.notify()) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+        Self { side, color }
+    }
+}
+
+impl Render for IsolatedSpinner {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        let turn = if disabled_motion(cx) {
+            0.
+        } else {
+            EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32() * 1.15
+        };
+        glyph::spinner(turn, self.side, self.color)
+    }
+}
+
+/// Zero-parent-redraw cached spinner (`Entity<IsolatedSpinner>`): ticks ONLY its own `side × side`
+/// subtree so `KarWorkbench::render` never re-runs while websites load!
+pub fn isolated_spinner(
+    id: impl Into<ElementId>,
+    side: f32,
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let ent = window.use_keyed_state(id, cx, |win, cx| IsolatedSpinner::new(side, color, win, cx));
+    ent.update(cx, |sp, _| {
+        sp.side = side;
+        sp.color = color;
+    });
+    ent.cached(StyleRefinement::default().size(px(side)).flex_none())
+        .into_any_element()
+}
+
 struct MorphGlyphAnim {
     on: bool,
     slide: Slide,
