@@ -3,11 +3,11 @@
 set -euo pipefail
 
 app="$1"
-version="9.3.1"
+version="9.3.3"
 archive_name="aster-acp-v${version}-macos.tar.gz"
 archive_url="https://github.com/aster-ai-lab/aster/releases/download/aster-acp-v${version}/${archive_name}"
-archive_sha256="063e6a1ec61e4adeef7133b738ae0bf3e6860f356b544a1859c5c22265b5e6fc"
-binary_sha256="d4c77e77701e34c6f0a6481575d025e371b6bad49cda8f567bf167135095b5c6"
+archive_sha256="aa8a5e1aa92a89d8a527e1023b2b652f5b38ed5d47cb4df3856c9e310f181a90"
+binary_sha256="37cb63baf3260fecb5585bcda2d4b6c77101f7a7223f75844f26b6d33fc83626"
 
 cache="${XDG_CACHE_HOME:-$HOME/Library/Caches}/Kwork/aster/${version}"
 local_managed="$HOME/.local/share/kwork/runtimes/aster/${version}/aster-acp"
