@@ -867,6 +867,10 @@ impl KarWorkbench {
             }
         })
         .detach();
+        cx.observe_window_bounds(window, |_, _, cx| {
+            cx.notify();
+        })
+        .detach();
         crate::apply_theme_and_typography(theme_mode, &loaded_prefs, cx);
 
         let bridge =
@@ -7790,7 +7794,23 @@ impl Render for KarWorkbench {
             self.set_sidebar_open(true, cx);
         }
         self.previous_window_width = window_w;
-        let drawer_active = compact && self.sidebar_open;
+        let in_conversation_stage = self.main_stage_view == MainStageView::Conversation;
+        let dock_closed = self.layout_mode == WorkspaceLayoutMode::ChatFocus;
+        let dock_reveal = self.dock_reveal.get(window, cx).clamp(0., 1.);
+        let show_doc = in_conversation_stage
+            && (self.layout_mode != WorkspaceLayoutMode::ChatFocus
+                || (!compact && dock_reveal > 0.001));
+        if (!show_doc || self.right_surface != RightPaneSurface::Browser)
+            && self
+                .browser
+                .tabs
+                .iter()
+                .any(|t| t.in_window_fullscreen)
+        {
+            let _ = self.exit_browser_video_fullscreen(cx);
+        }
+        let video_fs = show_doc && self.is_browser_video_fullscreen();
+        let drawer_active = compact && self.sidebar_open && !video_fs;
         if drawer_active
             && self.drawer_return_focus.is_none()
             && !overlay_open
@@ -7816,8 +7836,6 @@ impl Render for KarWorkbench {
             }
             .focus(window, cx);
         }
-        let dock_closed = self.layout_mode == WorkspaceLayoutMode::ChatFocus;
-        let dock_reveal = self.dock_reveal.get(window, cx).clamp(0., 1.);
         let sidebar_limit = if compact {
             SIDEBAR_W
         } else {
@@ -7832,10 +7850,6 @@ impl Render for KarWorkbench {
         let rail_reveal = (self.sidebar_anim.get(window, cx) / self.sidebar_width).clamp(0., 1.);
         self.inline_sidebar_reveal = if compact { 0. } else { rail_reveal };
         let sidebar_w = rail_reveal * rail_width;
-        let in_conversation_stage = self.main_stage_view == MainStageView::Conversation;
-        let show_doc = in_conversation_stage
-            && (self.layout_mode != WorkspaceLayoutMode::ChatFocus
-                || (!compact && dock_reveal > 0.001));
         if self.browser.full_stage != self.browser_full_animated_target {
             self.browser_full_animated_target = self.browser.full_stage;
             self.browser_full_anim.reset(f32::from(self.browser.full_stage));
@@ -7857,8 +7871,7 @@ impl Render for KarWorkbench {
         let single_dock = (compact || full_settled) && show_doc;
         let browser_mounted = show_doc
             && self.right_surface == RightPaneSurface::Browser
-            && !full_in_flight
-            && (single_dock || dock_reveal > 0.96);
+            && (video_fs || (!full_in_flight && (single_dock || dock_reveal > 0.96)));
         let right_menu_active = self.open_menu.is_some_and(|m| {
             single_dock
                 || matches!(
@@ -7973,21 +7986,30 @@ impl Render for KarWorkbench {
         // boundary reaches that minimum, a drag would snap to a different width.
         let dividers_ready = !full_in_flight && (compact || !in_conversation_stage ||
             (dock_reveal - f32::from(!dock_closed)).abs() * (dock_w + SHEET_GUTTER) <= 1.);
-        let left_handle = (dividers_ready && !full_settled && (!compact || !self.sidebar_open)).then(|| {
-            let span = Span {
-                value: rail_width,
-                min: resize::SIDEBAR_MIN,
-                max: sidebar_limit,
-                extent: window_w,
-            };
-            let document_width = (show_doc && self.layout_mode != WorkspaceLayoutMode::ChatFocus)
-                .then_some(dock_w);
-            let x = if self.sidebar_open { sidebar_w } else { 0. };
-            self.workspace_divider(
-                Divider::Sidebar, x, span, !self.sidebar_open, document_width, &s, window, cx,
-            )
-        });
-        let show_right_handle = dividers_ready && !full_settled && in_conversation_stage && !review_rail_open && !drawer_active
+        let left_handle = (!video_fs
+            && dividers_ready
+            && !full_settled
+            && (!compact || !self.sidebar_open))
+            .then(|| {
+                let span = Span {
+                    value: rail_width,
+                    min: resize::SIDEBAR_MIN,
+                    max: sidebar_limit,
+                    extent: window_w,
+                };
+                let document_width = (show_doc && self.layout_mode != WorkspaceLayoutMode::ChatFocus)
+                    .then_some(dock_w);
+                let x = if self.sidebar_open { sidebar_w } else { 0. };
+                self.workspace_divider(
+                    Divider::Sidebar, x, span, !self.sidebar_open, document_width, &s, window, cx,
+                )
+            });
+        let show_right_handle = !video_fs
+            && dividers_ready
+            && !full_settled
+            && in_conversation_stage
+            && !review_rail_open
+            && !drawer_active
             && (!compact || dock_closed);
         let right_handle = show_right_handle.then(|| {
             let x = if show_doc { rail_space + chat_w + gutter_w * 0.5 } else { window_w };
@@ -8053,15 +8075,17 @@ impl Render for KarWorkbench {
         } else {
             self.ui_locale.pick("展开侧边栏  ⌘.", "Show sidebar  ⌘.")
         };
-        let sidebar_toggle = toggle_slot().left(px(macos_traffic_pad(window))).child(
-            icon_button_sm("window-toggle-sidebar", ProIcon::SidebarLeft, sidebar_label, &s)
-                .expanded(self.sidebar_open)
-                .on_press(cx, |this, window, cx| {
-                    this.focus_handle.focus(window, cx);
-                    this.set_sidebar_open(!this.sidebar_open, cx);
-                }),
-        );
-        let right_toggle = in_conversation_stage.then(|| {
+        let sidebar_toggle = (!video_fs).then(|| {
+            toggle_slot().left(px(macos_traffic_pad(window))).child(
+                icon_button_sm("window-toggle-sidebar", ProIcon::SidebarLeft, sidebar_label, &s)
+                    .expanded(self.sidebar_open)
+                    .on_press(cx, |this, window, cx| {
+                        this.focus_handle.focus(window, cx);
+                        this.set_sidebar_open(!this.sidebar_open, cx);
+                    }),
+            )
+        });
+        let right_toggle = (in_conversation_stage && !video_fs).then(|| {
             let review = review_rail_open;
             let open = !dock_closed || review;
             let label = if single_dock {
@@ -8160,6 +8184,11 @@ impl Render for KarWorkbench {
                     }
                     if this.open_menu.is_some() {
                         this.close_menu(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.exit_browser_video_fullscreen(cx) {
+                        window.prevent_default();
                         cx.stop_propagation();
                         return;
                     }
@@ -8264,8 +8293,35 @@ impl Render for KarWorkbench {
                     ),
                 )
             })
-            .child(sidebar_toggle)
+            .children(sidebar_toggle)
             .children(right_toggle)
+            .when(video_fs, |d| {
+                let fs_backing = self
+                    .browser
+                    .active_tab()
+                    .and_then(|t| t.backing_image.clone());
+                let fs_snap = self
+                    .browser
+                    .active_tab()
+                    .and_then(|t| t.snapshot.clone());
+                d.child(
+                    div()
+                        .id("browser-video-fs-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(black())
+                        .map(|bd| {
+                            if let Some(b) = fs_backing {
+                                bd.child(img(b).size_full().object_fit(gpui::ObjectFit::Fill))
+                            } else if let Some(sn) = fs_snap {
+                                bd.child(img(sn).size_full().object_fit(gpui::ObjectFit::Fill))
+                            } else {
+                                bd
+                            }
+                        }),
+                )
+            })
             .when_some(kantor_ui::overlay::menu_shield(window), |d, shield| {
                 d.child(shield)
             })

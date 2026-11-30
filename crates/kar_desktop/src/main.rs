@@ -97,6 +97,8 @@ struct CliOptions {
     browser_mobile: bool,
     browser_landscape: bool,
     browser_full: bool,
+    browser_vp_menu: bool,
+    browser_video_fs: bool,
     browser_console: bool,
     browser_inspect: bool,
     browser_inspect_popover: bool,
@@ -153,6 +155,8 @@ fn parse_cli() -> CliOptions {
     let mut browser_mobile = false;
     let mut browser_landscape = false;
     let mut browser_full = false;
+    let mut browser_vp_menu = false;
+    let mut browser_video_fs = false;
     let mut browser_console = false;
     let mut browser_inspect = false;
     let mut browser_inspect_popover = false;
@@ -269,6 +273,14 @@ fn parse_cli() -> CliOptions {
             "--browser-full" => {
                 wb.open_browser_tab = true;
                 browser_full = true;
+            }
+            "--browser-vp-menu" => {
+                wb.open_browser_tab = true;
+                browser_vp_menu = true;
+            }
+            "--browser-video-fs" => {
+                wb.open_browser_tab = true;
+                browser_video_fs = true;
             }
             "--browser-console" => {
                 wb.open_browser_tab = true;
@@ -510,6 +522,8 @@ fn parse_cli() -> CliOptions {
         browser_mobile,
         browser_landscape,
         browser_full,
+        browser_vp_menu,
+        browser_video_fs,
         browser_console,
         browser_inspect,
         browser_inspect_popover,
@@ -625,6 +639,8 @@ fn main() {
         let br_mobile = opts.browser_mobile;
         let br_landscape = opts.browser_landscape;
         let br_full = opts.browser_full;
+        let br_vp_menu = opts.browser_vp_menu;
+        let br_video_fs = opts.browser_video_fs;
         let br_console = opts.browser_console;
         let br_inspect = opts.browser_inspect;
         let br_inspect_pop = opts.browser_inspect_popover;
@@ -659,6 +675,8 @@ fn main() {
             || br_mobile
             || br_landscape
             || br_full
+            || br_vp_menu
+            || br_video_fs
             || br_console
             || br_inspect
             || br_inspect_pop
@@ -790,6 +808,19 @@ fn main() {
                         }
                         if br_full {
                             wb.set_browser_full_stage(true, cx);
+                        }
+                        if br_vp_menu {
+                            wb.open_menu = Some(Menu::BrowserViewport);
+                            cx.notify();
+                        }
+                        if br_video_fs {
+                            if let Some(tab) = wb.browser.active_tab()
+                                && let Some(ref wv) = tab.webview
+                            {
+                                let _ = wv.eval_fire_and_forget(
+                                    "const el = document.getElementById('player') || document.querySelector('video') || document.documentElement; if (el && el.requestFullscreen) el.requestFullscreen();",
+                                );
+                            }
                         }
                         if br_console {
                             wb.browser.console_open = true;

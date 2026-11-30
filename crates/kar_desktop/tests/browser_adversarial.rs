@@ -156,6 +156,38 @@ const WIDE_DESKTOP_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
+const VIDEO_IFRAME_HTML: &str = r#"<!doctype html>
+<html>
+<head><meta charset="utf-8" /><title>Embedded Video Frame</title></head>
+<body style="margin:0;background:#111;">
+  <div id="iframe-player" style="width:320px;height:180px;background:#222;">
+    <video id="iframe-vid" controls style="width:100%;height:100%;"></video>
+  </div>
+</body>
+</html>
+"#;
+
+const VIDEO_PLAYER_HTML: &str = r#"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Kwork In-Window Video Player</title>
+  <style>
+    html, body { margin: 0; padding: 16px; background: #0f172a; color: #f8fafc; }
+    #player { width: 480px; height: 270px; background: #020617; position: relative; }
+    #player:fullscreen { background: rgb(12, 34, 56); }
+    #vid { width: 100%; height: 100%; display: block; }
+  </style>
+</head>
+<body>
+  <div id="player">
+    <video id="vid" controls playsinline></video>
+  </div>
+  <iframe id="embed-frame" src="/video-iframe" allowfullscreen style="width:320px;height:180px;border:0;margin-top:12px;"></iframe>
+</body>
+</html>
+"#;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--list") {
@@ -279,6 +311,8 @@ fn run_macos_adversarial_suite() {
                 .route("/hist-1", get(|| async { Html(HISTORY_PAGE1_HTML) }))
                 .route("/hist-2", get(|| async { Html(HISTORY_PAGE2_HTML) }))
                 .route("/wide-desktop", get(|| async { Html(WIDE_DESKTOP_HTML) }))
+                .route("/video-player", get(|| async { Html(VIDEO_PLAYER_HTML) }))
+                .route("/video-iframe", get(|| async { Html(VIDEO_IFRAME_HTML) }))
                 .route("/api/ok", get(|| async { (StatusCode::OK, "ok") }))
                 .route(
                     "/api/fail",
@@ -510,11 +544,343 @@ fn run_macos_adversarial_suite() {
                 }
                 let _ = window.update(cx, |_, win, cx| {
                     wb_ui.update(cx, |wb, cx| {
-                        wb.set_browser_viewport(BrowserViewportPreset::AutoFit, cx);
+                        wb.set_browser_viewport(BrowserViewportPreset::Fluid, cx);
                     });
                     win.refresh();
                     win.draw(cx).clear(cx);
                 });
+            }
+
+            // Phase B1.6: Verify Default `Fluid` 1:1, Mouse/Trackpad `1.0` Zoom Floor, and
+            // In-Kwork Video Fullscreen (`requestFullscreen` + `<iframe>` + Live Window Resize + `Esc`)!
+            if ui_outcome.is_ok() {
+                let _ = window.update(cx, |_, win, cx| {
+                    win.resize(size(px(1280.0), px(820.0)));
+                    wb_ui.update(cx, |wb, cx| {
+                        wb.set_layout_mode(WorkspaceLayoutMode::Split, cx);
+                        wb.open_browser_dock_tab(cx);
+                        wb.set_browser_viewport(BrowserViewportPreset::Fluid, cx);
+                        wb.navigate_active_browser(
+                            &format!("http://{http_addr}/video-player"),
+                            win,
+                            cx,
+                        );
+                    });
+                    win.refresh();
+                    win.draw(cx).clear(cx);
+                });
+                for _ in 0..14 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+                    let mut loaded = false;
+                    let _ = window.update(cx, |_, win, cx| {
+                        win.refresh();
+                        win.draw(cx).clear(cx);
+                        if let Some(tab) = wb_ui.read(cx).browser.active_tab()
+                            && !tab.loading
+                            && tab.url.contains("/video-player")
+                        {
+                            loaded = true;
+                        }
+                    });
+                    if loaded {
+                        break;
+                    }
+                }
+
+                // 1) Mouse & trackpad zoom (`scale_browser_zoom_by`) MUST NEVER shrink below `1.0` (`100%`),
+                //    while explicit menu zoom (`adjust_browser_zoom`) still allows shrinking when requested!
+                let _ = window.update(cx, |_, win, cx| {
+                    wb_ui.update(cx, |wb, cx| {
+                        let Some(tid) = wb.browser.active_tab().map(|t| t.id) else {
+                            ui_outcome = Err("missing active tab in Phase B1.6".into());
+                            return;
+                        };
+                        wb.adjust_browser_zoom(None, cx);
+                        wb.scale_browser_zoom_by(tid, 0.5, cx);
+                        let z_floor = wb.browser.active_tab().map_or(0.0, |t| t.zoom);
+                        if (z_floor - 1.0).abs() > 1e-6 {
+                            ui_outcome = Err(format!(
+                                "Mouse/trackpad scale_browser_zoom_by shrunk below 100%: got {z_floor}"
+                            ));
+                            return;
+                        }
+                        wb.scale_browser_zoom_by(tid, 1.8, cx);
+                        let z_up = wb.browser.active_tab().map_or(0.0, |t| t.zoom);
+                        if (z_up - 1.8).abs() > 0.01 {
+                            ui_outcome = Err(format!(
+                                "Mouse/trackpad magnify to 180% failed: got {z_up}"
+                            ));
+                            return;
+                        }
+                        wb.scale_browser_zoom_by(tid, 0.3, cx);
+                        let z_back = wb.browser.active_tab().map_or(0.0, |t| t.zoom);
+                        if (z_back - 1.0).abs() > 1e-6 {
+                            ui_outcome = Err(format!(
+                                "Mouse/trackpad zoom-back did not stop strictly at 100% (1.0): got {z_back}"
+                            ));
+                            return;
+                        }
+                        wb.adjust_browser_zoom(Some(-0.2), cx);
+                        let z_menu_out = wb.browser.active_tab().map_or(0.0, |t| t.zoom);
+                        if (z_menu_out - 0.8).abs() > 0.01 {
+                            ui_outcome = Err(format!(
+                                "Explicit menu adjust_browser_zoom(-0.2) should reach 80%, got {z_menu_out}"
+                            ));
+                            return;
+                        }
+                        wb.scale_browser_zoom_by(tid, 0.6, cx);
+                        let z_no_further_shrink = wb.browser.active_tab().map_or(0.0, |t| t.zoom);
+                        if (z_no_further_shrink - 0.8).abs() > 1e-6 {
+                            ui_outcome = Err(format!(
+                                "Mouse/trackpad scale_browser_zoom_by must not shrink further below 100%: got {z_no_further_shrink}"
+                            ));
+                            return;
+                        }
+                        wb.adjust_browser_zoom(None, cx);
+                    });
+                    win.refresh();
+                    win.draw(cx).clear(cx);
+                });
+
+                // 2) Enter In-Kwork Video Fullscreen via `requestFullscreen()` -> MUST fill `(0, 0, window_w, window_h)`
+                //    inside Kwork (never an OS Space window) and track live Kwork window resizes 1:1!
+                if ui_outcome.is_ok() {
+                    let mut split_nb = None;
+                    let _ = window.update(cx, |_, win, cx| {
+                        win.refresh();
+                        win.draw(cx).clear(cx);
+                        if let Some(wv) = wb_ui
+                            .read(cx)
+                            .browser
+                            .active_tab()
+                            .and_then(|t| t.webview.as_ref())
+                        {
+                            split_nb = wv.native_bounds();
+                            let _ = wv.eval_fire_and_forget(
+                                "document.getElementById('player').requestFullscreen()",
+                            );
+                        }
+                    });
+                    match split_nb {
+                        Some(pre_fs_nb) if pre_fs_nb.x < 350.0 || pre_fs_nb.y < 100.0 => {
+                            ui_outcome = Err(format!(
+                                "expected Split browser pane before fullscreen, got {pre_fs_nb:?}"
+                            ));
+                        }
+                        None => {
+                            ui_outcome = Err("missing pre-fullscreen native_bounds".into());
+                        }
+                        Some(_) => {}
+                    }
+                    for _ in 0..10 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(40))
+                            .await;
+                        let mut entered = false;
+                        let _ = window.update(cx, |_, win, cx| {
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                            entered = wb_ui.read(cx).is_browser_video_fullscreen();
+                        });
+                        if entered {
+                            break;
+                        }
+                    }
+
+                    // Check `(0, 0, 1280, 820)` + `:fullscreen` CSS rule cloning + DOM fullscreenElement!
+                    let (fs_tx, fs_rx) = async_channel::bounded::<String>(1);
+                    let _ = window.update(cx, |_, win, cx| {
+                        win.refresh();
+                        win.draw(cx).clear(cx);
+                        let wb = wb_ui.read(cx);
+                        if !wb.is_browser_video_fullscreen() {
+                            ui_outcome =
+                                Err("requestFullscreen() did not activate in_window_fullscreen!".into());
+                            let _ = fs_tx.try_send(String::new());
+                            return;
+                        }
+                        if let Some(wv) = wb.browser.active_tab().and_then(|t| t.webview.as_ref()) {
+                            if let Some(nb) = wv.native_bounds()
+                                && (nb.x.abs() > 1.0
+                                    || nb.y.abs() > 1.0
+                                    || (nb.width - 1280.0).abs() > 2.0
+                                    || (nb.height - 820.0).abs() > 2.0)
+                            {
+                                ui_outcome = Err(format!(
+                                    "In-Kwork video fullscreen did not fill 1280x820 Kwork window: nb={nb:?}"
+                                ));
+                            }
+                            let _ = wv.eval(
+                                "({ fsId: document.fullscreenElement ? document.fullscreenElement.id : '', w: document.getElementById('player').getBoundingClientRect().width, h: document.getElementById('player').getBoundingClientRect().height, bg: getComputedStyle(document.getElementById('player')).backgroundColor })",
+                                move |res| {
+                                    let _ = fs_tx.try_send(res);
+                                },
+                            );
+                        } else {
+                            let _ = fs_tx.try_send(String::new());
+                        }
+                    });
+                    let fs_json = fs_rx.recv().await.unwrap_or_default();
+                    if ui_outcome.is_ok() {
+                        let fv: Value = serde_json::from_str(&fs_json).unwrap_or(Value::Null);
+                        let fs_id = fv["fsId"].as_str().unwrap_or("");
+                        let pw = fv["w"].as_f64().unwrap_or(0.0);
+                        let ph = fv["h"].as_f64().unwrap_or(0.0);
+                        let bg = fv["bg"].as_str().unwrap_or("");
+                        if fs_id != "player"
+                            || (pw - 1280.0).abs() > 2.0
+                            || (ph - 820.0).abs() > 2.0
+                            || !bg.contains("12, 34, 56")
+                        {
+                            ui_outcome = Err(format!(
+                                "In-Kwork fullscreen DOM/CSS mismatch: {fs_json}"
+                            ));
+                        }
+                    }
+
+                    // 3) Live Kwork Window Resize while Video is Fullscreen ("Kwrok多大，视频全屏就多大")
+                    if ui_outcome.is_ok() {
+                        for (rw, rh) in [
+                            (1360.0_f32, 820.0_f32),
+                            (860.0, 580.0),
+                            (1120.0, 720.0),
+                            (1280.0, 820.0),
+                        ] {
+                            let _ = window.update(cx, |_, win, cx| {
+                                win.resize(size(px(rw), px(rh)));
+                                win.refresh();
+                                win.draw(cx).clear(cx);
+                                let vp = win.viewport_size();
+                                let vw = f32::from(vp.width);
+                                let vh = f32::from(vp.height);
+                                let wb = wb_ui.read(cx);
+                                if let Some(wv) =
+                                    wb.browser.active_tab().and_then(|t| t.webview.as_ref())
+                                    && let Some(nb) = wv.native_bounds()
+                                {
+                                    if !wv.is_visible()
+                                        || nb.x.abs() > 1.0
+                                        || nb.y.abs() > 1.0
+                                        || (nb.width - vw).abs() > 2.0
+                                        || (nb.height - vh).abs() > 2.0
+                                    {
+                                        ui_outcome = Err(format!(
+                                            "Video fullscreen failed to resize 1:1 with Kwork ({vw}x{vh}, req {rw}x{rh}): visible={}, nb={nb:?}",
+                                            wv.is_visible()
+                                        ));
+                                    }
+                                }
+                            });
+                            if ui_outcome.is_err() {
+                                break;
+                            }
+                        }
+                    }
+
+                    // 4) Press `Escape` on Kwork window -> MUST exit fullscreen cleanly and restore Split bounds!
+                    if ui_outcome.is_ok() {
+                        let _ = window.update(cx, |_, win, cx| {
+                            let fh = wb_ui.read(cx).focus_handle.clone();
+                            fh.focus(win, cx);
+                            let _ = win.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                        let _ = window.update(cx, |_, win, cx| {
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                            let wb = wb_ui.read(cx);
+                            if wb.is_browser_video_fullscreen() {
+                                ui_outcome =
+                                    Err("Escape did not exit in_window_fullscreen!".into());
+                                return;
+                            }
+                            if let Some(nb) = wb
+                                .browser
+                                .active_tab()
+                                .and_then(|t| t.webview.as_ref())
+                                .and_then(|wv| wv.native_bounds())
+                                && (nb.x < 350.0 || nb.y < 100.0)
+                            {
+                                ui_outcome = Err(format!(
+                                    "Exiting fullscreen did not restore Split pane bounds: {nb:?}"
+                                ));
+                            }
+                        });
+                    }
+
+                    // 5) Embedded `<iframe>` player `requestFullscreen()` -> propagates to top Kwork window `(0, 0, 1280, 820)`!
+                    if ui_outcome.is_ok() {
+                        let _ = window.update(cx, |_, win, cx| {
+                            if let Some(wv) = wb_ui
+                                .read(cx)
+                                .browser
+                                .active_tab()
+                                .and_then(|t| t.webview.as_ref())
+                            {
+                                let _ = wv.eval_fire_and_forget(
+                                    "document.getElementById('embed-frame').contentDocument.getElementById('iframe-player').requestFullscreen()",
+                                );
+                            }
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                        });
+                        for _ in 0..10 {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(40))
+                                .await;
+                            let mut entered = false;
+                            let _ = window.update(cx, |_, win, cx| {
+                                win.refresh();
+                                win.draw(cx).clear(cx);
+                                entered = wb_ui.read(cx).is_browser_video_fullscreen();
+                            });
+                            if entered {
+                                break;
+                            }
+                        }
+                        let _ = window.update(cx, |_, win, cx| {
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                            let wb = wb_ui.read(cx);
+                            let Some(nb) = wb
+                                .browser
+                                .active_tab()
+                                .and_then(|t| t.webview.as_ref())
+                                .and_then(|wv| wv.native_bounds())
+                            else {
+                                ui_outcome = Err("missing nb in iframe fullscreen".into());
+                                return;
+                            };
+                            if !wb.is_browser_video_fullscreen()
+                                || nb.x.abs() > 1.0
+                                || nb.y.abs() > 1.0
+                                || (nb.width - 1280.0).abs() > 2.0
+                                || (nb.height - 820.0).abs() > 2.0
+                            {
+                                ui_outcome = Err(format!(
+                                    "Embedded <iframe> fullscreen did not fill Kwork window: fs={}, nb={nb:?}",
+                                    wb.is_browser_video_fullscreen()
+                                ));
+                            }
+                        });
+                        let _ = window.update(cx, |_, win, cx| {
+                            wb_ui.update(cx, |wb, cx| {
+                                let _ = wb.exit_browser_video_fullscreen(cx);
+                            });
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(50))
+                            .await;
+                    }
+                }
             }
 
             let ui_outcome = ui_outcome
@@ -604,7 +970,7 @@ fn run_macos_adversarial_suite() {
                             );
                         }
                     });
-                    // Regression test for clicking `满屏自适应` -> `智能满屏 100%` across real 180ms timer boundary:
+                    // Regression test for clicking `视口与缩放` -> `流式响应 1:1` across real 180ms timer boundary:
                     // MUST NEVER panic/abort after menu exit hold expires, and MUST cleanly unhide WKWebView!
                     let _ = window.update(cx, |_, win, cx| {
                         wb_ui.update(cx, |wb, cx| {
@@ -615,7 +981,7 @@ fn run_macos_adversarial_suite() {
                         win.draw(cx).clear(cx);
                         wb_ui.update(cx, |wb, cx| {
                             wb.set_browser_viewport(
-                                kar_desktop::ui_browser::BrowserViewportPreset::AutoFit,
+                                kar_desktop::ui_browser::BrowserViewportPreset::Fluid,
                                 cx,
                             );
                         });
@@ -625,7 +991,7 @@ fn run_macos_adversarial_suite() {
                     prep_res
                 });
 
-            // Pump 180ms of real async runloop time after closing `Menu::BrowserViewport` (`满屏自适应`)
+            // Pump 180ms of real async runloop time after closing `Menu::BrowserViewport` (`流式 1:1`)
             // to guarantee the 124ms menu-exit hold completes cleanly with zero panic/crash!
             let ui_outcome = if let Ok(()) = ui_outcome {
                 cx.background_executor()
@@ -654,7 +1020,7 @@ fn run_macos_adversarial_suite() {
                         .is_some_and(|wv| wv.is_visible());
                     if !active_u.contains("/portal") || !start_val.is_empty() || !wv_visible {
                         check_res = Err(format!(
-                            "Start-Page Enter or AutoFit menu-close unhide failed: active_url={active_u:?}, start_val={start_val:?}, wv_visible={wv_visible}"
+                            "Start-Page Enter or Fluid menu-close unhide failed: active_url={active_u:?}, start_val={start_val:?}, wv_visible={wv_visible}"
                         ));
                     }
                     wb_ui.update(cx, |wb, _| {
@@ -972,7 +1338,7 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
         let actual_zoom = wv.effective_zoom();
         if (actual_zoom - expected_fit).abs() > 0.025 {
             return Err(format!(
-                "AutoFit zoom desync at ({vp_w}x{vp_h}): expected {expected_fit:.3}, got {actual_zoom:.3} (nb={nb:?})"
+                "Fluid zoom desync at ({vp_w}x{vp_h}): expected {expected_fit:.3}, got {actual_zoom:.3} (nb={nb:?})"
             ));
         }
     }
@@ -1005,7 +1371,7 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
     }
     wb_ent.update(cx, |wb, cx| {
         wb.browser.console_open = false;
-        wb.set_browser_viewport(BrowserViewportPreset::AutoFit, cx);
+        wb.set_browser_viewport(BrowserViewportPreset::Fluid, cx);
         wb.browser.full_stage = true;
         cx.notify();
     });
@@ -1767,7 +2133,7 @@ async fn run_adversarial_mcp_attacks(
         return Err(format!("Vector 11b body mismatch: {evil_body}"));
     }
 
-    // ── Vector 13: 100% Full-Content AutoFit on 1250px Wide Desktop Page in Split Pane ──
+    // ── Vector 13: Default `Fluid` (`流式 1:1`) stays strictly unscaled 1:1 in Split Pane ──
     let _ = call_tool(
         "browser_open",
         json!({ "url": format!("http://{http_addr}/wide-desktop") }),
@@ -1781,10 +2147,10 @@ async fn run_adversarial_mcp_attacks(
     )?;
     let metrics_v: Value = serde_json::from_str(&metrics_raw).map_err(|e| e.to_string())?;
     let inner_w = metrics_v["result"]["innerW"].as_f64().unwrap_or(0.0);
-    let scroll_w = metrics_v["result"]["scrollW"].as_f64().unwrap_or(99999.0);
-    if inner_w < 1250.0 || scroll_w > inner_w + 4.0 {
+    let scroll_w = metrics_v["result"]["scrollW"].as_f64().unwrap_or(0.0);
+    if !(300.0..1150.0).contains(&inner_w) || scroll_w < 1250.0 {
         return Err(format!(
-            "Vector 13 FAILED 100% AutoFit content display: expected innerW >= 1250 and scrollW <= innerW, got innerW={inner_w}, scrollW={scroll_w} ({metrics_raw})"
+            "Vector 13 FAILED Fluid 1:1 default: expected unscaled Split innerW in 300..1150 and scrollW >= 1250, got innerW={inner_w}, scrollW={scroll_w} ({metrics_raw})"
         ));
     }
 

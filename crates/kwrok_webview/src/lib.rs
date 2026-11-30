@@ -148,6 +148,9 @@ pub enum BrowserIpcEvent {
         note: String,
     },
     InspectCancelled,
+    VideoFullscreen {
+        active: bool,
+    },
     CloseRequested,
 }
 
@@ -615,6 +618,370 @@ pub fn normalize_omnibox_input(raw: &str, workspace: Option<&Path>) -> Option<St
     Some(search.into())
 }
 
+/// All-frames (`for_main_frame_only = false`) In-Window Video & Element Fullscreen Engine.
+///
+/// Why this exists: WebKit's native `elementFullscreenEnabled = true` yanks `WKWebView` out of
+/// Kwork's window into a separate macOS system Space (`WKFullScreenWindowController`). By keeping
+/// `elementFullscreenEnabled = false` and implementing the W3C + WebKit Fullscreen APIs + HTMLVideoElement
+/// media fullscreen APIs directly inside the webview coordinated with Kwork's window viewport
+/// (`0, 0, window_w, window_h`), video fullscreen stays 100% inside Kwork ("Kwork 多大，视频全屏就多大")!
+pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
+(function() {
+  'use strict';
+  if (window.__kwrokFsInstalled) return;
+  try {
+    Object.defineProperty(window, '__kwrokFsInstalled', { value: true, configurable: false, enumerable: false, writable: false });
+  } catch (_) {
+    window.__kwrokFsInstalled = true;
+  }
+
+  const isTopFrame = (window === window.top);
+  const _ipcPost = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.kwrokIpc && typeof window.webkit.messageHandlers.kwrokIpc.postMessage === 'function')
+    ? window.webkit.messageHandlers.kwrokIpc.postMessage.bind(window.webkit.messageHandlers.kwrokIpc)
+    : ((window.ipc && typeof window.ipc.postMessage === 'function') ? window.ipc.postMessage.bind(window.ipc) : null);
+  const _stringify = JSON.stringify;
+
+  const notifyHostFullscreen = (active) => {
+    try {
+      if (_ipcPost) {
+        _ipcPost(_stringify({ kind: 'video_fullscreen', active: !!active }));
+      }
+    } catch (_) {}
+  };
+
+  let fsEl = null;
+  let fsNativeVideo = false;
+  let savedScrollX = 0;
+  let savedScrollY = 0;
+  let styleEl = null;
+  let clonedRulesEl = null;
+  let rawFsPill = null;
+  let rawFsHideTimer = 0;
+
+  const FS_BASE_CSS = `
+    html[data-kwrok-fs-active="true"],
+    html[data-kwrok-fs-active="true"] body {
+      overflow: hidden !important;
+      width: 100% !important;
+      height: 100% !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      background: #000 !important;
+    }
+    [data-kwrok-fs-ancestor="true"] {
+      transform: none !important;
+      filter: none !important;
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+      perspective: none !important;
+      contain: none !important;
+      clip-path: none !important;
+      mask: none !important;
+      will-change: auto !important;
+      opacity: 1 !important;
+      z-index: 2147483646 !important;
+      overflow: visible !important;
+    }
+    [data-kwrok-fullscreen="true"] {
+      position: fixed !important;
+      inset: 0 !important;
+      top: 0 !important;
+      left: 0 !important;
+      right: 0 !important;
+      bottom: 0 !important;
+      width: 100vw !important;
+      height: 100vh !important;
+      max-width: 100vw !important;
+      max-height: 100vh !important;
+      min-width: 100vw !important;
+      min-height: 100vh !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      border: none !important;
+      border-radius: 0 !important;
+      transform: none !important;
+      z-index: 2147483647 !important;
+      box-sizing: border-box !important;
+    }
+    :where([data-kwrok-fullscreen="true"]) {
+      background: #000;
+    }
+    video[data-kwrok-fullscreen="true"] {
+      background: #000 !important;
+      object-fit: contain !important;
+    }
+  `;
+
+  const collectFullscreenRules = (rules, out) => {
+    if (!rules) return;
+    for (let j = 0; j < rules.length; j++) {
+      const rule = rules[j];
+      const txt = rule.cssText || '';
+      if (txt.includes(':fullscreen') || txt.includes(':-webkit-full-screen')) {
+        if (rule.cssRules && rule.media) {
+          let inner = [];
+          collectFullscreenRules(rule.cssRules, inner);
+          if (inner.length) {
+            out.push('@media ' + rule.media.mediaText + ' {\n' + inner.join('\n') + '\n}');
+          }
+        } else {
+          out.push(
+            txt
+              .replace(/:-webkit-full-screen/g, '[data-kwrok-fullscreen="true"]')
+              .replace(/:fullscreen/g, '[data-kwrok-fullscreen="true"]')
+          );
+        }
+      }
+    }
+  };
+
+  const ensureStyleMounted = () => {
+    const root = document.head || document.documentElement;
+    if (!root) return;
+    if (!styleEl || !styleEl.isConnected) {
+      styleEl = document.createElement('style');
+      styleEl.id = '__kwrok_fs_style__';
+      styleEl.textContent = FS_BASE_CSS;
+      root.appendChild(styleEl);
+    }
+    let cloned = [];
+    try {
+      for (let i = 0; i < document.styleSheets.length; i++) {
+        if (document.styleSheets[i].ownerNode === clonedRulesEl || document.styleSheets[i].ownerNode === styleEl) {
+          continue;
+        }
+        let rules;
+        try { rules = document.styleSheets[i].cssRules; } catch (_) { continue; }
+        collectFullscreenRules(rules, cloned);
+      }
+    } catch (_) {}
+    if (cloned.length) {
+      if (!clonedRulesEl || !clonedRulesEl.isConnected) {
+        clonedRulesEl = document.createElement('style');
+        clonedRulesEl.id = '__kwrok_fs_cloned_rules__';
+        root.appendChild(clonedRulesEl);
+      }
+      clonedRulesEl.textContent = cloned.join('\n');
+    }
+  };
+
+  const clearDomMarkers = () => {
+    try {
+      if (document.documentElement) {
+        document.documentElement.removeAttribute('data-kwrok-fs-active');
+      }
+      const marked = document.querySelectorAll('[data-kwrok-fullscreen], [data-kwrok-fs-ancestor]');
+      for (let i = 0; i < marked.length; i++) {
+        marked[i].removeAttribute('data-kwrok-fullscreen');
+        marked[i].removeAttribute('data-kwrok-fs-ancestor');
+      }
+    } catch (_) {}
+    if (rawFsPill && rawFsPill.parentNode) {
+      rawFsPill.parentNode.removeChild(rawFsPill);
+    }
+    rawFsPill = null;
+    if (rawFsHideTimer) {
+      clearTimeout(rawFsHideTimer);
+      rawFsHideTimer = 0;
+    }
+  };
+
+  const showRawVideoExitPill = () => {
+    if (!fsEl || fsEl.tagName !== 'VIDEO' || !isTopFrame) return;
+    if (!rawFsPill) {
+      rawFsPill = document.createElement('button');
+      rawFsPill.type = 'button';
+      rawFsPill.textContent = '退出全屏 · Esc';
+      rawFsPill.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2147483647;padding:6px 12px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);background:rgba(15,23,42,0.78);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#f8fafc;font:600 12px/1.3 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;cursor:pointer;transition:opacity 180ms ease;opacity:1;box-shadow:0 6px 20px rgba(0,0,0,0.38);';
+      rawFsPill.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        exitInWindowFullscreen(true);
+      });
+      (document.body || document.documentElement).appendChild(rawFsPill);
+    }
+    rawFsPill.style.opacity = '1';
+    if (rawFsHideTimer) clearTimeout(rawFsHideTimer);
+    rawFsHideTimer = setTimeout(() => {
+      if (rawFsPill) rawFsPill.style.opacity = '0';
+    }, 2200);
+  };
+
+  const emitFsEvents = (target, entering, nativeVideo) => {
+    const evTarget = (target && target.isConnected) ? target : document;
+    try {
+      evTarget.dispatchEvent(new Event('fullscreenchange', { bubbles: true, composed: true }));
+      evTarget.dispatchEvent(new Event('webkitfullscreenchange', { bubbles: true, composed: true }));
+      if (nativeVideo && target) {
+        target.dispatchEvent(new Event(entering ? 'webkitbeginfullscreen' : 'webkitendfullscreen', { bubbles: false }));
+      }
+    } catch (_) {}
+    const pumpResize = () => {
+      try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+    };
+    pumpResize();
+    requestAnimationFrame(pumpResize);
+    setTimeout(pumpResize, 48);
+    setTimeout(pumpResize, 140);
+  };
+
+  const enterInWindowFullscreen = (el, nativeVideo) => {
+    if (!el || el.nodeType !== 1) return Promise.reject(new TypeError('Invalid element'));
+    if (fsEl === el) return Promise.resolve();
+    if (!fsEl) {
+      savedScrollX = window.scrollX || 0;
+      savedScrollY = window.scrollY || 0;
+    }
+    clearDomMarkers();
+    ensureStyleMounted();
+    fsEl = el;
+    fsNativeVideo = !!nativeVideo;
+    if (document.documentElement) {
+      document.documentElement.setAttribute('data-kwrok-fs-active', 'true');
+    }
+    el.setAttribute('data-kwrok-fullscreen', 'true');
+    let cur = el.parentElement;
+    while (cur && cur !== document.documentElement && cur !== document.body) {
+      cur.setAttribute('data-kwrok-fs-ancestor', 'true');
+      cur = cur.parentElement;
+    }
+    if (!isTopFrame) {
+      try { window.parent.postMessage({ __kwrokIframeFs: true, active: true }, '*'); } catch (_) {}
+    }
+    notifyHostFullscreen(true);
+    if (el.tagName === 'VIDEO') {
+      showRawVideoExitPill();
+    }
+    emitFsEvents(el, true, fsNativeVideo);
+    return Promise.resolve();
+  };
+
+  const exitInWindowFullscreen = (notifyHost) => {
+    if (!fsEl) {
+      if (notifyHost) notifyHostFullscreen(false);
+      return Promise.resolve();
+    }
+    const prev = fsEl;
+    const wasVid = fsNativeVideo;
+    fsEl = null;
+    fsNativeVideo = false;
+    clearDomMarkers();
+    if (!isTopFrame) {
+      try { window.parent.postMessage({ __kwrokIframeFs: true, active: false }, '*'); } catch (_) {}
+    }
+    if (notifyHost) {
+      notifyHostFullscreen(false);
+    }
+    try { window.scrollTo(savedScrollX, savedScrollY); } catch (_) {}
+    emitFsEvents(prev, false, wasVid);
+    return Promise.resolve();
+  };
+
+  window.__kwrokExitFullscreen = () => exitInWindowFullscreen(false);
+
+  // Propagate child `<iframe>` fullscreen requests cleanly up to the top document!
+  window.addEventListener('message', (ev) => {
+    const d = ev && ev.data;
+    if (!d || typeof d !== 'object' || d.__kwrokIframeFs !== true) return;
+    const frames = document.querySelectorAll('iframe');
+    for (let i = 0; i < frames.length; i++) {
+      if (frames[i].contentWindow === ev.source) {
+        if (d.active) {
+          enterInWindowFullscreen(frames[i], false);
+        } else if (fsEl === frames[i]) {
+          exitInWindowFullscreen(isTopFrame);
+        }
+        break;
+      }
+    }
+  });
+
+  window.addEventListener('mousemove', () => {
+    if (fsEl && fsEl.tagName === 'VIDEO') showRawVideoExitPill();
+  }, { passive: true });
+
+  // Double-clicking a native `<video controls>` toggles in-window fullscreen!
+  window.addEventListener('dblclick', (ev) => {
+    const t = ev.target;
+    if (t && t.tagName === 'VIDEO' && t.controls && !ev.defaultPrevented) {
+      ev.preventDefault();
+      if (fsEl === t) {
+        exitInWindowFullscreen(true);
+      } else {
+        enterInWindowFullscreen(t, true);
+      }
+    }
+  }, false);
+
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && fsEl) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      exitInWindowFullscreen(true);
+    }
+  }, true);
+
+  window.addEventListener('pagehide', () => {
+    if (fsEl && isTopFrame) notifyHostFullscreen(false);
+  });
+
+  const defGetter = (proto, prop, fn) => {
+    if (!proto) return;
+    try {
+      Object.defineProperty(proto, prop, { get: fn, configurable: true, enumerable: true });
+    } catch (_) {}
+  };
+  const defMethod = (proto, prop, fn) => {
+    if (!proto) return;
+    try {
+      Object.defineProperty(proto, prop, { value: fn, configurable: true, writable: true, enumerable: true });
+    } catch (_) {}
+  };
+
+  const docProto = typeof Document !== 'undefined' ? Document.prototype : null;
+  const elProto = typeof Element !== 'undefined' ? Element.prototype : null;
+  const srProto = typeof ShadowRoot !== 'undefined' ? ShadowRoot.prototype : null;
+  const vidProto = typeof HTMLVideoElement !== 'undefined' ? HTMLVideoElement.prototype : null;
+
+  defGetter(docProto, 'fullscreenEnabled', () => true);
+  defGetter(docProto, 'webkitFullscreenEnabled', () => true);
+  defGetter(docProto, 'fullscreen', () => !!fsEl);
+  defGetter(docProto, 'webkitIsFullScreen', () => !!fsEl);
+  defGetter(docProto, 'fullscreenElement', () => fsEl);
+  defGetter(docProto, 'webkitFullscreenElement', () => fsEl);
+  defGetter(docProto, 'webkitCurrentFullScreenElement', () => fsEl);
+
+  if (srProto) {
+    const srFsGetter = function() {
+      return (fsEl && fsEl.getRootNode && fsEl.getRootNode() === this) ? fsEl : null;
+    };
+    defGetter(srProto, 'fullscreenElement', srFsGetter);
+    defGetter(srProto, 'webkitFullscreenElement', srFsGetter);
+  }
+
+  const reqFs = function() { return enterInWindowFullscreen(this, false); };
+  defMethod(elProto, 'requestFullscreen', reqFs);
+  defMethod(elProto, 'webkitRequestFullscreen', reqFs);
+  defMethod(elProto, 'webkitRequestFullScreen', reqFs);
+
+  const exitFs = function() { return exitInWindowFullscreen(true); };
+  defMethod(docProto, 'exitFullscreen', exitFs);
+  defMethod(docProto, 'webkitExitFullscreen', exitFs);
+  defMethod(docProto, 'webkitCancelFullScreen', exitFs);
+
+  if (vidProto) {
+    defGetter(vidProto, 'webkitSupportsFullscreen', () => true);
+    defGetter(vidProto, 'webkitDisplayingFullscreen', function() { return fsEl === this; });
+    const vidEnter = function() { enterInWindowFullscreen(this, true); };
+    const vidExit = function() { if (fsEl === this) exitInWindowFullscreen(true); };
+    defMethod(vidProto, 'webkitEnterFullscreen', vidEnter);
+    defMethod(vidProto, 'webkitEnterFullScreen', vidEnter);
+    defMethod(vidProto, 'webkitExitFullscreen', vidExit);
+    defMethod(vidProto, 'webkitExitFullScreen', vidExit);
+  }
+})();
+"#;
+
 /// Early-document script injected into every Kwork WebView tab:
 /// 1. Intrinsics snapshot (immune to page prototype pollution / `JSON.stringify` overrides).
 /// 2. Console (`log`/`info`/`warn`/`error`), uncaught errors, unhandled rejections & failed `fetch` telemetry.
@@ -924,7 +1291,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
   }, true);
 
   // Cross-platform Ctrl/Cmd + mouse wheel & WebView2 pinch-wheel zoom fallback
-  // (on macOS, native NSEvent local monitor handles Magnify & Cmd/Ctrl+ScrollWheel at 120Hz on the GPU compositor).
+  // (mouse & trackpad zoom strictly within [100%, 250%] and never shrink below 1:1!).
   const isMacPlatform = !!(navigator.platform && navigator.platform.includes('Mac'));
   if (!isMacPlatform) {
     window.addEventListener('wheel', (ev) => {
@@ -2156,6 +2523,8 @@ mod native {
         #[cfg(target_os = "macos")]
         zoom_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
         #[cfg(target_os = "macos")]
+        is_in_fullscreen: std::rc::Rc<std::cell::Cell<bool>>,
+        #[cfg(target_os = "macos")]
         last_backing_scale: std::cell::Cell<f64>,
     }
 
@@ -2234,6 +2603,7 @@ mod native {
                 .with_clipboard(true)
                 .with_accept_first_mouse(true)
                 .with_back_forward_navigation_gestures(true)
+                .with_initialization_script_for_main_only(IN_WINDOW_FULLSCREEN_JS, false)
                 .with_initialization_script(BRIDGE_INIT_JS)
                 .with_document_title_changed_handler(move |title| {
                     cb_title(WebViewEvent::TitleChanged(title));
@@ -2311,7 +2681,13 @@ mod native {
             let edge_passthrough =
                 macos_delegates::install_edge_passthrough(mtm, &inner, init.bounds, init.visible);
             #[cfg(target_os = "macos")]
-            let zoom_monitor = macos_delegates::install_zoom_gesture_monitor(&inner, cb_zoom);
+            let is_in_fullscreen = std::rc::Rc::new(std::cell::Cell::new(false));
+            #[cfg(target_os = "macos")]
+            let zoom_monitor = macos_delegates::install_zoom_gesture_monitor(
+                &inner,
+                is_in_fullscreen.clone(),
+                cb_zoom,
+            );
             #[cfg(target_os = "macos")]
             let initial_scale = macos_delegates::read_backing_scale(&inner);
             #[cfg(target_os = "macos")]
@@ -2329,6 +2705,8 @@ mod native {
                 edge_passthrough,
                 #[cfg(target_os = "macos")]
                 zoom_monitor,
+                #[cfg(target_os = "macos")]
+                is_in_fullscreen,
                 #[cfg(target_os = "macos")]
                 last_backing_scale: std::cell::Cell::new(initial_scale),
             };
@@ -2494,6 +2872,7 @@ mod native {
                     visible,
                     None,
                     false,
+                    self.is_in_fullscreen.get(),
                 );
             }
             #[cfg(not(target_os = "macos"))]
@@ -2503,7 +2882,8 @@ mod native {
             }
         }
 
-        /// Atomic single-pass reconciler for bounds, visibility, AND base `pageZoom` (leaving GPU `magnification` untouched for 120fps Safari pinch/scroll zoom).
+        /// Atomic single-pass reconciler for bounds, visibility, in-window fullscreen, AND base `pageZoom`
+        /// (leaving GPU `magnification` untouched for 120fps Safari pinch/scroll zoom).
         pub fn sync_viewport(
             &self,
             rect: LogicalRect,
@@ -2511,14 +2891,18 @@ mod native {
             fit_scale: f64,
             user_zoom: f64,
             sync_js_zoom: bool,
+            in_fullscreen: bool,
         ) {
-            let base_page_zoom = if user_zoom < 0.999 {
+            let base_page_zoom = if in_fullscreen {
+                1.0
+            } else if user_zoom < 0.999 {
                 (fit_scale * user_zoom).clamp(0.15, 3.5)
             } else {
                 fit_scale.clamp(0.15, 3.5)
             };
             #[cfg(target_os = "macos")]
             {
+                self.is_in_fullscreen.set(in_fullscreen);
                 macos_delegates::sync_bounds_and_visibility(
                     &self.inner,
                     &self.edge_passthrough,
@@ -2527,6 +2911,7 @@ mod native {
                     visible,
                     Some(base_page_zoom),
                     sync_js_zoom,
+                    in_fullscreen,
                 );
             }
             #[cfg(not(target_os = "macos"))]
@@ -2534,8 +2919,20 @@ mod native {
                 let _ = sync_js_zoom;
                 let _ = self.inner.set_bounds(to_wry_rect(rect));
                 let _ = self.inner.set_visible(visible);
-                let _ = self.inner.zoom((fit_scale * user_zoom).clamp(0.15, 3.5));
+                let _ = self.inner.zoom(if in_fullscreen {
+                    1.0
+                } else {
+                    (fit_scale * user_zoom).clamp(0.15, 3.5)
+                });
             }
+        }
+
+        pub fn exit_fullscreen(&self) {
+            #[cfg(target_os = "macos")]
+            self.is_in_fullscreen.set(false);
+            let _ = self.eval_fire_and_forget(
+                "if (window.__kwrokExitFullscreen) { window.__kwrokExitFullscreen(); }",
+            );
         }
 
         pub fn effective_zoom(&self) -> f64 {
@@ -3579,23 +3976,25 @@ mod native {
 
         /// Install a native 120Hz AppKit `NSEvent` local monitor for Safari-grade GPU zoom:
         /// 1. Trackpad two-finger pinch (`NSEventType::Magnify`): drives WebKit's Metal CoreAnimation
-        ///    `setMagnification:centeredAtPoint:` directly at 120fps (`0` DOM layout reflow, cursor-anchored,
-        ///    with native two-finger 2D panning!) for `>= 100%`, and throttled `pageZoom` for `< 100%` overview.
+        ///    `setMagnification:centeredAtPoint:` directly at 120fps (`[100%, 250%]`, never shrinking below 1:1!).
         /// 2. Trackpad / Magic Mouse two-finger double-tap (`NSEventType::SmartMagnify`): instant GPU smart zoom.
         /// 3. Mouse scroll wheel / trackpad scroll with `⌘` or `⌃` (`NSEventType::ScrollWheel`): drives
-        ///    `setMagnification:centeredAtPoint:` at 120fps centered right under the pointer!
+        ///    `setMagnification:centeredAtPoint:` at 120fps in `[100%, 250%]` (never shrinking below 1:1!).
         pub fn install_zoom_gesture_monitor(
             webview: &WebView,
+            is_in_fullscreen: std::rc::Rc<Cell<bool>>,
             on_event: WebViewEventCallback,
         ) -> Option<Retained<AnyObject>> {
             let wk = webview.webview();
             let weak_wk = objc2::rc::Weak::from_retained(&wk);
             let last_ui_sync: Cell<Option<Instant>> = Cell::new(None);
-            let last_overview_step: Cell<Option<Instant>> = Cell::new(None);
             let mask =
                 NSEventMask::Magnify | NSEventMask::SmartMagnify | NSEventMask::ScrollWheel;
             let handler = RcBlock::new(move |ev_nn: NonNull<NSEvent>| -> *mut NSEvent {
                 let ev_ptr = ev_nn.as_ptr();
+                if is_in_fullscreen.get() {
+                    return ev_ptr;
+                }
                 let ev = unsafe { &*ev_ptr };
                 let Some(wk) = weak_wk.load() else {
                     return ev_ptr;
@@ -3629,6 +4028,7 @@ mod native {
                             || phase.contains(NSEventPhase::Cancelled);
                         let cur_mag = unsafe { wk.magnification() };
 
+                        // Mouse & trackpad only magnify/return in [1.0, 2.5] and NEVER shrink below 100% (1:1)!
                         if cur_mag > 1.001 || mag_delta > 0.0 {
                             let next_mag = if mag_delta.is_finite() {
                                 (cur_mag * (1.0 + mag_delta).clamp(0.70, 1.40)).clamp(1.0, 2.5)
@@ -3639,21 +4039,13 @@ mod native {
                                 wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
                             }
                             let should_sync = ended
+                                || (next_mag - 1.0).abs() < 0.002
                                 || last_ui_sync.get().is_none_or(|t| {
                                     now.saturating_duration_since(t).as_millis() >= 150
                                 });
                             if should_sync {
                                 last_ui_sync.set(Some(now));
                                 on_event(WebViewEvent::MagnificationSynced(next_mag));
-                            }
-                        } else if mag_delta.is_finite() && mag_delta < -0.001 {
-                            let allow_step = last_overview_step.get().is_none_or(|t| {
-                                now.saturating_duration_since(t).as_millis() >= 55
-                            });
-                            if allow_step {
-                                last_overview_step.set(Some(now));
-                                let scale = (1.0 + mag_delta * 1.35).clamp(0.84, 0.99);
-                                on_event(WebViewEvent::ZoomBy(scale));
                             }
                         }
                         std::ptr::null_mut()
@@ -3707,6 +4099,7 @@ mod native {
                                     .clamp(0.80, 1.25)
                             };
                             let cur_mag = unsafe { wk.magnification() };
+                            // Mouse & trackpad only magnify/return in [1.0, 2.5] and NEVER shrink below 100% (1:1)!
                             if cur_mag > 1.001 || scale > 1.0 {
                                 let next_mag = (cur_mag * scale).clamp(1.0, 2.5);
                                 unsafe {
@@ -3718,14 +4111,6 @@ mod native {
                                 if should_sync || (next_mag - 1.0).abs() < 0.002 {
                                     last_ui_sync.set(Some(now));
                                     on_event(WebViewEvent::MagnificationSynced(next_mag));
-                                }
-                            } else {
-                                let allow_step = last_overview_step.get().is_none_or(|t| {
-                                    now.saturating_duration_since(t).as_millis() >= 55
-                                });
-                                if allow_step {
-                                    last_overview_step.set(Some(now));
-                                    on_event(WebViewEvent::ZoomBy(scale));
                                 }
                             }
                         }
@@ -3766,6 +4151,10 @@ mod native {
                 let prefs = wk.configuration().preferences();
                 let yes = NSNumber::numberWithBool(true);
                 prefs.setValue_forKey(Some(&yes), ns_string!("allowFileAccessFromFileURLs"));
+                // Disable WebKit's OS-Space `WKFullScreenWindowController` (`wry` sets it to true)
+                // so video fullscreen stays 100% inside Kwork's window (`IN_WINDOW_FULLSCREEN_JS`)!
+                prefs.setElementFullscreenEnabled(false);
+                prefs.setValue_forKey(Some(&no), ns_string!("fullScreenEnabled"));
             }
             let dl_alloc = mtm
                 .alloc::<KwrokDownloadDelegate>()
@@ -3993,6 +4382,7 @@ mod native {
             visible: bool,
             target_zoom: Option<f64>,
             sync_js_zoom: bool,
+            in_fullscreen: bool,
         ) {
             if MainThreadMarker::new().is_none() {
                 debug_assert!(
@@ -4009,7 +4399,20 @@ mod native {
                 }
                 return;
             };
-            let target = target_ns_rect(&parent, rect);
+            let target = if in_fullscreen {
+                parent.bounds()
+            } else {
+                target_ns_rect(&parent, rect)
+            };
+            let desired_mask = if in_fullscreen {
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable
+            } else {
+                NSAutoresizingMaskOptions::ViewNotSizable
+            };
+            if wk.autoresizingMask() != desired_mask {
+                wk.setAutoresizingMask(desired_mask);
+            }
             let edge_target = edge_ns_rect(target);
             let was_hidden = wk.isHidden();
             let cur = wk.frame();
@@ -4023,6 +4426,15 @@ mod native {
                 cur_scale > 0.0 && prev_scale > 0.0 && (cur_scale - prev_scale).abs() > 0.01;
             if cur_scale > 0.0 {
                 last_backing_scale.set(cur_scale);
+            }
+
+            if in_fullscreen {
+                let cur_mag = unsafe { wk.magnification() };
+                if cur_mag > 1.002 {
+                    unsafe {
+                        wk.setMagnification(1.0);
+                    }
+                }
             }
 
             let mut zoom_changed = false;
@@ -4060,26 +4472,32 @@ mod native {
             }
 
             if was_hidden {
-                // If geometry, Retina backingScaleFactor (external display drag), or pageZoom changed
-                // while hidden behind a menu/modal, commit frame + layoutSubtreeIfNeeded BEFORE unhiding
-                // so the very first visible frame has zero crop, offset, or black border; otherwise take
-                // the <0.01ms fast path!
                 if frame_changed || scale_changed || zoom_changed {
                     wk.setFrame(target);
                     wk.layoutSubtreeIfNeeded();
                 }
                 wk.setHidden(false);
-                edge.setFrame(edge_target);
-                edge.setHidden(false);
+                if in_fullscreen {
+                    edge.setHidden(true);
+                } else {
+                    edge.setFrame(edge_target);
+                    edge.setHidden(false);
+                }
             } else {
                 if frame_changed || scale_changed {
                     wk.setFrame(target);
-                    edge.setFrame(edge_target);
+                    if !in_fullscreen {
+                        edge.setFrame(edge_target);
+                    }
                     if scale_changed {
                         wk.layoutSubtreeIfNeeded();
                     }
                 }
-                if edge.isHidden() {
+                if in_fullscreen {
+                    if !edge.isHidden() {
+                        edge.setHidden(true);
+                    }
+                } else if edge.isHidden() {
                     edge.setFrame(edge_target);
                     edge.setHidden(false);
                 }
@@ -4750,8 +5168,10 @@ mod native {
             _fit_scale: f64,
             _user_zoom: f64,
             _sync_js_zoom: bool,
+            _in_fullscreen: bool,
         ) {
         }
+        pub fn exit_fullscreen(&self) {}
         pub fn effective_zoom(&self) -> f64 {
             1.0
         }

@@ -51,14 +51,12 @@ const MAX_NETWORK_ITEMS: usize = 200;
 const MAX_RECENT_URLS: usize = 12;
 const MAX_ANNOTATIONS_PER_TAB: usize = 12;
 pub const MAX_BROWSER_TABS: usize = 24;
-pub const DEFAULT_DESKTOP_LAYOUT_WIDTH: f32 = 1280.0;
 
 const SVG_CROSSHAIR_PICKER: &str = r#"<circle cx="12" cy="12" r="7.5" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="2.2" fill="currentColor"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-linecap="round" stroke-width="1.8"/>"#;
 const SVG_CAMERA_SHOT: &str = r#"<path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h1.38a1.5 1.5 0 0 0 1.25-.67l.74-1.11A1.5 1.5 0 0 1 11.12 3.5h1.76a1.5 1.5 0 0 1 1.25.67l.74 1.11a1.5 1.5 0 0 0 1.25.67h1.38A2.5 2.5 0 0 1 20 8.5v8A2.5 2.5 0 0 1 17.5 19h-11A2.5 2.5 0 0 1 4 16.5v-8Z" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12.2" r="3.2" stroke="currentColor" stroke-width="1.8"/>"#;
 const SVG_DEVICE_MOBILE: &str = r#"<rect x="6.5" y="2.5" width="11" height="19" rx="2.4" stroke="currentColor" stroke-width="1.8"/><path d="M10.5 18.5h3" stroke="currentColor" stroke-linecap="round" stroke-width="1.8"/>"#;
 const SVG_DEVICE_TABLET: &str = r#"<rect x="4.5" y="2.5" width="15" height="19" rx="2.4" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="18.5" r="0.9" fill="currentColor"/>"#;
 const SVG_DEVICE_DESKTOP: &str = r#"<rect x="2.5" y="3.5" width="19" height="13" rx="2" stroke="currentColor" stroke-width="1.75"/><path d="M8.5 20.5h7M12 16.5v4" stroke="currentColor" stroke-linecap="round" stroke-width="1.75"/>"#;
-const SVG_DEVICE_AUTOFIT: &str = r#"<rect x="2.5" y="4" width="19" height="16" rx="2.2" stroke="currentColor" stroke-width="1.7"/><path d="M6.5 10.5V7.5h3M17.5 10.5V7.5h-3M6.5 13.5v3h3M17.5 13.5v3h-3" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.65"/>"#;
 const SVG_DEVICE_FLUID: &str = r#"<rect x="2.5" y="4" width="15.5" height="11.5" rx="1.8" stroke="currentColor" stroke-width="1.7"/><path d="M7.5 19h5.5M10.25 15.5V19" stroke="currentColor" stroke-linecap="round" stroke-width="1.7"/><rect x="15.5" y="9" width="6" height="10.5" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.6"/>"#;
 const SVG_ROTATE_DEVICE: &str = r#"<path d="M16.5 4.5h3v3M19.2 4.8A8.5 8.5 0 1 0 20.5 12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/>"#;
 const SVG_TAB_START_PAGE: &str = r#"<circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.65"/><path d="M14.9 9.1l-1.7 4.1-4.1 1.7 1.7-4.1 4.1-1.7Z" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5"/>"#;
@@ -78,7 +76,7 @@ const SVG_DUPLICATE_TAB: &str = r#"<rect x="8" y="8" width="11.5" height="11.5" 
 /// and stays well below the `8.33ms` 120fps single-frame budget even on cold first open!
 pub(crate) fn render_browser_svg_atlas_prewarm(s: &StudioPalette, cx: &App) -> AnyElement {
     let c = gpui::transparent_black();
-    let warm_chars = "浏览器输入网址、localhost端口，或直接搜索网页…必应百度GitHubMDN文档最近访问全宽恢复分栏点选批注满屏自适应新标签页Apple中国大陆官方网站Microsoft变更文件终端保存关闭100%⌘⇧BLT↵/";
+    let warm_chars = "浏览器输入网址、localhost端口，或直接搜索网页…必应百度GitHubMDN文档最近访问全宽恢复分栏点选批注流式响应新标签页Apple中国大陆官方网站Microsoft变更文件终端保存关闭100%1:1⌘⇧BLT↵/";
     div()
         .absolute()
         .left_0()
@@ -89,7 +87,7 @@ pub(crate) fn render_browser_svg_atlas_prewarm(s: &StudioPalette, cx: &App) -> A
         .child(pro_symbol("0 0 24 24", SVG_TAB_START_PAGE, 14., c))
         .child(pro_symbol("0 0 24 24", SVG_CROSSHAIR_PICKER, 14., c))
         .child(pro_symbol("0 0 24 24", SVG_CAMERA_SHOT, 14., c))
-        .child(pro_symbol("0 0 24 24", SVG_DEVICE_AUTOFIT, 13.5, c))
+        .child(pro_symbol("0 0 24 24", SVG_DEVICE_FLUID, 13.5, c))
         .child(pro_symbol("0 0 24 24", SVG_DEVICE_MOBILE, 13.5, c))
         .child(pro_symbol(
             "0 0 24 24",
@@ -172,7 +170,7 @@ pub(crate) fn render_browser_svg_atlas_prewarm(s: &StudioPalette, cx: &App) -> A
                 .font_weight(FontWeight::MEDIUM)
                 .font_features(tnum_features())
                 .text_color(c)
-                .child("满屏自适应 100% 手机 390"),
+                .child("流式 1:1 100% 手机 390"),
         )
         .child(
             div()
@@ -221,13 +219,8 @@ pub struct BrowserTabDrag {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BrowserViewportPreset {
-    /// Content-aware 100% full-content scaling: keeps responsive apps at crisp 1:1 while scaling
-    /// desktop-only or horizontally-overflowing pages proportionally so 100% of content is visible!
+    /// Native 1:1 CSS pixel viewport (`window.innerWidth == pane_width`), default mode.
     #[default]
-    AutoFit,
-    /// Forces a 1280px desktop layout viewport scaled 100% edge-to-edge into any narrow split pane.
-    Desktop1280,
-    /// Native 1:1 CSS pixel viewport (`window.innerWidth == pane_width`) for responsive breakpoint testing.
     Fluid,
     /// Proportional 1440×900 widescreen desktop frame scaled to fit 100% inside the stage.
     Desktop1440,
@@ -240,18 +233,16 @@ pub enum BrowserViewportPreset {
 impl BrowserViewportPreset {
     pub fn next(self) -> Self {
         match self {
-            Self::AutoFit => Self::Desktop1280,
-            Self::Desktop1280 => Self::Fluid,
             Self::Fluid => Self::Desktop1440,
             Self::Desktop1440 => Self::Tablet,
             Self::Tablet => Self::Mobile,
-            Self::Mobile => Self::AutoFit,
+            Self::Mobile => Self::Fluid,
         }
     }
 
     pub fn base_device_size(self) -> Option<(f32, f32)> {
         match self {
-            Self::AutoFit | Self::Desktop1280 | Self::Fluid => None,
+            Self::Fluid => None,
             Self::Desktop1440 => Some((1440., 900.)),
             Self::Tablet => Some((820., 1180.)),
             Self::Mobile => Some((390., 844.)),
@@ -271,9 +262,7 @@ impl BrowserViewportPreset {
         match self {
             Self::Mobile => WebDeviceEmulation::Mobile,
             Self::Tablet => WebDeviceEmulation::Tablet,
-            Self::AutoFit | Self::Desktop1280 | Self::Fluid | Self::Desktop1440 => {
-                WebDeviceEmulation::Desktop
-            }
+            Self::Fluid | Self::Desktop1440 => WebDeviceEmulation::Desktop,
         }
     }
 
@@ -302,43 +291,12 @@ impl BrowserViewportPreset {
                 };
                 (Some((fw, fh)), f64::from(fit * content_scale))
             }
-            None => match self {
-                Self::AutoFit => {
-                    if let Some(req_w) = detected_content_w {
-                        let target_w = req_w.clamp(360.0, 1920.0);
-                        let sw = stage_w.max(64.);
-                        let fit = if sw < target_w {
-                            f64::from(sw / target_w)
-                        } else {
-                            1.0
-                        };
-                        (None, fit)
-                    } else {
-                        (None, 1.0)
-                    }
-                }
-                Self::Desktop1280 => {
-                    let target_w = detected_content_w
-                        .unwrap_or(DEFAULT_DESKTOP_LAYOUT_WIDTH)
-                        .max(DEFAULT_DESKTOP_LAYOUT_WIDTH)
-                        .clamp(DEFAULT_DESKTOP_LAYOUT_WIDTH, 1920.0);
-                    let sw = stage_w.max(64.);
-                    let fit = if sw < target_w {
-                        f64::from(sw / target_w)
-                    } else {
-                        1.0
-                    };
-                    (None, fit)
-                }
-                Self::Fluid | Self::Desktop1440 | Self::Tablet | Self::Mobile => (None, 1.0),
-            },
+            None => (None, 1.0),
         }
     }
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::AutoFit => "智能满屏 100%",
-            Self::Desktop1280 => "桌面满屏 1280px",
             Self::Fluid => "流式响应 1:1",
             Self::Desktop1440 => "桌面画框 1440×900",
             Self::Tablet => "平板 iPad 820×1180",
@@ -348,8 +306,6 @@ impl BrowserViewportPreset {
 
     pub fn short_zh(self) -> &'static str {
         match self {
-            Self::AutoFit => "满屏自适应",
-            Self::Desktop1280 => "桌面 1280",
             Self::Fluid => "流式 1:1",
             Self::Desktop1440 => "桌面 1440",
             Self::Tablet => "平板 820",
@@ -359,8 +315,6 @@ impl BrowserViewportPreset {
 
     pub fn label_en(self) -> &'static str {
         match self {
-            Self::AutoFit => "Auto-Fit 100%",
-            Self::Desktop1280 => "Desktop Fit 1280px",
             Self::Fluid => "Fluid 1:1",
             Self::Desktop1440 => "Desktop 1440×900",
             Self::Tablet => "Tablet 820×1180",
@@ -370,8 +324,6 @@ impl BrowserViewportPreset {
 
     pub fn short_en(self) -> &'static str {
         match self {
-            Self::AutoFit => "Auto-Fit",
-            Self::Desktop1280 => "1280px Fit",
             Self::Fluid => "Fluid 1:1",
             Self::Desktop1440 => "1440px",
             Self::Tablet => "820px",
@@ -438,6 +390,7 @@ pub struct BrowserTab {
     pub stage_size: Option<(f32, f32)>,
     pub viewport: BrowserViewportPreset,
     pub device_landscape: bool,
+    pub in_window_fullscreen: bool,
     pub inspect_mode: bool,
     pub annotations: Vec<BrowserAnnotation>,
     pub selected_annotation_idx: Option<usize>,
@@ -480,8 +433,9 @@ impl BrowserTab {
             detected_content_width: None,
             detected_overflow_width: None,
             stage_size: None,
-            viewport: BrowserViewportPreset::AutoFit,
+            viewport: BrowserViewportPreset::Fluid,
             device_landscape: false,
+            in_window_fullscreen: false,
             inspect_mode: false,
             annotations: Vec::new(),
             selected_annotation_idx: None,
@@ -1063,7 +1017,7 @@ impl BrowserHost {
         let mut ui_style = window.text_style();
         ui_style.font_family = crate::ui_primitives::ui_font(cx);
         let warm_ui = SharedString::from(
-            "浏览器 输入网址、localhost 端口，或直接搜索网页… 必应搜索 百度 MDN 文档 最近访问 全宽浏览 恢复分栏 点选批注 满屏自适应 新标签页 正在打开页面 Apple 官方网站 Microsoft",
+            "浏览器 输入网址、localhost 端口，或直接搜索网页… 必应搜索 百度 MDN 文档 最近访问 全宽浏览 恢复分栏 点选批注 流式 1:1 新标签页 正在打开页面 Apple 官方网站 Microsoft",
         );
         for weight in [
             FontWeight::NORMAL,
@@ -1920,11 +1874,41 @@ impl KarWorkbench {
     /// or non-browser surfaces are active), returning AppKit firstResponder to GPUI if held.
     pub(crate) fn hide_all_browser_webviews(&mut self) {
         for tab in &mut self.browser.tabs {
+            if tab.in_window_fullscreen {
+                tab.in_window_fullscreen = false;
+                if let Some(ref wv) = tab.webview {
+                    wv.exit_fullscreen();
+                }
+            }
             if let Some(ref wv) = tab.webview {
                 wv.set_visible(false);
             }
             tab.last_visible = false;
         }
+    }
+
+    pub fn is_browser_video_fullscreen(&self) -> bool {
+        self.right_surface == RightPaneSurface::Browser
+            && self.browser.active_tab().is_some_and(|t| {
+                t.in_window_fullscreen && !t.url.is_empty() && !t.page_load_failed
+            })
+    }
+
+    pub fn exit_browser_video_fullscreen(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut exited = false;
+        for tab in &mut self.browser.tabs {
+            if tab.in_window_fullscreen {
+                tab.in_window_fullscreen = false;
+                if let Some(ref wv) = tab.webview {
+                    wv.exit_fullscreen();
+                }
+                exited = true;
+            }
+        }
+        if exited {
+            cx.notify();
+        }
+        exited
     }
 
     /// Tear down all background WebViews when the user explicitly closes the Browser dock tab,
@@ -1943,6 +1927,7 @@ impl KarWorkbench {
             tab.last_visible = false;
             tab.loading = false;
             tab.inspect_mode = false;
+            tab.in_window_fullscreen = false;
             tab.annotations.clear();
             tab.selected_annotation_idx = None;
             tab.snapshot = None;
@@ -1987,7 +1972,7 @@ impl KarWorkbench {
     ) {
         if occluded && !self.browser.was_occluded {
             if let Some(tab) = self.browser.active_tab()
-                && tab.backing_image.is_none()
+                && (tab.backing_image.is_none() || tab.in_window_fullscreen)
                 && let Some(ref wv) = tab.webview
             {
                 let tab_id = tab.id;
@@ -2363,6 +2348,7 @@ impl KarWorkbench {
     }
 
     /// Smooth continuous multiplicative zoom driven by trackpad two-finger pinch or `⌘`/`Ctrl` + mouse wheel.
+    /// Strictly floored at `100%` (`1.0`) so mouse & trackpad gestures never shrink pages below `1:1`.
     pub fn scale_browser_zoom_by(
         &mut self,
         tab_id: u64,
@@ -2373,7 +2359,18 @@ impl KarWorkbench {
             return;
         }
         if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
-            let next = (tab.zoom * factor).clamp(0.4, 2.5);
+            if tab.in_window_fullscreen {
+                return;
+            }
+            if tab.zoom <= 1.0 && factor < 1.0 {
+                return;
+            }
+            let min_floor = if factor < 1.0 {
+                1.0
+            } else {
+                tab.zoom.min(1.0)
+            };
+            let next = (tab.zoom * factor).clamp(min_floor, 2.5);
             if (next - tab.zoom).abs() < 0.002 {
                 return;
             }
@@ -2389,6 +2386,9 @@ impl KarWorkbench {
     /// Two-finger double-tap smart zoom toggle (`100% <-> 150%`).
     pub fn toggle_browser_smart_zoom(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+            if tab.in_window_fullscreen {
+                return;
+            }
             let next = if (tab.zoom - 1.0).abs() < 0.08 {
                 1.5
             } else {
@@ -2410,12 +2410,18 @@ impl KarWorkbench {
     ) {
         self.open_menu = None;
         if let Some(tab) = self.browser.active_tab_mut() {
+            if tab.in_window_fullscreen {
+                tab.in_window_fullscreen = false;
+                if let Some(ref wv) = tab.webview {
+                    wv.exit_fullscreen();
+                }
+            }
             let preset_changed = tab.viewport != preset;
             let prev_emulation = tab.viewport.device_emulation();
             let next_emulation = preset.device_emulation();
             let emulation_changed = prev_emulation != next_emulation;
             tab.viewport = preset;
-            if preset == BrowserViewportPreset::AutoFit {
+            if preset == BrowserViewportPreset::Fluid && preset_changed {
                 tab.zoom = 1.0;
             }
             let is_remote_web = (tab.url.starts_with("https://") || tab.url.starts_with("http://"))
@@ -2425,8 +2431,6 @@ impl KarWorkbench {
             let will_reload = emulation_changed && is_remote_web;
             if will_reload {
                 tab.clear_detected_widths();
-            } else if preset == BrowserViewportPreset::AutoFit && preset_changed {
-                tab.detected_overflow_width = None;
             }
             if !matches!(
                 preset,
@@ -2490,6 +2494,7 @@ impl KarWorkbench {
             tab.can_go_back = false;
             tab.can_go_forward = false;
             tab.inspect_mode = false;
+            tab.in_window_fullscreen = false;
             tab.annotations.clear();
             tab.selected_annotation_idx = None;
             tab.clear_detected_widths();
@@ -2580,6 +2585,7 @@ impl KarWorkbench {
             tab.custom_title_pinned = !title.trim().is_empty();
             tab.loading = false;
             tab.inspect_mode = false;
+            tab.in_window_fullscreen = false;
             tab.annotations.clear();
             tab.selected_annotation_idx = None;
             tab.clear_detected_widths();
@@ -2658,13 +2664,6 @@ impl KarWorkbench {
                 tab.annotations.clear();
                 tab.selected_annotation_idx = None;
                 tab.clear_detected_widths();
-                if tab.viewport == BrowserViewportPreset::AutoFit {
-                    tab.last_fit_scale = 1.0;
-                    let uz = tab.zoom;
-                    if let Some(ref wv) = tab.webview {
-                        wv.set_user_zoom(1.0, uz);
-                    }
-                }
             }
             tab.url.clone_from(&url);
             tab.pending_navigation_url = Some(url.clone());
@@ -2672,6 +2671,7 @@ impl KarWorkbench {
             tab.pending_html = None;
             tab.loading = true;
             tab.inspect_mode = false;
+            tab.in_window_fullscreen = false;
             tab.last_error_banner = None;
             tab.page_load_failed = false;
             if let Some(ref wv) = tab.webview {
@@ -3567,6 +3567,7 @@ impl KarWorkbench {
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                         if tab.url != url {
                             tab.favicon_url.clear();
+                            tab.in_window_fullscreen = false;
                             tab.annotations.clear();
                             tab.selected_annotation_idx = None;
                             tab.clear_detected_widths();
@@ -3610,6 +3611,7 @@ impl KarWorkbench {
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                     tab.loading = true;
                     tab.inspect_mode = false;
+                    tab.in_window_fullscreen = false;
                     tab.page_load_failed = false;
                     tab.last_error_banner = None;
                     if !url.is_empty() && !url.starts_with("about:blank") {
@@ -3693,6 +3695,7 @@ impl KarWorkbench {
                     let friendly = format_browser_load_error(code, &effective_url, &message, zh);
                     tab.loading = false;
                     tab.inspect_mode = false;
+                    tab.in_window_fullscreen = false;
                     tab.page_load_failed = true;
                     tab.last_error_banner = Some(friendly.clone());
                     if let Some(ref wv) = tab.webview {
@@ -3779,7 +3782,15 @@ impl KarWorkbench {
             }
             WebViewEvent::MagnificationSynced(mag) => {
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                    if tab.in_window_fullscreen {
+                        return;
+                    }
                     let next = mag.clamp(1.0, 2.5);
+                    if tab.zoom < 0.999
+                        && let Some(ref wv) = tab.webview
+                    {
+                        wv.set_user_zoom(tab.last_fit_scale, next);
+                    }
                     if (tab.zoom - next).abs() > 0.008 {
                         tab.zoom = next;
                         cx.notify();
@@ -3909,6 +3920,11 @@ impl KarWorkbench {
                 BrowserIpcEvent::ZoomBy { factor } => {
                     self.scale_browser_zoom_by(tab_id, factor, cx);
                     return;
+                }
+                BrowserIpcEvent::VideoFullscreen { active } => {
+                    if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                        tab.in_window_fullscreen = active;
+                    }
                 }
                 BrowserIpcEvent::Console {
                     level,
@@ -4213,8 +4229,8 @@ impl KarWorkbench {
         let mut rows: Vec<AnyElement> = vec![
             menu_caption(
                 loc.pick(
-                    "页面视口与自适应显示（默认 100% 完整内容）",
-                    "Viewport & Adaptive Scaling",
+                    "页面视口与缩放（默认流式 1:1）",
+                    "Viewport & Zoom (1:1 Fluid Default)",
                 ),
                 s,
             )
@@ -4222,16 +4238,6 @@ impl KarWorkbench {
         ];
 
         for (preset, id, svg) in [
-            (
-                BrowserViewportPreset::AutoFit,
-                "vp-autofit",
-                SVG_DEVICE_AUTOFIT,
-            ),
-            (
-                BrowserViewportPreset::Desktop1280,
-                "vp-desktop-1280",
-                SVG_DEVICE_DESKTOP,
-            ),
             (BrowserViewportPreset::Fluid, "vp-fluid", SVG_DEVICE_FLUID),
             (
                 BrowserViewportPreset::Desktop1440,
@@ -4344,7 +4350,7 @@ impl KarWorkbench {
             menu_icon_item(
                 "vp-zoom-reset",
                 ProIcon::Refresh,
-                loc.pick("重置为 100% 满屏显示", "Reset to 100% Fit"),
+                loc.pick("重置为 100% 显示", "Reset to 100%"),
                 s,
             )
             .child(menu_hint("⌘0", s))
@@ -4644,6 +4650,7 @@ impl KarWorkbench {
         let can_back = active_tab_ref.can_go_back;
         let can_fwd = active_tab_ref.can_go_forward;
         let inspect_on = active_tab_ref.inspect_mode;
+        let in_window_fs = active_tab_ref.in_window_fullscreen;
         let viewport = active_tab_ref.viewport;
         let device_landscape = active_tab_ref.device_landscape;
         let zoom = active_tab_ref.zoom;
@@ -5289,15 +5296,12 @@ impl KarWorkbench {
             .on_press(cx, |wb, _, cx| wb.capture_browser_to_chat(cx));
 
         let vp_svg = match viewport {
-            BrowserViewportPreset::AutoFit => SVG_DEVICE_AUTOFIT,
-            BrowserViewportPreset::Desktop1280 | BrowserViewportPreset::Desktop1440 => {
-                SVG_DEVICE_DESKTOP
-            }
             BrowserViewportPreset::Fluid => SVG_DEVICE_FLUID,
+            BrowserViewportPreset::Desktop1440 => SVG_DEVICE_DESKTOP,
             BrowserViewportPreset::Tablet => SVG_DEVICE_TABLET,
             BrowserViewportPreset::Mobile => SVG_DEVICE_MOBILE,
         };
-        let vp_custom = viewport != BrowserViewportPreset::AutoFit || (zoom - 1.0).abs() > 0.01;
+        let vp_custom = viewport != BrowserViewportPreset::Fluid || (zoom - 1.0).abs() > 0.01;
         let vp_color = if vp_custom {
             s.pro.accent_info
         } else {
@@ -5856,13 +5860,27 @@ impl KarWorkbench {
                                     if w < 4.0 || h < 4.0 {
                                         return;
                                     }
-                                    let rect = LogicalRect {
-                                        x,
-                                        y,
-                                        width: w,
-                                        height: h,
+                                    let vp_size = win.viewport_size();
+                                    let win_full_w = f32::from(vp_size.width).max(1.0);
+                                    let win_full_h = f32::from(vp_size.height).max(1.0);
+                                    let rect = if in_window_fs {
+                                        LogicalRect {
+                                            x: 0.0,
+                                            y: 0.0,
+                                            width: win_full_w,
+                                            height: win_full_h,
+                                        }
+                                    } else {
+                                        LogicalRect {
+                                            x,
+                                            y,
+                                            width: w,
+                                            height: h,
+                                        }
                                     };
-                                    let live_fit_scale = if is_device_frame {
+                                    let live_fit_scale = if in_window_fs {
+                                        1.0
+                                    } else if is_device_frame {
                                         device_fit_scale
                                     } else {
                                         viewport
@@ -5874,6 +5892,7 @@ impl KarWorkbench {
                                             )
                                             .1
                                     };
+                                    let effective_user_zoom = if in_window_fs { 1.0 } else { user_zoom };
                                     // Fast path (99.99% of frames): atomic frame + visibility + base `pageZoom` (leaving GPU `magnification` untouched)!
                                     if let Some(ref wv) = existing_wv {
                                         if last_dark_canvas != Some(theme_is_dark) {
@@ -5883,8 +5902,9 @@ impl KarWorkbench {
                                             rect,
                                             !suppressed,
                                             live_fit_scale,
-                                            user_zoom,
+                                            effective_user_zoom,
                                             sync_js_zoom,
+                                            in_window_fs,
                                         );
                                         let _ = bench.update(cx, |wb, cx| {
                                             let hide_now =
@@ -5901,7 +5921,9 @@ impl KarWorkbench {
                                                 wb.browser.tab_by_id_mut(active_tab_id)
                                             {
                                                 tab.last_dark_canvas = Some(theme_is_dark);
-                                                tab.last_fit_scale = live_fit_scale;
+                                                if !in_window_fs {
+                                                    tab.last_fit_scale = live_fit_scale;
+                                                }
                                                 let resized =
                                                     (tab.last_bounds.width - rect.width).abs()
                                                         > 6.0
@@ -5911,6 +5933,7 @@ impl KarWorkbench {
                                                 if !hide_now
                                                     && !offscreen_now
                                                     && !dragging_now
+                                                    && !in_window_fs
                                                     && resized
                                                     && !tab.loading
                                                     && let Some(ref wv_rc) = tab.webview
@@ -6002,10 +6025,11 @@ impl KarWorkbench {
                                                         rect,
                                                         show_initially,
                                                         live_fit_scale,
-                                                        user_zoom,
+                                                        effective_user_zoom,
                                                         sync_js_zoom,
+                                                        in_window_fs,
                                                     );
-                                                    if user_zoom > 1.001 {
+                                                    if !in_window_fs && user_zoom > 1.001 {
                                                         wv.set_user_zoom(live_fit_scale, user_zoom);
                                                     }
                                                     tab.last_dark_canvas = Some(theme_is_dark);
@@ -6127,11 +6151,11 @@ impl KarWorkbench {
                                     .px(px(5.))
                                     .text_size(px(10.5))
                                     .text_color(s.pro.accent_info)
-                                    .tip_above(loc.pick("恢复满屏自适应", "Auto-Fit 100%"))
-                                    .child(loc.pick("满屏 ×", "Auto-Fit ×"))
+                                    .tip_above(loc.pick("恢复流式 1:1", "Fluid 1:1"))
+                                    .child(loc.pick("流式 1:1 ×", "1:1 ×"))
                                     .on_press(cx, |wb, _, cx| {
                                         wb.set_browser_viewport(
-                                            BrowserViewportPreset::AutoFit,
+                                            BrowserViewportPreset::Fluid,
                                             cx,
                                         );
                                     }),
@@ -7176,34 +7200,32 @@ const _: f32 = CTRL_H + R_CARD + ICON_SM;
 mod tests {
     use super::{
         BrowserAnnotation, BrowserConsoleItem, BrowserNetworkItem, BrowserTab,
-        BrowserViewportPreset, DEFAULT_DESKTOP_LAYOUT_WIDTH, MAX_CONSOLE_ITEMS, MAX_NETWORK_ITEMS,
-        build_favicon_candidates, compact_url_display, decode_favicon_bytes_to_rgba,
-        parse_favicon_domain_and_host, pretty_url_display,
+        BrowserViewportPreset, MAX_CONSOLE_ITEMS, MAX_NETWORK_ITEMS, build_favicon_candidates,
+        compact_url_display, decode_favicon_bytes_to_rgba, parse_favicon_domain_and_host,
+        pretty_url_display,
     };
     use kwrok_webview::ConsoleLevel;
 
     #[test]
-    fn autofit_and_device_viewports_scale_proportionally_to_100_percent_content() {
-        // 1. Default AutoFit: responsive page (`None`) stays crisp 1:1, while desktop 1280px page
-        //    (`Some(1280.0)`) scales proportionally (`520 / 1280`) so 100% of content is visible!
-        let auto = BrowserViewportPreset::default();
-        assert_eq!(auto, BrowserViewportPreset::AutoFit);
-        let (_, fit_resp) = auto.compute_fit_layout(520.0, 720.0, None, false);
+    fn fluid_default_and_device_viewports_scale_cleanly() {
+        // 1. Default preset is `Fluid` (`流式 1:1`): stays strictly 1:1 (`fit == 1.0`, `box == None`)
+        //    at every stage width without auto-shrinking.
+        let fluid = BrowserViewportPreset::default();
+        assert_eq!(fluid, BrowserViewportPreset::Fluid);
+        let (box_resp, fit_resp) = fluid.compute_fit_layout(520.0, 720.0, None, false);
+        assert_eq!(box_resp, None);
         assert!((fit_resp - 1.0).abs() < 1e-6);
 
-        let (box_opt, fit_narrow) =
-            auto.compute_fit_layout(520.0, 720.0, Some(DEFAULT_DESKTOP_LAYOUT_WIDTH), false);
-        assert_eq!(box_opt, None);
-        assert!((fit_narrow - (520.0 / 1280.0)).abs() < 1e-4);
+        let (box_narrow, fit_narrow) = fluid.compute_fit_layout(520.0, 720.0, Some(1440.0), false);
+        assert_eq!(box_narrow, None);
+        assert!((fit_narrow - 1.0).abs() < 1e-6);
 
-        // Wide 1600px stage stays crisp 1:1 (`fit == 1.0`) unless page has wider fixed content
-        let (_, fit_wide) =
-            auto.compute_fit_layout(1600.0, 900.0, Some(DEFAULT_DESKTOP_LAYOUT_WIDTH), false);
-        assert!((fit_wide - 1.0).abs() < 1e-6);
-
-        // 1500px wide dashboard inside a 1000px pane scales proportionally `1000 / 1500`
-        let (_, fit_wide_table) = auto.compute_fit_layout(1000.0, 800.0, Some(1500.0), false);
-        assert!((fit_wide_table - (1000.0 / 1500.0)).abs() < 1e-4);
+        // 1b. Desktop 1440×900 device frame scales proportionally inside narrower stages.
+        let (desk_box, desk_scale) =
+            BrowserViewportPreset::Desktop1440.compute_fit_layout(720.0, 600.0, None, false);
+        let (dw, dh) = desk_box.expect("desktop 1440 device box");
+        assert!(dw <= 720.0 && dh <= 600.0);
+        assert!(((dw / desk_scale as f32) - 1440.0).abs() < 2.0);
 
         // 2. Mobile 390×844 inside a 520×500 stage (e.g. with DevTools open) scales proportionally
         //    so 100% of the 390×844 screen fits without chopping off the bottom!

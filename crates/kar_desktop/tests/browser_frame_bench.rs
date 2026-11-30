@@ -4,7 +4,7 @@
 //! Verifies all 4 engineering acceptance gates:
 //! 1. Sub-8.33ms (`120fps`) main-thread single-frame budget (`win.refresh() + win.draw(cx)`) across
 //!    opening Browser, TTL cache expiry, scrolling Start Page, rapid consecutive menu open/close,
-//!    window resizing while menu is open, viewport switching (`Mobile <-> AutoFit`), and Safari tab drag.
+//!    window resizing while menu is open, viewport switching (`Mobile <-> Fluid`), and Safari tab drag.
 //! 2. Background-only Stale-While-Revalidate TTL refresh for `workspace_html_cache` (zero main-thread `read_dir`).
 //! 3. Zero-crop / zero-offset first visible frame on `WKWebView` unhide after resize or viewport change.
 //! 4. `CAMetalDisplayLink` pauses completely (`0` frame wakeups over `600ms`) once animations settle.
@@ -447,7 +447,7 @@ fn run_macos_frame_bench() {
                         if cycle % 6 == 0 {
                             wb.set_browser_viewport(BrowserViewportPreset::Mobile, cx);
                         } else if cycle % 6 == 3 {
-                            wb.set_browser_viewport(BrowserViewportPreset::AutoFit, cx);
+                            wb.set_browser_viewport(BrowserViewportPreset::Fluid, cx);
                         } else {
                             wb.open_menu = None;
                             cx.notify();
@@ -458,7 +458,7 @@ fn run_macos_frame_bench() {
 
                 // 3B. Pitfall #3 Boundary Verification: Open menu -> Resize window while WKWebView is hidden -> Close menu -> Expire hold -> Verify Frame 0 of unhide!
                 wb_ent.update(cx, |wb, cx| {
-                    wb.set_browser_viewport(BrowserViewportPreset::AutoFit, cx);
+                    wb.set_browser_viewport(BrowserViewportPreset::Fluid, cx);
                     wb.open_menu = Some(Menu::BrowserViewport);
                     cx.notify();
                 });
