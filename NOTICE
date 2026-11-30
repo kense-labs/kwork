@@ -77,7 +77,7 @@ stereo for the first-run film.
 ------------------------------------------------------------------------------
 Bundled ACP runtime helper (Contents/Helpers/aster-acp)
 
-The macOS application bundle includes the unmodified aster-acp v9.3.3 helper
+The macOS application bundle includes the unmodified aster-acp v9.3.4 helper
 (https://github.com/aster-ai-lab/aster), distributed under the MIT License:
 
 MIT License

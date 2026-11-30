@@ -23,7 +23,7 @@ use crate::{
 
 pub(crate) const ID: &str = "aster";
 const PREFIX: &str = "acp-profile:kwork-aster:";
-const VERSION: &str = "9.3.3";
+const VERSION: &str = "9.3.4";
 
 pub(crate) fn is_aster(id: &str) -> bool {
     id == ID || id.starts_with(PREFIX)
@@ -232,24 +232,24 @@ pub(crate) async fn probe(engine: Option<&Engine>, workspace: &Path) -> Provider
     provider
 }
 
-// Digests published in the official aster-acp-v9.3.3 release SHA256SUMS.
+// Digests published in the official aster-acp-v9.3.4 release SHA256SUMS.
 fn release() -> Option<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some((
             "macos.tar.gz",
-            "aa8a5e1aa92a89d8a527e1023b2b652f5b38ed5d47cb4df3856c9e310f181a90",
+            "9d90cd84d8c21baf936c1c8b4fbad4b03c2c14c688bc9118c49af83fc0608fff",
         )),
         ("linux", "aarch64") => Some((
             "linux-musl-arm64.tar.gz",
-            "28d590f7f0de1900bab72defd9815a1e5e60a4684f9a758e6baf77a7605410b9",
+            "390625d5d0f82bc1683634bbf77ef87b082e0122da3a2ef656b69f9b119759e9",
         )),
         ("linux", "x86_64") => Some((
             "linux-musl.tar.gz",
-            "0c4ab51e7bd43fdf5d8d3c386b6373588d093cf8bd75830f4efcc0989ab90b04",
+            "be3f131e512669a4305b180ade157c862add049f75000855d7d0c07d8d51d97f",
         )),
         ("windows", "x86_64") => Some((
             "windows.zip",
-            "ec76a7fc0e4986327991aeafc059f1e4d4f0f6ae5f61081dac0b8612a597430b",
+            "07945ebe06c2e0116734d19eb99680615345d3866e7618fb76f85fff0fe0a5cc",
         )),
         _ => None,
     }
