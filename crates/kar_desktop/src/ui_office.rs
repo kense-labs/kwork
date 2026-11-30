@@ -260,15 +260,9 @@ impl KarWorkbench {
             &s,
         );
 
-        let add_doc_menu = menu_host(
-            icon_button_sm(
-                "office-add-tab",
-                ProIcon::Plus,
-                loc.pick("打开面板", "Open a surface"),
-                &s,
-            )
-            .lit(self.open_menu == Some(Menu::DocAdd))
-            .on_press(cx, |this, _, cx| this.toggle_menu(Menu::DocAdd, cx)),
+        let add_doc_inline = if self.menu_uses_browser_floating_popup(Menu::DocAdd) {
+            div().into_any_element()
+        } else {
             self.render_menu(
                 Menu::DocAdd,
                 MenuPlacement::BelowStart,
@@ -276,7 +270,27 @@ impl KarWorkbench {
                 self.surface_choices(&s, cx),
                 &s,
                 cx,
-            ),
+            )
+        };
+        let add_doc_menu = menu_host(
+            div()
+                .relative()
+                .child(crate::ui_browser::capture_anchor_bounds(
+                    self.browser.doc_add_btn_bounds.clone(),
+                ))
+                .child(
+                    icon_button_sm(
+                        "office-add-tab",
+                        ProIcon::Plus,
+                        loc.pick("打开面板", "Open a surface"),
+                        &s,
+                    )
+                    .lit(self.open_menu == Some(Menu::DocAdd))
+                    .on_press(cx, |this, win, cx| {
+                        this.toggle_menu_in_window(Menu::DocAdd, win, cx);
+                    }),
+                ),
+            add_doc_inline,
         );
 
         let more_doc_menu = menu_host(
@@ -320,11 +334,6 @@ impl KarWorkbench {
             .pr(px(right_pad))
             .justify_between()
             .gap(px(8.))
-            .on_hover(cx.listener(|wb, hovered: &bool, _, _| {
-                if *hovered && wb.right_surface == RightPaneSurface::Browser {
-                    wb.refresh_active_browser_snapshot_debounced();
-                }
-            }))
             .child(header_content)
             .child(
                 div()

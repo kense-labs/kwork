@@ -6,6 +6,7 @@
 //! - Zero-DOM-Mutation In-Page Find (`⌘F`) & Focused-WebView Shortcut Bridge
 //! - Sub-4ms Retina Snapshot Compositing for Zero Z-Order Bleed under GPUI Overlays
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -23,8 +24,9 @@ use kui::{
     },
 };
 use kwrok_webview::{
-    BrowserIpcEvent, BrowserWebView, CapturedSnapshot, ConsoleLevel, LogicalRect,
-    WebDeviceEmulation, WebViewEvent, WebViewInit, normalize_omnibox_input,
+    BrowserIpcEvent, BrowserWebView, CapturedSnapshot, ConsoleLevel, FloatingPopupGuard,
+    FloatingPopupTarget, LogicalRect, WebDeviceEmulation, WebViewEvent, WebViewInit,
+    is_floating_popup_visible, normalize_omnibox_input,
 };
 
 use crate::{
@@ -387,7 +389,10 @@ pub struct BrowserTab {
     pub load_progress: f32,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    /// Layout `pageZoom` factor (`⌘+` / `⌘-` / menu zoom, default `1.0`).
     pub zoom: f64,
+    /// Optical GPU `magnification` mirror from native Safari trackpad pinch / smart zoom (`>= 1.0`).
+    pub magnification: f64,
     pub last_fit_scale: f64,
     pub detected_content_width: Option<f32>,
     pub detected_overflow_width: Option<f32>,
@@ -435,6 +440,7 @@ impl BrowserTab {
             can_go_back: false,
             can_go_forward: false,
             zoom: 1.0,
+            magnification: 1.0,
             last_fit_scale: 1.0,
             detected_content_width: None,
             detected_overflow_width: None,
@@ -477,6 +483,10 @@ impl BrowserTab {
         }
         self.snapshot_dims = None;
         self.backing_dirty = true;
+    }
+
+    pub fn effective_user_zoom(&self) -> f64 {
+        (self.zoom * self.magnification).clamp(0.4, 2.5)
     }
 
     pub(crate) fn replace_backing_into(
@@ -810,7 +820,524 @@ pub struct BrowserHost {
         async_channel::Sender<(u64, SnapshotPurpose, Result<CapturedSnapshot, String>)>,
     pub(crate) was_occluded: bool,
     pub(crate) webview_suppressed: bool,
+    /// Persistent reusable `WindowKind::PopUp` overlay panel for zero-freeze browser menus over live video.
+    pub(crate) popup_window: Option<WindowHandle<BrowserPopupMenuView>>,
+    pub(crate) popup_guard: Option<FloatingPopupGuard>,
+    pub(crate) popup_active_menu: Option<Menu>,
+    pub(crate) popup_epoch: u64,
+    pub(crate) popup_dismiss_tx: async_channel::Sender<u64>,
+    pub(crate) viewport_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) more_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) doc_add_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) tab_btn_bounds: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
+}
+
+pub const POPUP_SHADOW_PAD: f32 = 26.0;
+
+/// Floating `WindowKind::PopUp` menu view rendering Kwork's native frosted-glass dropdowns
+/// directly in a borderless child `NSPanel` above `WKWebView` so live videos NEVER freeze!
+pub struct BrowserPopupMenuView {
+    workbench: WeakEntity<KarWorkbench>,
+    parent_window: AnyWindowHandle,
+    menu: Menu,
+    width: f32,
+}
+
+impl BrowserPopupMenuView {
+    fn run_on_workbench(
+        &self,
+        close_after: bool,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut KarWorkbench, &mut Window, &mut Context<KarWorkbench>) + 'static,
+    ) {
+        let weak = self.workbench.clone();
+        let parent_win = self.parent_window;
+        let _ = parent_win.update(cx, |_, win, cx| {
+            let _ = weak.update(cx, |wb, cx| {
+                if close_after {
+                    wb.close_menu(cx);
+                }
+                f(wb, win, cx);
+            });
+        });
+        if !close_after {
+            cx.notify();
+        }
+    }
+
+    fn dismiss(&self, cx: &mut Context<Self>) {
+        let weak = self.workbench.clone();
+        let parent_win = self.parent_window;
+        let _ = parent_win.update(cx, |_, _, cx| {
+            let _ = weak.update(cx, |wb, cx| {
+                wb.close_menu(cx);
+            });
+        });
+    }
+}
+
+impl Render for BrowserPopupMenuView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = StudioPalette::get(cx);
+        let Some(wb_ent) = self.workbench.upgrade() else {
+            return div().size_full().into_any_element();
+        };
+        let rows = {
+            let wb = wb_ent.read(cx);
+            let loc = wb.ui_locale;
+            let zh = loc == crate::ui_primitives::UiLocale::Zh;
+            match self.menu {
+                Menu::BrowserViewport => {
+                    let (viewport, landscape, eff_zoom, fit_scale) =
+                        wb.browser.active_tab().map_or(
+                            (BrowserViewportPreset::Fluid, false, 1.0, 1.0),
+                            |t| (t.viewport, t.device_landscape, t.effective_user_zoom(), t.last_fit_scale),
+                        );
+                    let mut rows: Vec<AnyElement> = vec![
+                        menu_caption(
+                            loc.pick(
+                                "页面视口与缩放（默认流式 1:1）",
+                                "Viewport & Zoom (1:1 Fluid Default)",
+                            ),
+                            &s,
+                        )
+                        .into_any_element(),
+                    ];
+                    for (preset, id, svg) in [
+                        (BrowserViewportPreset::Fluid, "pop-vp-fluid", SVG_DEVICE_FLUID),
+                        (BrowserViewportPreset::Desktop1440, "pop-vp-desktop", SVG_DEVICE_DESKTOP),
+                        (BrowserViewportPreset::Tablet, "pop-vp-tablet", SVG_DEVICE_TABLET),
+                        (BrowserViewportPreset::Mobile, "pop-vp-mobile", SVG_DEVICE_MOBILE),
+                    ] {
+                        let chosen = viewport == preset;
+                        let label = if zh { preset.label_zh() } else { preset.label_en() };
+                        rows.push(
+                            menu_item(
+                                id,
+                                Some(pro_symbol(
+                                    "0 0 24 24",
+                                    svg,
+                                    14.,
+                                    if chosen { s.pro.accent_info } else { s.muted },
+                                )),
+                                label,
+                                &s,
+                            )
+                            .when(chosen, |r| r.child(menu_check(&s)))
+                            .on_press(cx, move |view, _, cx| {
+                                view.run_on_workbench(true, cx, move |wb, _, cx| {
+                                    wb.set_browser_viewport(preset, cx);
+                                });
+                            })
+                            .into_any_element(),
+                        );
+                    }
+                    if matches!(viewport, BrowserViewportPreset::Mobile | BrowserViewportPreset::Tablet) {
+                        rows.push(menu_divider(&s).into_any_element());
+                        rows.push(
+                            menu_item(
+                                "pop-vp-rotate",
+                                Some(pro_symbol("0 0 24 24", SVG_ROTATE_DEVICE, 14., s.muted)),
+                                if landscape {
+                                    loc.pick("切换为竖屏模式", "Switch to Portrait")
+                                } else {
+                                    loc.pick("切换为横屏模式", "Switch to Landscape")
+                                },
+                                &s,
+                            )
+                            .on_press(cx, |view, _, cx| {
+                                view.run_on_workbench(true, cx, |wb, _, cx| {
+                                    if let Some(tab) = wb.browser.active_tab_mut() {
+                                        tab.flip_device_orientation();
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .into_any_element(),
+                        );
+                    }
+                    rows.push(menu_divider(&s).into_any_element());
+                    let zoom_pct = (eff_zoom * 100.0).round() as i32;
+                    let fit_pct = (fit_scale * 100.0).round() as i32;
+                    rows.push(
+                        menu_caption(
+                            if zh {
+                                format!("内容缩放 {zoom_pct}% · 适配 {fit_pct}%（双指捏合 / ⌘+滚轮）")
+                            } else {
+                                format!("Zoom {zoom_pct}% · Fit {fit_pct}% (Pinch / ⌘+Scroll)")
+                            },
+                            &s,
+                        )
+                        .into_any_element(),
+                    );
+                    rows.push(
+                        menu_icon_item("pop-vp-zoom-in", ProIcon::Plus, loc.pick("放大内容", "Zoom in"), &s)
+                            .child(menu_hint("⌘+", &s))
+                            .on_press(cx, |view, _, cx| {
+                                view.run_on_workbench(false, cx, |wb, _, cx| {
+                                    wb.adjust_browser_zoom(Some(0.15), cx);
+                                });
+                            })
+                            .into_any_element(),
+                    );
+                    rows.push(
+                        menu_icon_item("pop-vp-zoom-out", ProIcon::Minus, loc.pick("缩小内容", "Zoom out"), &s)
+                            .child(menu_hint("⌘-", &s))
+                            .on_press(cx, |view, _, cx| {
+                                view.run_on_workbench(false, cx, |wb, _, cx| {
+                                    wb.adjust_browser_zoom(Some(-0.15), cx);
+                                });
+                            })
+                            .into_any_element(),
+                    );
+                    rows.push(
+                        menu_icon_item(
+                            "pop-vp-zoom-reset",
+                            ProIcon::Refresh,
+                            loc.pick("重置为 100% 显示", "Reset to 100%"),
+                            &s,
+                        )
+                        .child(menu_hint("⌘0", &s))
+                        .on_press(cx, |view, _, cx| {
+                            view.run_on_workbench(true, cx, |wb, _, cx| {
+                                wb.adjust_browser_zoom(None, cx);
+                            });
+                        })
+                        .into_any_element(),
+                    );
+                    rows
+                }
+                Menu::BrowserMore => {
+                    let active_url = wb
+                        .browser
+                        .active_tab()
+                        .map_or_else(String::new, |t| t.url.clone());
+                    let has_live_page = !active_url.is_empty();
+                    let full_stage = wb.browser.full_stage;
+                    let ext_url = active_url;
+                    vec![
+                        menu_icon_item(
+                            "pop-more-new-tab",
+                            ProIcon::Plus,
+                            loc.pick("新建浏览器标签页", "New browser tab"),
+                            &s,
+                        )
+                        .child(menu_hint("⌘T", &s))
+                        .on_press(cx, |view, _, cx| {
+                            view.run_on_workbench(true, cx, |wb, win, cx| {
+                                wb.new_browser_subtab(win, cx);
+                            });
+                        })
+                        .into_any_element(),
+                        menu_icon_item(
+                            "pop-more-find",
+                            ProIcon::Search,
+                            loc.pick("页内查找文本…", "Find in page…"),
+                            &s,
+                        )
+                        .disabled(!has_live_page)
+                        .child(menu_hint("⌘F", &s))
+                        .on_press(cx, |view, _, cx| {
+                            view.run_on_workbench(true, cx, |wb, win, cx| {
+                                wb.open_browser_find_bar(win, cx);
+                            });
+                        })
+                        .into_any_element(),
+                        menu_icon_item(
+                            "pop-more-hard-reload",
+                            ProIcon::Refresh,
+                            loc.pick("忽略缓存强制刷新", "Hard reload (bypass cache)"),
+                            &s,
+                        )
+                        .disabled(!has_live_page)
+                        .child(menu_hint("⌘⇧R", &s))
+                        .on_press(cx, |view, _, cx| {
+                            view.run_on_workbench(true, cx, |wb, win, cx| {
+                                wb.hard_reload_active_browser(win, cx);
+                            });
+                        })
+                        .into_any_element(),
+                        menu_divider(&s).into_any_element(),
+                        menu_icon_item(
+                            "pop-more-fullstage",
+                            ProIcon::Expand,
+                            if full_stage {
+                                loc.pick("恢复与对话并排分栏", "Restore split with chat")
+                            } else {
+                                loc.pick("展开全宽浏览模式", "Expand full-width browser")
+                            },
+                            &s,
+                        )
+                        .on_press(cx, |view, _, cx| {
+                            view.run_on_workbench(true, cx, |wb, _, cx| {
+                                wb.toggle_browser_full_stage(cx);
+                            });
+                        })
+                        .into_any_element(),
+                        menu_icon_item(
+                            "pop-more-devtools",
+                            ProIcon::Code,
+                            loc.pick("打开系统 WebKit 检查器", "Open WebKit Inspector"),
+                            &s,
+                        )
+                        .disabled(!has_live_page)
+                        .on_press(cx, |view, _, cx| {
+                            view.run_on_workbench(true, cx, |wb, _, cx| {
+                                if let Some(tab) = wb.browser.active_tab()
+                                    && let Some(ref wv) = tab.webview
+                                {
+                                    if wv.is_devtools_open() {
+                                        wv.close_devtools();
+                                    } else {
+                                        wv.open_devtools();
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element(),
+                        menu_icon_item(
+                            "pop-more-external",
+                            ProIcon::ExternalArrow,
+                            loc.pick("在系统默认浏览器中打开", "Open in default browser"),
+                            &s,
+                        )
+                        .disabled(!has_live_page)
+                        .on_press(cx, move |view, _, cx| {
+                            let u = ext_url.clone();
+                            view.run_on_workbench(true, cx, move |_, _, cx| {
+                                if !u.is_empty() {
+                                    cx.open_url(&u);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element(),
+                    ]
+                }
+                Menu::BrowserTabActions(tab_id) => {
+                    let tab_count = wb.browser.tabs.len();
+                    let idx = wb
+                        .browser
+                        .tabs
+                        .iter()
+                        .position(|t| t.id == tab_id)
+                        .unwrap_or(0);
+                    let tab_url = wb
+                        .browser
+                        .tab_by_id(tab_id)
+                        .map_or_else(String::new, |t| t.url.clone());
+                    let has_url = !tab_url.is_empty();
+                    let has_right = idx + 1 < tab_count;
+                    let can_reopen = !wb.browser.recently_closed_tabs.is_empty();
+                    let copy_url = tab_url;
+                    vec![
+                        menu_icon_item("pop-tab-new", ProIcon::Plus, loc.pick("新建标签页", "New Tab"), &s)
+                            .child(menu_hint("⌘T", &s))
+                            .on_press(cx, |view, _, cx| {
+                                view.run_on_workbench(true, cx, |wb, win, cx| {
+                                    wb.new_browser_subtab(win, cx);
+                                });
+                            })
+                            .into_any_element(),
+                        menu_icon_item(
+                            "pop-tab-reopen",
+                            ProIcon::Refresh,
+                            loc.pick("重新打开关闭的标签页", "Reopen Closed Tab"),
+                            &s,
+                        )
+                        .disabled(!can_reopen)
+                        .child(menu_hint("⌘⇧T", &s))
+                        .on_press(cx, |view, _, cx| {
+                            view.run_on_workbench(true, cx, |wb, win, cx| {
+                                let _ = wb.reopen_closed_browser_tab(win, cx);
+                            });
+                        })
+                        .into_any_element(),
+                        menu_icon_item(
+                            "pop-tab-reload",
+                            ProIcon::Refresh,
+                            loc.pick("重新加载标签页", "Reload Tab"),
+                            &s,
+                        )
+                        .disabled(!has_url)
+                        .child(menu_hint("⌘R", &s))
+                        .on_press(cx, move |view, _, cx| {
+                            view.run_on_workbench(true, cx, move |wb, win, cx| {
+                                wb.reload_browser_subtab(tab_id, win, cx);
+                            });
+                        })
+                        .into_any_element(),
+                        menu_item(
+                            "pop-tab-dup",
+                            Some(pro_symbol("0 0 24 24", SVG_DUPLICATE_TAB, 14., s.muted)),
+                            loc.pick("复制标签页", "Duplicate Tab"),
+                            &s,
+                        )
+                        .on_press(cx, move |view, _, cx| {
+                            view.run_on_workbench(true, cx, move |wb, win, cx| {
+                                wb.duplicate_browser_subtab(tab_id, win, cx);
+                            });
+                        })
+                        .into_any_element(),
+                        menu_icon_item("pop-tab-copy", ProIcon::Copy, loc.pick("复制网址", "Copy URL"), &s)
+                            .disabled(!has_url)
+                            .on_press(cx, move |view, _, cx| {
+                                let u = copy_url.clone();
+                                view.run_on_workbench(true, cx, move |wb, _, cx| {
+                                    if !u.is_empty() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(u));
+                                        wb.notify_toast(loc.pick("已复制网址", "URL copied"), cx);
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .into_any_element(),
+                        menu_divider(&s).into_any_element(),
+                        menu_icon_item("pop-tab-close", ProIcon::Close, loc.pick("关闭标签页", "Close Tab"), &s)
+                            .child(menu_hint("⌘W", &s))
+                            .on_press(cx, move |view, _, cx| {
+                                view.run_on_workbench(true, cx, move |wb, win, cx| {
+                                    if wb.browser.tabs.len() > 1 {
+                                        wb.close_browser_subtab(tab_id, win, cx);
+                                    } else {
+                                        wb.reset_active_browser_to_home(win, cx);
+                                    }
+                                });
+                            })
+                            .into_any_element(),
+                        menu_icon_item(
+                            "pop-tab-close-others",
+                            ProIcon::Close,
+                            loc.pick("关闭其他标签页", "Close Other Tabs"),
+                            &s,
+                        )
+                        .disabled(tab_count <= 1)
+                        .on_press(cx, move |view, _, cx| {
+                            view.run_on_workbench(true, cx, move |wb, win, cx| {
+                                wb.close_other_browser_subtabs(tab_id, win, cx);
+                            });
+                        })
+                        .into_any_element(),
+                        menu_icon_item(
+                            "pop-tab-close-right",
+                            ProIcon::ArrowRight,
+                            loc.pick("关闭右侧标签页", "Close Tabs to the Right"),
+                            &s,
+                        )
+                        .disabled(!has_right)
+                        .on_press(cx, move |view, _, cx| {
+                            view.run_on_workbench(true, cx, move |wb, win, cx| {
+                                wb.close_browser_subtabs_to_right(tab_id, win, cx);
+                            });
+                        })
+                        .into_any_element(),
+                    ]
+                }
+                Menu::DocAdd => {
+                    let slash_disabled = !wb.access_mode.is_writable()
+                        && !matches!(wb.access_mode, crate::types::ChatAccessMode::NoneSelected);
+                    let mut rows: Vec<AnyElement> = [
+                        (RightPaneSurface::Browser, ProIcon::Globe, loc.pick("浏览器", "Browser")),
+                        (RightPaneSurface::Terminal, ProIcon::Terminal, loc.pick("终端", "Terminal")),
+                        (RightPaneSurface::Files, ProIcon::Folder, loc.pick("文件", "Files")),
+                        (RightPaneSurface::GitWorkbench, ProIcon::GitBranch, loc.pick("变更", "Diff")),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (surface, icon, name))| {
+                        menu_icon_item(("pop-surface", i), icon, name, &s)
+                            .on_press(cx, move |view, _, cx| {
+                                let surf = surface.clone();
+                                view.run_on_workbench(true, cx, move |wb, _, cx| {
+                                    wb.open_surface(&surf, cx);
+                                });
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+                    rows.push(
+                        menu_icon_item(
+                            "pop-surface-doc-library",
+                            ProIcon::PageDoc,
+                            loc.pick("文档", "Documents"),
+                            &s,
+                        )
+                        .on_press(cx, |view, _, cx| {
+                            view.run_on_workbench(true, cx, |wb, _, cx| {
+                                wb.close_all_overlays(cx);
+                                wb.open_office_gallery_stage(cx);
+                            });
+                        })
+                        .into_any_element(),
+                    );
+                    rows.push(
+                        menu_icon_item(
+                            "pop-surface-open-doc",
+                            ProIcon::Folder,
+                            loc.pick("打开文件…", "Open file…"),
+                            &s,
+                        )
+                        .on_press(cx, |view, _, cx| {
+                            view.run_on_workbench(true, cx, |wb, win, cx| {
+                                wb.close_all_overlays(cx);
+                                wb.pick_documents(win, cx);
+                            });
+                        })
+                        .into_any_element(),
+                    );
+                    rows.push(menu_divider(&s).into_any_element());
+                    rows.push(
+                        menu_icon_item(
+                            "pop-surface-commands",
+                            ProIcon::Bolt,
+                            loc.pick("对话指令…", "Chat commands…"),
+                            &s,
+                        )
+                        .disabled(slash_disabled)
+                        .on_press(cx, |view, _, cx| {
+                            view.run_on_workbench(true, cx, |wb, win, cx| {
+                                wb.open_slash_picker(win, cx);
+                            });
+                        })
+                        .into_any_element(),
+                    );
+                    rows
+                }
+                _ => Vec::new(),
+            }
+        };
+
+        div()
+            .id("browser-floating-popup-root")
+            .size_full()
+            .p(px(POPUP_SHADOW_PAD))
+            .font_family(crate::ui_primitives::ui_font(cx))
+            .text_color(s.ink)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| view.dismiss(cx)),
+            )
+            .child(
+                crate::ui_primitives::frosted_panel(&s)
+                    .id("browser-floating-popup-surface")
+                    .role(Role::Menu)
+                    .w(px(self.width))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("browser-floating-popup-rows")
+                            .max_h(px(420.))
+                            .overflow_y_scroll()
+                            .p(px(4.))
+                            .flex()
+                            .flex_col()
+                            .children(rows),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl BrowserHost {
@@ -818,6 +1345,7 @@ impl BrowserHost {
         let (event_tx, event_rx) = async_channel::unbounded::<(u64, u64, WebViewEvent)>();
         let (snapshot_tx, snapshot_rx) =
             async_channel::bounded::<(u64, SnapshotPurpose, Result<CapturedSnapshot, String>)>(32);
+        let (popup_dismiss_tx, popup_dismiss_rx) = async_channel::bounded::<u64>(16);
 
         let address_editor = cx.new(|cx| {
             let mut ed = Editor::new(
@@ -873,11 +1401,18 @@ impl BrowserHost {
                     wb.navigate_active_browser(&raw, win, cx);
                 }
                 EditEvent::Escape => {
+                    let mut live_wv = None;
                     if let Some(tab) = wb.browser.active_tab() {
                         let cur = tab.url.clone();
                         ed_ent.update(cx, |ed, cx| ed.set_value(cur, win, cx));
+                        if !tab.url.is_empty() && !tab.page_load_failed && tab.last_visible {
+                            live_wv = tab.webview.clone();
+                        }
                     }
                     wb.focus_handle.focus(win, cx);
+                    if let Some(wv) = live_wv {
+                        wv.focus();
+                    }
                     cx.notify();
                 }
                 EditEvent::Changed | EditEvent::Focused | EditEvent::Blurred => {
@@ -1092,6 +1627,19 @@ impl BrowserHost {
                 .shape_line(warm_mono, px(FS_TAG), &[mono_run], None);
         }
 
+        cx.spawn_in(window, async move |weak, cx| {
+            while let Ok(dismiss_epoch) = popup_dismiss_rx.recv().await {
+                let Ok(()) = weak.update_in(cx, |wb, _, cx| {
+                    if wb.browser.popup_epoch == dismiss_epoch {
+                        wb.close_menu(cx);
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+
         Self {
             tabs: vec![BrowserTab::new(1)],
             active_idx: 0,
@@ -1129,6 +1677,15 @@ impl BrowserHost {
             snapshot_tx,
             was_occluded: false,
             webview_suppressed: false,
+            popup_window: None,
+            popup_guard: None,
+            popup_active_menu: None,
+            popup_epoch: 0,
+            popup_dismiss_tx,
+            viewport_btn_bounds: Rc::new(Cell::new(None)),
+            more_btn_bounds: Rc::new(Cell::new(None)),
+            doc_add_btn_bounds: Rc::new(Cell::new(None)),
+            tab_btn_bounds: Rc::new(RefCell::new(HashMap::new())),
             _subscriptions: vec![sub_addr, sub_start_addr, sub_eval, sub_ann, sub_find],
         }
     }
@@ -1996,10 +2553,357 @@ fn discover_workspace_html_files(root: &std::path::Path, max_files: usize) -> Ve
     found
 }
 
+pub(crate) fn capture_anchor_bounds(slot: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| {
+            slot.set(Some(bounds));
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+fn capture_tab_anchor_bounds(
+    map: Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>,
+    tab_id: u64,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| {
+            if let Ok(mut guard) = map.try_borrow_mut() {
+                guard.insert(tab_id, bounds);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
 impl KarWorkbench {
+    /// Returns true when `menu` should render in Kwork's native macOS borderless `WindowKind::PopUp`
+    /// child panel above a live `WKWebView` so videos continue playing at 60/120fps without freezing!
+    pub(crate) fn menu_uses_browser_floating_popup(&self, menu: Menu) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = menu;
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if self.browser.offscreen_capture_active
+                || self.main_stage_view != MainStageView::Conversation
+                || self.layout_mode == WorkspaceLayoutMode::ChatFocus
+                || self.right_surface != RightPaneSurface::Browser
+                || self.is_browser_video_fullscreen()
+            {
+                return false;
+            }
+            let has_live_wv = self.browser.active_tab().is_some_and(|t| {
+                !t.url.is_empty() && !t.page_load_failed && t.webview.is_some()
+            });
+            has_live_wv
+                && matches!(
+                    menu,
+                    Menu::BrowserViewport
+                        | Menu::BrowserMore
+                        | Menu::BrowserTabActions(_)
+                        | Menu::DocAdd
+                )
+        }
+    }
+
+    pub(crate) fn dismiss_browser_floating_popup(&mut self) {
+        self.browser.popup_epoch = self.browser.popup_epoch.wrapping_add(1);
+        self.browser.popup_active_menu = None;
+        self.browser.popup_guard = None;
+    }
+
+    pub(crate) fn teardown_browser_floating_popup(&mut self, cx: &mut App) {
+        self.dismiss_browser_floating_popup();
+        if let Some(popup_win) = self.browser.popup_window.take() {
+            let _ = popup_win.update(cx, |_, win, _| win.remove_window());
+        }
+    }
+
+    pub(crate) fn refresh_browser_floating_popup(&self, cx: &mut App) {
+        if self.browser.popup_active_menu.is_some()
+            && let Some(popup_win) = self.browser.popup_window
+        {
+            let _ = popup_win.update(cx, |_, win, cx| {
+                cx.notify();
+                win.refresh();
+            });
+        }
+    }
+
+    pub fn is_browser_webview_suppressed(&self) -> bool {
+        self.browser.webview_suppressed
+    }
+
+    pub fn is_browser_floating_popup_visible(entity: &Entity<Self>, cx: &mut App) -> bool {
+        let Some(popup_win) = entity.read(cx).browser.popup_window else {
+            return false;
+        };
+        popup_win
+            .update(cx, |_, win, _| is_floating_popup_visible(win))
+            .unwrap_or(false)
+    }
+
+    fn browser_floating_popup_spec(
+        &self,
+        menu: Menu,
+        window: &Window,
+    ) -> (f32, f32, bool, LogicalRect) {
+        let vp = window.viewport_size();
+        let vw = f32::from(vp.width).max(320.0);
+        let fallback_right = LogicalRect {
+            x: (vw - 44.0).max(16.0),
+            y: 82.0,
+            width: 28.0,
+            height: 26.0,
+        };
+        let bounds_to_rect = |b: Bounds<Pixels>| LogicalRect {
+            x: f32::from(b.origin.x),
+            y: f32::from(b.origin.y),
+            width: f32::from(b.size.width).max(1.0),
+            height: f32::from(b.size.height).max(1.0),
+        };
+        match menu {
+            Menu::BrowserViewport => {
+                let has_rotate = self.browser.active_tab().is_some_and(|t| {
+                    matches!(
+                        t.viewport,
+                        BrowserViewportPreset::Mobile | BrowserViewportPreset::Tablet
+                    )
+                });
+                let anchor = self
+                    .browser
+                    .viewport_btn_bounds
+                    .get()
+                    .map(bounds_to_rect)
+                    .unwrap_or(LogicalRect {
+                        x: (vw - 88.0).max(16.0),
+                        y: 82.0,
+                        width: 48.0,
+                        height: 26.0,
+                    });
+                (252.0, if has_rotate { 366.0 } else { 324.0 }, true, anchor)
+            }
+            Menu::BrowserMore => {
+                let anchor = self
+                    .browser
+                    .more_btn_bounds
+                    .get()
+                    .map(bounds_to_rect)
+                    .unwrap_or(fallback_right);
+                (236.0, 228.0, true, anchor)
+            }
+            Menu::BrowserTabActions(tab_id) => {
+                let anchor = self
+                    .browser
+                    .tab_btn_bounds
+                    .try_borrow()
+                    .ok()
+                    .and_then(|m| m.get(&tab_id).copied())
+                    .map(bounds_to_rect)
+                    .unwrap_or(LogicalRect {
+                        x: (vw * 0.52).max(16.0),
+                        y: 44.0,
+                        width: 140.0,
+                        height: 28.0,
+                    });
+                (244.0, 294.0, false, anchor)
+            }
+            Menu::DocAdd => {
+                let anchor = self
+                    .browser
+                    .doc_add_btn_bounds
+                    .get()
+                    .map(bounds_to_rect)
+                    .unwrap_or(LogicalRect {
+                        x: (vw * 0.56).max(16.0),
+                        y: 12.0,
+                        width: 26.0,
+                        height: 26.0,
+                    });
+                (196.0, 260.0, false, anchor)
+            }
+            _ => (236.0, 240.0, true, fallback_right),
+        }
+    }
+
+    pub(crate) fn present_browser_floating_popup(
+        &mut self,
+        menu: Menu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.menu_uses_browser_floating_popup(menu) {
+            self.dismiss_browser_floating_popup();
+            return;
+        }
+        let (popup_w, popup_h, align_end, anchor_rect) =
+            self.browser_floating_popup_spec(menu, window);
+        self.browser.popup_guard = None;
+        self.browser.popup_epoch = self.browser.popup_epoch.wrapping_add(1);
+        let epoch = self.browser.popup_epoch;
+        self.browser.popup_active_menu = Some(menu);
+
+        let existing_popup = self.browser.popup_window;
+        let weak_wb = cx.weak_entity();
+        let parent_handle = window.window_handle();
+        let dismiss_tx = self.browser.popup_dismiss_tx.clone();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let still_active = weak
+                .read_with(cx, |wb, _| {
+                    wb.browser.popup_epoch == epoch && wb.open_menu == Some(menu)
+                })
+                .unwrap_or(false);
+            if !still_active {
+                return;
+            }
+
+            // Lazily open the reusable transparent `WindowKind::PopUp` NSPanel outside any
+            // `KarWorkbench` update so its initial `BrowserPopupMenuView::render` reads safely.
+            let popup_handle = if let Some(existing) = existing_popup {
+                existing
+            } else {
+                let opts = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(
+                            px(popup_w + POPUP_SHADOW_PAD * 2.0),
+                            px(popup_h + POPUP_SHADOW_PAD * 2.0),
+                        ),
+                    ))),
+                    titlebar: None,
+                    focus: false,
+                    show: false,
+                    kind: WindowKind::PopUp,
+                    is_movable: false,
+                    is_resizable: false,
+                    is_minimizable: false,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    tabbing_identifier: None,
+                    ..Default::default()
+                };
+                let opened = cx.update(|_, cx| {
+                    cx.open_window(opts, move |_, cx| {
+                        cx.new(|_| BrowserPopupMenuView {
+                            workbench: weak_wb,
+                            parent_window: parent_handle,
+                            menu,
+                            width: popup_w,
+                        })
+                    })
+                });
+                match opened {
+                    Ok(Ok(h)) => {
+                        let _ = weak.update(cx, |wb, _| {
+                            wb.browser.popup_window = Some(h);
+                        });
+                        h
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!("failed to create browser floating popup panel: {err:#}");
+                        let _ = weak.update(cx, |wb, cx| {
+                            if wb.browser.popup_epoch == epoch {
+                                wb.dismiss_browser_floating_popup();
+                                cx.notify();
+                            }
+                        });
+                        return;
+                    }
+                    Err(_) => return,
+                }
+            };
+
+            let target_res = cx.update(|parent_win, cx| {
+                popup_handle.update(cx, |view, popup_win, cx| {
+                    view.menu = menu;
+                    view.width = popup_w;
+                    cx.notify();
+                    popup_win.refresh();
+                    FloatingPopupTarget::new(popup_win, &*parent_win)
+                })
+            });
+            let target = match target_res {
+                Ok(Ok(Ok(t))) => t,
+                Ok(Ok(Err(err))) => {
+                    log::warn!("failed to capture floating popup handles: {err}");
+                    let _ = weak.update(cx, |wb, cx| {
+                        if wb.browser.popup_epoch == epoch {
+                            wb.dismiss_browser_floating_popup();
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+                Ok(Err(err)) => {
+                    log::warn!("floating popup window handle stale ({err:#}); clearing");
+                    let _ = weak.update(cx, |wb, cx| {
+                        wb.browser.popup_window = None;
+                        if wb.browser.popup_epoch == epoch {
+                            wb.dismiss_browser_floating_popup();
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+
+            // Runs on macOS main thread OUTSIDE any GPUI `AppCell` borrow so synchronous AppKit
+            // `setFrameSize:` / `displayLayer:` renders the Metal popup frame with zero re-entrancy!
+            let on_dismiss: Arc<dyn Fn() + Send + Sync + 'static> = Arc::new(move || {
+                let _ = dismiss_tx.try_send(epoch);
+            });
+            match target.attach(
+                anchor_rect,
+                align_end,
+                (popup_w, popup_h),
+                POPUP_SHADOW_PAD,
+                on_dismiss,
+            ) {
+                Ok(guard) => {
+                    let _ = weak.update(cx, |wb, _| {
+                        if wb.browser.popup_epoch == epoch && wb.open_menu == Some(menu) {
+                            wb.browser.popup_guard = Some(guard);
+                        }
+                    });
+                }
+                Err(err) => {
+                    log::warn!("attach floating popup failed: {err}");
+                    let _ = weak.update(cx, |wb, cx| {
+                        if wb.browser.popup_epoch == epoch {
+                            wb.dismiss_browser_floating_popup();
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_browser_console_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.browser.console_open = open;
+        for tab in &self.browser.tabs {
+            if let Some(ref wv) = tab.webview {
+                wv.set_telemetry_verbose(open);
+            }
+        }
+        cx.notify();
+    }
+
     /// Hide every live child WebView immediately (called when overlays open, layout collapses,
     /// or non-browser surfaces are active), returning AppKit firstResponder to GPUI if held.
     pub(crate) fn hide_all_browser_webviews(&mut self) {
+        self.dismiss_browser_floating_popup();
         for tab in &mut self.browser.tabs {
             if tab.in_window_fullscreen {
                 tab.in_window_fullscreen = false;
@@ -2041,6 +2945,7 @@ impl KarWorkbench {
     /// Tear down all background WebViews when the user explicitly closes the Browser dock tab,
     /// stopping any active `<video>`/`<audio>` playback, WebSockets, or background timers.
     pub fn teardown_browser_on_dock_close(&mut self) {
+        self.dismiss_browser_floating_popup();
         self.browser.full_stage = false;
         self.browser.find_open = false;
         let retired = &mut self.browser.retired_images;
@@ -2518,20 +3423,22 @@ impl KarWorkbench {
     pub fn adjust_browser_zoom(&mut self, delta: Option<f64>, cx: &mut Context<Self>) {
         if let Some(tab) = self.browser.active_tab_mut() {
             let next = match delta {
-                Some(d) => ((tab.zoom + d) * 20.0).round() / 20.0,
+                Some(d) => ((tab.effective_user_zoom() + d) * 20.0).round() / 20.0,
                 None => 1.0,
             }
             .clamp(0.4, 2.5);
             tab.zoom = next;
+            tab.magnification = 1.0;
             let fit = tab.last_fit_scale;
             if let Some(ref wv) = tab.webview {
                 wv.set_user_zoom(fit, next);
             }
         }
+        self.refresh_browser_floating_popup(cx);
         cx.notify();
     }
 
-    /// Smooth continuous multiplicative zoom driven by trackpad two-finger pinch or `⌘`/`Ctrl` + mouse wheel.
+    /// Smooth continuous multiplicative zoom driven by `⌘`/`Ctrl` + mouse wheel (or JS fallback).
     /// Strictly floored at `100%` (`1.0`) so mouse & trackpad gestures never shrink pages below `1:1`.
     pub fn scale_browser_zoom_by(
         &mut self,
@@ -2542,47 +3449,71 @@ impl KarWorkbench {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
+        let mut changed = false;
         if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
             if tab.in_window_fullscreen {
                 return;
             }
-            if tab.zoom <= 1.0 && factor < 1.0 {
-                return;
-            }
-            let min_floor = if factor < 1.0 {
-                1.0
+            // If the page is optically pinched (`magnification > 1.0`) and zooming out, smoothly
+            // unwind optical magnification back down to `1.0` first (restoring horizontal swipe).
+            if tab.magnification > 1.005 && factor < 1.0 {
+                let next_mag = (tab.magnification * factor).clamp(1.0, 2.5);
+                if (next_mag - tab.magnification).abs() >= 0.002 {
+                    tab.magnification = next_mag;
+                    if let Some(ref wv) = tab.webview {
+                        wv.set_magnification(next_mag);
+                    }
+                    changed = true;
+                }
             } else {
-                tab.zoom.min(1.0)
-            };
-            let next = (tab.zoom * factor).clamp(min_floor, 2.5);
-            if (next - tab.zoom).abs() < 0.002 {
-                return;
+                if tab.zoom <= 1.0 && factor < 1.0 {
+                    return;
+                }
+                let min_floor = if factor < 1.0 {
+                    1.0
+                } else {
+                    tab.zoom.min(1.0)
+                };
+                let next = (tab.zoom * factor).clamp(min_floor, 2.5);
+                if (next - tab.zoom).abs() < 0.002 {
+                    return;
+                }
+                tab.zoom = next;
+                let fit = tab.last_fit_scale;
+                if let Some(ref wv) = tab.webview {
+                    wv.set_user_zoom(fit, next);
+                }
+                changed = true;
             }
-            tab.zoom = next;
-            let fit = tab.last_fit_scale;
-            if let Some(ref wv) = tab.webview {
-                wv.set_user_zoom(fit, next);
-            }
+        }
+        if changed {
+            self.refresh_browser_floating_popup(cx);
             cx.notify();
         }
     }
 
     /// Two-finger double-tap smart zoom toggle (`100% <-> 150%`).
     pub fn toggle_browser_smart_zoom(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let mut changed = false;
         if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
             if tab.in_window_fullscreen {
                 return;
             }
-            let next = if (tab.zoom - 1.0).abs() < 0.08 {
+            let next = if (tab.effective_user_zoom() - 1.0).abs() < 0.08 {
                 1.5
             } else {
                 1.0
             };
             tab.zoom = next;
+            tab.magnification = 1.0;
             let fit = tab.last_fit_scale;
             if let Some(ref wv) = tab.webview {
                 wv.set_user_zoom(fit, next);
             }
+            changed = true;
+        }
+        if changed {
+            self.refresh_browser_floating_popup(cx);
             cx.notify();
         }
     }
@@ -2593,6 +3524,7 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.open_menu = None;
+        self.dismiss_browser_floating_popup();
         if let Some(tab) = self.browser.active_tab_mut() {
             if tab.in_window_fullscreen {
                 tab.in_window_fullscreen = false;
@@ -2608,6 +3540,7 @@ impl KarWorkbench {
             if preset == BrowserViewportPreset::Fluid && preset_changed {
                 tab.zoom = 1.0;
             }
+            tab.magnification = 1.0;
             let is_remote_web = (tab.url.starts_with("https://") || tab.url.starts_with("http://"))
                 && !tab.url.starts_with("http://localhost")
                 && !tab.url.starts_with("http://127.0.0.1")
@@ -2964,10 +3897,26 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if idx == self.browser.active_idx {
+            return;
+        }
         let Some(url) = self.browser.tabs.get(idx).map(|t| t.url.clone()) else {
             return;
         };
-        self.hide_all_browser_webviews();
+        self.dismiss_browser_floating_popup();
+        let prev_idx = self.browser.active_idx;
+        if let Some(prev_tab) = self.browser.tabs.get_mut(prev_idx) {
+            if prev_tab.in_window_fullscreen {
+                prev_tab.in_window_fullscreen = false;
+                if let Some(ref wv) = prev_tab.webview {
+                    wv.exit_fullscreen();
+                }
+            }
+            if let Some(ref wv) = prev_tab.webview {
+                wv.set_visible(false);
+            }
+            prev_tab.last_visible = false;
+        }
         self.browser.active_idx = idx;
         let touch = self.browser.next_backing_seq();
         if let Some(tab) = self.browser.tabs.get_mut(idx) {
@@ -3304,6 +4253,7 @@ impl KarWorkbench {
             }
             drag.active = true;
             self.open_menu = None;
+            self.dismiss_browser_floating_popup();
         }
         let stride = drag.tab_stride.max(1.0);
         let max_x = ((tab_count.saturating_sub(1)) as f32) * stride;
@@ -4198,13 +5148,57 @@ impl KarWorkbench {
                     if tab.in_window_fullscreen {
                         return false;
                     }
-                    let next = mag.clamp(0.4, 2.5);
-                    if (tab.zoom - next).abs() > 0.008 {
-                        tab.zoom = next;
+                    let next = mag.clamp(1.0, 2.5);
+                    if (tab.magnification - next).abs() > 0.008 {
+                        tab.magnification = next;
+                        self.refresh_browser_floating_popup(cx);
                         return is_active;
                     }
                 }
                 false
+            }
+            WebViewEvent::MagnificationSettleRequested => {
+                let mut changed = false;
+                if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                    if !tab.in_window_fullscreen
+                        && let Some(ref wv) = tab.webview
+                    {
+                        let settled = wv.reconcile_magnification_after_settle().clamp(1.0, 2.5);
+                        if (tab.magnification - settled).abs() > 0.008 {
+                            tab.magnification = settled;
+                            changed = is_active;
+                        }
+                    }
+                }
+                if changed {
+                    self.refresh_browser_floating_popup(cx);
+                }
+                // Re-check once after WebKit's native pinch snap-back / SmartMagnify animation finishes
+                // (~240ms) so `allowsBackForwardNavigationGestures` & the toolbar zoom pill stay exact.
+                cx.spawn_in(window, async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(260))
+                        .await;
+                    let _ = weak.update(cx, |wb, cx| {
+                        let active_matches = wb.browser.active_tab().is_some_and(|t| t.id == tab_id);
+                        if let Some(tab) = wb.browser.tab_by_id_mut(tab_id)
+                            && tab.wv_epoch == wv_epoch
+                            && !tab.in_window_fullscreen
+                            && let Some(ref wv) = tab.webview
+                        {
+                            let settled = wv.reconcile_magnification_after_settle().clamp(1.0, 2.5);
+                            if (tab.magnification - settled).abs() > 0.008 {
+                                tab.magnification = settled;
+                                wb.refresh_browser_floating_popup(cx);
+                                if active_matches {
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    });
+                })
+                .detach();
+                changed
             }
             WebViewEvent::Ipc(ipc) => match ipc {
                 BrowserIpcEvent::State {
@@ -4362,11 +5356,18 @@ impl KarWorkbench {
                     false
                 }
                 BrowserIpcEvent::VideoFullscreen { active } => {
+                    if active {
+                        self.open_menu = None;
+                        self.dismiss_browser_floating_popup();
+                    }
                     let mut changed = false;
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                         if tab.in_window_fullscreen != active {
                             tab.in_window_fullscreen = active;
                             changed = true;
+                        }
+                        if active {
+                            tab.magnification = 1.0;
                         }
                         if let Some(ref wv) = tab.webview {
                             wv.set_fullscreen_immediate(active);
@@ -5142,6 +6143,7 @@ impl KarWorkbench {
         let viewport = active_tab_ref.viewport;
         let device_landscape = active_tab_ref.device_landscape;
         let zoom = active_tab_ref.zoom;
+        let effective_zoom = active_tab_ref.effective_user_zoom();
         let last_fit_scale = active_tab_ref.last_fit_scale;
         let detected_content_w = active_tab_ref.effective_detected_width();
         let known_stage = active_tab_ref.stage_size;
@@ -5333,8 +6335,10 @@ impl KarWorkbench {
                     Vec::new()
                 };
 
+                let tab_bounds_map = self.browser.tab_btn_bounds.clone();
                 let tab_pill = div()
                     .id(("browser-subtab-btn", tid as usize))
+                    .relative()
                     .w(px(pill_w))
                     .h(px(28.))
                     .pl(px(9.))
@@ -5357,6 +6361,7 @@ impl KarWorkbench {
                     .items_center()
                     .gap(px(6.5))
                     .cursor_pointer()
+                    .child(capture_tab_anchor_bounds(tab_bounds_map, tid))
                     .on_hover(cx.listener(move |wb, hovered: &bool, _, cx| {
                         if *hovered {
                             if wb.browser.hovered_tab_id != Some(tid) {
@@ -5371,7 +6376,7 @@ impl KarWorkbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
-                            wb.open_menu = None;
+                            wb.close_menu(cx);
                             if let Some(cur_pos) =
                                 wb.browser.tabs.iter().position(|tab| tab.id == tid)
                             {
@@ -5396,7 +6401,7 @@ impl KarWorkbench {
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |wb, _, win, cx| {
-                            wb.open_menu = None;
+                            wb.close_menu(cx);
                             if wb.browser.tabs.len() > 1 {
                                 wb.close_browser_subtab(tid, win, cx);
                             } else {
@@ -5407,8 +6412,8 @@ impl KarWorkbench {
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |wb, _, _, cx| {
-                            wb.toggle_menu(ctx_menu, cx);
+                        cx.listener(move |wb, _, win, cx| {
+                            wb.toggle_menu_in_window(ctx_menu, win, cx);
                             cx.stop_propagation();
                         }),
                     )
@@ -5433,15 +6438,16 @@ impl KarWorkbench {
                             .child(title),
                     );
 
-                let tab_with_menu: AnyElement = if ctx_open {
-                    menu_host(
-                        tab_pill,
-                        self.render_browser_tab_context_menu(tid, idx, s, cx),
-                    )
-                    .into_any_element()
-                } else {
-                    tab_pill.into_any_element()
-                };
+                let tab_with_menu: AnyElement =
+                    if ctx_open && !self.menu_uses_browser_floating_popup(ctx_menu) {
+                        menu_host(
+                            tab_pill,
+                            self.render_browser_tab_context_menu(tid, idx, s, cx),
+                        )
+                        .into_any_element()
+                    } else {
+                        tab_pill.into_any_element()
+                    };
 
                 track = track.child(
                     div()
@@ -5788,60 +6794,87 @@ impl KarWorkbench {
             BrowserViewportPreset::Tablet => SVG_DEVICE_TABLET,
             BrowserViewportPreset::Mobile => SVG_DEVICE_MOBILE,
         };
-        let vp_custom = viewport != BrowserViewportPreset::Fluid || (zoom - 1.0).abs() > 0.01;
+        let vp_custom =
+            viewport != BrowserViewportPreset::Fluid || (effective_zoom - 1.0).abs() > 0.01;
         let vp_color = if vp_custom {
             s.pro.accent_info
         } else {
             s.text
         };
-        let vp_label = if (zoom - 1.0).abs() > 0.01 {
-            format!("{}%", (zoom * 100.0).round() as i32)
+        let vp_label = if (effective_zoom - 1.0).abs() > 0.01 {
+            format!("{}%", (effective_zoom * 100.0).round() as i32)
         } else if zh {
             viewport.short_zh().to_owned()
         } else {
             viewport.short_en().to_owned()
         };
-        let viewport_menu = menu_host(
-            Tactile::ghost("browser-viewport-btn", s)
-                .h(px(CTRL_SM_H))
-                .px(px(6.5))
-                .radius(R_CTRL)
-                .gap(px(4.))
-                .lit(self.open_menu == Some(Menu::BrowserViewport) || vp_custom)
-                .tip_above(loc.pick("视口与缩放", "Viewport & Zoom"))
-                .child(pro_symbol("0 0 24 24", vp_svg, 13.5, vp_color))
-                .when(!ultra_compact_toolbar && (!compact_toolbar || vp_custom), |b| {
-                    b.child(
-                        div()
-                            .font_features(tnum_features())
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(vp_color)
-                            .child(vp_label),
-                    )
-                })
-                .on_press(cx, |wb, _, cx| wb.toggle_menu(Menu::BrowserViewport, cx)),
+        let vp_popup_inline = if self.menu_uses_browser_floating_popup(Menu::BrowserViewport) {
+            div().into_any_element()
+        } else {
             self.render_browser_viewport_menu(
                 viewport,
                 device_landscape,
-                zoom,
+                effective_zoom,
                 last_fit_scale,
                 s,
                 cx,
-            ),
+            )
+        };
+        let viewport_menu = menu_host(
+            div()
+                .relative()
+                .child(capture_anchor_bounds(
+                    self.browser.viewport_btn_bounds.clone(),
+                ))
+                .child(
+                    Tactile::ghost("browser-viewport-btn", s)
+                        .h(px(CTRL_SM_H))
+                        .px(px(6.5))
+                        .radius(R_CTRL)
+                        .gap(px(4.))
+                        .lit(self.open_menu == Some(Menu::BrowserViewport) || vp_custom)
+                        .tip_above(loc.pick("视口与缩放", "Viewport & Zoom"))
+                        .child(pro_symbol("0 0 24 24", vp_svg, 13.5, vp_color))
+                        .when(!ultra_compact_toolbar && (!compact_toolbar || vp_custom), |b| {
+                            b.child(
+                                div()
+                                    .font_features(tnum_features())
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(vp_color)
+                                    .child(vp_label),
+                            )
+                        })
+                        .on_press(cx, |wb, win, cx| {
+                            wb.toggle_menu_in_window(Menu::BrowserViewport, win, cx);
+                        }),
+                ),
+            vp_popup_inline,
         );
 
+        let more_popup_inline = if self.menu_uses_browser_floating_popup(Menu::BrowserMore) {
+            div().into_any_element()
+        } else {
+            self.render_browser_more_menu(has_live_page, &active_url, s, cx)
+        };
         let more_menu = menu_host(
-            icon_button_sm(
-                "browser-more-btn",
-                ProIcon::MoreHorizontal,
-                loc.pick("更多操作", "More actions"),
-                s,
-            )
-            .tip_above(loc.pick("更多操作", "More actions"))
-            .lit(self.open_menu == Some(Menu::BrowserMore))
-            .on_press(cx, |wb, _, cx| wb.toggle_menu(Menu::BrowserMore, cx)),
-            self.render_browser_more_menu(has_live_page, &active_url, s, cx),
+            div()
+                .relative()
+                .child(capture_anchor_bounds(self.browser.more_btn_bounds.clone()))
+                .child(
+                    icon_button_sm(
+                        "browser-more-btn",
+                        ProIcon::MoreHorizontal,
+                        loc.pick("更多操作", "More actions"),
+                        s,
+                    )
+                    .tip_above(loc.pick("更多操作", "More actions"))
+                    .lit(self.open_menu == Some(Menu::BrowserMore))
+                    .on_press(cx, |wb, win, cx| {
+                        wb.toggle_menu_in_window(Menu::BrowserMore, win, cx);
+                    }),
+                ),
+            more_popup_inline,
         );
 
         // Safari 2px hairline progress bar overlay anchored to the bottom edge of `toolbar`:
@@ -5877,14 +6910,6 @@ impl KarWorkbench {
             .flex()
             .items_center()
             .gap(px(4.))
-            .on_hover(cx.listener(|wb, hovered: &bool, _, _| {
-                if *hovered
-                    && !wb.is_browser_video_fullscreen()
-                    && wb.browser.active_tab().is_some_and(|t| !t.loading)
-                {
-                    wb.refresh_active_browser_snapshot_debounced();
-                }
-            }))
             .child(
                 icon_button_sm(
                     "browser-back",
@@ -6496,6 +7521,7 @@ impl KarWorkbench {
                                     let _ = bench.update(cx, |wb, cx| {
                                         let tx = wb.browser.event_tx.clone();
                                         let hide_now = wb.browser.webview_suppressed || suppressed;
+                                        let verbose_telemetry = wb.browser.console_open;
                                         let Some(tab) = wb.browser.tab_by_id_mut(active_tab_id)
                                         else {
                                             return;
@@ -6525,6 +7551,7 @@ impl KarWorkbench {
                                             match BrowserWebView::build(win, init) {
                                                 Ok(wv) => {
                                                     wv.set_canvas_dark(theme_is_dark);
+                                                    wv.set_telemetry_verbose(verbose_telemetry);
                                                     wv.set_overflow_probe_enabled(
                                                         tab.viewport.base_device_size().is_some(),
                                                     );
@@ -7401,8 +8428,7 @@ impl KarWorkbench {
                             s,
                         )
                         .on_press(cx, |wb, _, cx| {
-                            wb.browser.console_open = false;
-                            cx.notify();
+                            wb.set_browser_console_open(false, cx);
                         }),
                     ),
             );

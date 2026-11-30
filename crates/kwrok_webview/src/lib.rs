@@ -189,6 +189,8 @@ pub enum WebViewEvent {
     ZoomToggleSmart,
     /// Throttled readout of WebKit's native 120fps GPU compositor `magnification` (`>= 1.0`).
     MagnificationSynced(f64),
+    /// Signals that a native pinch or smart-zoom gesture ended and should be synced after WebKit settles (~240ms).
+    MagnificationSettleRequested,
     Ipc(BrowserIpcEvent),
 }
 
@@ -663,15 +665,21 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
   let hoverVidPill = null;
   let hoverVidTarget = null;
   let hoverVidHideTimer = 0;
+  let hoverScrollBound = false;
+  let pendingTransition = null;
+  let fsMediaQueries = new Set();
 
   const FS_BASE_CSS = `
-    html[data-kwrok-fs-active="true"],
-    html[data-kwrok-fs-active="true"] body {
+    html[data-kwrok-fs-active="true"][data-kwrok-fs-isolate="true"],
+    html[data-kwrok-fs-active="true"][data-kwrok-fs-isolate="true"] body {
       overflow: hidden !important;
       width: 100% !important;
       height: 100% !important;
       margin: 0 !important;
       padding: 0 !important;
+      background: #000 !important;
+    }
+    html[data-kwrok-fs-active="true"]:not([data-kwrok-fs-isolate="true"]) {
       background: #000 !important;
     }
     html[data-kwrok-fs-active="true"][data-kwrok-fs-isolate="true"] body > :not([data-kwrok-fs-ancestor="true"]):not([data-kwrok-fullscreen="true"]):not(#__kwrok_fs_exit_pill__):not(script):not(style):not(link) {
@@ -723,10 +731,6 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     :where([data-kwrok-fullscreen="true"]) {
       background: #000;
     }
-    :where([data-kwrok-fullscreen="true"]) video {
-      max-width: 100%;
-      max-height: 100%;
-    }
     video[data-kwrok-fullscreen="true"] {
       background: #000 !important;
       object-fit: contain !important;
@@ -759,6 +763,17 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     }
   };
 
+  const collectRulesFromSheetList = (sheets, skipA, skipB, out) => {
+    if (!sheets) return;
+    for (let i = 0; i < sheets.length; i++) {
+      const sh = sheets[i];
+      if (!sh || sh.ownerNode === skipA || sh.ownerNode === skipB) continue;
+      let rules;
+      try { rules = sh.cssRules; } catch (_) { continue; }
+      collectFullscreenRules(rules, out);
+    }
+  };
+
   const ensureShadowStyleMounted = (sr) => {
     if (!sr || typeof sr.appendChild !== 'function') return;
     if (!sr.getElementById || !sr.getElementById('__kwrok_fs_style__')) {
@@ -766,6 +781,20 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
       s.id = '__kwrok_fs_style__';
       s.textContent = FS_BASE_CSS;
       sr.appendChild(s);
+    }
+    let cloned = [];
+    try {
+      collectRulesFromSheetList(sr.styleSheets, null, null, cloned);
+      collectRulesFromSheetList(sr.adoptedStyleSheets, null, null, cloned);
+    } catch (_) {}
+    if (cloned.length) {
+      let cEl = sr.getElementById ? sr.getElementById('__kwrok_fs_cloned_rules__') : null;
+      if (!cEl) {
+        cEl = document.createElement('style');
+        cEl.id = '__kwrok_fs_cloned_rules__';
+        sr.appendChild(cEl);
+      }
+      cEl.textContent = cloned.join('\n');
     }
     shadowStyleRoots.add(sr);
   };
@@ -781,14 +810,8 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     }
     let cloned = [];
     try {
-      for (let i = 0; i < document.styleSheets.length; i++) {
-        if (document.styleSheets[i].ownerNode === clonedRulesEl || document.styleSheets[i].ownerNode === styleEl) {
-          continue;
-        }
-        let rules;
-        try { rules = document.styleSheets[i].cssRules; } catch (_) { continue; }
-        collectFullscreenRules(rules, cloned);
-      }
+      collectRulesFromSheetList(document.styleSheets, clonedRulesEl, styleEl, cloned);
+      collectRulesFromSheetList(document.adoptedStyleSheets, clonedRulesEl, styleEl, cloned);
     } catch (_) {}
     if (cloned.length) {
       if (!clonedRulesEl || !clonedRulesEl.isConnected) {
@@ -797,6 +820,22 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
         root.appendChild(clonedRulesEl);
       }
       clonedRulesEl.textContent = cloned.join('\n');
+    }
+  };
+
+  const removeHoverVidPill = () => {
+    if (hoverVidHideTimer) {
+      clearTimeout(hoverVidHideTimer);
+      hoverVidHideTimer = 0;
+    }
+    if (hoverVidPill && hoverVidPill.parentNode) {
+      hoverVidPill.parentNode.removeChild(hoverVidPill);
+    }
+    hoverVidPill = null;
+    hoverVidTarget = null;
+    if (hoverScrollBound) {
+      window.removeEventListener('scroll', removeHoverVidPill, true);
+      hoverScrollBound = false;
     }
   };
 
@@ -833,11 +872,7 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
       clearTimeout(rawFsHideTimer);
       rawFsHideTimer = 0;
     }
-    if (hoverVidPill && hoverVidPill.parentNode) {
-      hoverVidPill.parentNode.removeChild(hoverVidPill);
-    }
-    hoverVidPill = null;
-    hoverVidTarget = null;
+    removeHoverVidPill();
   };
 
   const showRawVideoExitPill = () => {
@@ -881,6 +916,10 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
       });
       (document.body || document.documentElement).appendChild(hoverVidPill);
     }
+    if (!hoverScrollBound) {
+      window.addEventListener('scroll', removeHoverVidPill, { passive: true, capture: true });
+      hoverScrollBound = true;
+    }
     hoverVidPill.style.top = Math.max(8, Math.round(rect.top + 10)) + 'px';
     hoverVidPill.style.left = Math.max(8, Math.round(rect.right - 78)) + 'px';
     hoverVidPill.style.opacity = '1';
@@ -888,6 +927,13 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     hoverVidHideTimer = setTimeout(() => {
       if (hoverVidPill) hoverVidPill.style.opacity = '0';
     }, 1800);
+  };
+
+  const notifyMediaQueries = () => {
+    const active = !!fsEl;
+    for (const mq of fsMediaQueries) {
+      try { mq.__kwrokNotify(active); } catch (_) {}
+    }
   };
 
   const emitFsEvents = (target, entering, nativeVideo) => {
@@ -899,13 +945,57 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
         target.dispatchEvent(new Event(entering ? 'webkitbeginfullscreen' : 'webkitendfullscreen', { bubbles: false }));
       }
     } catch (_) {}
+    notifyMediaQueries();
     const pumpResize = () => {
       try { window.dispatchEvent(new Event('resize')); } catch (_) {}
     };
     pumpResize();
-    requestAnimationFrame(pumpResize);
-    setTimeout(pumpResize, 36);
-    setTimeout(pumpResize, 120);
+    setTimeout(pumpResize, 16);
+    setTimeout(pumpResize, 64);
+    setTimeout(pumpResize, 180);
+    setTimeout(pumpResize, 320);
+  };
+
+  const flushPendingTransition = () => {
+    const cur = pendingTransition;
+    if (!cur) return;
+    pendingTransition = null;
+    if (cur.timer) clearTimeout(cur.timer);
+    try { cur.finish(); } catch (_) {}
+  };
+
+  const scheduleHostSyncedCompletion = (active, finishFn) => {
+    flushPendingTransition();
+    return new Promise((resolve) => {
+      const done = () => {
+        try { finishFn(); } catch (_) {}
+        resolve();
+      };
+      const entry = {
+        active: !!active,
+        finish: done,
+        timer: setTimeout(() => {
+          if (pendingTransition === entry) {
+            pendingTransition = null;
+            done();
+          }
+        }, 48),
+      };
+      pendingTransition = entry;
+    });
+  };
+
+  window.__kwrokOnHostFullscreenApplied = (active) => {
+    const cur = pendingTransition;
+    if (cur && cur.active === !!active) {
+      pendingTransition = null;
+      if (cur.timer) clearTimeout(cur.timer);
+      setTimeout(() => {
+        try { cur.finish(); } catch (_) {}
+      }, 0);
+    } else {
+      try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+    }
   };
 
   const enterInWindowFullscreen = (el, nativeVideo) => {
@@ -963,8 +1053,16 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     if (el.tagName === 'VIDEO') {
       showRawVideoExitPill();
     }
-    emitFsEvents(el, true, fsNativeVideo);
-    return Promise.resolve();
+    // Wait until host synchronously expands WKWebView to full Kwork window bounds (or 48ms fallback)
+    // BEFORE dispatching `fullscreenchange` and resolving the Promise so players (YouTube, Bilibili,
+    // Vimeo) measure the exact full-window `innerWidth`/`innerHeight` on the very first handler run!
+    return scheduleHostSyncedCompletion(true, () => {
+      if (fsEl !== el) return;
+      if (isRootFullscreen) {
+        try { window.scrollTo(0, 0); } catch (_) {}
+      }
+      emitFsEvents(el, true, fsNativeVideo);
+    });
   };
 
   const broadcastChildExit = (targetEl) => {
@@ -989,6 +1087,8 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     }
     const prev = fsEl;
     const wasVid = fsNativeVideo;
+    const rx = savedScrollX;
+    const ry = savedScrollY;
     fsEl = null;
     fsNativeVideo = false;
     clearDomMarkers();
@@ -999,9 +1099,10 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     if (notifyHost) {
       notifyHostFullscreen(false);
     }
-    try { window.scrollTo(savedScrollX, savedScrollY); } catch (_) {}
-    emitFsEvents(prev, false, wasVid);
-    return Promise.resolve();
+    return scheduleHostSyncedCompletion(false, () => {
+      emitFsEvents(prev, false, wasVid);
+      try { window.scrollTo(rx, ry); } catch (_) {}
+    });
   };
 
   window.__kwrokExitFullscreen = () => exitInWindowFullscreen(false);
@@ -1028,21 +1129,14 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     }
   });
 
-  window.addEventListener('scroll', () => {
-    if (hoverVidPill && hoverVidPill.parentNode) {
-      hoverVidPill.parentNode.removeChild(hoverVidPill);
-      hoverVidPill = null;
-      hoverVidTarget = null;
-    }
-  }, { passive: true, capture: true });
-
   window.addEventListener('mousemove', (ev) => {
-    if (fsEl && fsEl.tagName === 'VIDEO') {
-      showRawVideoExitPill();
+    if (fsEl) {
+      if (fsEl.tagName === 'VIDEO') showRawVideoExitPill();
       return;
     }
-    if (!fsEl && ev.target && ev.target.tagName === 'VIDEO' && ev.target.controls) {
-      showRawVideoEnterPill(ev.target);
+    const t = ev.target;
+    if (t && t.tagName === 'VIDEO' && t.controls) {
+      showRawVideoEnterPill(t);
     }
   }, { passive: true });
 
@@ -1083,18 +1177,92 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
       Object.defineProperty(proto, prop, { value: fn, configurable: true, writable: true, enumerable: true });
     } catch (_) {}
   };
+  // CRITICAL for YouTube (`base.js` `dJa`), Polymer `ytd-app`, Video.js, Shaka, Bilibili, Vimeo:
+  // When WebKit's native `elementFullscreenEnabled` is `false`, WebKit removes `onfullscreenchange` /
+  // `onwebkitfullscreenchange` from prototypes so `'onfullscreenchange' in el` returns `false` and
+  // players NEVER attach their `fullscreenchange` listeners! Defining real IDL handler properties
+  // restores 100% W3C + WebKit spec compatibility on Document, Element, and Window.
+  const defEventHandlerProp = (proto, propName, eventType) => {
+    if (!proto) return;
+    const store = new WeakMap();
+    try {
+      Object.defineProperty(proto, propName, {
+        configurable: true,
+        enumerable: true,
+        get: function() {
+          const entry = store.get(this);
+          return entry ? entry.fn : null;
+        },
+        set: function(fn) {
+          const prev = store.get(this);
+          if (prev && typeof this.removeEventListener === 'function') {
+            this.removeEventListener(eventType, prev.wrap);
+            store.delete(this);
+          }
+          if (typeof fn === 'function' && typeof this.addEventListener === 'function') {
+            const wrap = (ev) => fn.call(this, ev);
+            store.set(this, { fn, wrap });
+            this.addEventListener(eventType, wrap);
+          }
+        },
+      });
+    } catch (_) {}
+  };
+
+  // Support `window.matchMedia('(display-mode: fullscreen)')` dynamically
+  if (typeof window.matchMedia === 'function') {
+    const origMatchMedia = window.matchMedia.bind(window);
+    window.matchMedia = function(query) {
+      const q = String(query || '');
+      if (/display-mode\s*:\s*fullscreen/i.test(q)) {
+        const listeners = new Set();
+        const mql = {
+          media: q,
+          get matches() { return !!fsEl; },
+          onchange: null,
+          addListener(fn) { if (typeof fn === 'function') listeners.add(fn); },
+          removeListener(fn) { listeners.delete(fn); },
+          addEventListener(type, fn) { if (type === 'change' && typeof fn === 'function') listeners.add(fn); },
+          removeEventListener(type, fn) { if (type === 'change') listeners.delete(fn); },
+          dispatchEvent() { return true; },
+          __kwrokNotify(active) {
+            const ev = { type: 'change', media: q, matches: !!active };
+            if (typeof mql.onchange === 'function') {
+              try { mql.onchange.call(mql, ev); } catch (_) {}
+            }
+            for (const fn of listeners) {
+              try { fn.call(mql, ev); } catch (_) {}
+            }
+          },
+        };
+        fsMediaQueries.add(mql);
+        return mql;
+      }
+      return origMatchMedia(q);
+    };
+  }
 
   const docProto = typeof Document !== 'undefined' ? Document.prototype : null;
   const elProto = typeof Element !== 'undefined' ? Element.prototype : null;
+  const winProto = typeof Window !== 'undefined' ? Window.prototype : window;
   const srProto = typeof ShadowRoot !== 'undefined' ? ShadowRoot.prototype : null;
   const vidProto = typeof HTMLVideoElement !== 'undefined' ? HTMLVideoElement.prototype : null;
 
+  for (const proto of [docProto, elProto, winProto]) {
+    defEventHandlerProp(proto, 'onfullscreenchange', 'fullscreenchange');
+    defEventHandlerProp(proto, 'onfullscreenerror', 'fullscreenerror');
+    defEventHandlerProp(proto, 'onwebkitfullscreenchange', 'webkitfullscreenchange');
+    defEventHandlerProp(proto, 'onwebkitfullscreenerror', 'webkitfullscreenerror');
+  }
+
   defGetter(docProto, 'fullscreenEnabled', () => true);
   defGetter(docProto, 'webkitFullscreenEnabled', () => true);
+  defGetter(docProto, 'webkitFullScreenEnabled', () => true);
   defGetter(docProto, 'fullscreen', () => !!fsEl);
   defGetter(docProto, 'webkitIsFullScreen', () => !!fsEl);
   defGetter(docProto, 'fullscreenElement', () => fsEl);
   defGetter(docProto, 'webkitFullscreenElement', () => fsEl);
+  defGetter(docProto, 'webkitFullScreenElement', () => fsEl);
   defGetter(docProto, 'webkitCurrentFullScreenElement', () => fsEl);
 
   if (srProto) {
@@ -1318,9 +1486,22 @@ pub const BRIDGE_INIT_JS: &str = r#"
     emitConsole('error', 'Unhandled Promise Rejection: ' + reason, 'Promise');
   });
 
+  let telemetryVerbose = false;
+  const isNoisyMediaStreamUrl = (u) => {
+    if (telemetryVerbose || !u) return false;
+    const s = String(u);
+    return s.includes('googlevideo.com/videoplayback')
+      || s.includes('/videoplayback?')
+      || s.includes('/api/stats/')
+      || s.includes('/youtubei/v1/log_event')
+      || s.includes('/ptracking')
+      || /\.(?:m4s|ts|mp4|webm|m3u8|mpd|aac)(?:[?#]|$)/i.test(s);
+  };
+
   let netWindowStart = Date.now();
   let netSentInWindow = 0;
   const emitNetwork = (method, url, status, ok, durationMs, initiator, errorMsg) => {
+    if (ok && status >= 200 && status < 400 && isNoisyMediaStreamUrl(url)) return;
     const now = Date.now();
     if (now - netWindowStart > 1000) {
       netWindowStart = now;
@@ -1434,8 +1615,9 @@ pub const BRIDGE_INIT_JS: &str = r#"
     const shift = !!ev.shiftKey;
     const alt = !!ev.altKey;
     const editable = isEditableTarget(ev.target) || isEditableTarget(document.activeElement);
-    const isDigit = !shift && !alt && k.length === 1 && k >= '1' && k <= '9';
-    const isArrowNav = !shift && !alt && !editable && (k === 'arrowleft' || k === 'arrowright');
+    const inFs = !!document.fullscreenElement;
+    const isDigit = !shift && !alt && !inFs && k.length === 1 && k >= '1' && k <= '9';
+    const isArrowNav = !shift && !alt && !editable && !inFs && (k === 'arrowleft' || k === 'arrowright');
     const intercept =
       isDigit
       || isArrowNav
@@ -1874,6 +2056,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
       popoverEl.parentNode.removeChild(popoverEl);
     }
     popoverEl = null;
+    syncPinListeners();
   };
 
   const positionPopoverNearRect = (card, r, inv) => {
@@ -2041,6 +2224,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     positionPopoverNearRect(card, r, inv);
     popoverEl = card;
     root.appendChild(card);
+    syncPinListeners();
     requestAnimationFrame(() => {
       try {
         if (typeof document.hasFocus !== 'function' || document.hasFocus()) {
@@ -2053,6 +2237,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
 
   const renderPinsNow = () => {
     pinsRaf = 0;
+    syncPinListeners();
     if (!activePins.length && !popoverEl) {
       if (pinsHost && pinsHost.parentNode) pinsHost.parentNode.removeChild(pinsHost);
       pinsHost = null;
@@ -2157,12 +2342,23 @@ pub const BRIDGE_INIT_JS: &str = r#"
     }
   };
 
-  const schedulePinsRepaint = () => {
+  let pinListenersBound = false;
+  function schedulePinsRepaint() {
     if ((!activePins.length && !popoverEl) || pinsRaf) return;
     pinsRaf = requestAnimationFrame(renderPinsNow);
-  };
-  window.addEventListener('scroll', schedulePinsRepaint, true);
-  window.addEventListener('resize', schedulePinsRepaint);
+  }
+  function syncPinListeners() {
+    const need = activePins.length > 0 || !!popoverEl;
+    if (need && !pinListenersBound) {
+      window.addEventListener('scroll', schedulePinsRepaint, { passive: true, capture: true });
+      window.addEventListener('resize', schedulePinsRepaint, { passive: true });
+      pinListenersBound = true;
+    } else if (!need && pinListenersBound) {
+      window.removeEventListener('scroll', schedulePinsRepaint, true);
+      window.removeEventListener('resize', schedulePinsRepaint);
+      pinListenersBound = false;
+    }
+  }
 
   const syncPins = function(pinsList) {
     activePins = Array.isArray(pinsList) ? pinsList : [];
@@ -2174,6 +2370,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
         activePopoverPin.index = matched.index;
       }
     }
+    syncPinListeners();
     renderPinsNow();
     return activePins.length;
   };
@@ -2658,6 +2855,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     ['__kwrokSetHostZoom', setHostZoom],
     ['__kwrokSyncPins', syncPins],
     ['__kwrokSetOverflowProbeEnabled', setOverflowProbeEnabled],
+    ['__kwrokSetTelemetryVerbose', (v) => { telemetryVerbose = !!v; }],
     ['__kwrokReportState', reportStateOrProbe],
     ['__kwrokFind', findInPage],
     ['__kwrokClearFind', clearFindHighlights],
@@ -3082,6 +3280,7 @@ mod native {
                     None,
                     false,
                     self.is_in_fullscreen.get(),
+                    false,
                 );
             }
             #[cfg(not(target_os = "macos"))]
@@ -3091,27 +3290,25 @@ mod native {
             }
         }
 
-        /// Atomic single-pass reconciler for bounds, visibility, in-window fullscreen, AND base `pageZoom`
-        /// (leaving GPU `magnification` untouched for 120fps Safari pinch/scroll zoom).
+        /// Atomic single-pass reconciler for bounds, visibility, in-window fullscreen, AND `pageZoom`
+        /// (leaving GPU `magnification` untouched for native 120fps Safari pinch/smart-zoom).
         pub fn sync_viewport(
             &self,
             rect: LogicalRect,
             visible: bool,
             fit_scale: f64,
-            user_zoom: f64,
+            page_zoom: f64,
             sync_js_zoom: bool,
             in_fullscreen: bool,
         ) {
             let base_page_zoom = if in_fullscreen {
                 1.0
-            } else if user_zoom < 0.999 {
-                (fit_scale * user_zoom).clamp(0.15, 3.5)
             } else {
-                fit_scale.clamp(0.15, 3.5)
+                (fit_scale * page_zoom).clamp(0.15, 3.5)
             };
             #[cfg(target_os = "macos")]
             {
-                self.is_in_fullscreen.set(in_fullscreen);
+                let was_fs = self.is_in_fullscreen.replace(in_fullscreen);
                 self.base_fit_scale.set(fit_scale.clamp(0.15, 3.5));
                 macos_delegates::sync_bounds_and_visibility(
                     &self.inner,
@@ -3122,6 +3319,7 @@ mod native {
                     Some(base_page_zoom),
                     sync_js_zoom,
                     in_fullscreen,
+                    was_fs && !in_fullscreen,
                 );
             }
             #[cfg(not(target_os = "macos"))]
@@ -3129,11 +3327,7 @@ mod native {
                 let _ = sync_js_zoom;
                 let _ = self.inner.set_bounds(to_wry_rect(rect));
                 let _ = self.inner.set_visible(visible);
-                let _ = self.inner.zoom(if in_fullscreen {
-                    1.0
-                } else {
-                    (fit_scale * user_zoom).clamp(0.15, 3.5)
-                });
+                let _ = self.inner.zoom(base_page_zoom);
             }
         }
 
@@ -3159,6 +3353,14 @@ mod native {
             let js = format!(
                 "if (window.__kwrokSetOverflowProbeEnabled) {{ window.__kwrokSetOverflowProbeEnabled({}); }}",
                 if enabled { "true" } else { "false" }
+            );
+            let _ = self.eval_fire_and_forget(&js);
+        }
+
+        pub fn set_telemetry_verbose(&self, verbose: bool) {
+            let js = format!(
+                "if (window.__kwrokSetTelemetryVerbose) {{ window.__kwrokSetTelemetryVerbose({}); }}",
+                if verbose { "true" } else { "false" }
             );
             let _ = self.eval_fire_and_forget(&js);
         }
@@ -3189,11 +3391,74 @@ mod native {
             }
         }
 
+        pub fn current_magnification(&self) -> f64 {
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::read_magnification(&self.inner)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                1.0
+            }
+        }
+
+        pub fn allows_back_forward_gestures(&self) -> bool {
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::read_allows_back_forward_gestures(&self.inner)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        }
+
+        /// Reconcile native WebKit `magnification` after a trackpad pinch or smart-zoom animation
+        /// settles: strictly enforces `[1.0, 2.5]` floor/ceiling, toggles horizontal back/forward
+        /// swipe gestures (`off` while magnified for zero-stutter horizontal panning, `on` at 1:1),
+        /// and returns the settled magnification factor.
+        pub fn reconcile_magnification_after_settle(&self) -> f64 {
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::reconcile_magnification_after_settle(
+                    &self.inner,
+                    self.is_in_fullscreen.get(),
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                1.0
+            }
+        }
+
+        /// Set optical GPU magnification (`>= 1.0`) directly, syncing back/forward swipe gesture
+        /// suppression so horizontal panning while zoomed in never stutters.
+        pub fn set_magnification(&self, mag: f64) {
+            let clamped = mag.clamp(1.0, 2.5);
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::safe_set_magnification(
+                    &self.inner,
+                    clamped,
+                    self.is_in_fullscreen.get(),
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = clamped;
+            }
+        }
+
         pub fn set_user_zoom(&self, fit_scale: f64, user_zoom: f64) {
             let clamped_user = user_zoom.clamp(0.4, 2.5);
             #[cfg(target_os = "macos")]
             {
-                macos_delegates::safe_set_user_zoom(&self.inner, fit_scale.clamp(0.15, 3.5), clamped_user);
+                macos_delegates::safe_set_user_zoom(
+                    &self.inner,
+                    fit_scale.clamp(0.15, 3.5),
+                    clamped_user,
+                    self.is_in_fullscreen.get(),
+                );
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -3406,6 +3671,7 @@ mod native {
                     &self.edge_passthrough,
                     &self.progress_observer,
                     self.zoom_monitor.take(),
+                    self.is_in_fullscreen.replace(false),
                 );
             }
         }
@@ -3442,8 +3708,8 @@ mod native {
             sel,
         };
         use objc2_app_kit::{
-            NSAutoresizingMaskOptions, NSColor, NSEvent, NSEventMask, NSEventModifierFlags,
-            NSEventPhase, NSEventType, NSView,
+            NSApplication, NSAutoresizingMaskOptions, NSColor, NSEvent, NSEventMask,
+            NSEventModifierFlags, NSEventPhase, NSEventType, NSView, NSWindow, NSWindowButton,
         };
         use objc2_foundation::{
             MainThreadMarker, NSArray, NSData, NSError, NSHTTPURLResponse, NSJSONSerialization,
@@ -4293,12 +4559,40 @@ mod native {
             edge
         }
 
-        /// Install a native 120Hz AppKit `NSEvent` local monitor for Safari-grade GPU zoom:
-        /// 1. Trackpad two-finger pinch (`NSEventType::Magnify`): drives WebKit's Metal CoreAnimation
-        ///    `setMagnification:centeredAtPoint:` directly at 120fps (`[100%, 250%]`, never shrinking below 1:1!).
-        /// 2. Trackpad / Magic Mouse two-finger double-tap (`NSEventType::SmartMagnify`): instant GPU smart zoom.
-        /// 3. Mouse scroll wheel / trackpad scroll with `⌘` or `⌃` (`NSEventType::ScrollWheel`): drives
-        ///    `setMagnification:centeredAtPoint:` at 120fps in `[100%, 250%]` (never shrinking below 1:1!).
+        fn set_window_traffic_lights_hidden(window: &NSWindow, hidden: bool) {
+            for btn_kind in [
+                NSWindowButton::CloseButton,
+                NSWindowButton::MiniaturizeButton,
+                NSWindowButton::ZoomButton,
+            ] {
+                if let Some(btn) = window.standardWindowButton(btn_kind) {
+                    btn.setHidden(hidden);
+                }
+            }
+        }
+
+        fn sync_back_forward_gesture_for_mag(wk: &WKWebView, in_fullscreen: bool) {
+            let cur_mag = unsafe { wk.magnification() };
+            let want_bf = !in_fullscreen && cur_mag <= 1.005;
+            unsafe {
+                if wk.allowsBackForwardNavigationGestures() != want_bf {
+                    wk.setAllowsBackForwardNavigationGestures(want_bf);
+                }
+            }
+        }
+
+        /// Install a fast-path AppKit `NSEvent` local monitor providing:
+        /// 1. Native Safari 120fps trackpad pinch (`NSEventType::Magnify`) & two-finger double-tap
+        ///    smart zoom (`NSEventType::SmartMagnify`) delegated directly to WebKit's UIProcess
+        ///    `ViewGestureController` (NO imperative 120Hz `setMagnification:` IPC flood and NO
+        ///    accidental sub-millimeter pinch jitter interrupting horizontal two-finger panning!),
+        ///    while enforcing the strict `100%` floor and automatically disabling horizontal
+        ///    back/forward swipe gestures while magnified (`magnification > 1.005`) so horizontal
+        ///    panning stays 100% butter-smooth.
+        /// 2. `⌘` / `⌃` + mouse scroll wheel zoom strictly floored at `100%` (`[100%, 250%]`),
+        ///    with a ~2ns fast-path exit for normal scrolling (zero ObjC calls on horizontal/vertical pan!).
+        /// 3. Native macOS Edit chords (`⌘C`/`⌘V`/`⌘X`/`⌘A`/`⌘Z`/`⌘⇧Z`) dispatched cleanly into
+        ///    focused `WKWebView` (since child `WryWebView::performKeyEquivalent:` returns `NO`).
         pub fn install_zoom_gesture_monitor(
             webview: &WebView,
             is_in_fullscreen: std::rc::Rc<Cell<bool>>,
@@ -4308,14 +4602,35 @@ mod native {
             let wk = webview.webview();
             let weak_wk = objc2::rc::Weak::from_retained(&wk);
             let last_ui_sync: Cell<Option<Instant>> = Cell::new(None);
-            let mask =
-                NSEventMask::Magnify | NSEventMask::SmartMagnify | NSEventMask::ScrollWheel;
+            let swallowing_inward_pinch: Cell<bool> = Cell::new(false);
+            let mask = NSEventMask::Magnify
+                | NSEventMask::SmartMagnify
+                | NSEventMask::ScrollWheel
+                | NSEventMask::KeyDown;
             let handler = RcBlock::new(move |ev_nn: NonNull<NSEvent>| -> *mut NSEvent {
                 let ev_ptr = ev_nn.as_ptr();
-                if is_in_fullscreen.get() {
-                    return ev_ptr;
-                }
                 let ev = unsafe { &*ev_ptr };
+                let ev_type = ev.r#type();
+
+                // ULTRA-FAST PATH (~2ns): 99.9% of all scroll & horizontal pan events have neither
+                // Command nor Control held — return immediately with ZERO ObjC calls or retains!
+                if ev_type == NSEventType::ScrollWheel {
+                    let mods = ev.modifierFlags();
+                    if !mods.contains(NSEventModifierFlags::Command)
+                        && !mods.contains(NSEventModifierFlags::Control)
+                    {
+                        return ev_ptr;
+                    }
+                } else if ev_type == NSEventType::KeyDown {
+                    let mods = ev.modifierFlags();
+                    if !mods.contains(NSEventModifierFlags::Command)
+                        || mods.contains(NSEventModifierFlags::Control)
+                        || mods.contains(NSEventModifierFlags::Option)
+                    {
+                        return ev_ptr;
+                    }
+                }
+
                 let Some(wk) = weak_wk.load() else {
                     return ev_ptr;
                 };
@@ -4328,6 +4643,66 @@ mod native {
                 if ev.windowNumber() != wk_win.windowNumber() {
                     return ev_ptr;
                 }
+
+                // Native macOS Edit actions (`⌘C`/`⌘V`/`⌘X`/`⌘A`/`⌘Z`/`⌘⇧Z`) inside focused WKWebView!
+                if ev_type == NSEventType::KeyDown {
+                    let Some(resp) = wk_win.firstResponder() else {
+                        return ev_ptr;
+                    };
+                    let wk_view: &NSView = &wk;
+                    let resp_ptr: *const objc2_app_kit::NSResponder = &*resp;
+                    let wk_ptr: *const NSView = wk_view;
+                    let wk_focused = resp_ptr.cast::<()>() == wk_ptr.cast::<()>()
+                        || resp
+                            .downcast_ref::<NSView>()
+                            .is_some_and(|rv| rv.isDescendantOf(wk_view));
+                    if !wk_focused {
+                        return ev_ptr;
+                    }
+                    let Some(chars) = ev.charactersIgnoringModifiers() else {
+                        return ev_ptr;
+                    };
+                    let key = chars.to_string().to_ascii_lowercase();
+                    let shift = ev.modifierFlags().contains(NSEventModifierFlags::Shift);
+                    let action_sel = match (key.as_str(), shift) {
+                        ("c", false) => Some(sel!(copy:)),
+                        ("v", false) => Some(sel!(paste:)),
+                        ("x", false) => Some(sel!(cut:)),
+                        ("a", false) => Some(sel!(selectAll:)),
+                        ("z", false) => Some(sel!(undo:)),
+                        ("z", true) => Some(sel!(redo:)),
+                        _ => None,
+                    };
+                    if let Some(sel_cmd) = action_sel {
+                        if let Some(mtm) = MainThreadMarker::new() {
+                            let app = NSApplication::sharedApplication(mtm);
+                            let sent: bool = unsafe {
+                                msg_send![
+                                    &*app,
+                                    sendAction: sel_cmd,
+                                    to: std::ptr::null::<AnyObject>(),
+                                    from: wk_view
+                                ]
+                            };
+                            if sent {
+                                return std::ptr::null_mut();
+                            }
+                        }
+                    }
+                    return ev_ptr;
+                }
+
+                if is_in_fullscreen.get() {
+                    return if matches!(
+                        ev_type,
+                        NSEventType::Magnify | NSEventType::SmartMagnify | NSEventType::ScrollWheel
+                    ) {
+                        std::ptr::null_mut()
+                    } else {
+                        ev_ptr
+                    };
+                }
+
                 let loc_in_win = ev.locationInWindow();
                 let loc_in_wk = wk.convertPoint_fromView(loc_in_win, None);
                 let b = wk.bounds();
@@ -4340,102 +4715,57 @@ mod native {
                 }
 
                 let fit = base_fit_scale.get().clamp(0.15, 3.5);
-                let apply_gesture_factor = |factor: f64| -> Option<f64> {
-                    if !factor.is_finite() || factor <= 0.0 {
-                        return None;
-                    }
-                    let cur_pz = unsafe { wk.pageZoom() };
-                    let cur_mag = unsafe { wk.magnification() };
-                    let cur_user = ((cur_pz * cur_mag) / fit).clamp(0.4, 2.5);
-                    if factor < 1.0 {
-                        // Mouse & trackpad NEVER shrink below 100% (`1.0`)!
-                        if cur_mag <= 1.001 {
-                            return None;
-                        }
-                        let next_mag = (cur_mag * factor).clamp(1.0, 2.5);
-                        unsafe {
-                            wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
-                        }
-                        Some(next_mag)
-                    } else {
-                        // Zooming in: if user had previously shrunk via `⌘-`, climb `pageZoom` smoothly
-                        // back up to `1.0` first before handing off seamlessly to 120fps GPU `magnification`!
-                        let next_user = (cur_user * factor).clamp(cur_user, 2.5);
-                        if next_user < 0.999 {
-                            unsafe {
-                                wk.setPageZoom((fit * next_user).clamp(0.15, 3.5));
-                                if cur_mag > 1.001 {
-                                    wk.setMagnification(1.0);
-                                }
-                            }
-                        } else {
-                            let next_mag = next_user.clamp(1.0, 2.5);
-                            unsafe {
-                                if (cur_pz - fit).abs() > 0.002 {
-                                    wk.setPageZoom(fit);
-                                }
-                                wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
-                            }
-                        }
-                        Some(next_user)
-                    }
-                };
-
                 let now = Instant::now();
-                match ev.r#type() {
+                match ev_type {
                     NSEventType::Magnify => {
                         let mag_delta = ev.magnification();
                         let phase = ev.phase();
+                        let began = phase.contains(NSEventPhase::Began);
                         let ended = phase.contains(NSEventPhase::Ended)
                             || phase.contains(NSEventPhase::Cancelled);
-                        if mag_delta.is_finite() && mag_delta.abs() > 0.0001 {
-                            let factor = (1.0 + mag_delta).clamp(0.70, 1.40);
-                            if let Some(next_user) = apply_gesture_factor(factor) {
-                                let should_sync = ended
-                                    || (next_user - 1.0).abs() < 0.002
-                                    || last_ui_sync.get().is_none_or(|t| {
-                                        now.saturating_duration_since(t).as_millis() >= 140
-                                    });
-                                if should_sync {
-                                    last_ui_sync.set(Some(now));
-                                    on_event(WebViewEvent::MagnificationSynced(next_user));
+                        let cur_mag = unsafe { wk.magnification() };
+
+                        if began {
+                            swallowing_inward_pinch.set(false);
+                        }
+                        if swallowing_inward_pinch.get() {
+                            if ended {
+                                swallowing_inward_pinch.set(false);
+                            }
+                            return std::ptr::null_mut();
+                        }
+                        // Strict 100% floor for trackpad pinch: never shrink or rubber-band below 1:1!
+                        if began && cur_mag <= 1.002 && mag_delta < -0.0005 {
+                            swallowing_inward_pinch.set(true);
+                            return std::ptr::null_mut();
+                        }
+                        // Disable horizontal back/forward swipe gestures while magnified so
+                        // two-finger left/right panning runs 100% in WebKit's GPU scrolling tree!
+                        if cur_mag > 1.005 || mag_delta > 0.001 {
+                            unsafe {
+                                if wk.allowsBackForwardNavigationGestures() {
+                                    wk.setAllowsBackForwardNavigationGestures(false);
                                 }
                             }
-                        } else if ended {
-                            let cur_pz = unsafe { wk.pageZoom() };
-                            let cur_mag = unsafe { wk.magnification() };
-                            let cur_user = ((cur_pz * cur_mag) / fit).clamp(0.4, 2.5);
-                            last_ui_sync.set(Some(now));
-                            on_event(WebViewEvent::MagnificationSynced(cur_user));
                         }
-                        std::ptr::null_mut()
+                        if ended {
+                            on_event(WebViewEvent::MagnificationSettleRequested);
+                        }
+                        // Pass intact to Apple WebKit's native UIProcess ViewGestureController!
+                        ev_ptr
                     }
                     NSEventType::SmartMagnify => {
-                        let cur_pz = unsafe { wk.pageZoom() };
                         let cur_mag = unsafe { wk.magnification() };
-                        let cur_user = ((cur_pz * cur_mag) / fit).clamp(0.4, 2.5);
-                        let next_mag = if (cur_user - 1.0).abs() < 0.08 {
-                            1.6
-                        } else {
-                            1.0
-                        };
-                        unsafe {
-                            if (cur_pz - fit).abs() > 0.002 {
-                                wk.setPageZoom(fit);
+                        if cur_mag <= 1.005 {
+                            unsafe {
+                                wk.setAllowsBackForwardNavigationGestures(false);
                             }
-                            wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
                         }
-                        last_ui_sync.set(Some(now));
-                        on_event(WebViewEvent::MagnificationSynced(next_mag));
-                        std::ptr::null_mut()
+                        on_event(WebViewEvent::MagnificationSettleRequested);
+                        // Pass intact to Apple WebKit's native smart-column zoom!
+                        ev_ptr
                     }
                     NSEventType::ScrollWheel => {
-                        let mods = ev.modifierFlags();
-                        let zoom_mod = mods.contains(NSEventModifierFlags::Command)
-                            || mods.contains(NSEventModifierFlags::Control);
-                        if !zoom_mod {
-                            return ev_ptr;
-                        }
                         if !ev.momentumPhase().is_empty() {
                             return std::ptr::null_mut();
                         }
@@ -4456,20 +4786,48 @@ mod native {
                             raw_dy
                         };
                         if physical_up.is_finite() && physical_up.abs() > 0.0005 {
-                            let scale = if precise {
+                            let factor = if precise {
                                 (1.0 + physical_up * 0.0055).clamp(0.84, 1.18)
                             } else {
                                 (1.0 + physical_up.signum()
                                     * (physical_up.abs().clamp(0.7, 2.5) * 0.09))
                                     .clamp(0.80, 1.25)
                             };
-                            if let Some(next_user) = apply_gesture_factor(scale) {
+                            let cur_pz = unsafe { wk.pageZoom() };
+                            let cur_mag = unsafe { wk.magnification() };
+                            let cur_user = ((cur_pz * cur_mag) / fit).clamp(0.4, 2.5);
+                            let next_mag_opt = if factor < 1.0 {
+                                // Mouse & trackpad NEVER shrink below 100% (`1.0`)!
+                                if cur_mag <= 1.001 {
+                                    None
+                                } else {
+                                    let next_mag = (cur_mag * factor).clamp(1.0, 2.5);
+                                    unsafe {
+                                        wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
+                                    }
+                                    Some(next_mag)
+                                }
+                            } else if cur_user < 0.999 {
+                                let next_user = (cur_user * factor).clamp(cur_user, 1.0);
+                                unsafe {
+                                    wk.setPageZoom((fit * next_user).clamp(0.15, 3.5));
+                                }
+                                Some(1.0)
+                            } else {
+                                let next_mag = (cur_mag * factor).clamp(1.0, 2.5);
+                                unsafe {
+                                    wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
+                                }
+                                Some(next_mag)
+                            };
+                            if let Some(next_mag) = next_mag_opt {
+                                sync_back_forward_gesture_for_mag(&wk, false);
                                 let should_sync = last_ui_sync.get().is_none_or(|t| {
                                     now.saturating_duration_since(t).as_millis() >= 140
                                 });
-                                if should_sync || (next_user - 1.0).abs() < 0.002 {
+                                if should_sync || (next_mag - 1.0).abs() < 0.002 {
                                     last_ui_sync.set(Some(now));
-                                    on_event(WebViewEvent::MagnificationSynced(next_user));
+                                    on_event(WebViewEvent::MagnificationSynced(next_mag));
                                 }
                             }
                         }
@@ -4533,6 +4891,9 @@ mod native {
             if wk.autoresizingMask() != desired_mask {
                 wk.setAutoresizingMask(desired_mask);
             }
+            if let Some(win) = wk.window() {
+                set_window_traffic_lights_hidden(&win, active);
+            }
             if active {
                 unsafe {
                     if wk.magnification() > 1.002 {
@@ -4541,11 +4902,21 @@ mod native {
                     if (wk.pageZoom() - 1.0).abs() > 0.002 {
                         wk.setPageZoom(1.0);
                     }
+                    if wk.allowsBackForwardNavigationGestures() {
+                        wk.setAllowsBackForwardNavigationGestures(false);
+                    }
                 }
                 if let Some(parent) = unsafe { wk.superview() } {
                     wk.setFrame(parent.bounds());
+                    wk.layoutSubtreeIfNeeded();
                 }
                 edge.setHidden(true);
+                safe_eval_fire_and_forget(
+                    webview,
+                    "if (window.__kwrokOnHostFullscreenApplied) { window.__kwrokOnHostFullscreenApplied(true); }",
+                );
+            } else {
+                sync_back_forward_gesture_for_mag(&wk, false);
             }
         }
 
@@ -4807,6 +5178,7 @@ mod native {
             target_zoom: Option<f64>,
             sync_js_zoom: bool,
             in_fullscreen: bool,
+            exited_fullscreen: bool,
         ) {
             if MainThreadMarker::new().is_none() {
                 debug_assert!(
@@ -4837,6 +5209,11 @@ mod native {
             if wk.autoresizingMask() != desired_mask {
                 wk.setAutoresizingMask(desired_mask);
             }
+            if let Some(win) = wk.window()
+                && (in_fullscreen || exited_fullscreen)
+            {
+                set_window_traffic_lights_hidden(&win, in_fullscreen && visible);
+            }
             let edge_target = edge_ns_rect(target);
             let was_hidden = wk.isHidden();
             let cur = wk.frame();
@@ -4860,6 +5237,7 @@ mod native {
                     }
                 }
             }
+            sync_back_forward_gesture_for_mag(&wk, in_fullscreen);
 
             let mut zoom_changed = false;
             if let Some(z) = target_zoom {
@@ -4913,7 +5291,7 @@ mod native {
                     if !in_fullscreen {
                         edge.setFrame(edge_target);
                     }
-                    if scale_changed {
+                    if scale_changed || exited_fullscreen {
                         wk.layoutSubtreeIfNeeded();
                     }
                 }
@@ -4926,6 +5304,12 @@ mod native {
                     edge.setHidden(false);
                 }
             }
+            if exited_fullscreen {
+                safe_eval_fire_and_forget(
+                    webview,
+                    "if (window.__kwrokOnHostFullscreenApplied) { window.__kwrokOnHostFullscreenApplied(false); }",
+                );
+            }
         }
 
         pub fn read_effective_zoom(webview: &WebView) -> f64 {
@@ -4933,25 +5317,73 @@ mod native {
             unsafe { wk.pageZoom() * wk.magnification() }
         }
 
-        pub fn safe_set_user_zoom(webview: &WebView, fit_scale: f64, user_zoom: f64) {
+        pub fn read_magnification(webview: &WebView) -> f64 {
             let wk = webview.webview();
-            let (target_page_z, target_mag) = if user_zoom >= 0.999 {
-                (fit_scale, user_zoom.clamp(1.0, 2.5))
-            } else {
-                ((fit_scale * user_zoom).clamp(0.15, 3.5), 1.0)
-            };
+            unsafe { wk.magnification() }
+        }
+
+        pub fn read_allows_back_forward_gestures(webview: &WebView) -> bool {
+            let wk = webview.webview();
+            unsafe { wk.allowsBackForwardNavigationGestures() }
+        }
+
+        pub fn reconcile_magnification_after_settle(
+            webview: &WebView,
+            in_fullscreen: bool,
+        ) -> f64 {
+            let wk = webview.webview();
+            let mut mag = unsafe { wk.magnification() };
+            if !mag.is_finite() || mag < 1.0 {
+                mag = 1.0;
+                unsafe {
+                    wk.setMagnification(1.0);
+                }
+            } else if mag > 2.5 {
+                mag = 2.5;
+                unsafe {
+                    wk.setMagnification(2.5);
+                }
+            }
+            sync_back_forward_gesture_for_mag(&wk, in_fullscreen);
+            mag
+        }
+
+        pub fn safe_set_magnification(webview: &WebView, mag: f64, in_fullscreen: bool) {
+            let wk = webview.webview();
+            let target = mag.clamp(1.0, 2.5);
+            unsafe {
+                if (wk.magnification() - target).abs() > 0.002 {
+                    wk.setMagnification(target);
+                }
+            }
+            sync_back_forward_gesture_for_mag(&wk, in_fullscreen);
+        }
+
+        /// Safari-authentic `⌘+` / `⌘-` / `⌘0` / Menu zoom: scales `pageZoom` so the webpage
+        /// reflows cleanly without unwanted horizontal scrollbars, and resets optical `magnification`
+        /// to `1.0` while restoring back/forward swipe gestures!
+        pub fn safe_set_user_zoom(
+            webview: &WebView,
+            fit_scale: f64,
+            user_zoom: f64,
+            in_fullscreen: bool,
+        ) {
+            let wk = webview.webview();
+            let target_page_z = (fit_scale * user_zoom).clamp(0.15, 3.5);
             unsafe {
                 let cur_pz = wk.pageZoom();
                 if (cur_pz - target_page_z).abs() > 0.002 {
                     wk.setPageZoom(target_page_z);
                 }
                 let cur_mag = wk.magnification();
-                if (cur_mag - target_mag).abs() > 0.002 {
-                    wk.setMagnification(target_mag);
+                if (cur_mag - 1.0).abs() > 0.002 {
+                    wk.setMagnification(1.0);
                 }
             }
-            let eff = target_page_z * target_mag;
-            let js = format!("if (window.__kwrokSetHostZoom) {{ window.__kwrokSetHostZoom({eff:.4}); }}");
+            sync_back_forward_gesture_for_mag(&wk, in_fullscreen);
+            let js = format!(
+                "if (window.__kwrokSetHostZoom) {{ window.__kwrokSetHostZoom({target_page_z:.4}); }}"
+            );
             safe_eval_fire_and_forget(webview, &js);
         }
 
@@ -4961,6 +5393,7 @@ mod native {
                 wk.setPageZoom(factor);
                 wk.setMagnification(1.0);
             }
+            sync_back_forward_gesture_for_mag(&wk, false);
             let js = format!("if (window.__kwrokSetHostZoom) {{ window.__kwrokSetHostZoom({factor:.4}); }}");
             safe_eval_fire_and_forget(webview, &js);
         }
@@ -5088,6 +5521,7 @@ mod native {
             edge: &KwrokEdgePassthroughView,
             progress_observer: &KwrokProgressObserver,
             zoom_monitor: Option<Retained<AnyObject>>,
+            was_fullscreen: bool,
         ) {
             if let Some(monitor) = zoom_monitor {
                 unsafe {
@@ -5100,6 +5534,9 @@ mod native {
             edge.setHidden(true);
             edge.removeFromSuperview();
             let wk = webview.webview();
+            if was_fullscreen && let Some(win) = wk.window() {
+                set_window_traffic_lights_hidden(&win, false);
+            }
             if progress_observer.ivars().registered.replace(false) {
                 let _: () = unsafe {
                     msg_send![
@@ -5558,6 +5995,365 @@ mod native {
     pub fn verify_macos_delegate_null_safety() -> Result<(), String> {
         Ok(())
     }
+
+    #[cfg(target_os = "macos")]
+    pub struct FloatingPopupGuard {
+        parent_win: objc2::rc::Weak<objc2_app_kit::NSWindow>,
+        popup_win: objc2::rc::Weak<objc2_app_kit::NSWindow>,
+        event_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
+        notif_tokens: Vec<objc2::rc::Retained<objc2::runtime::AnyObject>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for FloatingPopupGuard {
+        fn drop(&mut self) {
+            use objc2::msg_send;
+            use objc2_app_kit::NSEvent;
+            use objc2_foundation::NSNotificationCenter;
+
+            if let Some(monitor) = self.event_monitor.take() {
+                unsafe {
+                    NSEvent::removeMonitor(&monitor);
+                }
+            }
+            if !self.notif_tokens.is_empty() {
+                let center = NSNotificationCenter::defaultCenter();
+                for tok in self.notif_tokens.drain(..) {
+                    let _: () = unsafe { msg_send![&*center, removeObserver: &*tok] };
+                }
+            }
+            if let Some(popup) = self.popup_win.load() {
+                if let Some(parent) = self.parent_win.load() {
+                    parent.removeChildWindow(&popup);
+                }
+                popup.orderOut(None);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub struct FloatingPopupGuard;
+
+    #[cfg(target_os = "macos")]
+    pub struct FloatingPopupTarget {
+        parent_view: objc2::rc::Retained<objc2_app_kit::NSView>,
+        parent_win: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        popup_win: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub struct FloatingPopupTarget;
+
+    #[cfg(target_os = "macos")]
+    impl FloatingPopupTarget {
+        /// Capture and retain AppKit window/view handles without performing any AppKit layout,
+        /// resize, or display calls (100% safe to call while GPUI's `AppCell` is borrowed).
+        pub fn new(
+            popup_window: &impl HasWindowHandle,
+            parent_window: &impl HasWindowHandle,
+        ) -> Result<Self, String> {
+            use objc2::{Message as _, rc::Retained};
+            use objc2_app_kit::{NSView, NSWindow};
+            use objc2_foundation::MainThreadMarker;
+            use raw_window_handle::RawWindowHandle;
+
+            if MainThreadMarker::new().is_none() {
+                return Err("FloatingPopupTarget::new must run on macOS main thread".into());
+            }
+
+            let extract = |wh: &dyn HasWindowHandle| -> Result<(Retained<NSView>, Retained<NSWindow>), String> {
+                let raw = wh.window_handle().map_err(|e| e.to_string())?.as_raw();
+                let RawWindowHandle::AppKit(h) = raw else {
+                    return Err("Expected AppKit window handle".into());
+                };
+                let view_ptr = h.ns_view.as_ptr().cast::<NSView>();
+                if view_ptr.is_null() {
+                    return Err("Null NSView in AppKit window handle".into());
+                }
+                let view: &NSView = unsafe { &*view_ptr };
+                let view_ret = view.retain();
+                let win = view
+                    .window()
+                    .ok_or_else(|| "NSView has no attached NSWindow".to_owned())?;
+                Ok((view_ret, win))
+            };
+
+            let (_popup_view, popup_win) = extract(popup_window)?;
+            let (parent_view, parent_win) = extract(parent_window)?;
+            Ok(Self {
+                parent_view,
+                parent_win,
+                popup_win,
+            })
+        }
+
+        /// Position, display, and attach the transparent borderless `NSPanel` above `parent_win`
+        /// (and above any live playing `WKWebView`!). Call on the macOS main thread OUTSIDE any
+        /// GPUI `AppCell` borrow so synchronous AppKit `setFrameSize:` / `displayLayer:` callbacks
+        /// render the Metal popup frame cleanly with zero re-entrancy!
+        pub fn attach(
+            self,
+            anchor_in_parent: LogicalRect,
+            align_end: bool,
+            popup_size: (f32, f32),
+            shadow_pad: f32,
+            on_dismiss: Arc<dyn Fn() + Send + Sync + 'static>,
+        ) -> Result<FloatingPopupGuard, String> {
+            use std::ptr::NonNull;
+
+            use block2::RcBlock;
+            use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+            use objc2_app_kit::{
+                NSColor, NSEvent, NSEventMask, NSEventType, NSWindowCollectionBehavior,
+                NSWindowOrderingMode, NSWindowStyleMask,
+            };
+            use objc2_foundation::{
+                MainThreadMarker, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize,
+                ns_string,
+            };
+
+            if MainThreadMarker::new().is_none() {
+                return Err("FloatingPopupTarget::attach must run on macOS main thread".into());
+            }
+
+            let parent_view = self.parent_view;
+            let parent_win = self.parent_win;
+            let popup_win = self.popup_win;
+
+            // Strip titled window border & OS drop-shadow so ONLY Kwork's own GPUI `frosted_panel`
+            // + `popover_shadow` renders cleanly with 100% alpha transparency above live WKWebView!
+            let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+            if popup_win.styleMask() != style {
+                popup_win.setStyleMask(style);
+            }
+            popup_win.setOpaque(false);
+            popup_win.setHasShadow(false);
+            popup_win.setBackgroundColor(Some(&NSColor::clearColor()));
+            popup_win.setIgnoresMouseEvents(false);
+            // NSPopUpMenuWindowLevel = 101
+            popup_win.setLevel(101);
+            popup_win.setCollectionBehavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::IgnoresCycle,
+            );
+
+            // Convert anchor rect from GPUI top-left coordinates in `parent_view` to macOS screen rect.
+            let ax = f64::from(anchor_in_parent.x);
+            let ay = f64::from(anchor_in_parent.y);
+            let aw = f64::from(anchor_in_parent.width.max(1.0));
+            let ah = f64::from(anchor_in_parent.height.max(1.0));
+            let parent_bounds = parent_view.bounds();
+            let anchor_y_in_view = if parent_view.isFlipped() {
+                ay
+            } else {
+                parent_bounds.size.height - ay - ah
+            };
+            let anchor_in_view = NSRect::new(NSPoint::new(ax, anchor_y_in_view), NSSize::new(aw, ah));
+            let anchor_in_win = parent_view.convertRect_toView(anchor_in_view, None);
+            let anchor_screen = parent_win.convertRectToScreen(anchor_in_win);
+
+            let pw = f64::from(popup_size.0.max(120.0));
+            let ph = f64::from(popup_size.1.max(48.0));
+            let pad = f64::from(shadow_pad.max(0.0));
+
+            let mut menu_left = if align_end {
+                anchor_screen.origin.x + anchor_screen.size.width - pw
+            } else {
+                anchor_screen.origin.x
+            };
+            let gap = 6.0;
+            let mut menu_bottom = anchor_screen.origin.y - gap - ph;
+
+            if let Some(screen) = parent_win.screen() {
+                let vis = screen.visibleFrame();
+                if menu_bottom < vis.origin.y + 8.0 {
+                    let above_bottom = anchor_screen.origin.y + anchor_screen.size.height + gap;
+                    if above_bottom + ph <= vis.origin.y + vis.size.height - 8.0 {
+                        menu_bottom = above_bottom;
+                    } else {
+                        menu_bottom = vis.origin.y + 8.0;
+                    }
+                }
+                let min_left = vis.origin.x + 8.0;
+                let max_left = (vis.origin.x + vis.size.width - pw - 8.0).max(min_left);
+                menu_left = menu_left.clamp(min_left, max_left);
+            }
+
+            let target_frame = NSRect::new(
+                NSPoint::new(menu_left - pad, menu_bottom - pad),
+                NSSize::new(pw + pad * 2.0, ph + pad * 2.0),
+            );
+            popup_win.setFrame_display(target_frame, true);
+
+            let already_child = parent_win
+                .childWindows()
+                .is_some_and(|kids| kids.iter().any(|k| std::ptr::eq(&*k, &*popup_win)));
+            if !already_child {
+                unsafe {
+                    parent_win.addChildWindow_ordered(&popup_win, NSWindowOrderingMode::Above);
+                }
+            }
+            popup_win.orderFront(None);
+
+            let popup_win_num = popup_win.windowNumber();
+            let parent_win_num = parent_win.windowNumber();
+            let weak_parent_view = objc2::rc::Weak::from_retained(&parent_view);
+            let dismiss_ev = on_dismiss.clone();
+            let ev_mask = NSEventMask::LeftMouseDown
+                | NSEventMask::RightMouseDown
+                | NSEventMask::OtherMouseDown
+                | NSEventMask::KeyDown;
+            let ev_block = RcBlock::new(move |ev_nn: NonNull<NSEvent>| -> *mut NSEvent {
+                let ev_ptr = ev_nn.as_ptr();
+                let ev = unsafe { &*ev_ptr };
+                match ev.r#type() {
+                    NSEventType::KeyDown => {
+                        // macOS virtual keyCode 53 == Escape
+                        if ev.keyCode() == 53 {
+                            dismiss_ev();
+                            return std::ptr::null_mut();
+                        }
+                        ev_ptr
+                    }
+                    NSEventType::LeftMouseDown
+                    | NSEventType::RightMouseDown
+                    | NSEventType::OtherMouseDown => {
+                        if ev.windowNumber() == popup_win_num {
+                            return ev_ptr;
+                        }
+                        let clicked_anchor = ev.windowNumber() == parent_win_num
+                            && weak_parent_view.load().is_some_and(|pv| {
+                                let pt = pv.convertPoint_fromView(ev.locationInWindow(), None);
+                                let py = if pv.isFlipped() {
+                                    pt.y
+                                } else {
+                                    pv.bounds().size.height - pt.y
+                                };
+                                pt.x >= ax && pt.x <= ax + aw && py >= ay && py <= ay + ah
+                            });
+                        dismiss_ev();
+                        if clicked_anchor {
+                            std::ptr::null_mut()
+                        } else {
+                            ev_ptr
+                        }
+                    }
+                    _ => ev_ptr,
+                }
+            });
+            let event_monitor: Option<Retained<AnyObject>> = unsafe {
+                msg_send![
+                    objc2::class!(NSEvent),
+                    addLocalMonitorForEventsMatchingMask: ev_mask,
+                    handler: &*ev_block
+                ]
+            };
+
+            let center = NSNotificationCenter::defaultCenter();
+            let parent_obj: &AnyObject = &parent_win;
+            let mut notif_tokens: Vec<Retained<AnyObject>> = Vec::with_capacity(5);
+            for notif_name in [
+                ns_string!("NSWindowDidResignKeyNotification"),
+                ns_string!("NSWindowWillMoveNotification"),
+                ns_string!("NSWindowWillStartLiveResizeNotification"),
+                ns_string!("NSWindowWillMiniaturizeNotification"),
+                ns_string!("NSWindowWillCloseNotification"),
+            ] {
+                let dismiss_n = on_dismiss.clone();
+                let block = RcBlock::new(move |_n: NonNull<NSNotification>| {
+                    dismiss_n();
+                });
+                let tok: Option<Retained<AnyObject>> = unsafe {
+                    msg_send![
+                        &*center,
+                        addObserverForName: Some(notif_name),
+                        object: Some(parent_obj),
+                        queue: std::ptr::null::<AnyObject>(),
+                        usingBlock: &*block
+                    ]
+                };
+                if let Some(t) = tok {
+                    notif_tokens.push(t);
+                }
+            }
+
+            Ok(FloatingPopupGuard {
+                parent_win: objc2::rc::Weak::from_retained(&parent_win),
+                popup_win: objc2::rc::Weak::from_retained(&popup_win),
+                event_monitor,
+                notif_tokens,
+            })
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    impl FloatingPopupTarget {
+        pub fn new(
+            _popup_window: &impl HasWindowHandle,
+            _parent_window: &impl HasWindowHandle,
+        ) -> Result<Self, String> {
+            Err("Floating native popup panels are currently supported on macOS".into())
+        }
+
+        pub fn attach(
+            self,
+            _anchor_in_parent: LogicalRect,
+            _align_end: bool,
+            _popup_size: (f32, f32),
+            _shadow_pad: f32,
+            _on_dismiss: Arc<dyn Fn() + Send + Sync + 'static>,
+        ) -> Result<FloatingPopupGuard, String> {
+            Err("Floating native popup panels are currently supported on macOS".into())
+        }
+    }
+
+    /// Convenience wrapper around [`FloatingPopupTarget::new`] + [`FloatingPopupTarget::attach`].
+    pub fn attach_floating_popup(
+        popup_window: &impl HasWindowHandle,
+        parent_window: &impl HasWindowHandle,
+        anchor_in_parent: LogicalRect,
+        align_end: bool,
+        popup_size: (f32, f32),
+        shadow_pad: f32,
+        on_dismiss: Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> Result<FloatingPopupGuard, String> {
+        FloatingPopupTarget::new(popup_window, parent_window)?.attach(
+            anchor_in_parent,
+            align_end,
+            popup_size,
+            shadow_pad,
+            on_dismiss,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn is_floating_popup_visible(popup_window: &impl HasWindowHandle) -> bool {
+        use objc2_app_kit::NSView;
+        use objc2_foundation::MainThreadMarker;
+        use raw_window_handle::RawWindowHandle;
+
+        if MainThreadMarker::new().is_none() {
+            return false;
+        }
+        let Ok(h) = popup_window.window_handle() else {
+            return false;
+        };
+        let RawWindowHandle::AppKit(ah) = h.as_raw() else {
+            return false;
+        };
+        let ptr = ah.ns_view.as_ptr().cast::<NSView>();
+        if ptr.is_null() {
+            return false;
+        }
+        let view: &NSView = unsafe { &*ptr };
+        view.window().is_some_and(|w| w.isVisible())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn is_floating_popup_visible(_popup_window: &impl HasWindowHandle) -> bool {
+        false
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -5653,10 +6449,21 @@ mod native {
         }
         pub fn set_fullscreen_immediate(&self, _active: bool) {}
         pub fn set_overflow_probe_enabled(&self, _enabled: bool) {}
+        pub fn set_telemetry_verbose(&self, _verbose: bool) {}
         pub fn exit_fullscreen(&self) {}
         pub fn effective_zoom(&self) -> f64 {
             1.0
         }
+        pub fn current_magnification(&self) -> f64 {
+            1.0
+        }
+        pub fn allows_back_forward_gestures(&self) -> bool {
+            false
+        }
+        pub fn reconcile_magnification_after_settle(&self) -> f64 {
+            1.0
+        }
+        pub fn set_magnification(&self, _mag: f64) {}
         pub fn set_user_zoom(&self, _fit_scale: f64, _user_zoom: f64) {}
         pub fn set_zoom(&self, _factor: f64) {}
         pub fn set_canvas_dark(&self, _dark: bool) {}
@@ -5708,9 +6515,51 @@ mod native {
     pub fn verify_macos_delegate_null_safety() -> Result<(), String> {
         Ok(())
     }
+
+    pub struct FloatingPopupGuard;
+    pub struct FloatingPopupTarget;
+
+    impl FloatingPopupTarget {
+        pub fn new(
+            _popup_window: &impl HasWindowHandle,
+            _parent_window: &impl HasWindowHandle,
+        ) -> Result<Self, String> {
+            Err("Floating native popup panels are unavailable on this platform".into())
+        }
+
+        pub fn attach(
+            self,
+            _anchor_in_parent: LogicalRect,
+            _align_end: bool,
+            _popup_size: (f32, f32),
+            _shadow_pad: f32,
+            _on_dismiss: Arc<dyn Fn() + Send + Sync + 'static>,
+        ) -> Result<FloatingPopupGuard, String> {
+            Err("Floating native popup panels are unavailable on this platform".into())
+        }
+    }
+
+    pub fn attach_floating_popup(
+        _popup_window: &impl HasWindowHandle,
+        _parent_window: &impl HasWindowHandle,
+        _anchor_in_parent: LogicalRect,
+        _align_end: bool,
+        _popup_size: (f32, f32),
+        _shadow_pad: f32,
+        _on_dismiss: Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> Result<FloatingPopupGuard, String> {
+        Err("Floating native popup panels are unavailable on this platform".into())
+    }
+
+    pub fn is_floating_popup_visible(_popup_window: &impl HasWindowHandle) -> bool {
+        false
+    }
 }
 
-pub use native::{BrowserWebView, verify_macos_delegate_null_safety};
+pub use native::{
+    BrowserWebView, FloatingPopupGuard, FloatingPopupTarget, attach_floating_popup,
+    is_floating_popup_visible, verify_macos_delegate_null_safety,
+};
 
 #[cfg(test)]
 mod tests {

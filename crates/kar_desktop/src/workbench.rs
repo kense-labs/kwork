@@ -863,6 +863,7 @@ impl KarWorkbench {
             if this.follow_system_appearance {
                 this.theme_mode = crate::system_theme(window.appearance());
                 crate::apply_theme_and_typography(this.theme_mode, &this.prefs, cx);
+                this.refresh_browser_floating_popup(cx);
                 cx.notify();
             }
         })
@@ -1920,7 +1921,18 @@ impl KarWorkbench {
                 quit_tx.closed().await;
             }
         }).detach();
-        cx.on_release(|this, _| this.bridge.send(KarCommand::Shutdown)).detach();
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak_close.update(cx, |this, cx| {
+                this.teardown_browser_floating_popup(cx);
+            });
+            true
+        });
+        cx.on_release(|this, cx| {
+            this.teardown_browser_floating_popup(cx);
+            this.bridge.send(KarCommand::Shutdown);
+        })
+        .detach();
 
         let rx = bridge.rx;
         cx.spawn_in(window, async move |weak, cx| {
@@ -2201,6 +2213,7 @@ impl KarWorkbench {
             },
         );
         crate::apply_theme_and_typography(mode, &self.prefs, cx);
+        self.refresh_browser_floating_popup(cx);
         cx.notify();
     }
 
@@ -2397,11 +2410,39 @@ impl KarWorkbench {
     /// Open a menu, or close it if it is the one already open.
     pub fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.open_menu = (self.open_menu != Some(menu)).then_some(menu);
+        if self.open_menu != self.browser.popup_active_menu {
+            self.dismiss_browser_floating_popup();
+        }
+        cx.notify();
+    }
+
+    /// Window-aware menu toggle that immediately presents Browser dropdowns in Kwork's native
+    /// borderless `WindowKind::PopUp` child panel above live `WKWebView` (zero video freeze!).
+    pub fn toggle_menu_in_window(
+        &mut self,
+        menu: Menu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_menu == Some(menu) {
+            self.open_menu = None;
+            self.dismiss_browser_floating_popup();
+        } else {
+            self.open_menu = Some(menu);
+            if self.menu_uses_browser_floating_popup(menu) {
+                self.present_browser_floating_popup(menu, window, cx);
+            } else {
+                self.dismiss_browser_floating_popup();
+            }
+        }
         cx.notify();
     }
 
     pub fn close_menu(&mut self, cx: &mut Context<Self>) {
-        if self.open_menu.take().is_some() {
+        let had_popup = self.browser.popup_active_menu.is_some()
+            || self.browser.popup_guard.is_some();
+        self.dismiss_browser_floating_popup();
+        if self.open_menu.take().is_some() || had_popup {
             cx.notify();
         }
     }
@@ -2410,6 +2451,7 @@ impl KarWorkbench {
     pub(crate) fn dismiss_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         if self.open_menu == Some(menu) {
             self.open_menu = None;
+            self.dismiss_browser_floating_popup();
             cx.notify();
         }
     }
@@ -6125,6 +6167,19 @@ impl KarWorkbench {
                 }
                 "locale.toggle" => self.toggle_ui_locale(window, cx),
                 "chat.new" => self.start_new_chat(window, cx),
+                "chat.find"
+                    if self.main_stage_view == MainStageView::Conversation
+                        && self.right_surface == RightPaneSurface::Browser
+                        && self.layout_mode != WorkspaceLayoutMode::ChatFocus
+                        && !self.composer_editor.read(cx).focus.is_focused(window)
+                        && !self.chat_search_open
+                        && self
+                            .browser
+                            .active_tab()
+                            .is_some_and(|t| !t.url.is_empty() && t.webview.is_some()) =>
+                {
+                    self.open_browser_find_bar(window, cx);
+                }
                 "chat.find" if self.main_stage_view == MainStageView::Conversation
                     && (self.layout_mode == WorkspaceLayoutMode::ChatFocus
                         || self.focus_handle.contains_focused(window, cx)) =>
@@ -7530,6 +7585,7 @@ impl KarWorkbench {
         self.github_issue_sheet.open = false;
         self.logs_sheet_open = false;
         self.open_menu = None;
+        self.dismiss_browser_floating_popup();
         cx.notify();
     }
 
@@ -7929,25 +7985,46 @@ impl Render for KarWorkbench {
         let browser_mounted = show_doc
             && self.right_surface == RightPaneSurface::Browser
             && (video_fs || (!full_in_flight && (single_dock || dock_reveal > 0.96)));
-        let right_menu_active = self.open_menu.is_some_and(|m| {
-            single_dock
-                || matches!(
-                    m,
-                    Menu::DocAdd
-                        | Menu::DocMore
-                        | Menu::OfficeTabActions(_)
-                        | Menu::BrowserViewport
-                        | Menu::BrowserMore
-                        | Menu::BrowserTabActions(_)
-                )
-        });
+        let floating_menu_open = self
+            .open_menu
+            .is_some_and(|m| self.menu_uses_browser_floating_popup(m));
+        if !floating_menu_open && self.browser.popup_active_menu.is_some() {
+            self.dismiss_browser_floating_popup();
+        } else if floating_menu_open && self.browser.popup_active_menu != self.open_menu {
+            if let Some(menu) = self.open_menu {
+                self.browser.popup_active_menu = Some(menu);
+                cx.defer_in(window, move |wb, win, cx| {
+                    if wb.open_menu == Some(menu) && wb.menu_uses_browser_floating_popup(menu) {
+                        wb.present_browser_floating_popup(menu, win, cx);
+                    }
+                });
+            }
+        }
+        let right_menu_active = !floating_menu_open
+            && self.open_menu.is_some_and(|m| {
+                single_dock
+                    || matches!(
+                        m,
+                        Menu::DocAdd
+                            | Menu::DocMore
+                            | Menu::OfficeTabActions(_)
+                            | Menu::BrowserViewport
+                            | Menu::BrowserMore
+                            | Menu::BrowserTabActions(_)
+                    )
+            });
         let now_inst = Instant::now();
-        if self.right_menu_was_occluding && !right_menu_active {
+        if floating_menu_open {
+            self.right_menu_hold_until = None;
+            self.right_menu_was_occluding = false;
+        } else if self.right_menu_was_occluding && !right_menu_active {
             self.right_menu_hold_until = Some(now_inst + Duration::from_millis(124));
         } else if right_menu_active {
             self.right_menu_hold_until = None;
         }
-        self.right_menu_was_occluding = right_menu_active;
+        if !floating_menu_open {
+            self.right_menu_was_occluding = right_menu_active;
+        }
         let menu_exit_holding = if let Some(until) = self.right_menu_hold_until {
             if now_inst < until {
                 window.request_animation_frame();

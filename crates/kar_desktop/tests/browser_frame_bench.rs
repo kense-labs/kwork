@@ -438,8 +438,7 @@ fn run_macos_frame_bench() {
                         _ => Menu::BrowserTabActions(active_tid),
                     };
                     wb_ent.update(cx, |wb, cx| {
-                        wb.open_menu = Some(menu);
-                        cx.notify();
+                        wb.toggle_menu_in_window(menu, win, cx);
                     });
                     stats_menus.record(measure_frame(win, cx));
 
@@ -449,25 +448,22 @@ fn run_macos_frame_bench() {
                         } else if cycle % 6 == 3 {
                             wb.set_browser_viewport(BrowserViewportPreset::Fluid, cx);
                         } else {
-                            wb.open_menu = None;
-                            cx.notify();
+                            wb.close_menu(cx);
                         }
                     });
                     stats_menus.record(measure_frame(win, cx));
                 }
 
-                // 3B. Pitfall #3 Boundary Verification: Open menu -> Resize window while WKWebView is hidden -> Close menu -> Expire hold -> Verify Frame 0 of unhide!
+                // 3B. Pitfall #3 Boundary Verification: Open full-window overlay (Command Palette) -> Resize window while WKWebView is hidden -> Close overlay -> Verify Frame 0 of unhide!
                 wb_ent.update(cx, |wb, cx| {
                     wb.set_browser_viewport(BrowserViewportPreset::Fluid, cx);
-                    wb.open_menu = Some(Menu::BrowserViewport);
-                    cx.notify();
+                    wb.toggle_command_palette(win, cx);
                 });
                 stats_menus.record(measure_frame(win, cx));
                 win.resize(size(px(1360.0), px(860.0)));
                 stats_menus.record(measure_frame(win, cx));
                 wb_ent.update(cx, |wb, cx| {
-                    wb.open_menu = None;
-                    cx.notify();
+                    wb.toggle_command_palette(win, cx);
                 });
                 stats_menus.record(measure_frame(win, cx));
             });

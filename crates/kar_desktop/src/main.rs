@@ -823,8 +823,7 @@ fn main() {
                             }
                         }
                         if br_console {
-                            wb.browser.console_open = true;
-                            cx.notify();
+                            wb.set_browser_console_open(true, cx);
                         }
                         if br_inspect {
                             wb.toggle_browser_inspect_mode(cx);

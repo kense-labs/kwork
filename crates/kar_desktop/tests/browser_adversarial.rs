@@ -1024,6 +1024,221 @@ fn run_macos_adversarial_suite() {
                         }
                     }
 
+                    // 6b) YouTube-Pattern Root Fullscreen (`onfullscreenchange` IDL + 0px-wrapper `<video>`),
+                    //     Floating Popup Zero-Freeze over Live WebView, Magnification Swipe Suppression, & `⌘F`!
+                    if ui_outcome.is_ok() {
+                        let (yt_tx, yt_rx) = async_channel::bounded::<String>(1);
+                        let _ = window.update(cx, |_, win, cx| {
+                            if let Some(wv) = wb_ui
+                                .read(cx)
+                                .browser
+                                .active_tab()
+                                .and_then(|t| t.webview.as_ref())
+                            {
+                                let js = r#"(function(){
+                                    window.__ytFsEvCount = 0;
+                                    window.__ytOnFsHit = false;
+                                    document.onfullscreenchange = () => { window.__ytOnFsHit = true; };
+                                    document.addEventListener('fullscreenchange', () => { window.__ytFsEvCount++; });
+                                    // Reproduce YouTube's `.html5-video-container` (height: 0px wrapper around explicit-height `<video>`)
+                                    let wrap = document.getElementById('__yt_zero_wrap__');
+                                    if (!wrap) {
+                                        wrap = document.createElement('div');
+                                        wrap.id = '__yt_zero_wrap__';
+                                        wrap.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:0px;z-index:9999;';
+                                        const v = document.createElement('video');
+                                        v.id = '__yt_explicit_vid__';
+                                        v.style.cssText = 'width:800px;height:450px;display:block;';
+                                        wrap.appendChild(v);
+                                        document.body.appendChild(wrap);
+                                    }
+                                    document.documentElement.requestFullscreen();
+                                    return JSON.stringify({
+                                        hasOnFsDoc: 'onfullscreenchange' in document,
+                                        hasOnFsEl: 'onfullscreenchange' in document.documentElement,
+                                        hasOnWebkitFs: 'onwebkitfullscreenchange' in document,
+                                    });
+                                })()"#;
+                                let _ = wv.eval(js, move |res| {
+                                    let _ = yt_tx.try_send(res);
+                                });
+                            } else {
+                                let _ = yt_tx.try_send(String::new());
+                            }
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                        });
+                        let yt_init = yt_rx.recv().await.unwrap_or_default();
+                        let yt_init_v: Value = serde_json::from_str(
+                            serde_json::from_str::<String>(&yt_init).as_deref().unwrap_or(&yt_init),
+                        )
+                        .unwrap_or(Value::Null);
+                        if yt_init_v["hasOnFsDoc"] != Value::Bool(true)
+                            || yt_init_v["hasOnFsEl"] != Value::Bool(true)
+                            || yt_init_v["hasOnWebkitFs"] != Value::Bool(true)
+                        {
+                            ui_outcome = Err(format!(
+                                "YouTube IDL `onfullscreenchange` detection missing: {yt_init}"
+                            ));
+                        }
+                        if ui_outcome.is_ok() {
+                            for _ in 0..10 {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(40))
+                                    .await;
+                                let mut entered = false;
+                                let _ = window.update(cx, |_, win, cx| {
+                                    win.refresh();
+                                    win.draw(cx).clear(cx);
+                                    entered = wb_ui.read(cx).is_browser_video_fullscreen();
+                                });
+                                if entered {
+                                    break;
+                                }
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(80))
+                                .await;
+                            let (chk_tx, chk_rx) = async_channel::bounded::<String>(1);
+                            let mut bf_in_fs = true;
+                            let _ = window.update(cx, |_, _, cx| {
+                                if let Some(wv) = wb_ui
+                                    .read(cx)
+                                    .browser
+                                    .active_tab()
+                                    .and_then(|t| t.webview.as_ref())
+                                {
+                                    bf_in_fs = wv.allows_back_forward_gestures();
+                                    let _ = wv.eval(
+                                        "JSON.stringify({ fsTag: document.fullscreenElement?.tagName, evCount: window.__ytFsEvCount, onFsHit: window.__ytOnFsHit, mmFs: window.matchMedia('(display-mode: fullscreen)').matches, vidH: Math.round(document.getElementById('__yt_explicit_vid__').getBoundingClientRect().height) })",
+                                        move |res| {
+                                            let _ = chk_tx.try_send(res);
+                                        },
+                                    );
+                                } else {
+                                    let _ = chk_tx.try_send(String::new());
+                                }
+                            });
+                            let chk_raw = chk_rx.recv().await.unwrap_or_default();
+                            let chk_v: Value = serde_json::from_str(
+                                serde_json::from_str::<String>(&chk_raw).as_deref().unwrap_or(&chk_raw),
+                            )
+                            .unwrap_or(Value::Null);
+                            if chk_v["fsTag"].as_str() != Some("HTML")
+                                || chk_v["onFsHit"] != Value::Bool(true)
+                                || chk_v["evCount"].as_i64().unwrap_or(0) < 1
+                                || chk_v["mmFs"] != Value::Bool(true)
+                                || chk_v["vidH"].as_i64().unwrap_or(0) < 400
+                                || bf_in_fs
+                            {
+                                ui_outcome = Err(format!(
+                                    "YouTube root-element fullscreen regression! bf_in_fs={bf_in_fs}, chk={chk_raw}"
+                                ));
+                            }
+                            // Exit root fullscreen cleanly
+                            let _ = window.update(cx, |_, win, cx| {
+                                wb_ui.update(cx, |wb, cx| {
+                                    let _ = wb.exit_browser_video_fullscreen(cx);
+                                });
+                                win.refresh();
+                                win.draw(cx).clear(cx);
+                            });
+                            cx.background_executor()
+                                .timer(Duration::from_millis(80))
+                                .await;
+                        }
+                    }
+
+                    // 6c) Native Floating Popup Zero-Freeze (`Viewport` & `More`), Magnification Swipe Suppression, & `⌘F`
+                    if ui_outcome.is_ok() {
+                        let _ = window.update(cx, |_, win, cx| {
+                            wb_ui.update(cx, |wb, cx| {
+                                wb.toggle_menu_in_window(
+                                    kar_desktop::workbench::Menu::BrowserViewport,
+                                    win,
+                                    cx,
+                                );
+                            });
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(120))
+                            .await;
+                        let _ = window.update(cx, |_, win, cx| {
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                            let popup_vis =
+                                KarWorkbench::is_browser_floating_popup_visible(&wb_ui, cx);
+                            let wb = wb_ui.read(cx);
+                            let wv_vis = wb
+                                .browser
+                                .active_tab()
+                                .and_then(|t| t.webview.as_ref())
+                                .is_some_and(|wv| wv.is_visible());
+                            if !popup_vis || !wv_vis || wb.is_browser_webview_suppressed() {
+                                ui_outcome = Err(format!(
+                                    "Floating Viewport popup failed zero-freeze invariant: popup_vis={popup_vis}, wv_vis={wv_vis}, suppressed={}",
+                                    wb.is_browser_webview_suppressed()
+                                ));
+                            }
+                        });
+                        if ui_outcome.is_ok() {
+                            let _ = window.update(cx, |_, win, cx| {
+                                wb_ui.update(cx, |wb, cx| {
+                                    wb.close_menu(cx);
+                                    // Verify magnification disables back-forward swipe gesture interference!
+                                    if let Some(wv) = wb
+                                        .browser
+                                        .active_tab()
+                                        .and_then(|t| t.webview.as_ref())
+                                    {
+                                        wv.set_magnification(1.75);
+                                        if wv.allows_back_forward_gestures() {
+                                            ui_outcome = Err(
+                                                "allowsBackForwardNavigationGestures stayed true while magnified (causes horizontal pan stutter)!"
+                                                    .into(),
+                                            );
+                                        }
+                                        wv.set_magnification(1.0);
+                                        if !wv.allows_back_forward_gestures() {
+                                            ui_outcome = Err(
+                                                "allowsBackForwardNavigationGestures did not restore at 1.0x magnification!"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                });
+                                win.refresh();
+                                win.draw(cx).clear(cx);
+                                if KarWorkbench::is_browser_floating_popup_visible(&wb_ui, cx) {
+                                    ui_outcome = Err(
+                                        "Floating popup remained visible after close_menu()!".into(),
+                                    );
+                                }
+                                // Verify `⌘F` opens Browser Find Bar (NOT stolen by Chat Find!)
+                                let fh = wb_ui.read(cx).focus_handle.clone();
+                                fh.focus(win, cx);
+                                let _ =
+                                    win.dispatch_keystroke(Keystroke::parse("cmd-f").unwrap(), cx);
+                                win.refresh();
+                                win.draw(cx).clear(cx);
+                                {
+                                    let wb = wb_ui.read(cx);
+                                    if !wb.browser.find_open || wb.chat_search_open {
+                                        ui_outcome = Err(format!(
+                                            "Cmd+F in Browser was stolen by Chat Find! find_open={}, chat_search_open={}",
+                                            wb.browser.find_open, wb.chat_search_open
+                                        ));
+                                    }
+                                }
+                                wb_ui.update(cx, |wb, cx| {
+                                    wb.close_browser_find_bar(win, cx);
+                                });
+                            });
+                        }
+                    }
+
                     // 7) Safari KVO LoadProgress + Tab Switching (`⌘1..9`, `⌘⇧[`, `⌘⇧]`) + `⌘⇧T` Reopen Closed Tab!
                     if ui_outcome.is_ok() {
                         let _ = window.update(cx, |_, win, cx| {
@@ -1892,32 +2107,29 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
             ));
         }
     }
-    // Conversely, right-pane `+` (`Menu::DocAdd`), `Menu::BrowserViewport`, and right-click
-    // `Menu::BrowserTabActions` MUST cleanly occlude WKWebView while keeping pre-decoded `backing_image` warm!
+    // Browser dropdowns (`Menu::DocAdd`, `Menu::BrowserViewport`, `Menu::BrowserMore`,
+    // `Menu::BrowserTabActions`) float in Kwork's borderless `WindowKind::PopUp` NSPanel above
+    // `WKWebView` so live videos NEVER freeze or hide while the dropdown is open!
     let active_tid_for_menu = wb_ent.read(cx).browser.active_tab().unwrap().id;
     for right_menu in [
         kar_desktop::workbench::Menu::DocAdd,
         kar_desktop::workbench::Menu::BrowserViewport,
+        kar_desktop::workbench::Menu::BrowserMore,
         kar_desktop::workbench::Menu::BrowserTabActions(active_tid_for_menu),
     ] {
         wb_ent.update(cx, |wb, cx| {
-            wb.open_menu = Some(right_menu);
-            cx.notify();
+            wb.toggle_menu_in_window(right_menu, win, cx);
         });
         win.refresh();
         win.draw(cx).clear(cx);
         let wb = wb_ent.read(cx);
         let tab = wb.browser.active_tab().unwrap();
-        if tab.last_visible || tab.webview.as_ref().unwrap().is_visible() {
+        if !tab.last_visible || !tab.webview.as_ref().unwrap().is_visible() {
             return Err(format!(
-                "Right-pane menu {right_menu:?} failed to occlude WKWebView!"
+                "Floating browser menu {right_menu:?} unexpectedly hid/froze live WKWebView!"
             ));
         }
-        if tab.backing_image.is_none() {
-            return Err(format!(
-                "Right-pane menu {right_menu:?} had None backing_image on Frame 0 (would flash)!"
-            ));
-        }
+        wb_ent.update(cx, |wb, cx| wb.close_menu(cx));
     }
     wb_ent.update(cx, |wb, cx| {
         wb.open_menu = None;
