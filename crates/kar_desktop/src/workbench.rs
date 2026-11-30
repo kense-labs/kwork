@@ -1235,6 +1235,7 @@ impl KarWorkbench {
             &rename_dialog,
             window,
             |this, _, ev: &SurfaceEvent, win, cx| {
+                gpui_kit::base::TextSelection::end(win, cx);
                 if *ev == SurfaceEvent::Confirmed
                     && let Some(target) = this.rename_target.take()
                 {
@@ -2665,6 +2666,54 @@ impl KarWorkbench {
             || self.quick_edit_dialog.read(cx).is_open()
             || self.rename_dialog.read(cx).is_open()
             || self.branch_dialog.read(cx).is_open()
+    }
+
+    /// Root capture guard for `gpui-base`'s window-level `TextSelectionLayer`.
+    ///
+    /// Upstream `TextSelectionLayer` only ends active drag selection on bubble-phase
+    /// `MouseUpEvent` and does not verify `pressed_button == Some(MouseButton::Left)` on
+    /// `MouseMoveEvent`. Any modal/dialog/menu/input widget that calls `cx.stop_propagation()`
+    /// on click/release (such as `kense-kui`'s `Dialog` panel in rename dialogs) or any native
+    /// `WKWebView` that consumes `MouseUp` would otherwise leave `is_selecting == true`, causing
+    /// plain mouse movement over chat to box-select text.
+    fn render_text_selection_capture_guard(&self, cx: &App) -> AnyElement {
+        let suppress_for_overlay = self.any_dialog_open(cx)
+            || self.open_menu.is_some()
+            || self.command_palette_open
+            || self.settings_open
+            || self.handoff_sheet_open
+            || self.provider_sheet_open
+            || self.remote_sheet_open
+            || self.schedules_sheet_open
+            || self.skills_sheet_open
+            || self.usage_sheet_open
+            || self.github_issue_sheet.open;
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
+                    if phase.capture()
+                        && ev.button == MouseButton::Left
+                        && suppress_for_overlay
+                    {
+                        gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                    }
+                });
+                window.on_mouse_event(|ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() && ev.pressed_button != Some(MouseButton::Left) {
+                        gpui_kit::base::TextSelection::end(window, cx);
+                    }
+                });
+                window.on_mouse_event(|ev: &MouseUpEvent, phase, window, cx| {
+                    if phase.capture() && ev.button == MouseButton::Left {
+                        gpui_kit::base::TextSelection::end(window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size(px(0.))
+        .into_any_element()
     }
 
     pub(crate) fn open_rename_chat_dialog(
@@ -4826,8 +4875,13 @@ impl KarWorkbench {
         cx.notify();
     }
 
-    pub fn toggle_project_folder_collapsed(&mut self, proj_id: &str, cx: &mut Context<Self>) {
-        self.project_registry.toggle_collapsed(proj_id);
+    pub fn toggle_project_folder_collapsed(
+        &mut self,
+        proj_id: &str,
+        is_empty: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_registry.toggle_folder_collapsed(proj_id, is_empty);
         let _ = self.project_registry.save(&self.config.chat_dir);
         cx.notify();
     }
@@ -8645,6 +8699,7 @@ impl Render for KarWorkbench {
             .child(main)
             .children(left_handle)
             .children(right_handle)
+            .child(self.render_text_selection_capture_guard(cx))
             .when(self.pane_drag.is_some(), |d| d.child(self.capture_divider_drag(cx)))
             .when_some(drawer_rail, |d, rail| {
                 d.child(

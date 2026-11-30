@@ -2382,6 +2382,9 @@ pub struct ProjectRegistry {
     pub projects: Vec<StudioProject>,
     pub pinned_chats: BTreeSet<Uuid>,
     pub collapsed_projects: BTreeSet<String>,
+    /// Empty project folders explicitly expanded by the user (empty folders default to collapsed).
+    #[serde(default)]
+    pub expanded_empty_projects: BTreeSet<String>,
     pub chat_worktrees: BTreeMap<Uuid, ChatWorktreeMeta>,
 }
 
@@ -2473,6 +2476,7 @@ impl ProjectRegistry {
         let before = self.projects.len();
         self.projects.retain(|p| p.id != project_id);
         self.collapsed_projects.remove(project_id);
+        self.expanded_empty_projects.remove(project_id);
         self.projects.len() < before
     }
 
@@ -2504,12 +2508,20 @@ impl ProjectRegistry {
         }
     }
 
-    pub fn is_collapsed(&self, project_id: &str) -> bool {
-        self.collapsed_projects.contains(project_id)
+    pub fn is_folder_collapsed(&self, project_id: &str, is_empty: bool) -> bool {
+        if is_empty {
+            !self.expanded_empty_projects.contains(project_id)
+        } else {
+            self.collapsed_projects.contains(project_id)
+        }
     }
 
-    pub fn toggle_collapsed(&mut self, project_id: &str) {
-        if !self.collapsed_projects.remove(project_id) {
+    pub fn toggle_folder_collapsed(&mut self, project_id: &str, is_empty: bool) {
+        if is_empty {
+            if !self.expanded_empty_projects.remove(project_id) {
+                self.expanded_empty_projects.insert(project_id.to_owned());
+            }
+        } else if !self.collapsed_projects.remove(project_id) {
             self.collapsed_projects.insert(project_id.to_owned());
         }
     }
@@ -3078,6 +3090,24 @@ index 111..222 100644
             .project_for_chat(&wt_meta.worktree_path, chat_id)
             .expect("worktree maps to parent project");
         assert_eq!(matched.name, "sample-project");
+    }
+
+    #[test]
+    fn empty_project_folders_default_collapsed_and_toggle_cleanly() {
+        let mut reg = ProjectRegistry::default();
+        // Empty folders start collapsed until explicitly opened (Codex sidebar logic).
+        assert!(reg.is_folder_collapsed("proj-empty", true));
+        reg.toggle_folder_collapsed("proj-empty", true);
+        assert!(!reg.is_folder_collapsed("proj-empty", true));
+        reg.toggle_folder_collapsed("proj-empty", true);
+        assert!(reg.is_folder_collapsed("proj-empty", true));
+
+        // Non-empty folders start expanded and toggle via collapsed_projects.
+        assert!(!reg.is_folder_collapsed("proj-active", false));
+        reg.toggle_folder_collapsed("proj-active", false);
+        assert!(reg.is_folder_collapsed("proj-active", false));
+        reg.toggle_folder_collapsed("proj-active", false);
+        assert!(!reg.is_folder_collapsed("proj-active", false));
     }
 }
 

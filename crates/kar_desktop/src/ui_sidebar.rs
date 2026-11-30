@@ -534,10 +534,11 @@ impl KarWorkbench {
         }
         let has_results = folders.iter().any(|folder| grouped || !folder.entries.is_empty());
         for mut folder in folders {
+            let is_empty = folder.entries.is_empty();
             let collapsed = if has_query {
                 search_folds.read(cx).1.contains(&folder.id)
             } else {
-                self.project_registry.is_collapsed(&folder.id)
+                self.project_registry.is_folder_collapsed(&folder.id, is_empty)
             };
             let parent = parents.get(&folder.root);
             let name = folder.label(&parents);
@@ -545,8 +546,7 @@ impl KarWorkbench {
                 let group = SharedString::from(format!("project-folder-{}", folder.id));
                 let focus = window.use_keyed_state(group.clone(), cx, |_, cx| cx.focus_handle());
                 let focus = focus.read(cx).clone();
-                let show_action = folder.entries.is_empty()
-                    || window.last_input_was_touch()
+                let show_action = window.last_input_was_touch()
                     || window.last_input_was_keyboard() && focus.contains_focused(window, cx);
                 let id = folder.id.clone();
                 let search_state = search_folds.clone();
@@ -594,7 +594,7 @@ impl KarWorkbench {
                             });
                             cx.notify();
                         } else {
-                            wb.toggle_project_folder_collapsed(&id, cx);
+                            wb.toggle_project_folder_collapsed(&id, is_empty, cx);
                         }
                     });
                 let new_label = format!(
@@ -629,6 +629,26 @@ impl KarWorkbench {
                         ),
                 );
                 if collapsed {
+                    continue;
+                }
+                if is_empty {
+                    list_col = list_col.child(
+                        div()
+                            .id(SharedString::from(format!("side-folder-empty-{}", folder.id)))
+                            .w_full()
+                            .h(px(THREAD_ROW_H))
+                            .pl(px(8. + ICON + 8.))
+                            .pr(px(8.))
+                            .flex()
+                            .items_center()
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.faint)
+                            .child(if has_query {
+                                loc.pick("无匹配聊天", "No matching threads")
+                            } else {
+                                loc.pick("暂无聊天", "No threads")
+                            }),
+                    );
                     continue;
                 }
             }
