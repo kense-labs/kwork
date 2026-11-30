@@ -684,6 +684,9 @@ pub struct KarWorkbench {
     aster_planning: aster_plan::AsterPlanning,
     /// Local files/images queued as attachments on the next prompt.
     pub(crate) pending_attachments: Vec<PathBuf>,
+    /// Pending approval/question request keys already submitted to the runtime,
+    /// preventing double-clicks or auto-approve races from hitting `request is unknown or already answered`.
+    pub(crate) submitted_request_ids: std::collections::HashSet<String>,
 
     // ── The conversation on screen ──────────────────────────────────────────
     pub(crate) copy_buttons: BTreeMap<Uuid, Entity<CopyButton>>,
@@ -1711,6 +1714,7 @@ impl KarWorkbench {
             planning: planning::Planning::default(),
             aster_planning: Default::default(),
             pending_attachments: Vec::new(),
+            submitted_request_ids: std::collections::HashSet::new(),
             copy_buttons: BTreeMap::new(),
             part_open: BTreeMap::new(),
             turn_review: None,
@@ -3548,6 +3552,18 @@ impl KarWorkbench {
                 let switched_chat = !same_chat;
                 if switched_chat {
                     self.chat_follow_paused = false;
+                    self.submitted_request_ids.clear();
+                } else {
+                    self.submitted_request_ids.retain(|key| {
+                        proj.pending_requests
+                            .iter()
+                            .any(|r| format!("{:?}:{}", r.cursor, r.id) == *key)
+                    });
+                    proj.pending_requests.retain(|r| {
+                        !self
+                            .submitted_request_ids
+                            .contains(&format!("{:?}:{}", r.cursor, r.id))
+                    });
                 }
 
                 let was_running = same_chat && self.turn_in_progress();
@@ -3598,10 +3614,7 @@ impl KarWorkbench {
                                 } else {
                                     kar::PermissionDecision::Deny
                                 };
-                                self.bridge.send(KarCommand::DecidePermission {
-                                    request: req,
-                                    decision,
-                                });
+                                self.submit_permission_decision(req, decision, cx);
                             }
                         }
                     }

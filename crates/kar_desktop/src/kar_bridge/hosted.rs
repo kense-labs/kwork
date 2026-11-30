@@ -55,9 +55,15 @@ impl Hosted {
         let hosted = self.clone();
         tokio::spawn(async move {
             if let Err(e) = hosted.post(&suffix, body).await {
+                let msg = e.to_string();
+                if suffix == "requests/respond"
+                    && (msg.contains("already answered") || msg.contains("request is unknown"))
+                {
+                    return;
+                }
                 let _ = events
                     .send(KarBridgeEvent::ToastMessage {
-                        text: format!("工作台操作未完成：{e}"),
+                        text: format!("工作台操作未完成：{msg}"),
                         warning: true,
                     })
                     .await;

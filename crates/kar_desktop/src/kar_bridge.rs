@@ -3857,11 +3857,23 @@ async fn worker_loop(
                     let caps = Some(session.capabilities());
                     tokio::spawn(async move {
                         if let Err(err) = session.decide(&request, decision).await {
-                            let _ = evt_tx.send_blocking(KarBridgeEvent::BannerNotice {
-                                title: "你的选择没有送达".into(),
-                                detail: err.to_string(),
-                                is_error: true,
-                            });
+                            let msg = err.to_string();
+                            let stale = msg.contains("already answered")
+                                || msg.contains("request is unknown");
+                            if stale {
+                                if let Ok(h) = session.history() {
+                                    let queued = active_queued_inputs(store_opt.as_ref(), chat_id);
+                                    let _ = evt_tx.send_blocking(KarBridgeEvent::ChatStateUpdated(
+                                        state_from_history(h, caps, queued),
+                                    ));
+                                }
+                            } else {
+                                let _ = evt_tx.send_blocking(KarBridgeEvent::BannerNotice {
+                                    title: "你的选择没有送达".into(),
+                                    detail: msg,
+                                    is_error: true,
+                                });
+                            }
                         } else if let Ok(h) = session.history() {
                             let queued = active_queued_inputs(store_opt.as_ref(), chat_id);
                             let _ = evt_tx.send_blocking(KarBridgeEvent::ChatStateUpdated(
@@ -3900,11 +3912,23 @@ async fn worker_loop(
                     let caps = Some(session.capabilities());
                     tokio::spawn(async move {
                         if let Err(err) = session.select_policy(&request, choice).await {
-                            let _ = evt_tx.send_blocking(KarBridgeEvent::BannerNotice {
-                                title: "权限规则没有生效".into(),
-                                detail: err.to_string(),
-                                is_error: true,
-                            });
+                            let msg = err.to_string();
+                            let stale = msg.contains("already answered")
+                                || msg.contains("request is unknown");
+                            if stale {
+                                if let Ok(h) = session.history() {
+                                    let queued = active_queued_inputs(store_opt.as_ref(), chat_id);
+                                    let _ = evt_tx.send_blocking(KarBridgeEvent::ChatStateUpdated(
+                                        state_from_history(h, caps, queued),
+                                    ));
+                                }
+                            } else {
+                                let _ = evt_tx.send_blocking(KarBridgeEvent::BannerNotice {
+                                    title: "权限规则没有生效".into(),
+                                    detail: msg,
+                                    is_error: true,
+                                });
+                            }
                         } else if let Ok(h) = session.history() {
                             let queued = active_queued_inputs(store_opt.as_ref(), chat_id);
                             let _ = evt_tx.send_blocking(KarBridgeEvent::ChatStateUpdated(
@@ -3926,11 +3950,23 @@ async fn worker_loop(
                     let caps = Some(session.capabilities());
                     tokio::spawn(async move {
                         if let Err(err) = session.answer_question(&request, reply).await {
-                            let _ = evt_tx.send_blocking(KarBridgeEvent::BannerNotice {
-                                title: "你的回答没有送达".into(),
-                                detail: err.to_string(),
-                                is_error: true,
-                            });
+                            let msg = err.to_string();
+                            let stale = msg.contains("already answered")
+                                || msg.contains("request is unknown");
+                            if stale {
+                                if let Ok(h) = session.history() {
+                                    let queued = active_queued_inputs(store_opt.as_ref(), chat_id);
+                                    let _ = evt_tx.send_blocking(KarBridgeEvent::ChatStateUpdated(
+                                        state_from_history(h, caps, queued),
+                                    ));
+                                }
+                            } else {
+                                let _ = evt_tx.send_blocking(KarBridgeEvent::BannerNotice {
+                                    title: "你的回答没有送达".into(),
+                                    detail: msg,
+                                    is_error: true,
+                                });
+                            }
                         } else if let Ok(h) = session.history() {
                             let queued = active_queued_inputs(store_opt.as_ref(), chat_id);
                             let _ = evt_tx.send_blocking(KarBridgeEvent::ChatStateUpdated(

@@ -285,6 +285,7 @@ pub fn studio_window_options(
             cx,
         ))),
         window_min_size: Some(min_size),
+        app_owns_titlebar_drag: true,
         ..Default::default()
     }
 }

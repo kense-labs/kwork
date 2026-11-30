@@ -434,6 +434,7 @@ pub struct BrowserTab {
     pub opened_by_script: bool,
     pub last_active_at: Instant,
     pub pull_refresh_started_at: Option<Instant>,
+    pub last_corrupted_heal: Option<(String, Instant)>,
 }
 
 impl BrowserTab {
@@ -484,6 +485,7 @@ impl BrowserTab {
             opened_by_script: false,
             last_active_at: Instant::now(),
             pull_refresh_started_at: None,
+            last_corrupted_heal: None,
         }
     }
 
@@ -5787,6 +5789,38 @@ impl KarWorkbench {
                     false
                 }
                 BrowserIpcEvent::ScrollTopState { .. } => false,
+                BrowserIpcEvent::CorruptedStream { url } => {
+                    let now = Instant::now();
+                    if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                        let effective_url = if url.is_empty() {
+                            tab.url.clone()
+                        } else {
+                            url
+                        };
+                        let recently_healed = tab
+                            .last_corrupted_heal
+                            .as_ref()
+                            .is_some_and(|(prev, at)| {
+                                prev == &effective_url
+                                    && now.saturating_duration_since(*at).as_secs() < 20
+                            });
+                        if !recently_healed
+                            && let Some(ref wv) = tab.webview
+                        {
+                            tab.last_corrupted_heal = Some((effective_url.clone(), now));
+                            tab.loading = true;
+                            tab.load_progress = 0.12;
+                            log::warn!(
+                                "browser detected corrupted mid-stream HTML on {effective_url}; bypassing cache with clean reload"
+                            );
+                            if let Err(err) = wv.reload_bypassing_cache() {
+                                log::warn!("corrupted-stream cache-bypass reload failed: {err}");
+                            }
+                            return is_active;
+                        }
+                    }
+                    false
+                }
                 BrowserIpcEvent::CloseRequested => {
                     let script_opened = self
                         .browser
@@ -6674,6 +6708,7 @@ impl KarWorkbench {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
+                            gpui_kit::component::GlobalState::suppress_text_selection(cx);
                             wb.close_menu(cx);
                             if let Some(cur_pos) =
                                 wb.browser.tabs.iter().position(|tab| tab.id == tid)

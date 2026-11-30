@@ -158,6 +158,10 @@ pub enum BrowserIpcEvent {
         #[serde(default)]
         inner_scrolled: bool,
     },
+    CorruptedStream {
+        #[serde(default)]
+        url: String,
+    },
     CloseRequested,
 }
 
@@ -666,11 +670,18 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
   };
 
   const measureOriginRect = (el) => {
-    if (!isTopFrame || !el || el === document.documentElement || el === document.body) {
+    if (!isTopFrame || !el) {
       return null;
     }
+    let targetEl = el;
+    if (el === document.documentElement || el === document.body || el.tagName === 'YTD-APP') {
+      targetEl =
+        document.querySelector('#movie_player, .html5-video-player, video.html5-main-video, video') ||
+        null;
+      if (!targetEl) return null;
+    }
     try {
-      const r = el.getBoundingClientRect();
+      const r = targetEl.getBoundingClientRect();
       if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height)) return null;
       const vw = window.innerWidth || 0;
       const vh = window.innerHeight || 0;
@@ -767,6 +778,24 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     }
     :where([data-kwrok-fullscreen="true"]) {
       background: #000;
+    }
+    [data-kwrok-fullscreen="true"]:not(html):not(body) .html5-video-container,
+    [data-kwrok-fullscreen="true"]:not(html):not(body) .bpx-player-video-wrap,
+    html[data-kwrok-fullscreen="true"] .html5-video-player.ytp-fullscreen .html5-video-container {
+      width: 100% !important;
+      height: 100% !important;
+      left: 0 !important;
+      top: 0 !important;
+    }
+    [data-kwrok-fullscreen="true"]:not(html):not(body) video,
+    html[data-kwrok-fullscreen="true"] .html5-video-player.ytp-fullscreen video.html5-main-video {
+      width: 100% !important;
+      height: 100% !important;
+      max-width: 100% !important;
+      max-height: 100% !important;
+      left: 0 !important;
+      top: 0 !important;
+      object-fit: contain !important;
     }
     video[data-kwrok-fullscreen="true"] {
       background: #000 !important;
@@ -1001,7 +1030,7 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     try { cur.finish(); } catch (_) {}
   };
 
-  const scheduleHostSyncedCompletion = (active, finishFn) => {
+  const scheduleHostSyncedCompletion = (active, finishFn, fallbackMs) => {
     flushPendingTransition();
     return new Promise((resolve) => {
       const done = () => {
@@ -1016,7 +1045,7 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
             pendingTransition = null;
             done();
           }
-        }, 48),
+        }, fallbackMs || 48),
       };
       pendingTransition = entry;
     });
@@ -1100,7 +1129,7 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
         try { window.scrollTo(0, 0); } catch (_) {}
       }
       emitFsEvents(el, true, fsNativeVideo);
-    });
+    }, 48);
   };
 
   const broadcastChildExit = (targetEl) => {
@@ -1129,18 +1158,34 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     const ry = savedScrollY;
     fsEl = null;
     fsNativeVideo = false;
-    clearDomMarkers();
-    broadcastChildExit(prev);
     if (!isTopFrame) {
+      clearDomMarkers();
+      broadcastChildExit(prev);
       try { window.parent.postMessage({ __kwrokIframeFs: true, active: false }, '*'); } catch (_) {}
+      if (notifyHost) notifyHostFullscreen(false);
+      return scheduleHostSyncedCompletion(false, () => {
+        emitFsEvents(prev, false, wasVid);
+        try { window.scrollTo(rx, ry); } catch (_) {}
+      }, 64);
     }
-    if (notifyHost) {
-      notifyHostFullscreen(false);
-    }
-    return scheduleHostSyncedCompletion(false, () => {
+    if (!notifyHost) {
+      clearDomMarkers();
+      broadcastChildExit(prev);
       emitFsEvents(prev, false, wasVid);
       try { window.scrollTo(rx, ry); } catch (_) {}
-    });
+      return Promise.resolve();
+    }
+    // Keep fullscreen isolation active while the native GPU spring shrinks WKWebView cleanly
+    // from full-window back into the docked pane (zero 1-frame full-window webpage flash and
+    // zero double-reflow snap!), then strip markers once the host lands at dock_frame.
+    notifyHostFullscreen(false);
+    return scheduleHostSyncedCompletion(false, () => {
+      if (fsEl) return;
+      clearDomMarkers();
+      broadcastChildExit(prev);
+      emitFsEvents(prev, false, wasVid);
+      try { window.scrollTo(rx, ry); } catch (_) {}
+    }, 340);
   };
 
   window.__kwrokExitFullscreen = () => exitInWindowFullscreen(false);
@@ -1876,9 +1921,36 @@ pub const BRIDGE_INIT_JS: &str = r#"
     reportStateNow();
     scheduleOverflowProbe(48);
   });
+  // Detect corrupted mid-stream HTML responses (e.g. proxy/HTTP3 chunk desync dropping `<head>`
+  // so YouTube/SPA inline `<script>` JSON renders as raw GBK mojibake body text with zero DOM tags).
+  let corruptedReportedHref = '';
+  const checkCorruptedHtmlStream = () => {
+    try {
+      const href = String(location.href || '');
+      if (!/^https?:\/\//i.test(href) || corruptedReportedHref === href) return;
+      const ct = String(document.contentType || '').toLowerCase();
+      if (ct && !ct.includes('html')) return;
+      if (!document.body) return;
+      if (document.querySelector('script, style, link, div, main, header, section, article, nav, img, video, iframe, a, p, h1, h2, form, table, ul, ol')) {
+        return;
+      }
+      const raw = (document.body.textContent || '').trim();
+      if (raw.length < 180) return;
+      const looksLikeMidJson =
+        /^[A-Za-z0-9_]+":/.test(raw) ||
+        raw.includes('"booleanFlagValue":') ||
+        raw.includes('"experimentFlags":') ||
+        (raw.includes('\uFFFD') && (raw.includes('":false,') || raw.includes('":true,')));
+      if (looksLikeMidJson) {
+        corruptedReportedHref = href;
+        post({ kind: 'corrupted_stream', url: href });
+      }
+    } catch (_) {}
+  };
   window.addEventListener('DOMContentLoaded', () => {
     reportStateNow();
     scheduleOverflowProbe(40);
+    checkCorruptedHtmlStream();
     const titleEl = document.querySelector('title');
     if (titleEl && typeof MutationObserver === 'function') {
       new MutationObserver(scheduleReportState).observe(titleEl, { subtree: true, childList: true, characterData: true });
@@ -1887,6 +1959,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
   window.addEventListener('load', () => {
     reportStateNow();
     scheduleOverflowProbe(56);
+    checkCorruptedHtmlStream();
   });
   // Zero-overhead Safari Pull-to-Refresh top-of-page detector: only posts on `at_top` edge
   // transitions or throttled inner-container scrolls so normal scrolling emits 0 IPC traffic.
@@ -5856,21 +5929,25 @@ mod native {
             }
         }
 
-        /// Runs a 120Hz WindowServer GPU Core Animation transform + corner-radius glide on
+        /// Runs a 120Hz WindowServer GPU Core Animation spring + corner-radius glide on
         /// `WKWebView`'s layer so entering/exiting video fullscreen expands out of the player box
         /// into the full Kwork window and shrinks smoothly back into the docked pane with 0.0ms CPU
-        /// overhead and zero dropped video frames.
+        /// overhead, `kCAFillModeBackwards` zero-flash Frame 0, and an optional completion callback.
         fn animate_wk_layer_rect_transition(
             wk: &WKWebView,
             from_frame: NSRect,
             to_frame: NSRect,
             entering: bool,
+            on_complete: Option<Box<dyn Fn() + 'static>>,
         ) {
             if from_frame.size.width < 16.0
                 || from_frame.size.height < 16.0
                 || to_frame.size.width < 16.0
                 || to_frame.size.height < 16.0
             {
+                if let Some(cb) = on_complete {
+                    cb();
+                }
                 return;
             }
             let delta = (from_frame.origin.x - to_frame.origin.x).abs()
@@ -5878,6 +5955,9 @@ mod native {
                 + (from_frame.size.width - to_frame.size.width).abs()
                 + (from_frame.size.height - to_frame.size.height).abs();
             if delta < 4.0 {
+                if let Some(cb) = on_complete {
+                    cb();
+                }
                 return;
             }
             if !wk.wantsLayer() {
@@ -5885,19 +5965,26 @@ mod native {
             }
             let layer: *mut AnyObject = unsafe { msg_send![wk, layer] };
             if layer.is_null() {
+                if let Some(cb) = on_complete {
+                    cb();
+                }
                 return;
             }
-            let (Some(anim_cls), Some(tf_cls), Some(ns_val_cls)) = (
-                AnyClass::get(c"CABasicAnimation"),
-                AnyClass::get(c"CAMediaTimingFunction"),
-                AnyClass::get(c"NSValue"),
-            ) else {
+            let (Some(basic_cls), Some(ns_val_cls)) =
+                (AnyClass::get(c"CABasicAnimation"), AnyClass::get(c"NSValue"))
+            else {
+                if let Some(cb) = on_complete {
+                    cb();
+                }
                 return;
             };
             let has_xform_val: bool = unsafe {
                 msg_send![ns_val_cls, respondsToSelector: sel!(valueWithCATransform3D:)]
             };
             if !has_xform_val {
+                if let Some(cb) = on_complete {
+                    cb();
+                }
                 return;
             }
             let anchor: NSPoint = unsafe { msg_send![layer, anchorPoint] };
@@ -5908,64 +5995,121 @@ mod native {
                 msg_send![ns_val_cls, valueWithCATransform3D: CaTransform3D::IDENTITY]
             };
             let (Some(from_val), Some(to_val)) = (from_val, to_val) else {
+                if let Some(cb) = on_complete {
+                    cb();
+                }
                 return;
             };
-            let timing: Option<Retained<AnyObject>> = unsafe {
-                let sel = objc2::runtime::Sel::register(c"functionWithControlPoints::::");
-                let raw: *mut AnyObject = objc2::runtime::MessageReceiver::send_message(
-                    tf_cls,
-                    sel,
-                    (0.22f32, 1.0f32, 0.36f32, 1.0f32),
-                );
-                Retained::retain(raw)
-            };
-            let duration: f64 = if entering { 0.30 } else { 0.26 };
+            let timing: Option<Retained<AnyObject>> =
+                AnyClass::get(c"CAMediaTimingFunction").and_then(|tf_cls| unsafe {
+                    let sel = objc2::runtime::Sel::register(c"functionWithControlPoints::::");
+                    let raw: *mut AnyObject = objc2::runtime::MessageReceiver::send_message(
+                        tf_cls,
+                        sel,
+                        (0.22f32, 1.0f32, 0.36f32, 1.0f32),
+                    );
+                    Retained::retain(raw)
+                });
+            let fallback_dur: f64 = if entering { 0.30 } else { 0.25 };
 
-            with_ca_actions_disabled(|| unsafe {
-                let _: () =
-                    msg_send![layer, removeAnimationForKey: ns_string!("kwrokFsTransform")];
-                let _: () = msg_send![layer, removeAnimationForKey: ns_string!("kwrokFsRadius")];
+            let xform_anim: Option<(Retained<AnyObject>, f64)> =
+                if let Some(spring_cls) = AnyClass::get(c"CASpringAnimation") {
+                    let a: Option<Retained<AnyObject>> = unsafe {
+                        msg_send![spring_cls, animationWithKeyPath: ns_string!("transform")]
+                    };
+                    a.map(|anim| {
+                        let dur = unsafe {
+                            let _: () = msg_send![&*anim, setMass: 1.0f64];
+                            let _: () = msg_send![
+                                &*anim,
+                                setStiffness: if entering { 260.0f64 } else { 310.0f64 }
+                            ];
+                            let _: () = msg_send![
+                                &*anim,
+                                setDamping: if entering { 29.0f64 } else { 32.0f64 }
+                            ];
+                            let _: () = msg_send![&*anim, setInitialVelocity: 0.0f64];
+                            let _: () = msg_send![&*anim, setFromValue: &*from_val];
+                            let _: () = msg_send![&*anim, setToValue: &*to_val];
+                            let _: () =
+                                msg_send![&*anim, setFillMode: ns_string!("backwards")];
+                            let settling: f64 = msg_send![&*anim, settlingDuration];
+                            let d = settling.clamp(0.22, 0.36);
+                            let _: () = msg_send![&*anim, setDuration: d];
+                            let _: () = msg_send![&*anim, setRemovedOnCompletion: true];
+                            d
+                        };
+                        (anim, dur)
+                    })
+                } else {
+                    let a: Option<Retained<AnyObject>> = unsafe {
+                        msg_send![basic_cls, animationWithKeyPath: ns_string!("transform")]
+                    };
+                    a.map(|anim| {
+                        unsafe {
+                            let _: () = msg_send![&*anim, setFromValue: &*from_val];
+                            let _: () = msg_send![&*anim, setToValue: &*to_val];
+                            let _: () = msg_send![&*anim, setDuration: fallback_dur];
+                            let _: () =
+                                msg_send![&*anim, setFillMode: ns_string!("backwards")];
+                            if let Some(ref tf) = timing {
+                                let _: () = msg_send![&*anim, setTimingFunction: &**tf];
+                            }
+                            let _: () = msg_send![&*anim, setRemovedOnCompletion: true];
+                        }
+                        (anim, fallback_dur)
+                    })
+                };
 
-                let xform_anim: Option<Retained<AnyObject>> = msg_send![
-                    anim_cls,
-                    animationWithKeyPath: ns_string!("transform")
-                ];
-                if let Some(anim) = xform_anim {
-                    let _: () = msg_send![&*anim, setFromValue: &*from_val];
-                    let _: () = msg_send![&*anim, setToValue: &*to_val];
-                    let _: () = msg_send![&*anim, setDuration: duration];
-                    if let Some(ref tf) = timing {
-                        let _: () = msg_send![&*anim, setTimingFunction: &**tf];
+            let radius_dur = xform_anim.as_ref().map_or(fallback_dur, |(_, d)| *d);
+            if let Some(catx) = AnyClass::get(c"CATransaction") {
+                unsafe {
+                    let _: () = msg_send![catx, begin];
+                    let _: () = msg_send![catx, setDisableActions: true];
+                    if let Some(cb) = on_complete {
+                        let block = RcBlock::new(move || {
+                            cb();
+                        });
+                        let _: () = msg_send![catx, setCompletionBlock: &*block];
                     }
-                    let _: () = msg_send![&*anim, setRemovedOnCompletion: true];
-                    let _: () = msg_send![
-                        layer,
-                        addAnimation: &*anim,
-                        forKey: ns_string!("kwrokFsTransform")
-                    ];
-                }
-
-                let radius_anim: Option<Retained<AnyObject>> = msg_send![
-                    anim_cls,
-                    animationWithKeyPath: ns_string!("cornerRadius")
-                ];
-                if let Some(r_anim) = radius_anim {
-                    let from_r = NSNumber::numberWithDouble(if entering { 12.0 } else { 8.0 });
-                    let to_r = NSNumber::numberWithDouble(0.0);
-                    let _: () = msg_send![&*r_anim, setFromValue: &*from_r];
-                    let _: () = msg_send![&*r_anim, setToValue: &*to_r];
-                    let _: () = msg_send![&*r_anim, setDuration: duration];
-                    if let Some(ref tf) = timing {
-                        let _: () = msg_send![&*r_anim, setTimingFunction: &**tf];
+                    let _: () =
+                        msg_send![layer, removeAnimationForKey: ns_string!("kwrokFsTransform")];
+                    let _: () =
+                        msg_send![layer, removeAnimationForKey: ns_string!("kwrokFsRadius")];
+                    let _: () = msg_send![layer, setTransform: CaTransform3D::IDENTITY];
+                    if let Some((ref anim, _)) = xform_anim {
+                        let _: () = msg_send![
+                            layer,
+                            addAnimation: &**anim,
+                            forKey: ns_string!("kwrokFsTransform")
+                        ];
                     }
-                    let _: () = msg_send![&*r_anim, setRemovedOnCompletion: true];
-                    let _: () = msg_send![
-                        layer,
-                        addAnimation: &*r_anim,
-                        forKey: ns_string!("kwrokFsRadius")
+                    let radius_anim: Option<Retained<AnyObject>> = msg_send![
+                        basic_cls,
+                        animationWithKeyPath: ns_string!("cornerRadius")
                     ];
+                    if let Some(r_anim) = radius_anim {
+                        let from_r = NSNumber::numberWithDouble(if entering { 12.0 } else { 8.0 });
+                        let to_r = NSNumber::numberWithDouble(0.0);
+                        let _: () = msg_send![&*r_anim, setFromValue: &*from_r];
+                        let _: () = msg_send![&*r_anim, setToValue: &*to_r];
+                        let _: () = msg_send![&*r_anim, setDuration: radius_dur];
+                        let _: () = msg_send![&*r_anim, setFillMode: ns_string!("backwards")];
+                        if let Some(ref tf) = timing {
+                            let _: () = msg_send![&*r_anim, setTimingFunction: &**tf];
+                        }
+                        let _: () = msg_send![&*r_anim, setRemovedOnCompletion: true];
+                        let _: () = msg_send![
+                            layer,
+                            addAnimation: &*r_anim,
+                            forKey: ns_string!("kwrokFsRadius")
+                        ];
+                    }
+                    let _: () = msg_send![catx, commit];
                 }
-            });
+            } else if let Some(cb) = on_complete {
+                cb();
+            }
         }
 
         fn sync_slide_clip_mask(
@@ -6072,7 +6216,6 @@ mod native {
                     let target = parent.bounds();
                     with_ca_actions_disabled(|| {
                         wk.setFrame(target);
-                        wk.layoutSubtreeIfNeeded();
                     });
                     if should_animate {
                         let to_frame = read_wk_layer_frame(&wk, false);
@@ -6083,7 +6226,7 @@ mod native {
                             origin_rect,
                             cur_page_zoom,
                         );
-                        animate_wk_layer_rect_transition(&wk, from_frame, to_frame, true);
+                        animate_wk_layer_rect_transition(&wk, from_frame, to_frame, true, None);
                     }
                 }
                 edge.setHidden(true);
@@ -6228,6 +6371,18 @@ mod native {
             }
             let wk = webview.webview();
             unsafe {
+                if let Some(app_cls) = AnyClass::get(c"NSAppearance") {
+                    let name = if dark {
+                        ns_string!("NSAppearanceNameDarkAqua")
+                    } else {
+                        ns_string!("NSAppearanceNameAqua")
+                    };
+                    let appearance: Option<Retained<AnyObject>> =
+                        msg_send![app_cls, appearanceNamed: name];
+                    if let Some(app) = appearance {
+                        let _: () = msg_send![&*wk, setAppearance: &*app];
+                    }
+                }
                 if wk.respondsToSelector(sel!(setUnderPageBackgroundColor:)) {
                     let color = if dark {
                         NSColor::colorWithSRGBRed_green_blue_alpha(0.078, 0.086, 0.102, 1.0)
@@ -6512,16 +6667,38 @@ mod native {
                 if frame_changed && pull_refresh.borrow().is_engaged() {
                     finish_pull_to_refresh_wk(&wk, pull_refresh, true);
                 }
+                let mut exit_notified_via_anim = false;
                 if frame_changed || scale_changed {
                     if exited_fullscreen && frame_changed {
                         let from_frame = read_wk_layer_frame(&wk, true);
                         with_ca_actions_disabled(|| {
                             wk.setFrame(target);
                             edge.setFrame(edge_target);
-                            wk.layoutSubtreeIfNeeded();
                         });
                         let to_frame = read_wk_layer_frame(&wk, false);
-                        animate_wk_layer_rect_transition(&wk, from_frame, to_frame, false);
+                        let weak_wk = objc2::rc::Weak::from_retained(&wk);
+                        exit_notified_via_anim = true;
+                        animate_wk_layer_rect_transition(
+                            &wk,
+                            from_frame,
+                            to_frame,
+                            false,
+                            Some(Box::new(move || {
+                                if let Some(wk_live) = weak_wk.load() {
+                                    let js_ns = NSString::from_str(
+                                        "if (window.__kwrokOnHostFullscreenApplied) { window.__kwrokOnHostFullscreenApplied(false); }",
+                                    );
+                                    unsafe {
+                                        let nil: *mut AnyObject = std::ptr::null_mut();
+                                        let _: () = msg_send![
+                                            &*wk_live,
+                                            evaluateJavaScript: &*js_ns,
+                                            completionHandler: nil
+                                        ];
+                                    }
+                                }
+                            })),
+                        );
                     } else {
                         if in_fullscreen && frame_changed {
                             // Window resized while video is fullscreen: drop any in-flight expand transform.
@@ -6551,6 +6728,13 @@ mod native {
                     edge.setFrame(edge_target);
                     edge.setHidden(false);
                 }
+                if exited_fullscreen && !exit_notified_via_anim {
+                    safe_eval_fire_and_forget(
+                        webview,
+                        "if (window.__kwrokOnHostFullscreenApplied) { window.__kwrokOnHostFullscreenApplied(false); }",
+                    );
+                }
+                return;
             }
             if exited_fullscreen {
                 safe_eval_fire_and_forget(
@@ -8199,5 +8383,17 @@ mod tests {
         let decoded_png = image::load_from_memory(&full.png_bytes).unwrap().to_rgba8();
         assert_eq!(decoded_png.dimensions(), (2, 2));
         assert_eq!(decoded_png.as_raw().as_slice(), &src_rgba);
+    }
+
+    #[test]
+    fn corrupted_stream_ipc_deserializes_cleanly() {
+        let ev: BrowserIpcEvent = serde_json::from_str(
+            r#"{"kind":"corrupted_stream","url":"https://www.youtube.com/"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ev,
+            BrowserIpcEvent::CorruptedStream { ref url } if url == "https://www.youtube.com/"
+        ));
     }
 }

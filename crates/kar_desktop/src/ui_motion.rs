@@ -501,6 +501,8 @@ impl RenderOnce for Tactile {
                     })
                     .on_hover(set_hover)
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                        window.prevent_default();
                         press_down(window, cx)
                     })
                     .on_mouse_up(MouseButton::Left, move |_, window, cx| press_up(window, cx))

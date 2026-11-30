@@ -1208,6 +1208,7 @@ impl Render for Editor {
                     if s.disabled {
                         return;
                     }
+                    w.prevent_default();
                     s.focus(w, cx);
                     w.request_virtual_keyboard();
                     let pos = s

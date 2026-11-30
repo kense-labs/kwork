@@ -221,6 +221,9 @@ pub(crate) fn render(
             "Use arrow keys to preview, Enter to jump, B to toggle a bookmark",
         ))
         .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            gpui_kit::component::GlobalState::suppress_text_selection(cx);
+        })
         .on_hover(move |inside, win, cx| {
             hover.update(cx, |st, _| st.hover(*inside, false));
             win.refresh();
@@ -339,6 +342,9 @@ pub(crate) fn render(
             .hover(|d| d.bg(s.hover))
             .active(|d| d.bg(s.active))
             .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                gpui_kit::component::GlobalState::suppress_text_selection(cx);
+            })
             .on_click(cx.listener(move |wb, _, _, cx| {
                 wb.toggle_rail_bookmark(i, cx);
                 cx.stop_propagation();
@@ -358,6 +364,9 @@ pub(crate) fn render(
             .hover(|d| d.border_color(s.line_strong))
             .active(|d| d.border_color(s.muted))
             .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                gpui_kit::component::GlobalState::suppress_text_selection(cx);
+            })
             .on_click(cx.listener(move |wb, _, win, cx| {
                 wb.jump_to_rail_turn(i, win, cx);
                 cx.stop_propagation();

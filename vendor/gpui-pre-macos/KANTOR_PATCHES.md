@@ -35,4 +35,9 @@ in the workspace `Cargo.toml`. Changes (search for `KANTOR PATCH`):
    drawables instead of `gpui-pre-apple`'s default 3. Cuts ~54–108 MB of 5K Retina `IOSurface`
    backing memory per window while maintaining full 120Hz frame pacing.
 
+5. Modern macOS file drag-and-drop (`public.file-url` + `prepareForDragOperation:` + `filePathURL`):
+   registers both `public.file-url` (`NSPasteboardTypeFileURL`) and legacy `NSFilenamesPboardType`,
+   resolving macOS file-reference URLs via `-[NSURL filePathURL]` so Finder, Screenshots, Preview,
+   Photos, and iCloud drags all deliver valid local file paths.
+
 Drop this vendor copy once upstream offers a switch for it (or stops using the selectors).

@@ -456,12 +456,16 @@ impl KarWorkbench {
             stage
         };
 
+        let drop_ring = s.pro.accent_info;
         let pane = div()
             .id("kar-chat-drop-zone")
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.bg(drop_ring.opacity(0.05))
+            })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.handle_dropped_paths(paths.paths(), window, cx);
             }))
@@ -2405,8 +2409,17 @@ impl KarWorkbench {
 
         let editor_focus = self.composer_editor.read(cx).focus.clone();
         let editor_focused = editor_focus.is_focused(window);
+        let composer_drop_ring = s.pro.accent_info;
         let write_card = crate::ui_primitives::frosted_composer(s)
+            .id("kar-composer-drop-zone")
             .when(editor_focused, |card| card.border_color(s.ink.opacity(0.24)))
+            .drag_over::<ExternalPaths>(move |card, _, _, _| {
+                card.border_color(composer_drop_ring)
+                    .bg(composer_drop_ring.opacity(0.06))
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_dropped_paths(paths.paths(), window, cx);
+            }))
             .w_full()
             .pt(px(16.))
             .pb(px(8.))
@@ -2421,6 +2434,7 @@ impl KarWorkbench {
                     .px(px(16.))
                     .cursor_text()
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        gpui_kit::component::GlobalState::suppress_text_selection(cx);
                         editor_focus.focus(window, cx);
                     })
                     .child(self.composer_editor.clone()),
@@ -4347,6 +4361,7 @@ impl KarWorkbench {
             } else {
                 rows
             };
+            let has_later_stream_item = has_later_visible_turn_item(&turn.items, ix, source);
             match item {
                 Item::Message { role: role @ (KarRole::User | KarRole::Reasoning), text, complete, .. } => {
                     let (icon, label) = match role {
@@ -4358,7 +4373,8 @@ impl KarWorkbench {
                     } else {
                         (label, text.trim())
                     };
-                    rows.push(self.render_step_text((turn_id, ix), body, icon, label, running && !*complete, s, window, cx)
+                    let step_active = running && !*complete && !has_later_stream_item;
+                    rows.push(self.render_step_text((turn_id, ix), body, icon, label, step_active, s, window, cx)
                         .into_any_element());
                 }
                 Item::Message {
@@ -4393,7 +4409,7 @@ impl KarWorkbench {
                             turn_id,
                             ix,
                             text,
-                            !*complete && running,
+                            !*complete && running && !has_later_stream_item,
                             s,
                             cx,
                         ));
@@ -5727,11 +5743,8 @@ impl KarWorkbench {
         ]);
         let decide = |decision: PermissionDecision| {
             let req = request.clone();
-            move |this: &mut Self, _: &mut Window, _: &mut Context<Self>| {
-                this.bridge.send(KarCommand::DecidePermission {
-                    request: req.clone(),
-                    decision,
-                });
+            move |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                this.submit_permission_decision(req.clone(), decision, cx);
             }
         };
 
@@ -5781,11 +5794,8 @@ impl KarWorkbench {
                     .radius(R_CTRL)
                     .justify_center()
                     .child(label)
-                    .on_press(cx, move |this, _, _| {
-                        this.bridge.send(KarCommand::SelectPolicy {
-                            request: req.clone(),
-                            choice,
-                        });
+                    .on_press(cx, move |this, _, cx| {
+                        this.submit_policy_choice(req.clone(), choice, cx);
                     }),
             );
         }
@@ -5831,21 +5841,170 @@ impl KarWorkbench {
         .child(actions)
     }
 
+    fn claim_pending_request(
+        &mut self,
+        request: &PendingRequest,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = format!("{:?}:{}", request.cursor, request.id);
+        if !self.submitted_request_ids.insert(key) {
+            return false;
+        }
+        self.projected
+            .pending_requests
+            .retain(|r| !(r.cursor == request.cursor && r.id == request.id));
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn submit_permission_decision(
+        &mut self,
+        request: PendingRequest,
+        decision: PermissionDecision,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.claim_pending_request(&request, cx) {
+            return;
+        }
+        self.bridge
+            .send(KarCommand::DecidePermission { request, decision });
+    }
+
+    pub(crate) fn submit_policy_choice(
+        &mut self,
+        request: PendingRequest,
+        choice: kar::PolicyChoice,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.claim_pending_request(&request, cx) {
+            return;
+        }
+        self.bridge
+            .send(KarCommand::SelectPolicy { request, choice });
+    }
+
+    pub(crate) fn submit_question_answer(
+        &mut self,
+        request: PendingRequest,
+        reply: kar::QuestionReply,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.claim_pending_request(&request, cx) {
+            return;
+        }
+        self.bridge
+            .send(KarCommand::AnswerQuestion { request, reply });
+    }
+
     pub(crate) fn handle_dropped_paths(
         &mut self,
         paths: &[PathBuf],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut attached_files = 0usize;
+        let mut inserted_dirs: Vec<String> = Vec::new();
         for path in paths {
-            if OfficeKind::for_path(path).is_some() {
-                self.open_office_file_tab(path.clone(), false, None, window, cx);
-            } else if path.is_file() && !self.pending_attachments.contains(path) {
-                self.pending_attachments.push(path.clone());
+            if path.is_file() {
+                if !self.pending_attachments.contains(path) {
+                    self.pending_attachments.push(path.clone());
+                    attached_files += 1;
+                }
+            } else if path.is_dir() {
+                inserted_dirs.push(path.display().to_string());
             }
+        }
+        if !inserted_dirs.is_empty() {
+            let suffix = inserted_dirs
+                .iter()
+                .map(|p| format!("@{p}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.composer_editor.update(cx, |ed, cx| {
+                let cur = ed.value().to_owned();
+                let next = if cur.trim().is_empty() {
+                    format!("{suffix} ")
+                } else if cur.ends_with(char::is_whitespace) {
+                    format!("{cur}{suffix} ")
+                } else {
+                    format!("{cur} {suffix} ")
+                };
+                ed.set_value(next, window, cx);
+                ed.focus(window, cx);
+            });
+        } else if attached_files > 0 {
+            self.composer_editor
+                .update(cx, |ed, cx| ed.focus(window, cx));
+        }
+        if attached_files > 0 {
+            let msg = match self.ui_locale {
+                crate::ui_primitives::UiLocale::Zh => {
+                    if attached_files == 1 {
+                        let name = paths
+                            .iter()
+                            .find(|p| p.is_file())
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("文件");
+                        format!("已添加附件：{name}")
+                    } else {
+                        format!("已添加 {attached_files} 个附件")
+                    }
+                }
+                crate::ui_primitives::UiLocale::En => {
+                    if attached_files == 1 {
+                        "Attached 1 file".to_owned()
+                    } else {
+                        format!("Attached {attached_files} files")
+                    }
+                }
+            };
+            self.notify_toast(msg, cx);
         }
         cx.notify();
     }
+
+    pub(crate) fn handle_dropped_paths_in_office(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut fallback_chat = Vec::new();
+        for path in paths {
+            if OfficeKind::for_path(path).is_some() {
+                self.open_office_file_tab(path.clone(), false, None, window, cx);
+            } else {
+                fallback_chat.push(path.clone());
+            }
+        }
+        if !fallback_chat.is_empty() {
+            self.handle_dropped_paths(&fallback_chat, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+}
+
+/// Returns `true` when any subsequent visible turn item on the same stream has already
+/// appeared after `ix`, meaning the reasoning/message block at `ix` is no longer the live
+/// streaming tail and must not keep displaying a blinking `▍` streaming cursor.
+pub(crate) fn has_later_visible_turn_item(
+    items: &[kar::chat::TimelineItem],
+    ix: usize,
+    source: &kar::observe::Agent,
+) -> bool {
+    items.get(ix + 1..).is_some_and(|rest| {
+        rest.iter().any(|next| {
+            if &next.source != source {
+                return false;
+            }
+            match &next.item {
+                Item::Message { text, .. } => !text.trim().is_empty(),
+                _ => true,
+            }
+        })
+    })
 }
 
 fn permission_label(decision: PermissionDecision, loc: UiLocale) -> &'static str {
@@ -6510,5 +6669,56 @@ fn effort_label(value: &str, loc: UiLocale) -> &str {
         "max" => loc.pick("最大", "Max"),
         "ultra" => loc.pick("极高", "Ultra"),
         value => value,
+    }
+}
+
+#[cfg(test)]
+mod streaming_tail_tests {
+    use super::has_later_visible_turn_item;
+    use kar::{
+        chat::{Item, Role, TimelineItem},
+        observe::Agent,
+    };
+
+    fn root_agent() -> Agent {
+        Agent {
+            session_id: Some("root".into()),
+            path: Vec::new(),
+        }
+    }
+
+    fn msg(role: Role, text: &str, complete: bool) -> TimelineItem {
+        TimelineItem {
+            source: root_agent(),
+            item: Item::Message {
+                role,
+                text: text.into(),
+                provider_id: None,
+                complete,
+            },
+        }
+    }
+
+    #[test]
+    fn reasoning_cursor_stops_as_soon_as_next_paragraph_or_reply_begins() {
+        let src = root_agent();
+        let items = vec![
+            msg(Role::Reasoning, "Thinking step 1 that finished.", false),
+            msg(Role::Assistant, "真正嵌进去。", false),
+        ];
+        // Reasoning item at index 0 is followed by non-empty Assistant reply -> NOT active tail!
+        assert!(has_later_visible_turn_item(&items, 0, &src));
+        // Tail Assistant item at index 1 has nothing after it -> still active tail!
+        assert!(!has_later_visible_turn_item(&items, 1, &src));
+    }
+
+    #[test]
+    fn trailing_whitespace_only_placeholder_does_not_suppress_active_reasoning() {
+        let src = root_agent();
+        let items = vec![
+            msg(Role::Reasoning, "Still thinking...", false),
+            msg(Role::Assistant, "   \n  ", false),
+        ];
+        assert!(!has_later_visible_turn_item(&items, 0, &src));
     }
 }

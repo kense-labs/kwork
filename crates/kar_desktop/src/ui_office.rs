@@ -414,6 +414,7 @@ impl KarWorkbench {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
+                        gpui_kit::component::GlobalState::suppress_text_selection(cx);
                         wb.close_menu(cx);
                         match &press_k {
                             DockTabKey::Browser => {
@@ -643,29 +644,90 @@ impl KarWorkbench {
             if active_dirty || active_is_demo {
                 controls_w -= 80.;
             }
-            self.details_titlebar_controls(controls_w, &s, cx).into_any_element()
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                    if window.default_prevented() {
+                        return;
+                    }
+                    gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                    if ev.click_count >= 2 {
+                        window.titlebar_double_click();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .child(self.details_titlebar_controls(controls_w, &s, cx))
+                .into_any_element()
         } else {
             div()
                 .flex_1()
                 .min_w_0()
+                .h_full()
                 .flex()
                 .items_center()
                 .gap(px(4.))
                 .child(tabs_scroll)
                 .child(add_doc_menu)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(8.))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                            if window.default_prevented() {
+                                return;
+                            }
+                            gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                            if ev.click_count >= 2 {
+                                window.titlebar_double_click();
+                            } else {
+                                window.start_window_move();
+                            }
+                        }),
+                )
                 .into_any_element()
         };
-        let header = crate::ui_primitives::titlebar_controls_row(window)
+        let header_h = 2. * crate::ui_primitives::titlebar_center_y(window);
+        let header = div()
             .id("office-header-bar")
+            .h(px(header_h))
+            .flex_none()
+            .flex()
+            .items_center()
             .relative()
-            .pl(px(left_pad))
-            .pr(px(right_pad))
             .justify_between()
-            .gap(px(8.))
+            .when(left_pad > 0., |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .w(px(left_pad))
+                        .h_full()
+                        .window_control_area(WindowControlArea::Drag)
+                        .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+                            if window.default_prevented() {
+                                return;
+                            }
+                            gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                            if ev.click_count >= 2 {
+                                window.titlebar_double_click();
+                            } else {
+                                window.start_window_move();
+                            }
+                        }),
+                )
+            })
             .child(header_content)
             .child(
                 div()
                     .flex_none()
+                    .pr(px(right_pad))
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -1079,11 +1141,15 @@ impl KarWorkbench {
         };
 
         div()
+            .id("kar-office-drop-zone")
             .size_full()
             .bg(crate::ui_primitives::material::panel_surface(&s))
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.handle_dropped_paths_in_office(paths.paths(), window, cx);
+            }))
             .child(header)
             .child(div().flex_none().h(px(1.)).bg(s.line))
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))

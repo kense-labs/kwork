@@ -357,7 +357,10 @@ impl KarWorkbench {
                 cx.notify();
             }))
             .when(collapsed, |d| {
-                d.on_click(cx.listener(move |wb, _, win, cx| {
+                d.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                })
+                .on_click(cx.listener(move |wb, _, win, cx| {
                     wb.toggle_divider(divider, cx);
                     if f32::from(win.viewport_size().width) < COMPACT_WORKSPACE_WIDTH {
                         wb.focus_handle.focus(win, cx);
@@ -371,6 +374,7 @@ impl KarWorkbench {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
+                        gpui_kit::component::GlobalState::suppress_text_selection(cx);
                         wb.blur_active_browser_webview();
                         key_focus.focus(win, cx);
                         win.prevent_default();

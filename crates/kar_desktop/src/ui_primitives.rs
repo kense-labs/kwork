@@ -89,6 +89,17 @@ pub(crate) fn titlebar_controls_row(window: &Window) -> Div {
     div()
         .h(px(2. * titlebar_center_y(window)))
         .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, |ev, window, cx| {
+            if window.default_prevented() {
+                return;
+            }
+            gpui_kit::component::GlobalState::suppress_text_selection(cx);
+            if ev.click_count >= 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        })
         .flex_none()
         .flex()
         .items_center()

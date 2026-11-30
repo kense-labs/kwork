@@ -1,7 +1,6 @@
 //! Field values belong to the specific request that owns them.
 use super::decision_question;
 use crate::{
-    kar_bridge::KarCommand,
     ui_motion::{primary_button, soft_button, text_button},
     ui_primitives::{FS_META, FS_UI, R_CTRL, StudioPalette, UiLocale},
     workbench::KarWorkbench,
@@ -222,11 +221,8 @@ impl KarWorkbench {
         };
         let skip = text_button("decision-skip", decline_label, s).on_press(cx, {
             let request = request.clone();
-            move |this, _, _| {
-                this.bridge.send(KarCommand::AnswerQuestion {
-                    request: request.clone(),
-                    reply: QuestionReply::Decline,
-                })
+            move |this, _, cx| {
+                this.submit_question_answer(request.clone(), QuestionReply::Decline, cx);
             }
         });
         let Some(form) = form else {
@@ -314,10 +310,11 @@ impl KarWorkbench {
                             if quick {
                                 let mut values = Map::new();
                                 values.insert(field_id.clone(), value.clone());
-                                this.bridge.send(KarCommand::AnswerQuestion {
-                                    request: request.clone(),
-                                    reply: QuestionReply::Submit { values },
-                                });
+                                this.submit_question_answer(
+                                    request.clone(),
+                                    QuestionReply::Submit { values },
+                                    cx,
+                                );
                             } else {
                                 draft.update(cx, |draft, cx| {
                                     if kind == FieldKind::MultiSelect {
@@ -375,10 +372,11 @@ impl KarWorkbench {
                             .disabled(!ready)
                             .on_press(cx, move |this, _, cx| {
                                 if let Some(values) = draft.read(cx).answers(&form.fields, cx) {
-                                    this.bridge.send(KarCommand::AnswerQuestion {
-                                        request: request.clone(),
-                                        reply: QuestionReply::Submit { values },
-                                    });
+                                    this.submit_question_answer(
+                                        request.clone(),
+                                        QuestionReply::Submit { values },
+                                        cx,
+                                    );
                                 }
                             }),
                     )

@@ -488,6 +488,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             dragging_exited as extern "C" fn(_, Sel, *mut AnyObject),
         );
         decl.add_method(
+            sel!(prepareForDragOperation:),
+            yes_with_arg as extern "C" fn(_, Sel, *mut AnyObject) -> Bool,
+        );
+        decl.add_method(
             sel!(performDragOperation:),
             perform_drag_operation as extern "C" fn(_, Sel, *mut AnyObject) -> Bool,
         );
@@ -1103,14 +1107,21 @@ impl MacWindow {
                 screen: target_screen.as_deref()
             ];
             assert!(!native_window.is_null());
+            // KANTOR PATCH: Register both modern `public.file-url` (`NSPasteboardTypeFileURL`)
+            // and legacy `NSFilenamesPboardType` so Finder, Screenshots, Preview, Photos, iCloud,
+            // and browser drags all trigger file drops reliably on modern macOS.
             #[expect(
                 deprecated,
-                reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
+                reason = "Keep NSFilenamesPboardType alongside public.file-url for maximum drag-source compatibility"
             )]
+            let dragged_types: *mut AnyObject = msg_send![
+                class!(NSArray),
+                arrayWithObjects: [ns_string("public.file-url"), NSFilenamesPboardType as *const NSString as *mut AnyObject].as_ptr(),
+                count: 2 as NSUInteger
+            ];
             let () = msg_send![
                 native_window,
-                registerForDraggedTypes:
-                    &*NSArray::from_slice(&[NSFilenamesPboardType])
+                registerForDraggedTypes: dragged_types
             ];
             let () = msg_send![
                 native_window,
@@ -3830,27 +3841,77 @@ extern "C" fn perform_drag_operation(
     send_file_drop_event(window_state, FileDropEvent::Submit { position }).to_objc()
 }
 
+extern "C" fn yes_with_arg(_: &AnyObject, _: Sel, _: *mut AnyObject) -> Bool {
+    Bool::YES
+}
+
 fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPaths> {
     let mut paths = SmallVec::new();
     let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
     if pasteboard.is_null() {
         return None;
     }
-    #[expect(
-        deprecated,
-        reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
-    )]
-    let filenames: *mut NSArray<NSString> =
-        unsafe { msg_send![pasteboard, propertyListForType: NSFilenamesPboardType] };
-    let filenames = unsafe { filenames.as_ref() }?;
-    for file in filenames {
-        let path = unsafe {
-            let f = file.UTF8String();
-            CStr::from_ptr(f).to_string_lossy().into_owned()
-        };
-        paths.push(PathBuf::from(path))
+    // KANTOR PATCH: Decode modern `public.file-url` (`NSURL`) objects first and resolve
+    // macOS file-reference URLs (`file:///.file/id=...`) via `filePathURL`, then fall back
+    // to legacy `NSFilenamesPboardType` for older drag sources.
+    unsafe {
+        let url_cls: *const AnyClass = class!(NSURL);
+        let classes: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: url_cls];
+        let yes_num: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+        let options: *mut AnyObject = msg_send![
+            class!(NSDictionary),
+            dictionaryWithObject: yes_num,
+            forKey: ns_string("NSPasteboardURLReadingFileURLsOnlyKey")
+        ];
+        let urls: *mut AnyObject =
+            msg_send![pasteboard, readObjectsForClasses: classes, options: options];
+        if !urls.is_null() {
+            let count: NSUInteger = msg_send![urls, count];
+            for idx in 0..count {
+                let url_obj: *mut AnyObject = msg_send![urls, objectAtIndex: idx];
+                if url_obj.is_null() {
+                    continue;
+                }
+                let is_file: Bool = msg_send![url_obj, isFileURL];
+                if !is_file.as_bool() {
+                    continue;
+                }
+                let resolved: *mut AnyObject = msg_send![url_obj, filePathURL];
+                let effective = if !resolved.is_null() { resolved } else { url_obj };
+                let ns_path: *mut NSString = msg_send![effective, path];
+                if let Some(ns_path) = ns_path.as_ref() {
+                    let utf8 = ns_path.UTF8String();
+                    if !utf8.is_null() {
+                        let pb = PathBuf::from(CStr::from_ptr(utf8).to_string_lossy().into_owned());
+                        if !paths.contains(&pb) {
+                            paths.push(pb);
+                        }
+                    }
+                }
+            }
+        }
     }
-    Some(ExternalPaths(paths))
+    if paths.is_empty() {
+        #[expect(
+            deprecated,
+            reason = "Fallback for legacy drag sources that only populate NSFilenamesPboardType"
+        )]
+        let filenames: *mut NSArray<NSString> =
+            unsafe { msg_send![pasteboard, propertyListForType: NSFilenamesPboardType] };
+        if let Some(filenames) = unsafe { filenames.as_ref() } {
+            for file in filenames {
+                let utf8 = file.UTF8String();
+                if !utf8.is_null() {
+                    let path = unsafe { CStr::from_ptr(utf8).to_string_lossy().into_owned() };
+                    let pb = PathBuf::from(path);
+                    if !paths.contains(&pb) {
+                        paths.push(pb);
+                    }
+                }
+            }
+        }
+    }
+    (!paths.is_empty()).then_some(ExternalPaths(paths))
 }
 
 extern "C" fn conclude_drag_operation(this: &AnyObject, _: Sel, _: *mut AnyObject) {
