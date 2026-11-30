@@ -934,25 +934,29 @@ pub(crate) fn menu_popup(
     })
 }
 
-/// Right-click context menu anchored directly at the mouse cursor position (`cursor_pos`),
-/// automatically clamped inside window bounds with smooth entrance presence.
-pub(crate) fn menu_popup_at_point(
+/// Cursor-anchored context menu with an optional side-by-side submenu (`(top_offset_y, width, rows)`).
+/// Both panels live inside a single `on_mouse_down_out` container so hovering or clicking inside
+/// the submenu never prematurely dismisses the parent menu.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn menu_popup_with_submenu_at_point(
     id: impl Into<ElementId>,
     open: bool,
     cursor_pos: Point<Pixels>,
     dimensions: impl Into<MenuSize>,
     rows: Vec<AnyElement>,
+    submenu: Option<(f32, f32, Vec<AnyElement>)>,
     on_dismiss: DismissFn,
     s: &StudioPalette,
 ) -> AnyElement {
     let MenuSize { width, max_height } = dimensions.into();
     let id = id.into();
     let surface_id = pro_eid(&id, "surface");
+    let sub_surface_id = pro_eid(&id, "submenu");
     let s = *s;
     pro_presence(id, open, 0.14, 0.10, move |amount| {
         let travel = 3. * (1. - amount);
         let dismiss = on_dismiss.clone();
-        let surface = crate::ui_primitives::frosted_panel(&s)
+        let primary = crate::ui_primitives::frosted_panel(&s)
             .id(surface_id)
             .role(Role::Menu)
             .w(px(width))
@@ -960,7 +964,6 @@ pub(crate) fn menu_popup_at_point(
             .when(open, |d| {
                 d.occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down_out(move |_, window, cx| dismiss(window, cx))
             })
             .child(
                 div()
@@ -972,6 +975,39 @@ pub(crate) fn menu_popup_at_point(
                     .flex_col()
                     .children(rows),
             );
+
+        let container = div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(4.))
+            .when(open, |d| {
+                d.on_mouse_down_out(move |_, window, cx| dismiss(window, cx))
+            })
+            .child(primary)
+            .when_some(submenu, |row, (sub_top, sub_w, sub_rows)| {
+                let sub_panel = crate::ui_primitives::frosted_panel(&s)
+                    .id(sub_surface_id)
+                    .role(Role::Menu)
+                    .mt(px(sub_top))
+                    .w(px(sub_w))
+                    .opacity(amount)
+                    .when(open, |d| {
+                        d.occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    })
+                    .child(
+                        div()
+                            .id("submenu-rows")
+                            .max_h(px((max_height - 2.).max(0.)))
+                            .overflow_y_scroll()
+                            .p(px(4.))
+                            .flex()
+                            .flex_col()
+                            .children(sub_rows),
+                    );
+                row.child(sub_panel)
+            });
 
         div()
             .absolute()
@@ -988,7 +1024,7 @@ pub(crate) fn menu_popup_at_point(
                         .position(point(cursor_pos.x + px(2.), cursor_pos.y + px(2. + travel)))
                         .anchor(Anchor::TopLeft)
                         .snap_to_window_with_margin(Edges::all(px(10.)))
-                        .child(surface),
+                        .child(container),
                 )
                 .with_priority(3),
             )

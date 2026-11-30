@@ -2381,10 +2381,25 @@ pub struct ChatWorktreeMeta {
 pub struct ProjectRegistry {
     pub projects: Vec<StudioProject>,
     pub pinned_chats: BTreeSet<Uuid>,
+    /// Project folders pinned to the top of the sidebar (Codex-style `置顶 P`).
+    #[serde(default)]
+    pub pinned_projects: BTreeSet<String>,
     pub collapsed_projects: BTreeSet<String>,
     /// Empty project folders explicitly expanded by the user (empty folders default to collapsed).
     #[serde(default)]
     pub expanded_empty_projects: BTreeSet<String>,
+    /// User-defined sidebar section names (`分区`) in display order.
+    #[serde(default)]
+    pub sections: Vec<String>,
+    /// Optional section assignment per project ID (`project_id -> section_name`).
+    #[serde(default)]
+    pub project_sections: BTreeMap<String, String>,
+    /// Collapsed sidebar sections.
+    #[serde(default)]
+    pub collapsed_sections: BTreeSet<String>,
+    /// Project IDs explicitly removed from the sidebar (prevents unregistered history from re-showing them until re-added).
+    #[serde(default)]
+    pub hidden_projects: BTreeSet<String>,
     pub chat_worktrees: BTreeMap<Uuid, ChatWorktreeMeta>,
 }
 
@@ -2438,7 +2453,10 @@ impl ProjectRegistry {
                 project.id = project_id_for_path(&project.root_path);
             }
         }
-        reg.ensure_project(initial_workspace);
+        let initial_id = project_id_for_path(initial_workspace);
+        if reg.projects.is_empty() || !reg.hidden_projects.contains(&initial_id) {
+            reg.ensure_project(initial_workspace);
+        }
         reg
     }
 
@@ -2456,10 +2474,12 @@ impl ProjectRegistry {
             .iter()
             .find(|p| normalize_project_path(&p.root_path) == norm)
         {
+            self.hidden_projects.remove(&existing.id);
             return existing.clone();
         }
         let name = derive_project_name(&norm);
         let id = project_id_for_path(&norm);
+        self.hidden_projects.remove(&id);
         let proj = StudioProject {
             id,
             name,
@@ -2470,14 +2490,105 @@ impl ProjectRegistry {
     }
 
     pub fn remove_project(&mut self, project_id: &str) -> bool {
-        if self.projects.len() <= 1 {
+        let registered = self.projects.iter().any(|p| p.id == project_id);
+        if registered && self.projects.len() <= 1 {
             return false;
         }
-        let before = self.projects.len();
-        self.projects.retain(|p| p.id != project_id);
+        if registered {
+            self.projects.retain(|p| p.id != project_id);
+        }
+        self.pinned_projects.remove(project_id);
         self.collapsed_projects.remove(project_id);
         self.expanded_empty_projects.remove(project_id);
-        self.projects.len() < before
+        self.project_sections.remove(project_id);
+        self.hidden_projects.insert(project_id.to_owned());
+        true
+    }
+
+    pub fn is_project_hidden(&self, project_id: &str) -> bool {
+        self.hidden_projects.contains(project_id)
+    }
+
+    pub fn is_project_pinned(&self, project_id: &str) -> bool {
+        self.pinned_projects.contains(project_id)
+    }
+
+    pub fn toggle_project_pin(&mut self, project_id: &str) -> bool {
+        if !self.pinned_projects.remove(project_id) {
+            self.pinned_projects.insert(project_id.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn rename_project(&mut self, project_id: &str, root: &Path, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            project.name = trimmed.to_owned();
+            return true;
+        }
+        let ensured = self.ensure_project(root);
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == ensured.id) {
+            project.name = trimmed.to_owned();
+            return true;
+        }
+        false
+    }
+
+    pub fn section_for(&self, project_id: &str) -> Option<&str> {
+        self.project_sections.get(project_id).map(String::as_str)
+    }
+
+    pub fn create_section(&mut self, name: &str) -> Option<String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self
+            .sections
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case(trimmed))
+        {
+            return Some(existing.clone());
+        }
+        let owned = trimmed.to_owned();
+        self.sections.push(owned.clone());
+        Some(owned)
+    }
+
+    pub fn set_project_section(
+        &mut self,
+        project_id: &str,
+        root: &Path,
+        section: Option<&str>,
+    ) {
+        let target_id = if self.projects.iter().any(|p| p.id == project_id) {
+            project_id.to_owned()
+        } else {
+            self.ensure_project(root).id
+        };
+        match section.and_then(|s| self.create_section(s)) {
+            Some(sec) => {
+                self.project_sections.insert(target_id, sec);
+            }
+            None => {
+                self.project_sections.remove(&target_id);
+            }
+        }
+    }
+
+    pub fn is_section_collapsed(&self, section: &str) -> bool {
+        self.collapsed_sections.contains(section)
+    }
+
+    pub fn toggle_section_collapsed(&mut self, section: &str) {
+        if !self.collapsed_sections.remove(section) {
+            self.collapsed_sections.insert(section.to_owned());
+        }
     }
 
     pub fn move_project(&mut self, project_id: &str, up: bool) -> bool {
@@ -3108,6 +3219,53 @@ index 111..222 100644
         assert!(reg.is_folder_collapsed("proj-active", false));
         reg.toggle_folder_collapsed("proj-active", false);
         assert!(!reg.is_folder_collapsed("proj-active", false));
+    }
+
+    #[test]
+    fn project_folder_pin_rename_sections_and_remove_restore_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("chats");
+        let a_dir = tmp.path().join("alpha");
+        let b_dir = tmp.path().join("beta");
+        std::fs::create_dir_all(&a_dir).unwrap();
+        std::fs::create_dir_all(&b_dir).unwrap();
+
+        let mut reg = ProjectRegistry::load_or_seed(&store, &a_dir);
+        let a = reg.ensure_project(&a_dir);
+        let b = reg.ensure_project(&b_dir);
+
+        assert!(!reg.is_project_pinned(&b.id));
+        assert!(reg.toggle_project_pin(&b.id));
+        assert!(reg.is_project_pinned(&b.id));
+
+        assert!(reg.rename_project(&b.id, &b_dir, "核心项目"));
+        assert_eq!(reg.projects.iter().find(|p| p.id == b.id).unwrap().name, "核心项目");
+
+        reg.set_project_section(&b.id, &b_dir, Some("工作"));
+        assert_eq!(reg.section_for(&b.id), Some("工作"));
+        assert_eq!(reg.sections, vec!["工作".to_string()]);
+        assert!(!reg.is_section_collapsed("工作"));
+        reg.toggle_section_collapsed("工作");
+        assert!(reg.is_section_collapsed("工作"));
+
+        reg.save(&store).unwrap();
+        let mut reloaded = ProjectRegistry::load_or_seed(&store, &a_dir);
+        assert!(reloaded.is_project_pinned(&b.id));
+        assert_eq!(reloaded.section_for(&b.id), Some("工作"));
+        assert!(reloaded.is_section_collapsed("工作"));
+
+        // Removing a project clears metadata and hides ghost history until re-added.
+        assert!(reloaded.remove_project(&b.id));
+        assert!(reloaded.is_project_hidden(&b.id));
+        assert!(!reloaded.is_project_pinned(&b.id));
+        assert_eq!(reloaded.section_for(&b.id), None);
+        // Removing the last remaining project is refused.
+        assert!(!reloaded.remove_project(&a.id));
+
+        // Re-adding restores visibility cleanly.
+        let restored_b = reloaded.ensure_project(&b_dir);
+        assert_eq!(restored_b.id, b.id);
+        assert!(!reloaded.is_project_hidden(&b.id));
     }
 }
 

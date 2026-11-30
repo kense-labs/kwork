@@ -27,7 +27,7 @@ use crate::{
         menu_host, menu_icon_item, soft_button,
     },
     ui_primitives::{
-        CTRL_H, CTRL_SM_H, FS_META, FS_TAG, FS_UI, ICON, ICON_SM, LH_UI, R_CTRL, StudioPalette, TITLEBAR_BUTTON_GAP,
+        CTRL_H, CTRL_SM_H, FS_META, FS_TAG, FS_UI, ICON, ICON_SM, ICON_XS, LH_UI, R_CTRL, StudioPalette, TITLEBAR_BUTTON_GAP,
         clean_display_doc_name, macos_traffic_pad, render_approval_hand,
         render_circle_check_icon,
         sidebar_texture, render_office_chip,
@@ -36,7 +36,10 @@ use crate::{
         tnum_features,
     },
     ui_settings::SettingsTab,
-    workbench::{KarWorkbench, MainStageView, Menu, RightPaneSurface, WorkspaceLayoutMode},
+    workbench::{
+        FolderContextMenuTarget, KarWorkbench, MainStageView, Menu, RightPaneSurface,
+        WorkspaceLayoutMode,
+    },
 };
 
 const DELETE_CONFIRM_TTL: Duration = Duration::from_secs(3);
@@ -378,16 +381,16 @@ impl KarWorkbench {
             } else {
                 // Resolve aliases once per distinct workspace, including unregistered history.
                 let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+                let candidate_id = project_id_for_path(&canonical);
+                if self.project_registry.is_project_hidden(&candidate_id) {
+                    continue;
+                }
                 let index = *by_root.entry(canonical.clone()).or_insert_with(|| {
                     let name = canonical
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("workspace");
-                    folders.push(SidebarFolder::new(
-                        project_id_for_path(&canonical),
-                        &canonical,
-                        name,
-                    ));
+                    folders.push(SidebarFolder::new(candidate_id, &canonical, name));
                     folders.len() - 1
                 });
                 by_root.insert(root.to_owned(), index);
@@ -402,12 +405,24 @@ impl KarWorkbench {
         let parents = folder_disambiguators(&folders);
         match self.prefs.sidebar_project_order {
             crate::prefs::ProjectSortOrder::Recent => {
-                folders.sort_by_key(|f| std::cmp::Reverse(f.last_activity))
+                folders.sort_by_key(|f| {
+                    (
+                        !self.project_registry.is_project_pinned(&f.id),
+                        std::cmp::Reverse(f.last_activity),
+                    )
+                });
             }
             crate::prefs::ProjectSortOrder::Alphabetical => {
-                folders.sort_by_cached_key(|f| f.name.to_lowercase())
+                folders.sort_by_cached_key(|f| {
+                    (
+                        !self.project_registry.is_project_pinned(&f.id),
+                        f.name.to_lowercase(),
+                    )
+                });
             }
-            crate::prefs::ProjectSortOrder::Manual => {}
+            crate::prefs::ProjectSortOrder::Manual => {
+                folders.sort_by_key(|f| !self.project_registry.is_project_pinned(&f.id));
+            }
         }
         let thread_header = div()
             .w_full()
@@ -533,91 +548,212 @@ impl KarWorkbench {
             });
         }
         let has_results = folders.iter().any(|folder| grouped || !folder.entries.is_empty());
-        for mut folder in folders {
-            let is_empty = folder.entries.is_empty();
-            let collapsed = if has_query {
-                search_folds.read(cx).1.contains(&folder.id)
-            } else {
-                self.project_registry.is_folder_collapsed(&folder.id, is_empty)
-            };
-            let parent = parents.get(&folder.root);
-            let name = folder.label(&parents);
-            if grouped {
-                let group = SharedString::from(format!("project-folder-{}", folder.id));
-                let focus = window.use_keyed_state(group.clone(), cx, |_, cx| cx.focus_handle());
-                let focus = focus.read(cx).clone();
-                let show_action = window.last_input_was_touch()
-                    || window.last_input_was_keyboard() && focus.contains_focused(window, cx);
-                let id = folder.id.clone();
-                let search_state = search_folds.clone();
-                let toggle = Tactile::ghost(SharedString::from(format!("side-folder-{id}")), &s)
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(30.))
+        // Group folders by user-defined sections (`分区`) when showing the full project tree.
+        let mut section_buckets: Vec<(Option<String>, Vec<SidebarFolder<'_>>)> = Vec::new();
+        if grouped {
+            let mut ungrouped_folders: Vec<SidebarFolder<'_>> = Vec::new();
+            let mut by_section: HashMap<String, Vec<SidebarFolder<'_>>> = HashMap::new();
+            for folder in folders {
+                if let Some(sec) = self.project_registry.section_for(&folder.id) {
+                    by_section.entry(sec.to_owned()).or_default().push(folder);
+                } else {
+                    ungrouped_folders.push(folder);
+                }
+            }
+            if !ungrouped_folders.is_empty() {
+                section_buckets.push((None, ungrouped_folders));
+            }
+            for sec in &self.project_registry.sections {
+                if let Some(sec_folders) = by_section.remove(sec)
+                    && !sec_folders.is_empty()
+                {
+                    section_buckets.push((Some(sec.clone()), sec_folders));
+                }
+            }
+            for (sec, sec_folders) in by_section {
+                if !sec_folders.is_empty() {
+                    section_buckets.push((Some(sec), sec_folders));
+                }
+            }
+        } else if !folders.is_empty() {
+            section_buckets.push((None, folders));
+        }
+
+        for (section_name, bucket_folders) in section_buckets {
+            if let Some(sec_label) = section_name {
+                let sec_collapsed = !has_query
+                    && self.project_registry.is_section_collapsed(&sec_label);
+                let sec_for_toggle = sec_label.clone();
+                list_col = list_col.child(
+                    Tactile::ghost(
+                        SharedString::from(format!("side-section-{sec_label}")),
+                        &s,
+                    )
+                    .w_full()
+                    .h(px(24.))
+                    .mt(px(8.))
                     .px(px(8.))
-                    .gap(px(8.))
-                    .expanded(!collapsed)
-                    .aria(name.clone())
+                    .gap(px(5.))
+                    .expanded(!sec_collapsed)
+                    .aria(sec_label.clone())
                     .child(pro_icon(
-                        if collapsed {
-                            ProIcon::Folder
+                        if sec_collapsed {
+                            ProIcon::ChevronRight
                         } else {
-                            ProIcon::FolderOpen
+                            ProIcon::ChevronDown
                         },
-                        ICON,
-                        s.muted,
+                        11.,
+                        s.faint,
                     ))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(s.font_size(FS_UI))
-                            .text_color(s.text)
-                            .child(folder.name.clone()),
+                            .text_size(s.font_size(FS_TAG))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(s.faint)
+                            .child(sec_label.clone()),
                     )
-                    .when_some(parent, |row, parent| {
-                        row.child(
+                    .on_press(cx, move |wb, _, cx| {
+                        wb.toggle_project_section_collapsed(&sec_for_toggle, cx);
+                    }),
+                );
+                if sec_collapsed {
+                    continue;
+                }
+            }
+            for mut folder in bucket_folders {
+                let is_empty = folder.entries.is_empty();
+                let collapsed = if has_query {
+                    search_folds.read(cx).1.contains(&folder.id)
+                } else {
+                    self.project_registry.is_folder_collapsed(&folder.id, is_empty)
+                };
+                let parent = parents.get(&folder.root);
+                let name = folder.label(&parents);
+                if grouped {
+                    let group = SharedString::from(format!("project-folder-{}", folder.id));
+                    let focus = window.use_keyed_state(group.clone(), cx, |_, cx| cx.focus_handle());
+                    let focus = focus.read(cx).clone();
+                    let folder_menu_key =
+                        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, folder.id.as_bytes());
+                    let folder_menu = Menu::ProjectFolderActions(folder_menu_key);
+                    let folder_menu_open = self.open_menu == Some(folder_menu);
+                    let folder_pinned = self.project_registry.is_project_pinned(&folder.id);
+                    let show_action = folder_menu_open
+                        || window.last_input_was_touch()
+                        || window.last_input_was_keyboard() && focus.contains_focused(window, cx);
+                    let id = folder.id.clone();
+                    let search_state = search_folds.clone();
+                    let unarchived_chat_ids: Vec<uuid::Uuid> = folder
+                        .entries
+                        .iter()
+                        .filter(|e| {
+                            !self
+                                .sidebar_metadata
+                                .get(&e.info.id)
+                                .is_some_and(|meta| meta.archived)
+                        })
+                        .map(|e| e.info.id)
+                        .collect();
+                    let is_registered = self
+                        .project_registry
+                        .projects
+                        .iter()
+                        .any(|p| p.id == folder.id);
+                    let can_remove = !is_registered || self.project_registry.projects.len() > 1;
+                    let ctx_target = FolderContextMenuTarget {
+                        key: folder_menu_key,
+                        folder_id: folder.id.clone(),
+                        root: folder.root.clone(),
+                        name: folder.name.clone(),
+                        unarchived_chat_ids,
+                        can_remove,
+                    };
+                    let ctx_target_for_click = ctx_target.clone();
+                    let toggle = Tactile::ghost(SharedString::from(format!("side-folder-{id}")), &s)
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(30.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .expanded(!collapsed)
+                        .aria(name.clone())
+                        .child(pro_icon(
+                            if collapsed {
+                                ProIcon::Folder
+                            } else {
+                                ProIcon::FolderOpen
+                            },
+                            ICON,
+                            s.muted,
+                        ))
+                        .child(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(s.font_size(FS_META))
-                                .text_color(s.muted)
-                                .child(parent.clone()),
+                                .text_size(s.font_size(FS_UI))
+                                .text_color(s.text)
+                                .child(folder.name.clone()),
                         )
-                    })
-                    .on_press(cx, move |wb, _, cx| {
-                        if has_query {
-                            search_state.update(cx, |(_, folded), _| {
-                                if !folded.remove(&id) {
-                                    folded.insert(id.clone());
-                                }
-                            });
-                            cx.notify();
-                        } else {
-                            wb.toggle_project_folder_collapsed(&id, is_empty, cx);
-                        }
+                        .when(folder_pinned, |row| {
+                            row.child(pro_icon(ProIcon::Pin, ICON_XS, s.faint))
+                        })
+                        .when_some(parent, |row, parent| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(s.font_size(FS_META))
+                                    .text_color(s.muted)
+                                    .child(parent.clone()),
+                            )
+                        })
+                        .on_press(cx, move |wb, _, cx| {
+                            if has_query {
+                                search_state.update(cx, |(_, folded), _| {
+                                    if !folded.remove(&id) {
+                                        folded.insert(id.clone());
+                                    }
+                                });
+                                cx.notify();
+                            } else {
+                                wb.toggle_project_folder_collapsed(&id, is_empty, cx);
+                            }
+                        });
+                    let new_label = format!(
+                        "{} · {name}",
+                        loc.pick("在此项目中新建对话", "New chat in project")
+                    );
+                    let add = icon_button_sm(
+                        SharedString::from(format!("side-folder-new-{}", folder.id)),
+                        ProIcon::NewChat,
+                        new_label,
+                        &s,
+                    )
+                    .on_press(cx, move |wb, win, cx| {
+                        wb.select_project_and_new_chat(folder.root.clone(), win, cx)
                     });
-                let new_label = format!(
-                    "{} · {name}",
-                    loc.pick("在此项目中新建对话", "New chat in project")
-                );
-                let add = icon_button_sm(
-                    SharedString::from(format!("side-folder-new-{}", folder.id)),
-                    ProIcon::NewChat,
-                    new_label,
-                    &s,
-                )
-                .on_press(cx, move |wb, win, cx| {
-                    wb.select_project_and_new_chat(folder.root.clone(), win, cx)
-                });
-                list_col = list_col.child(
-                    div()
+                    let mut folder_row = div()
+                        .relative()
                         .group(group.clone())
                         .track_focus(&focus)
                         .w_full()
                         .mt(px(3.))
                         .flex()
                         .items_center()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
+                                cx.stop_propagation();
+                                wb.open_folder_context_menu(
+                                    ctx_target_for_click.clone(),
+                                    ev.position,
+                                    win,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(toggle)
                         .child(
                             div()
@@ -626,59 +762,68 @@ impl KarWorkbench {
                                     d.opacity(0.).group_hover(group, |s| s.opacity(1.))
                                 })
                                 .child(add),
-                        ),
-                );
-                if collapsed {
-                    continue;
+                        );
+                    if folder_menu_open {
+                        folder_row = folder_row.child(self.render_project_folder_context_menu(
+                            folder_menu,
+                            ctx_target,
+                            &s,
+                            cx,
+                        ));
+                    }
+                    list_col = list_col.child(folder_row);
+                    if collapsed {
+                        continue;
+                    }
+                    if is_empty {
+                        list_col = list_col.child(
+                            div()
+                                .id(SharedString::from(format!("side-folder-empty-{}", folder.id)))
+                                .w_full()
+                                .h(px(THREAD_ROW_H))
+                                .pl(px(8. + ICON + 8.))
+                                .pr(px(8.))
+                                .flex()
+                                .items_center()
+                                .text_size(s.font_size(FS_META))
+                                .text_color(s.faint)
+                                .child(if has_query {
+                                    loc.pick("无匹配聊天", "No matching threads")
+                                } else {
+                                    loc.pick("暂无聊天", "No threads")
+                                }),
+                        );
+                        continue;
+                    }
                 }
-                if is_empty {
-                    list_col = list_col.child(
-                        div()
-                            .id(SharedString::from(format!("side-folder-empty-{}", folder.id)))
-                            .w_full()
-                            .h(px(THREAD_ROW_H))
-                            .pl(px(8. + ICON + 8.))
-                            .pr(px(8.))
-                            .flex()
-                            .items_center()
-                            .text_size(s.font_size(FS_META))
-                            .text_color(s.faint)
-                            .child(if has_query {
-                                loc.pick("无匹配聊天", "No matching threads")
-                            } else {
-                                loc.pick("暂无聊天", "No threads")
-                            }),
-                    );
-                    continue;
+                folder.entries.sort_by_key(|e| {
+                    let snoozed = self
+                        .prefs
+                        .snoozed_chats
+                        .get(&e.info.id)
+                        .is_some_and(|&wake| wake > now_ms);
+                    (
+                        snoozed,
+                        self.prefs.sidebar_working_section && !running_threads.contains(&e.info.id),
+                        !self.project_registry.is_pinned(e.info.id),
+                        std::cmp::Reverse(e.last_activity_ms.unwrap_or(0)),
+                    )
+                });
+                for entry in folder.entries {
+                    list_col = list_col.child(self.render_sidebar_thread_card(
+                        running_threads.contains(&entry.info.id),
+                        entry.clone(),
+                        "project",
+                        active_chat_id,
+                        now_ms,
+                        self.settled_chats.contains(&entry.info.id),
+                        Some(&name),
+                        &nav_sensor,
+                        &s,
+                        window,
+                        cx,
+                    ));
                 }
-            }
-            folder.entries.sort_by_key(|e| {
-                let snoozed = self
-                    .prefs
-                    .snoozed_chats
-                    .get(&e.info.id)
-                    .is_some_and(|&wake| wake > now_ms);
-                (
-                    snoozed,
-                    self.prefs.sidebar_working_section && !running_threads.contains(&e.info.id),
-                    !self.project_registry.is_pinned(e.info.id),
-                    std::cmp::Reverse(e.last_activity_ms.unwrap_or(0)),
-                )
-            });
-            for entry in folder.entries {
-                list_col = list_col.child(self.render_sidebar_thread_card(
-                    running_threads.contains(&entry.info.id),
-                    entry.clone(),
-                    "project",
-                    active_chat_id,
-                    now_ms,
-                    self.settled_chats.contains(&entry.info.id),
-                    Some(&name),
-                    &nav_sensor,
-                    &s,
-                    window,
-                    cx,
-                ));
             }
         }
 
@@ -1332,6 +1477,258 @@ impl KarWorkbench {
             MenuPlacement::BelowEnd,
             220.,
             items,
+            s,
+            cx,
+        )
+    }
+
+    /// Codex-style right-click context menu for sidebar project folders (`置顶 / 编辑 / 分区 / 在 Finder 中显示 / 归档聊天 / 移除项目`).
+    fn render_project_folder_context_menu(
+        &self,
+        menu: Menu,
+        target: FolderContextMenuTarget,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        let folder_id = target.folder_id;
+        let root = target.root;
+        let name = target.name;
+        let unarchived_chat_ids = target.unarchived_chat_ids;
+        let can_remove = target.can_remove;
+        let pinned = self.project_registry.is_project_pinned(&folder_id);
+        let current_section = self.project_registry.section_for(&folder_id).map(str::to_owned);
+        let submenu_open = self.folder_section_submenu_open;
+        let can_archive = !unarchived_chat_ids.is_empty();
+
+        let close_sub_on_hover =
+            |wrap_id: String, el: AnyElement, cx: &mut Context<Self>| -> AnyElement {
+                div()
+                    .id(SharedString::from(wrap_id))
+                    .w_full()
+                    .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                        if *hovered && wb.folder_section_submenu_open {
+                            wb.folder_section_submenu_open = false;
+                            cx.notify();
+                        }
+                    }))
+                    .child(el)
+                    .into_any_element()
+            };
+
+        let pin_id = folder_id.clone();
+        let pin_root = root.clone();
+        let pin_row = close_sub_on_hover(
+            format!("folder-ctx-pin-wrap-{folder_id}"),
+            menu_icon_item(
+                SharedString::from(format!("folder-ctx-pin-{folder_id}")),
+                ProIcon::Pin,
+                if pinned {
+                    loc.pick("取消置顶", "Unpin")
+                } else {
+                    loc.pick("置顶", "Pin")
+                },
+                s,
+            )
+            .child(menu_hint("P", s))
+            .on_press(cx, move |wb, _, cx| {
+                wb.toggle_pin_project_folder(&pin_id, &pin_root, cx);
+            })
+            .into_any_element(),
+            cx,
+        );
+
+        let edit_id = folder_id.clone();
+        let edit_root = root.clone();
+        let edit_name = name;
+        let edit_row = close_sub_on_hover(
+            format!("folder-ctx-edit-wrap-{folder_id}"),
+            menu_icon_item(
+                SharedString::from(format!("folder-ctx-edit-{folder_id}")),
+                ProIcon::Settings,
+                loc.pick("编辑", "Edit"),
+                s,
+            )
+            .child(menu_hint("E", s))
+            .on_press(cx, move |wb, win, cx| {
+                wb.open_edit_project_folder_dialog(
+                    edit_id.clone(),
+                    edit_root.clone(),
+                    &edit_name,
+                    win,
+                    cx,
+                );
+            })
+            .into_any_element(),
+            cx,
+        );
+
+        let section_row = div()
+            .id(SharedString::from(format!("folder-ctx-section-wrap-{folder_id}")))
+            .w_full()
+            .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                if *hovered && !wb.folder_section_submenu_open {
+                    wb.folder_section_submenu_open = true;
+                    cx.notify();
+                }
+            }))
+            .child(
+                menu_icon_item(
+                    SharedString::from(format!("folder-ctx-section-{folder_id}")),
+                    ProIcon::List,
+                    loc.pick("分区", "Section"),
+                    s,
+                )
+                .lit(submenu_open)
+                .child(pro_icon(ProIcon::ChevronRight, ICON_SM, s.faint))
+                .on_press(cx, |wb, _, cx| {
+                    wb.folder_section_submenu_open = !wb.folder_section_submenu_open;
+                    cx.notify();
+                }),
+            )
+            .into_any_element();
+
+        let finder_root = root.clone();
+        let finder_row = close_sub_on_hover(
+            format!("folder-ctx-finder-wrap-{folder_id}"),
+            menu_icon_item(
+                SharedString::from(format!("folder-ctx-finder-{folder_id}")),
+                ProIcon::Folder,
+                loc.pick("在 Finder 中显示", "Reveal in Finder"),
+                s,
+            )
+            .child(menu_hint("O", s))
+            .on_press(cx, move |wb, _, cx| {
+                wb.close_menu(cx);
+                cx.reveal_path(&finder_root);
+            })
+            .into_any_element(),
+            cx,
+        );
+
+        let archive_ids = unarchived_chat_ids;
+        let archive_row = close_sub_on_hover(
+            format!("folder-ctx-archive-wrap-{folder_id}"),
+            menu_icon_item(
+                SharedString::from(format!("folder-ctx-archive-{folder_id}")),
+                ProIcon::Inbox,
+                loc.pick("归档聊天", "Archive threads"),
+                s,
+            )
+            .child(menu_hint("A", s))
+            .disabled(!can_archive)
+            .on_press(cx, move |wb, _, cx| {
+                wb.archive_project_folder_chats(&archive_ids, cx);
+            })
+            .into_any_element(),
+            cx,
+        );
+
+        let remove_id = folder_id.clone();
+        let remove_root = root.clone();
+        let remove_row = close_sub_on_hover(
+            format!("folder-ctx-remove-wrap-{folder_id}"),
+            menu_icon_item(
+                SharedString::from(format!("folder-ctx-remove-{folder_id}")),
+                ProIcon::Close,
+                loc.pick("移除项目", "Remove project"),
+                s,
+            )
+            .disabled(!can_remove)
+            .on_press(cx, move |wb, win, cx| {
+                wb.remove_project_folder(&remove_id, &remove_root, win, cx);
+            })
+            .into_any_element(),
+            cx,
+        );
+
+        let rows = vec![
+            pin_row,
+            edit_row,
+            menu_divider(s).into_any_element(),
+            section_row,
+            finder_row,
+            menu_divider(s).into_any_element(),
+            archive_row,
+            menu_divider(s).into_any_element(),
+            remove_row,
+        ];
+
+        let submenu = if submenu_open {
+            let mut sub_rows: Vec<AnyElement> = Vec::new();
+            for (idx, sec) in self.project_registry.sections.iter().enumerate() {
+                let is_selected = current_section.as_deref() == Some(sec.as_str());
+                let sec_name = sec.clone();
+                let target_id = folder_id.clone();
+                let target_root = root.clone();
+                sub_rows.push(
+                    menu_icon_item(
+                        SharedString::from(format!("folder-ctx-sec-item-{idx}-{folder_id}")),
+                        ProIcon::List,
+                        sec_name.clone(),
+                        s,
+                    )
+                    .when(is_selected, |row| row.child(menu_check(s)))
+                    .on_press(cx, move |wb, _, cx| {
+                        wb.set_project_folder_section(
+                            &target_id,
+                            &target_root,
+                            Some(&sec_name),
+                            cx,
+                        );
+                    })
+                    .into_any_element(),
+                );
+            }
+            if current_section.is_some() {
+                let clear_id = folder_id.clone();
+                let clear_root = root.clone();
+                sub_rows.push(
+                    menu_icon_item(
+                        SharedString::from(format!("folder-ctx-sec-none-{folder_id}")),
+                        ProIcon::Close,
+                        loc.pick("移出分区", "Remove from section"),
+                        s,
+                    )
+                    .on_press(cx, move |wb, _, cx| {
+                        wb.set_project_folder_section(&clear_id, &clear_root, None, cx);
+                    })
+                    .into_any_element(),
+                );
+            }
+            if !sub_rows.is_empty() {
+                sub_rows.push(menu_divider(s).into_any_element());
+            }
+            let new_sec_id = folder_id.clone();
+            let new_sec_root = root;
+            sub_rows.push(
+                menu_icon_item(
+                    SharedString::from(format!("folder-ctx-sec-new-{folder_id}")),
+                    ProIcon::Plus,
+                    loc.pick("新建分区…", "New section…"),
+                    s,
+                )
+                .on_press(cx, move |wb, win, cx| {
+                    wb.open_new_project_section_dialog(
+                        new_sec_id.clone(),
+                        new_sec_root.clone(),
+                        win,
+                        cx,
+                    );
+                })
+                .into_any_element(),
+            );
+            Some((69., 176., sub_rows))
+        } else {
+            None
+        };
+
+        self.render_menu_with_submenu_at_cursor(
+            menu,
+            MenuPlacement::BelowStart,
+            212.,
+            rows,
+            submenu,
             s,
             cx,
         )

@@ -105,6 +105,18 @@ impl<S: SurfaceStyle> Surface<S> {
     pub fn is_open(&self) -> bool {
         self.open
     }
+    pub fn set_copy(
+        &mut self,
+        title: impl Into<SharedString>,
+        description: impl Into<SharedString>,
+        confirm: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.title = title.into();
+        self.description = description.into();
+        self.confirm = Some(confirm.into());
+        cx.notify();
+    }
     pub fn set_open(&mut self, open: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.open == open {
             return;

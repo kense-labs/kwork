@@ -78,8 +78,7 @@ use crate::{
     },
     ui_brief::BriefWidgetCache,
     ui_motion::{
-        DismissFn, MenuPlacement, ToastState, icon_button_sm, menu_popup, menu_popup_at_point,
-        render_toast,
+        DismissFn, MenuPlacement, ToastState, icon_button_sm, menu_popup, render_toast,
     },
     ui_primitives::{
         CTRL_SM_H, TITLEBAR_EDGE_INSET, macos_traffic_pad, titlebar_center_y, DOC_MIN_W, FS_META, FS_READ, FS_TAG, FS_UI, ICON_SM, LH_META, LH_UI,
@@ -218,6 +217,19 @@ pub enum RenameTarget {
     Chat(Uuid),
     OfficeTab(u64),
     WorkspaceFile(PathBuf),
+    ProjectFolder { project_id: String, root: PathBuf },
+    NewProjectSection { project_id: String, root: PathBuf },
+}
+
+/// Snapshot of the sidebar project folder currently targeted by its right-click menu.
+#[derive(Clone, Debug)]
+pub(crate) struct FolderContextMenuTarget {
+    pub(crate) key: Uuid,
+    pub(crate) folder_id: String,
+    pub(crate) root: PathBuf,
+    pub(crate) name: String,
+    pub(crate) unarchived_chat_ids: Vec<Uuid>,
+    pub(crate) can_remove: bool,
 }
 
 /// The menus of the window. At most one is open.
@@ -238,6 +250,7 @@ pub enum Menu {
     GitMore,
     SidebarFilter,
     SidebarMore,
+    ProjectFolderActions(Uuid),
     ThreadActions(Uuid),
     SidebarDocActions(u64),
     OfficeTabActions(u64),
@@ -269,6 +282,7 @@ impl Menu {
             Self::GitMore => "menu-git-more",
             Self::SidebarFilter => "menu-sidebar-filter",
             Self::SidebarMore => "menu-sidebar-more",
+            Self::ProjectFolderActions(_) => "menu-sidebar-project-folder",
             Self::ThreadActions(_) => "menu-sidebar-thread-actions",
             Self::SidebarDocActions(_) => "menu-sidebar-doc-actions",
             Self::OfficeTabActions(_) => "menu-office-tab-actions",
@@ -595,6 +609,8 @@ pub struct KarWorkbench {
     // ── Overlays ────────────────────────────────────────────────────────────
     pub open_menu: Option<Menu>,
     pub(crate) menu_cursor_anchor: Option<Point<Pixels>>,
+    pub(crate) folder_context_menu_target: Option<FolderContextMenuTarget>,
+    pub(crate) folder_section_submenu_open: bool,
     pub(crate) dock_tab_order: Vec<DockTabKey>,
     pub(crate) dock_tab_drag: Option<DockTabDrag>,
     pub(crate) hovered_dock_tab: Option<DockTabKey>,
@@ -1642,6 +1658,8 @@ impl KarWorkbench {
             inline_sidebar_reveal: if initial_sidebar_open { 1.0 } else { 0.0 },
             open_menu: config.open_context_popover.then_some(Menu::ContextUsage),
             menu_cursor_anchor: None,
+            folder_context_menu_target: None,
+            folder_section_submenu_open: false,
             dock_tab_order: Vec::new(),
             dock_tab_drag: None,
             hovered_dock_tab: None,
@@ -2454,6 +2472,8 @@ impl KarWorkbench {
     /// Open a menu, or close it if it is the one already open.
     pub fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu_cursor_anchor = None;
+        self.folder_section_submenu_open = false;
+        self.folder_context_menu_target = None;
         self.open_menu = (self.open_menu != Some(menu)).then_some(menu);
         if self.open_menu != self.browser.popup_active_menu {
             self.dismiss_browser_floating_popup();
@@ -2470,6 +2490,8 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.menu_cursor_anchor = None;
+        self.folder_section_submenu_open = false;
+        self.folder_context_menu_target = None;
         if self.open_menu == Some(menu) {
             self.open_menu = None;
             self.dismiss_browser_floating_popup();
@@ -2493,6 +2515,10 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.menu_cursor_anchor = Some(pos);
+        self.folder_section_submenu_open = false;
+        if !matches!(menu, Menu::ProjectFolderActions(_)) {
+            self.folder_context_menu_target = None;
+        }
         self.open_menu = Some(menu);
         if self.menu_uses_browser_floating_popup(menu) {
             self.present_browser_floating_popup(menu, window, cx);
@@ -2502,10 +2528,25 @@ impl KarWorkbench {
         cx.notify();
     }
 
+    pub(crate) fn open_folder_context_menu(
+        &mut self,
+        target: FolderContextMenuTarget,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = Menu::ProjectFolderActions(target.key);
+        self.folder_context_menu_target = Some(target);
+        self.folder_section_submenu_open = false;
+        self.open_context_menu_at(menu, pos, window, cx);
+    }
+
     pub fn close_menu(&mut self, cx: &mut Context<Self>) {
         let had_popup = self.browser.popup_active_menu.is_some()
             || self.browser.popup_guard.is_some();
         self.menu_cursor_anchor = None;
+        self.folder_section_submenu_open = false;
+        self.folder_context_menu_target = None;
         self.dismiss_browser_floating_popup();
         if self.open_menu.take().is_some() || had_popup {
             cx.notify();
@@ -2517,6 +2558,8 @@ impl KarWorkbench {
         if self.open_menu == Some(menu) {
             self.open_menu = None;
             self.menu_cursor_anchor = None;
+            self.folder_section_submenu_open = false;
+            self.folder_context_menu_target = None;
             self.dismiss_browser_floating_popup();
             cx.notify();
         }
@@ -2550,6 +2593,20 @@ impl KarWorkbench {
         s: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_menu_with_submenu_at_cursor(menu, fallback_placement, dimensions, rows, None, s, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_menu_with_submenu_at_cursor(
+        &self,
+        menu: Menu,
+        fallback_placement: MenuPlacement,
+        dimensions: impl Into<crate::ui_motion::MenuSize>,
+        rows: Vec<AnyElement>,
+        submenu: Option<(f32, f32, Vec<AnyElement>)>,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if let Some(pos) = self.menu_cursor_anchor {
             let open = self.open_menu == Some(menu);
             let weak = cx.weak_entity();
@@ -2558,7 +2615,16 @@ impl KarWorkbench {
                     entity.update(cx, |this, cx| this.dismiss_menu(menu, cx));
                 }
             });
-            return menu_popup_at_point(menu.id(), open, pos, dimensions, rows, on_dismiss, s);
+            return crate::ui_motion::menu_popup_with_submenu_at_point(
+                menu.id(),
+                open,
+                pos,
+                dimensions,
+                rows,
+                submenu,
+                on_dismiss,
+                s,
+            );
         }
         self.render_menu(menu, fallback_placement, dimensions, rows, s, cx)
     }
@@ -2723,14 +2789,88 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_menu = None;
+        self.close_menu(cx);
         self.command_palette_open = false;
         self.provider_sheet_open = false;
         self.rename_target = Some(RenameTarget::Chat(chat_id));
         self.rename_input
             .update(cx, |inp, cx| inp.set_value(current_title.to_owned(), window, cx));
-        self.rename_dialog
-            .update(cx, |d, cx| d.set_open(true, window, cx));
+        self.rename_dialog.update(cx, |d, cx| {
+            d.set_copy(
+                "重命名",
+                "输入新的名称并按回车保存；文稿会自动保留原有格式后缀。",
+                "保存",
+                cx,
+            );
+            d.set_open(true, window, cx);
+        });
+        self.rename_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_edit_project_folder_dialog(
+        &mut self,
+        project_id: String,
+        root: PathBuf,
+        current_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale;
+        self.close_menu(cx);
+        self.command_palette_open = false;
+        self.provider_sheet_open = false;
+        self.rename_target = Some(RenameTarget::ProjectFolder { project_id, root });
+        self.rename_input
+            .update(cx, |inp, cx| inp.set_value(current_name.to_owned(), window, cx));
+        self.rename_dialog.update(cx, |d, cx| {
+            d.set_copy(
+                loc.pick("编辑项目", "Edit project"),
+                loc.pick(
+                    "修改此项目在侧边栏中的显示名称，不会修改磁盘上的实际文件夹路径。",
+                    "Update how this project appears in the sidebar without changing its disk path.",
+                ),
+                loc.pick("保存", "Save"),
+                cx,
+            );
+            d.set_open(true, window, cx);
+        });
+        self.rename_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_new_project_section_dialog(
+        &mut self,
+        project_id: String,
+        root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale;
+        self.close_menu(cx);
+        self.command_palette_open = false;
+        self.provider_sheet_open = false;
+        self.rename_target = Some(RenameTarget::NewProjectSection { project_id, root });
+        self.rename_input
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+        self.rename_dialog.update(cx, |d, cx| {
+            d.set_copy(
+                loc.pick("新建分区", "New section"),
+                loc.pick(
+                    "输入分区名称并按回车，用于将侧边栏中的项目文件夹归类整理。",
+                    "Enter a section name to group project folders in the sidebar.",
+                ),
+                loc.pick("创建", "Create"),
+                cx,
+            );
+            d.set_open(true, window, cx);
+        });
         self.rename_input
             .read(cx)
             .focus_handle(cx)
@@ -2764,14 +2904,21 @@ impl KarWorkbench {
             .filter(|s| !s.is_empty())
             .unwrap_or(&raw_name)
             .to_owned();
-        self.open_menu = None;
+        self.close_menu(cx);
         self.command_palette_open = false;
         self.provider_sheet_open = false;
         self.rename_target = Some(RenameTarget::OfficeTab(tab_id));
         self.rename_input
             .update(cx, |inp, cx| inp.set_value(stem, window, cx));
-        self.rename_dialog
-            .update(cx, |d, cx| d.set_open(true, window, cx));
+        self.rename_dialog.update(cx, |d, cx| {
+            d.set_copy(
+                "重命名",
+                "输入新的名称并按回车保存；文稿会自动保留原有格式后缀。",
+                "保存",
+                cx,
+            );
+            d.set_open(true, window, cx);
+        });
         self.rename_input
             .read(cx)
             .focus_handle(cx)
@@ -2800,14 +2947,21 @@ impl KarWorkbench {
             .filter(|s| !s.is_empty())
             .unwrap_or("未命名文档")
             .to_owned();
-        self.open_menu = None;
+        self.close_menu(cx);
         self.command_palette_open = false;
         self.provider_sheet_open = false;
         self.rename_target = Some(RenameTarget::WorkspaceFile(abs_path));
         self.rename_input
             .update(cx, |inp, cx| inp.set_value(stem, window, cx));
-        self.rename_dialog
-            .update(cx, |d, cx| d.set_open(true, window, cx));
+        self.rename_dialog.update(cx, |d, cx| {
+            d.set_copy(
+                "重命名",
+                "输入新的名称并按回车保存；文稿会自动保留原有格式后缀。",
+                "保存",
+                cx,
+            );
+            d.set_open(true, window, cx);
+        });
         self.rename_input
             .read(cx)
             .focus_handle(cx)
@@ -2947,6 +3101,34 @@ impl KarWorkbench {
                         self.notify_toast(format!("已重命名为 {final_filename}"), cx);
                     }
                     Err(err) => self.notify_warning(format!("重命名失败：{err}"), cx),
+                }
+            }
+            RenameTarget::ProjectFolder { project_id, root } => {
+                let trimmed = raw_title.trim();
+                if self.project_registry.rename_project(&project_id, &root, trimmed) {
+                    let _ = self.project_registry.save(&self.config.chat_dir);
+                    self.notify_toast(
+                        format!(
+                            "{} {trimmed}",
+                            self.ui_locale.pick("项目名称已更新为", "Project renamed to")
+                        ),
+                        cx,
+                    );
+                }
+            }
+            RenameTarget::NewProjectSection { project_id, root } => {
+                let trimmed = raw_title.trim();
+                if !trimmed.is_empty() {
+                    self.project_registry
+                        .set_project_section(&project_id, &root, Some(trimmed));
+                    let _ = self.project_registry.save(&self.config.chat_dir);
+                    self.notify_toast(
+                        format!(
+                            "{}「{trimmed}」",
+                            self.ui_locale.pick("已移动到分区", "Moved to section")
+                        ),
+                        cx,
+                    );
                 }
             }
         }
@@ -4884,6 +5066,132 @@ impl KarWorkbench {
         self.project_registry.toggle_folder_collapsed(proj_id, is_empty);
         let _ = self.project_registry.save(&self.config.chat_dir);
         cx.notify();
+    }
+
+    pub(crate) fn toggle_pin_project_folder(
+        &mut self,
+        proj_id: &str,
+        root: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let target_id = if self.project_registry.projects.iter().any(|p| p.id == proj_id) {
+            proj_id.to_owned()
+        } else {
+            self.project_registry.ensure_project(root).id
+        };
+        let pinned = self.project_registry.toggle_project_pin(&target_id);
+        let _ = self.project_registry.save(&self.config.chat_dir);
+        self.close_menu(cx);
+        self.notify_toast(
+            if pinned {
+                self.ui_locale.pick("已置顶项目", "Project pinned")
+            } else {
+                self.ui_locale.pick("已取消置顶", "Project unpinned")
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn set_project_folder_section(
+        &mut self,
+        proj_id: &str,
+        root: &Path,
+        section: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_registry
+            .set_project_section(proj_id, root, section);
+        let _ = self.project_registry.save(&self.config.chat_dir);
+        self.close_menu(cx);
+        match section {
+            Some(name) => self.notify_toast(
+                format!(
+                    "{}「{name}」",
+                    self.ui_locale.pick("已移至分区", "Moved to section")
+                ),
+                cx,
+            ),
+            None => self.notify_toast(
+                self.ui_locale.pick("已移出分区", "Removed from section"),
+                cx,
+            ),
+        }
+    }
+
+    pub(crate) fn toggle_project_section_collapsed(
+        &mut self,
+        section: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_registry.toggle_section_collapsed(section);
+        let _ = self.project_registry.save(&self.config.chat_dir);
+        cx.notify();
+    }
+
+    pub(crate) fn archive_project_folder_chats(
+        &mut self,
+        chat_ids: &[Uuid],
+        cx: &mut Context<Self>,
+    ) {
+        self.close_menu(cx);
+        if chat_ids.is_empty() {
+            return;
+        }
+        for &chat_id in chat_ids {
+            self.bridge.send(KarCommand::UpdateSidebar {
+                chat_id,
+                action: crate::kar_bridge::SidebarAction::Archive(true),
+            });
+        }
+        let count = chat_ids.len();
+        self.notify_toast(
+            match self.ui_locale {
+                UiLocale::Zh => format!("已归档 {count} 条聊天"),
+                UiLocale::En => format!("Archived {count} threads"),
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn remove_project_folder(
+        &mut self,
+        proj_id: &str,
+        root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_menu(cx);
+        if !self.project_registry.remove_project(proj_id) {
+            self.notify_warning(
+                self.ui_locale.pick(
+                    "至少需要保留一个项目文件夹",
+                    "At least one project folder must remain",
+                ),
+                cx,
+            );
+            return;
+        }
+        let _ = self.project_registry.save(&self.config.chat_dir);
+        if self
+            .prefs
+            .active_project_filter
+            .as_deref()
+            .is_some_and(|p| p == root)
+        {
+            self.prefs.active_project_filter = None;
+            self.save_prefs();
+        }
+        let norm_active = crate::studio_hub::normalize_project_path(&self.config.workspace_dir);
+        let norm_removed = crate::studio_hub::normalize_project_path(root);
+        if norm_active == norm_removed
+            && let Some(fallback) = self.project_registry.projects.first().cloned()
+        {
+            self.switch_workspace_dir(fallback.root_path, window, cx);
+        }
+        self.notify_toast(
+            self.ui_locale.pick("已移除项目", "Project removed"),
+            cx,
+        );
     }
 
     fn select_project(&mut self, dir: &Path) {
@@ -8590,6 +8898,48 @@ impl Render for KarWorkbench {
             .text_color(s.ink)
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if !this.any_dialog_open(cx)
+                    && matches!(this.open_menu, Some(Menu::ProjectFolderActions(_)))
+                    && !ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                    && let Some(target) = this.folder_context_menu_target.clone()
+                {
+                    match ev.keystroke.key.as_str() {
+                        k if k.eq_ignore_ascii_case("p") => {
+                            this.toggle_pin_project_folder(&target.folder_id, &target.root, cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        k if k.eq_ignore_ascii_case("e") => {
+                            this.open_edit_project_folder_dialog(
+                                target.folder_id,
+                                target.root,
+                                &target.name,
+                                window,
+                                cx,
+                            );
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        k if k.eq_ignore_ascii_case("o") => {
+                            this.close_menu(cx);
+                            cx.reveal_path(&target.root);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        k if k.eq_ignore_ascii_case("a") && !target.unarchived_chat_ids.is_empty() => {
+                            this.archive_project_folder_chats(&target.unarchived_chat_ids, cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if ev.keystroke.key == "escape" && !this.any_dialog_open(cx) {
                     if this.composer_dictation().is_some() && !this.composer_editor.read(cx).is_composing() {
                         this.discard_voice_dictation(cx);
