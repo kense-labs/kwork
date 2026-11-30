@@ -77,7 +77,10 @@ use crate::{
         SelectionTarget, runtime_display_name, strip_selection_envelope,
     },
     ui_brief::BriefWidgetCache,
-    ui_motion::{DismissFn, MenuPlacement, ToastState, icon_button_sm, menu_popup, render_toast},
+    ui_motion::{
+        DismissFn, MenuPlacement, ToastState, icon_button_sm, menu_popup, menu_popup_at_point,
+        render_toast,
+    },
     ui_primitives::{
         CTRL_SM_H, TITLEBAR_EDGE_INSET, macos_traffic_pad, titlebar_center_y, DOC_MIN_W, FS_META, FS_READ, FS_TAG, FS_UI, ICON_SM, LH_META, LH_UI,
         R_CTRL, R_MODAL, SHEET_GUTTER, SIDEBAR_W, StudioPalette, TERMINAL_MIN_H,
@@ -113,6 +116,27 @@ const COMPACT_WORKSPACE_WIDTH: f32 = 700.;
 /// Seconds for the rail and the document pane to settle after opening or closing.
 const SHELL_SETTLE: f32 = 0.28;
 /// A press this recent on a menu's trigger closed the menu; it must not reopen it.
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DockTabKey {
+    Browser,
+    GitWorkbench,
+    Files,
+    Terminal,
+    Office(u64),
+    CodeFile(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub struct DockTabDrag {
+    pub key: DockTabKey,
+    pub press_mouse_x: f32,
+    pub current_mouse_x: f32,
+    pub origin_slot_x: f32,
+    pub tab_stride: f32,
+    pub max_x: f32,
+    pub active: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceLayoutMode {
@@ -570,6 +594,11 @@ pub struct KarWorkbench {
 
     // ── Overlays ────────────────────────────────────────────────────────────
     pub open_menu: Option<Menu>,
+    pub(crate) menu_cursor_anchor: Option<Point<Pixels>>,
+    pub(crate) dock_tab_order: Vec<DockTabKey>,
+    pub(crate) dock_tab_drag: Option<DockTabDrag>,
+    pub(crate) hovered_dock_tab: Option<DockTabKey>,
+    pub(crate) quota_refreshed_at: BTreeMap<String, Instant>,
     pub(crate) right_menu_was_occluding: bool,
     pub(crate) right_menu_hold_until: Option<Instant>,
     pub render_frame_count: u64,
@@ -1608,6 +1637,11 @@ impl KarWorkbench {
             browser_full_animated_target: false,
             inline_sidebar_reveal: if initial_sidebar_open { 1.0 } else { 0.0 },
             open_menu: config.open_context_popover.then_some(Menu::ContextUsage),
+            menu_cursor_anchor: None,
+            dock_tab_order: Vec::new(),
+            dock_tab_drag: None,
+            hovered_dock_tab: None,
+            quota_refreshed_at: BTreeMap::new(),
             right_menu_was_occluding: false,
             right_menu_hold_until: None,
             render_frame_count: 0,
@@ -2016,14 +2050,14 @@ impl KarWorkbench {
     }
 
     /// Smoothly transition Browser between Split (`false`) and Full-Width (`true`),
-    /// collapsing the Left Sidebar on enter and restoring it on exit at 120fps (`SHELL_SETTLE`).
+    /// collapsing the Left Sidebar on enter and restoring it on exit at 120fps (`SHELL_SETTLE`)
+    /// while keeping the live `WKWebView` mounted & playing with constant layout width.
     pub fn set_browser_full_stage(&mut self, full: bool, cx: &mut Context<Self>) {
         let _ = self.exit_browser_video_fullscreen(cx);
         if self.browser.full_stage == full && self.browser_full_animated_target == full {
             return;
         }
         if full {
-            self.refresh_active_browser_snapshot_for_transition();
             let was_sidebar_open = self.sidebar_open;
             if was_sidebar_open {
                 self.set_sidebar_open(false, cx);
@@ -2036,7 +2070,6 @@ impl KarWorkbench {
             self.browser_full_animated_target = true;
             self.browser_full_anim.duration(1.0, SHELL_SETTLE, cx);
         } else {
-            self.refresh_active_browser_snapshot_for_transition();
             self.browser.full_stage = false;
             self.browser_full_animated_target = false;
             self.browser_full_anim.duration(0.0, SHELL_SETTLE, cx);
@@ -2409,6 +2442,7 @@ impl KarWorkbench {
 
     /// Open a menu, or close it if it is the one already open.
     pub fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        self.menu_cursor_anchor = None;
         self.open_menu = (self.open_menu != Some(menu)).then_some(menu);
         if self.open_menu != self.browser.popup_active_menu {
             self.dismiss_browser_floating_popup();
@@ -2424,6 +2458,7 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.menu_cursor_anchor = None;
         if self.open_menu == Some(menu) {
             self.open_menu = None;
             self.dismiss_browser_floating_popup();
@@ -2438,9 +2473,28 @@ impl KarWorkbench {
         cx.notify();
     }
 
+    /// Open a right-click context menu positioned directly at the pointer coordinates `pos`.
+    pub fn open_context_menu_at(
+        &mut self,
+        menu: Menu,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu_cursor_anchor = Some(pos);
+        self.open_menu = Some(menu);
+        if self.menu_uses_browser_floating_popup(menu) {
+            self.present_browser_floating_popup(menu, window, cx);
+        } else {
+            self.dismiss_browser_floating_popup();
+        }
+        cx.notify();
+    }
+
     pub fn close_menu(&mut self, cx: &mut Context<Self>) {
         let had_popup = self.browser.popup_active_menu.is_some()
             || self.browser.popup_guard.is_some();
+        self.menu_cursor_anchor = None;
         self.dismiss_browser_floating_popup();
         if self.open_menu.take().is_some() || had_popup {
             cx.notify();
@@ -2451,6 +2505,7 @@ impl KarWorkbench {
     pub(crate) fn dismiss_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         if self.open_menu == Some(menu) {
             self.open_menu = None;
+            self.menu_cursor_anchor = None;
             self.dismiss_browser_floating_popup();
             cx.notify();
         }
@@ -2473,6 +2528,125 @@ impl KarWorkbench {
             }
         });
         menu_popup(menu.id(), open, placement, dimensions, rows, on_dismiss, s)
+    }
+
+    pub(crate) fn render_menu_at_cursor(
+        &self,
+        menu: Menu,
+        fallback_placement: MenuPlacement,
+        dimensions: impl Into<crate::ui_motion::MenuSize>,
+        rows: Vec<AnyElement>,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(pos) = self.menu_cursor_anchor {
+            let open = self.open_menu == Some(menu);
+            let weak = cx.weak_entity();
+            let on_dismiss: DismissFn = Rc::new(move |_, cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| this.dismiss_menu(menu, cx));
+                }
+            });
+            return menu_popup_at_point(menu.id(), open, pos, dimensions, rows, on_dismiss, s);
+        }
+        self.render_menu(menu, fallback_placement, dimensions, rows, s, cx)
+    }
+
+    pub(crate) fn refresh_active_provider_quota_if_stale(
+        &mut self,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let rt_id = self.active_or_selected_runtime_id().to_owned();
+        let supported = matches!(
+            rt_id.as_str(),
+            "codex" | "claude" | "grok" | "antigravity" | "factory" | "kimi"
+        );
+        if !supported {
+            return;
+        }
+        let stale = force
+            || self
+                .quota_refreshed_at
+                .get(&rt_id)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+        if !stale {
+            return;
+        }
+        self.quota_refreshed_at.insert(rt_id.clone(), Instant::now());
+        if let Some(prov) = self.providers.iter_mut().find(|p| p.id == rt_id)
+            && !matches!(prov.quota_state, crate::types::ProviderQuotaState::Available { .. })
+        {
+            prov.quota_state = crate::types::ProviderQuotaState::Loading;
+        }
+        self.bridge.send(KarCommand::RefreshProviderQuota { runtime_id: rt_id });
+        cx.notify();
+    }
+
+    pub(crate) fn sync_dock_tab_order(&mut self) {
+        let mut live: Vec<DockTabKey> = Vec::new();
+        if self.browser_tab_open || self.right_surface == RightPaneSurface::Browser {
+            live.push(DockTabKey::Browser);
+        }
+        if self.git_tab_open || self.right_surface == RightPaneSurface::GitWorkbench {
+            live.push(DockTabKey::GitWorkbench);
+        }
+        if self.files_tab_open || self.right_surface == RightPaneSurface::Files {
+            live.push(DockTabKey::Files);
+        }
+        if self.terminal_tab_open || self.right_surface == RightPaneSurface::Terminal {
+            live.push(DockTabKey::Terminal);
+        }
+        for tab in &self.office_tabs {
+            live.push(DockTabKey::Office(tab.id));
+        }
+        for path in &self.code_tab_order {
+            live.push(DockTabKey::CodeFile(path.clone()));
+        }
+        self.dock_tab_order.retain(|k| live.contains(k));
+        for k in live {
+            if !self.dock_tab_order.contains(&k) {
+                self.dock_tab_order.push(k);
+            }
+        }
+    }
+
+    pub fn update_dock_tab_drag(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
+        let tab_count = self.dock_tab_order.len();
+        let Some(mut drag) = self.dock_tab_drag.clone() else {
+            return;
+        };
+        drag.current_mouse_x = mouse_x;
+        let dx = drag.current_mouse_x - drag.press_mouse_x;
+        if !drag.active {
+            if dx.abs() < 4.5 || tab_count <= 1 {
+                self.dock_tab_drag = Some(drag);
+                return;
+            }
+            drag.active = true;
+            self.close_menu(cx);
+        }
+        let stride = drag.tab_stride.max(1.0);
+        let max_x = ((tab_count.saturating_sub(1)) as f32) * stride;
+        drag.max_x = max_x;
+        let drag_x = (drag.origin_slot_x + dx).clamp(0.0, max_x);
+        let target_idx = ((drag_x + stride * 0.5) / stride)
+            .floor()
+            .clamp(0.0, (tab_count.saturating_sub(1)) as f32) as usize;
+        if let Some(cur_idx) = self.dock_tab_order.iter().position(|k| k == &drag.key)
+            && cur_idx != target_idx
+        {
+            let moved = self.dock_tab_order.remove(cur_idx);
+            self.dock_tab_order.insert(target_idx, moved);
+        }
+        self.dock_tab_drag = Some(drag);
+        cx.notify();
+    }
+
+    pub fn finish_dock_tab_drag(&mut self, cx: &mut Context<Self>) {
+        if self.dock_tab_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn any_dialog_open(&self, cx: &App) -> bool {
@@ -3005,6 +3179,18 @@ impl KarWorkbench {
             }
             KarBridgeEvent::ProvidersProbing(probing) => {
                 self.providers_probing = probing;
+            }
+            KarBridgeEvent::ProviderQuotaUpdated {
+                runtime_id,
+                quota_summary,
+                quota_state,
+            } => {
+                self.quota_refreshed_at
+                    .insert(runtime_id.clone(), Instant::now());
+                if let Some(provider) = self.providers.iter_mut().find(|p| p.id == runtime_id) {
+                    provider.quota_summary = quota_summary;
+                    provider.quota_state = quota_state;
+                }
             }
             KarBridgeEvent::ModelCatalogUpdated { runtime, workspace, status, models } => {
                 if workspace == self.effective_workspace_dir()
@@ -7585,6 +7771,7 @@ impl KarWorkbench {
         self.github_issue_sheet.open = false;
         self.logs_sheet_open = false;
         self.open_menu = None;
+        self.menu_cursor_anchor = None;
         self.dismiss_browser_floating_popup();
         cx.notify();
     }
@@ -7982,9 +8169,11 @@ impl Render for KarWorkbench {
         let full_in_flight = full_t > 0.012 && full_t < 0.988;
         let full_settled = full_t >= 0.988;
         let single_dock = (compact || full_settled) && show_doc;
+        // Keep `WKWebView` 100% live and visible during `全宽浏览 <-> 恢复分栏` (`full_in_flight`)
+        // so videos never freeze and no stale screenshot gap ever appears while sliding at 120fps.
         let browser_mounted = show_doc
             && self.right_surface == RightPaneSurface::Browser
-            && (video_fs || (!full_in_flight && (single_dock || dock_reveal > 0.96)));
+            && (video_fs || full_in_flight || single_dock || dock_reveal > 0.96);
         let floating_menu_open = self
             .open_menu
             .is_some_and(|m| self.menu_uses_browser_floating_popup(m));
@@ -8091,8 +8280,25 @@ impl Render for KarWorkbench {
             0.
         };
         let chat_w = (usable - revealed_width).max(0.);
+        // Pin `WKWebView` to constant full window width during the 280ms `full_in_flight` slide so
+        // WebKit performs zero mid-flight CSS reflows as `doc_left_x` glides smoothly at 120fps.
+        self.browser.full_stage_slide_width = if full_in_flight && !video_fs {
+            Some(window_w.max(dock_w))
+        } else {
+            None
+        };
         let pinned_chat_layout_w = if full_in_flight {
-            (usable - (base_dock_w + SHEET_GUTTER) * dock_reveal).max(1.)
+            let split_rail = if self.sidebar_open || self.restore_sidebar_after_browser_full {
+                rail_width
+            } else {
+                0.
+            };
+            let split_usable = (window_w - split_rail).max(1.);
+            let split_ref = resize::chat_span(
+                (split_usable - SHEET_GUTTER).max(1.),
+                self.split_anim.get(window, cx),
+            );
+            split_ref.value.max(1.)
         } else {
             chat_w.max(1.)
         };
@@ -8153,11 +8359,13 @@ impl Render for KarWorkbench {
         });
 
         let chat_body_slot = if full_in_flight {
+            let chat_fade = (1.0 - full_t * 0.45).clamp(0.55, 1.0);
             div()
                 .relative()
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
+                .opacity(chat_fade)
                 .child(
                     div()
                         .absolute()
@@ -8381,6 +8589,9 @@ impl Render for KarWorkbench {
                 if this.browser.tab_drag.is_some() {
                     this.update_browser_tab_drag(f32::from(ev.position.x), cx);
                 }
+                if this.dock_tab_drag.is_some() {
+                    this.update_dock_tab_drag(f32::from(ev.position.x), cx);
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -8399,6 +8610,9 @@ impl Render for KarWorkbench {
                     }
                     if this.browser.tab_drag.is_some() {
                         this.finish_browser_tab_drag(cx);
+                    }
+                    if this.dock_tab_drag.is_some() {
+                        this.finish_dock_tab_drag(cx);
                     }
                 }),
             )

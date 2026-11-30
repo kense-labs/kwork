@@ -58,11 +58,13 @@ impl Item {
         self
     }
 
+    #[allow(dead_code)]
     pub fn close(mut self, close: Tactile) -> Self {
         self.close = Some(close);
         self
     }
 
+    #[allow(dead_code)]
     pub fn on_right_click<V: 'static>(
         mut self,
         cx: &Context<V>,
@@ -75,6 +77,7 @@ impl Item {
         self
     }
 
+    #[allow(dead_code)]
     pub fn popup(mut self, popup: AnyElement) -> Self {
         self.popup = Some(popup);
         self

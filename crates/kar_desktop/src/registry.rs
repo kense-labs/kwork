@@ -74,6 +74,7 @@ pub(crate) fn merge(providers: &mut Vec<ProviderStatusInfo>, installed: &[Instal
             model_catalog: ModelCatalogState::Loading,
             catalog_workspace: None,
             quota_summary: None,
+            quota_state: crate::types::ProviderQuotaState::Unsupported,
         });
     }
 }

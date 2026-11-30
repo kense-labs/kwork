@@ -347,6 +347,10 @@ pub enum KarCommand {
     RefreshUsageAnalytics {
         providers: Vec<ProviderStatusInfo>,
     },
+    /// Probe live remaining account quota for a single provider runtime (`kimi`, `claude`, `codex`, etc.).
+    RefreshProviderQuota {
+        runtime_id: String,
+    },
     /// Hand off the current conversation to another runtime (`Codex` -> `Claude` / `Cursor` / `Antigravity` / ...).
     HandoffChat {
         source_chat: Option<Uuid>,
@@ -464,6 +468,11 @@ pub enum KarBridgeEvent {
     },
     ProvidersProbing(bool),
     ProvidersUpdated { providers: Vec<ProviderStatusInfo>, accounts_checked: bool, workspace: PathBuf },
+    ProviderQuotaUpdated {
+        runtime_id: String,
+        quota_summary: Option<String>,
+        quota_state: crate::types::ProviderQuotaState,
+    },
     ModelCatalogInvalidated { runtime: String },
     ModelCatalogUpdated {
         runtime: String, workspace: PathBuf, status: ModelCatalogState, models: Vec<ProviderModelOption>,
@@ -1393,21 +1402,82 @@ fn decl_supports_hosted_mcp(
     }
 }
 
-fn summarize_account_usage(probe: Option<&Probe<AccountUsageSnapshot>>) -> Option<String> {
-    let Some(Probe::Ok {
-        value: AccountUsageSnapshot::Available(quota),
-        ..
-    }) = probe
-    else {
-        return None;
-    };
-    if quota.rate_limited {
-        return Some("额度受限".into());
+fn extract_account_usage(
+    snapshot: &AccountUsageSnapshot,
+) -> (Option<String>, crate::types::ProviderQuotaState) {
+    match snapshot {
+        AccountUsageSnapshot::Available(quota) => {
+            let windows: Vec<crate::types::ProviderQuotaWindow> = quota
+                .windows
+                .iter()
+                .map(|w| {
+                    let used_pct = (w.used_ratio.clamp(0.0, 1.0) * 100.0).round() as u8;
+                    let remaining_pct = 100u8.saturating_sub(used_pct);
+                    let model_scope = match w.scope.as_ref() {
+                        Some(kar::account::quota::QuotaScope::Model { name })
+                        | Some(kar::account::quota::QuotaScope::Models { name }) => {
+                            Some(name.clone())
+                        }
+                        _ => None,
+                    };
+                    crate::types::ProviderQuotaWindow {
+                        label: w.label.clone(),
+                        used_pct,
+                        remaining_pct,
+                        resets_at: w.resets_at.clone(),
+                        model_scope,
+                    }
+                })
+                .collect();
+            let summary = if quota.rate_limited {
+                Some("额度已用尽".into())
+            } else if let Some(first) = windows.first() {
+                Some(format!("剩余 {}%", first.remaining_pct))
+            } else if let Some(ref c) = quota.credits {
+                if c.unlimited == Some(true) {
+                    Some("无限额度".into())
+                } else {
+                    c.balance.as_ref().map(|b| format!("余额 {b}"))
+                }
+            } else {
+                None
+            };
+            let state = crate::types::ProviderQuotaState::Available {
+                plan: quota.plan.clone(),
+                rate_limited: quota.rate_limited,
+                windows,
+                credits_balance: quota.credits.as_ref().and_then(|c| c.balance.clone()),
+                credits_unlimited: quota
+                    .credits
+                    .as_ref()
+                    .and_then(|c| c.unlimited)
+                    .unwrap_or(false),
+            };
+            (summary, state)
+        }
+        AccountUsageSnapshot::ReauthRequired { .. } => {
+            (None, crate::types::ProviderQuotaState::ReauthRequired)
+        }
+        AccountUsageSnapshot::Unavailable { .. } => {
+            (None, crate::types::ProviderQuotaState::Unavailable)
+        }
+        AccountUsageSnapshot::Unsupported { .. } => {
+            (None, crate::types::ProviderQuotaState::Unsupported)
+        }
     }
-    quota.windows.first().map(|w| {
-        let pct = (w.used_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
-        format!("已用 {pct}%")
-    })
+}
+
+fn summarize_account_usage(
+    probe: Option<&Probe<AccountUsageSnapshot>>,
+) -> (Option<String>, crate::types::ProviderQuotaState) {
+    match probe {
+        Some(Probe::Ok { value, .. }) => extract_account_usage(value),
+        Some(Probe::Unsupported) => (None, crate::types::ProviderQuotaState::Unsupported),
+        Some(Probe::Failed { .. } | Probe::TimedOut { .. }) => {
+            (None, crate::types::ProviderQuotaState::Unavailable)
+        }
+        _ => (None, crate::types::ProviderQuotaState::Unknown),
+    }
 }
 
 fn candidate_cli_names(runtime_id: &str) -> &'static [&'static str] {
@@ -1564,6 +1634,7 @@ pub fn fast_seed_providers_from_path() -> Vec<ProviderStatusInfo> {
                 model_catalog: ModelCatalogState::Loading,
                 catalog_workspace: None,
                 quota_summary: None,
+                quota_state: crate::types::ProviderQuotaState::Unknown,
                 id,
             }
         }))
@@ -1660,6 +1731,7 @@ async fn probe_all_providers(workspace: PathBuf) -> Vec<ProviderStatusInfo> {
                     model_catalog: ModelCatalogState::Failed,
                     catalog_workspace: None,
                     quota_summary: None,
+                    quota_state: crate::types::ProviderQuotaState::Unknown,
                     id,
                 }
             })
@@ -1766,7 +1838,8 @@ async fn probe_all_providers(workspace: PathBuf) -> Vec<ProviderStatusInfo> {
                     .collect(),
                 _ => Vec::new(),
             };
-            let quota_summary = summarize_account_usage(row.account_usage.as_ref());
+            let (quota_summary, quota_state) =
+                summarize_account_usage(row.account_usage.as_ref());
 
             ProviderStatusInfo {
                 workspace_commands: None,
@@ -1783,6 +1856,7 @@ async fn probe_all_providers(workspace: PathBuf) -> Vec<ProviderStatusInfo> {
                 model_catalog,
                 catalog_workspace: None,
                 quota_summary,
+                quota_state,
             }
         })
         .collect()
@@ -2893,6 +2967,55 @@ async fn worker_loop(
             }
             KarCommand::ProbeProvidersOnly => {
                 state.spawn_provider_probe();
+            }
+            KarCommand::RefreshProviderQuota { runtime_id } => {
+                let events = state.evt_tx.clone();
+                let workspace = state.workspace.clone();
+                tokio::spawn(async move {
+                    let Ok(rt) = kar::runtime(&runtime_id) else {
+                        let _ = events
+                            .send(KarBridgeEvent::ProviderQuotaUpdated {
+                                runtime_id,
+                                quota_summary: None,
+                                quota_state: crate::types::ProviderQuotaState::Unsupported,
+                            })
+                            .await;
+                        return;
+                    };
+                    if !rt.supports_account_usage() {
+                        let _ = events
+                            .send(KarBridgeEvent::ProviderQuotaUpdated {
+                                runtime_id,
+                                quota_summary: None,
+                                quota_state: crate::types::ProviderQuotaState::Unsupported,
+                            })
+                            .await;
+                        return;
+                    }
+                    let mut install_opts = InstallationOptions {
+                        cwd: Some(workspace),
+                        ..Default::default()
+                    };
+                    install_opts
+                        .env
+                        .insert(OsString::from("PATH"), Some(augmented_path_os()));
+                    let opts = kar::account::AccountUsageOptions {
+                        installation: install_opts,
+                        timeout: Some(Duration::from_secs(4)),
+                        limit_reset_details: true,
+                    };
+                    let (quota_summary, quota_state) = match rt.account_usage(&opts).await {
+                        Ok(snap) => extract_account_usage(&snap),
+                        Err(_) => (None, crate::types::ProviderQuotaState::Unavailable),
+                    };
+                    let _ = events
+                        .send(KarBridgeEvent::ProviderQuotaUpdated {
+                            runtime_id,
+                            quota_summary,
+                            quota_state,
+                        })
+                        .await;
+                });
             }
             KarCommand::ApplyProbedProviders {
                 generation,

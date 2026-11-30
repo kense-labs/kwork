@@ -574,9 +574,32 @@ fn run_macos_frame_bench() {
                     win.draw(cx).clear(cx);
                 });
             }
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
+            // Let one-shot startup background probes (`orient`, workspace inventory, registry catalog)
+            // drain completely until quiet for 250ms (bounded at 2.5s so an unpaused DisplayLink
+            // can never mask itself here).
+            let mut quiet_streak = 0u32;
+            let mut last_seen_frame = 0u64;
+            let _ = window.update(cx, |_, _, cx| {
+                last_seen_frame = wb_ent.read(cx).render_frame_count;
+            });
+            for _ in 0..25 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let mut cur_frame = last_seen_frame;
+                let _ = window.update(cx, |_, _, cx| {
+                    cur_frame = wb_ent.read(cx).render_frame_count;
+                });
+                if cur_frame == last_seen_frame {
+                    quiet_streak += 1;
+                    if quiet_streak >= 3 {
+                        break;
+                    }
+                } else {
+                    last_seen_frame = cur_frame;
+                    quiet_streak = 0;
+                }
+            }
 
             let mut frames_before_idle = 0u64;
             let _ = window.update(cx, |_, _, cx| {

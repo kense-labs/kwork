@@ -2035,40 +2035,133 @@ impl KarWorkbench {
             .map(|r| format!("{:.0}%", r * 100.))
             .unwrap_or_else(|| loc.pick("上下文", "Context").into());
         let mut context_rows = Vec::new();
-        if self.open_menu == Some(Menu::ContextUsage)
-            && let Some(info) = self.projected.info.as_ref().filter(|info| Some(info.id) == self.current_chat_id())
-        {
-            let default = loc.pick("运行时默认", "Runtime default");
-            let mut metadata = div().px(px(8.)).py(px(6.)).flex().flex_col().gap(px(6.));
-            if !crate::aster::is_aster(&info.runtime) {
-                metadata = metadata.child(context_usage::detail_row(
-                    loc.pick("智能体", "Agent"),
-                    runtime_display_name(&info.runtime),
-                    s,
-                ));
+        let active_rt_id = self.active_or_selected_runtime_id().to_owned();
+        let active_model_str = self
+            .projected
+            .info
+            .as_ref()
+            .filter(|info| Some(info.id) == self.current_chat_id())
+            .and_then(|i| i.model.as_deref())
+            .or(self.selected_model.as_deref())
+            .map(str::to_owned);
+        if self.open_menu == Some(Menu::ContextUsage) {
+            if let Some(info) = self
+                .projected
+                .info
+                .as_ref()
+                .filter(|info| Some(info.id) == self.current_chat_id())
+            {
+                let model_title = info
+                    .model
+                    .as_deref()
+                    .map(context_usage::short_model_display)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| runtime_display_name(&info.runtime));
+                let mut sub_parts = Vec::new();
+                if !crate::aster::is_aster(&info.runtime) {
+                    sub_parts.push(runtime_display_name(&info.runtime));
+                }
+                if let Some(level) = info.settings.effort.as_deref() {
+                    sub_parts.push(effort_label(level, loc).to_owned());
+                }
+                let id_full = info.id.to_string();
+                let id_short = id_full.get(..8).unwrap_or(&id_full).to_owned();
+                let header = div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(s.font_size(FS_CONTROL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(s.ink)
+                                    .child(model_title),
+                            )
+                            .when(!sub_parts.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(s.font_size(FS_META))
+                                        .text_color(s.muted)
+                                        .child(sub_parts.join(" · ")),
+                                )
+                            }),
+                    )
+                    .child(
+                        Tactile::ghost("copy-session-id", s)
+                            .h(px(22.))
+                            .px(px(6.))
+                            .radius(R_SM)
+                            .gap(px(4.))
+                            .tip(loc.pick("复制会话 ID", "Copy chat ID"))
+                            .child(pro_icon(ProIcon::Copy, 11., s.muted))
+                            .child(
+                                div()
+                                    .font_family(mono_font(cx))
+                                    .font_features(tnum_features())
+                                    .text_size(px(FS_TAG))
+                                    .text_color(s.muted)
+                                    .child(id_short),
+                            )
+                            .on_press(cx, move |this, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(id_full.clone()));
+                                this.close_menu(cx);
+                                this.notify_toast(loc.pick("已复制会话 ID", "Chat ID copied"), cx);
+                            }),
+                    );
+                context_rows.push(header.into_any_element());
+                context_rows.push(menu_divider(s).into_any_element());
             }
-            for (label, value) in [
-                (loc.pick("模型", "Model"), info.model.as_deref().unwrap_or(default).to_owned()),
-                (loc.pick("推理档位", "Reasoning"), info.settings.effort.as_deref().map(|level| effort_label(level, loc)).unwrap_or(default).to_owned()),
-            ] {
-                metadata = metadata.child(context_usage::detail_row(label, value, s));
-            }
-            context_rows.push(metadata.into_any_element());
-            let id = info.id.to_string();
-            context_rows.push(menu_icon_item("copy-session-id", ProIcon::Copy,
-                loc.pick("复制会话 ID", "Copy chat ID"), s)
-                .child(menu_hint(id[..8].to_owned(), s).font_features(tnum_features()))
-                .on_press(cx, move |this, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
-                    this.close_menu(cx);
-                    this.notify_toast(loc.pick("已复制会话 ID", "Chat ID copied"), cx);
-                }).into_any_element());
+            context_rows.push(
+                context_usage::inspector(usage, self.projected.manual_compaction.as_ref(), loc, s)
+                    .into_any_element(),
+            );
             context_rows.push(menu_divider(s).into_any_element());
-        }
-        context_rows.push(
-            context_usage::inspector(usage, self.projected.manual_compaction.as_ref(), loc, s)
+            let quota_state = self
+                .providers
+                .iter()
+                .find(|p| p.id == active_rt_id)
+                .map(|p| p.quota_state.clone())
+                .unwrap_or(crate::types::ProviderQuotaState::Unknown);
+            let supports_quota = matches!(
+                active_rt_id.as_str(),
+                "codex" | "claude" | "grok" | "antigravity" | "factory" | "kimi"
+            );
+            let refresh_btn = supports_quota.then(|| {
+                Tactile::ghost("refresh-model-quota", s)
+                    .size(px(20.))
+                    .justify_center()
+                    .radius(R_SM)
+                    .tip(loc.pick("刷新剩余用量", "Refresh quota"))
+                    .child(pro_icon(ProIcon::Refresh, 11.5, s.muted))
+                    .on_press(cx, |this, _, cx| {
+                        this.refresh_active_provider_quota_if_stale(true, cx);
+                    })
+                    .into_any_element()
+            });
+            context_rows.push(
+                context_usage::quota_section(
+                    &quota_state,
+                    active_model_str.as_deref(),
+                    refresh_btn,
+                    loc,
+                    s,
+                )
                 .into_any_element(),
-        );
+            );
+        }
         if self.projected.can_compact
             && !turn_running
             && matches!(self.access_mode, ChatAccessMode::WriteController { .. })
@@ -2098,9 +2191,9 @@ impl KarWorkbench {
                     .px(px(7.))
                     .gap(px(5.))
                     .lit(self.open_menu == Some(Menu::ContextUsage))
-                    .aria(loc.pick("上下文容量与压缩", "Context window usage"))
+                    .aria(loc.pick("上下文与模型剩余用量", "Context & model quota"))
                     .when(self.open_menu != Some(Menu::ContextUsage), |button| {
-                        button.tip(loc.pick("上下文容量与压缩", "Context window usage"))
+                        button.tip(loc.pick("上下文与模型剩余用量", "Context & model quota"))
                     })
                     .font_features(tnum_features())
                     .text_size(s.font_size(FS_CONTROL))
@@ -2109,8 +2202,14 @@ impl KarWorkbench {
                         row.child(pro_progress_ring(r, 13., 2., s.ink, s.line_strong))
                     })
                     .child(ctx_label)
-                    .on_press(cx, |this, _, cx| this.toggle_menu(Menu::ContextUsage, cx)),
-                self.render_menu(Menu::ContextUsage, start, 272., context_rows, s, cx),
+                    .on_press(cx, |this, _, cx| {
+                        let opening = this.open_menu != Some(Menu::ContextUsage);
+                        this.toggle_menu(Menu::ContextUsage, cx);
+                        if opening {
+                            this.refresh_active_provider_quota_if_stale(false, cx);
+                        }
+                    }),
+                self.render_menu(Menu::ContextUsage, start, 264., context_rows, s, cx),
             )
         });
 

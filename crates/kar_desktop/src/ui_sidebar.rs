@@ -729,9 +729,9 @@ impl KarWorkbench {
                     .items_center()
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, ev: &MouseDownEvent, win, cx| {
                             cx.stop_propagation();
-                            this.toggle_menu(doc_menu, cx);
+                            this.open_context_menu_at(doc_menu, ev.position, win, cx);
                         }),
                     )
                     .child(
@@ -771,24 +771,6 @@ impl KarWorkbench {
                             .items_center()
                             .gap(px(2.))
                             .when(!show_doc_acts, |d| d.opacity(0.).group_hover(grp, |st| st.opacity(1.)))
-                            .when(!is_demo, |d| {
-                                d.child(
-                                    Tactile::ghost(
-                                        SharedString::from(format!("side-doc-more-{tab_id}")),
-                                        &s,
-                                    )
-                                    .size(px(22.))
-                                    .justify_center()
-                                    .radius(R_CTRL)
-                                    .lit(doc_menu_open)
-                                    .tip(loc.pick("文稿操作（可重命名）", "Document actions"))
-                                    .child(pro_icon(ProIcon::MoreHorizontal, 12.5, s.muted))
-                                    .on_press(cx, move |this, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_menu(doc_menu, cx);
-                                    }),
-                                )
-                            })
                             .child(
                                 close_button(
                                     SharedString::from(format!("side-doc-close-{tab_id}")),

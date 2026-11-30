@@ -1,10 +1,15 @@
 //! The document sheet: scrollable tabs, unified selection & status strip, native Kantor editor,
 //! and responsive co-editing inspector.
 
-use crate::ui_motion::selection::{Group, Item, SelectionStrip};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use crate::ui_motion::selection::{Group, SelectionStrip};
 use gpui::{prelude::*, *};
 use kui::{
-    components::pro_chrome::{pro_fold, pro_presence, pro_view_transition_fill},
+    components::pro_chrome::{
+        pro_fold, pro_mix_color, pro_presence, pro_spring_f32, pro_view_transition_fill,
+    },
     primitives::pro_icons::{ProIcon, pro_icon, pro_symbol},
 };
 
@@ -18,14 +23,22 @@ use crate::{
         text_button_sm,
     },
     ui_primitives::{
-        CTRL_H, CTRL_SM_H, DotTone, FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS, LH_META,
-        LH_UI, R_CARD, R_CTRL, R_PILL, R_SM, ROW_H, StudioPalette, TITLEBAR_BUTTON_GAP,
+        CTRL_H, CTRL_SM_H, DotTone, FS_CONTROL, FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS,
+        LH_META, LH_UI, R_CARD, R_CTRL, R_PILL, R_SM, ROW_H, StudioPalette, TITLEBAR_BUTTON_GAP,
         TITLEBAR_EDGE_INSET, clean_display_doc_name, macos_traffic_pad, mono_font,
         render_doc_outline_icon, render_file_diff_icon, render_folder_icon, render_office_chip,
         render_sample_tag, tnum_features,
     },
-    workbench::{KarWorkbench, Menu, RightPaneSurface, WorkspaceLayoutMode},
+    workbench::{
+        DockTabDrag, DockTabKey, KarWorkbench, Menu, RightPaneSurface, WorkspaceLayoutMode,
+    },
 };
+
+fn dock_tab_stable_id(key: &DockTabKey) -> usize {
+    let mut h = DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish() as usize
+}
 
 impl KarWorkbench {
     pub(crate) fn render_office_pane(
@@ -52,213 +65,500 @@ impl KarWorkbench {
             is_office_surface && active_tab.as_ref().is_some_and(|t| t.is_dirty(cx));
         let wide_canvas = self.layout_mode == WorkspaceLayoutMode::CanvasWide;
 
-        // ── Unified Right-Dock Strip (`浏览器` · `变更` · `文件` · `终端` + Open Docs/Code) ──
+        // ── Unified Draggable Safari-Grade Right-Dock Strip (`浏览器` · `变更` · `文件` · `终端` + Docs/Code) ──
         let loc = self.ui_locale;
-        let mut tabs = Vec::new();
-        let browser_sel = self.right_surface == RightPaneSurface::Browser;
-        let git_sel = self.right_surface == RightPaneSurface::GitWorkbench;
-        let files_sel = self.right_surface == RightPaneSurface::Files;
-        let term_sel = self.right_surface == RightPaneSurface::Terminal;
-        let tab_count = self.office_tabs.len()
-            + self.code_tab_order.len()
-            + usize::from(self.browser_tab_open)
-            + usize::from(self.git_tab_open)
-            + usize::from(self.files_tab_open)
-            + usize::from(self.terminal_tab_open);
-        let name_max_w = match tab_count {
-            0 | 1 => 180.,
-            2 => 112.,
-            3 => 98.,
-            _ => 86.,
-        };
-        let uniform_multi = tab_count > 1;
-        for (surface, is_open, selected, label, glyph, key) in [
-            (
-                RightPaneSurface::Browser,
-                self.browser_tab_open,
-                browser_sel,
-                loc.pick("浏览器", "Browser"),
-                ProIcon::Globe,
-                "dock-browser",
-            ),
-            (
-                RightPaneSurface::GitWorkbench,
-                self.git_tab_open,
-                git_sel,
-                loc.pick("变更", "Diff"),
-                ProIcon::GitBranch,
-                "dock-git",
-            ),
-            (
-                RightPaneSurface::Files,
-                self.files_tab_open,
-                files_sel,
-                loc.pick("文件", "Files"),
-                ProIcon::Folder,
-                "dock-files",
-            ),
-            (
-                RightPaneSurface::Terminal,
-                self.terminal_tab_open,
-                term_sel,
-                loc.pick("终端", "Terminal"),
-                ProIcon::Terminal,
-                "dock-terminal",
-            ),
-        ] {
-            if !is_open && !selected {
-                continue;
-            }
-            let closed = surface.clone();
-            let icon = if surface == RightPaneSurface::Browser {
-                None
-            } else if surface == RightPaneSurface::GitWorkbench {
-                Some(render_file_diff_icon(13., s.text).into_any_element())
-            } else {
-                Some(pro_icon(glyph, 13., s.text).into_any_element())
-            };
-            let close_label = format!("{} {label}", loc.pick("关闭", "Close"));
-            tabs.push(
-                Item::new(key, label, selected, cx, move |wb, _, cx| {
-                    wb.open_surface(&surface, cx)
-                })
-                .content(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .when_some(icon, |d, ic| d.child(ic))
-                        .child(
-                            div()
-                                .when(uniform_multi, |d| d.w(px(name_max_w)).text_left())
-                                .truncate()
-                                .child(label),
-                        ),
-                )
-                .close(
-                    close_button(SharedString::from(format!("{key}-close")), close_label, &s)
-                        .on_press(cx, move |wb, _, cx| wb.close_surface(&closed, cx)),
-                ),
-            );
+        self.sync_dock_tab_order();
+        let has_more = is_office_surface && active_tab.is_some() && !active_is_demo;
+        let browser_full =
+            self.right_surface == RightPaneSurface::Browser && self.browser.full_stage;
+        let traffic_clear = macos_traffic_pad(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
+        let left_pad = (traffic_clear - doc_left_x).max(10.);
+        let right_pad = TITLEBAR_EDGE_INSET + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
+
+        let mut right_ctrl_w = 34.0; // `+` button & gap
+        if self.right_surface == RightPaneSurface::Browser && (!single_dock || browser_full) {
+            right_ctrl_w += 94.0;
+        } else if self.right_surface != RightPaneSurface::Browser && !single_dock && !browser_full {
+            right_ctrl_w += 34.0;
         }
-        for (idx, tab) in self.office_tabs.iter().enumerate() {
-            let selected = is_office_surface && self.active_office_tab == Some(idx);
-            let name = clean_display_doc_name(&tab.doc_name(cx));
-            let tab_id = tab.id;
-            let is_demo = tab.is_demo;
-            let ctx_menu = Menu::OfficeTabActions(tab_id);
-            let ctx_open = self.open_menu == Some(ctx_menu);
-            let label = div()
+        if active_dirty && !active_is_demo {
+            right_ctrl_w += 58.0;
+        }
+        if active_is_demo {
+            right_ctrl_w += 84.0;
+        }
+        if has_more {
+            right_ctrl_w += 34.0;
+        }
+
+        let ordered_keys = self.dock_tab_order.clone();
+        let tab_count = ordered_keys.len();
+        let avail_w = (pane_w - left_pad - right_pad - right_ctrl_w - 8.0).max(120.0);
+        // Consistent full-length Safari tab pill even when only 1 tab (`浏览器`) is open,
+        // eliminating the cramped single-tab jump when opening or closing a second tab!
+        let tab_stride = if tab_count <= 1 {
+            160.0_f32.min(avail_w).max(112.0).floor()
+        } else {
+            (avail_w / (tab_count as f32)).clamp(112.0, 168.0).floor()
+        };
+        let total_tabs_w = tab_stride * (tab_count as f32);
+        let animated_slots = pro_spring_f32(
+            "office-dock-track-slots",
+            (tab_count.max(1)) as f32,
+            0.18,
+            window,
+            cx,
+        )
+        .max(1.0);
+        let track_visual_w = if tab_count == 0 {
+            0.0
+        } else {
+            (animated_slots * tab_stride).max(total_tabs_w)
+        };
+        let scroll_viewport_w = track_visual_w.min(avail_w);
+
+        let active_drag = self
+            .dock_tab_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .cloned();
+        let hovered_key = self.hovered_dock_tab.clone();
+
+        let active_pill_bg = if s.dark {
+            pro_mix_color(s.sidebar_selected, s.ink, 0.03)
+        } else {
+            s.sidebar_selected
+        };
+        let active_pill_border = if s.dark {
+            s.line_strong.opacity(0.62)
+        } else {
+            s.line_soft
+        };
+        let hover_pill_bg = if s.dark {
+            s.ink.opacity(0.06)
+        } else {
+            s.card.opacity(0.65)
+        };
+
+        let active_key = match &self.right_surface {
+            RightPaneSurface::Browser => Some(DockTabKey::Browser),
+            RightPaneSurface::GitWorkbench => Some(DockTabKey::GitWorkbench),
+            RightPaneSurface::Files => Some(DockTabKey::Files),
+            RightPaneSurface::Terminal => Some(DockTabKey::Terminal),
+            RightPaneSurface::Office => active_tab.as_ref().map(|t| DockTabKey::Office(t.id)),
+            RightPaneSurface::CodeFile(p) => Some(DockTabKey::CodeFile(p.clone())),
+        };
+
+        let mut render_order: Vec<usize> = (0..tab_count).collect();
+        render_order.sort_by_key(|&idx| {
+            let k = &ordered_keys[idx];
+            if active_drag.as_ref().is_some_and(|d| &d.key == k) {
+                2u8
+            } else if active_key.as_ref() == Some(k) {
+                1u8
+            } else {
+                0u8
+            }
+        });
+
+        let mut track = div()
+            .id("office-dock-tabs-track")
+            .relative()
+            .w(px(track_visual_w))
+            .h(px(CTRL_SM_H))
+            .flex_none();
+
+        for idx in render_order {
+            let key = ordered_keys[idx].clone();
+            let key_hash = dock_tab_stable_id(&key);
+            let selected = active_key.as_ref() == Some(&key);
+            let is_dragged = active_drag.as_ref().is_some_and(|d| d.key == key);
+            let is_hovered = hovered_key.as_ref() == Some(&key) && active_drag.is_none();
+
+            let max_drag_x = ((tab_count.saturating_sub(1)) as f32) * tab_stride;
+            let drag_visual_x = active_drag.as_ref().and_then(|d| {
+                (d.key == key).then(|| {
+                    (d.origin_slot_x + (d.current_mouse_x - d.press_mouse_x)).clamp(0.0, max_drag_x)
+                })
+            });
+            let target_slot_f = match drag_visual_x {
+                Some(dx) => dx / tab_stride.max(1.0),
+                None => idx as f32,
+            };
+            let spring_slot_f = pro_spring_f32(
+                ("dock-tab-slot-pos", key_hash),
+                target_slot_f,
+                if is_dragged { 0.001 } else { 0.19 },
+                window,
+                cx,
+            );
+            let slot_x = match drag_visual_x {
+                Some(dx) => dx,
+                None => spring_slot_f * tab_stride,
+            };
+            let pill_w = (tab_stride - 3.0).max(80.0).round();
+
+            let next_key = ordered_keys.get(idx + 1);
+            let show_right_sep = next_key.is_some_and(|nk| {
+                !selected
+                    && active_key.as_ref() != Some(nk)
+                    && !is_dragged
+                    && active_drag.as_ref().is_none_or(|d| &d.key != nk)
+                    && hovered_key.as_ref() != Some(&key)
+                    && hovered_key.as_ref() != Some(nk)
+            });
+
+            let (
+                elem_id,
+                close_id,
+                title_text,
+                lead_icon,
+                dirty_dot,
+                demo_badge,
+                office_ctx,
+            ): (
+                SharedString,
+                SharedString,
+                String,
+                Option<AnyElement>,
+                bool,
+                bool,
+                Option<(usize, u64, bool, Option<std::path::PathBuf>)>,
+            ) = match &key {
+                DockTabKey::Browser => (
+                    "dock-browser".into(),
+                    "dock-browser-close".into(),
+                    loc.pick("浏览器", "Browser").to_owned(),
+                    None,
+                    false,
+                    false,
+                    None,
+                ),
+                DockTabKey::GitWorkbench => (
+                    "dock-git".into(),
+                    "dock-git-close".into(),
+                    loc.pick("变更", "Diff").to_owned(),
+                    Some(render_file_diff_icon(13., s.text).into_any_element()),
+                    false,
+                    false,
+                    None,
+                ),
+                DockTabKey::Files => (
+                    "dock-files".into(),
+                    "dock-files-close".into(),
+                    loc.pick("文件", "Files").to_owned(),
+                    Some(pro_icon(ProIcon::Folder, 13., s.text).into_any_element()),
+                    false,
+                    false,
+                    None,
+                ),
+                DockTabKey::Terminal => (
+                    "dock-terminal".into(),
+                    "dock-terminal-close".into(),
+                    loc.pick("终端", "Terminal").to_owned(),
+                    Some(pro_icon(ProIcon::Terminal, 13., s.text).into_any_element()),
+                    false,
+                    false,
+                    None,
+                ),
+                DockTabKey::Office(tab_id) => {
+                    let Some((o_idx, o_tab)) = self
+                        .office_tabs
+                        .iter()
+                        .enumerate()
+                        .find(|(_, t)| t.id == *tab_id)
+                    else {
+                        continue;
+                    };
+                    let name = clean_display_doc_name(&o_tab.doc_name(cx));
+                    (
+                        SharedString::from(format!("office-tab-{tab_id}")),
+                        SharedString::from(format!("office-tab-close-{tab_id}")),
+                        name,
+                        Some(render_office_chip(o_tab.kind, &s).into_any_element()),
+                        o_tab.is_dirty(cx),
+                        o_tab.is_demo && selected,
+                        Some((o_idx, *tab_id, o_tab.is_demo, o_tab.path(cx))),
+                    )
+                }
+                DockTabKey::CodeFile(rel_path) => {
+                    let label = rel_path
+                        .file_name()
+                        .unwrap_or(rel_path.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
+                    let k_str = format!("code-tab-{}", rel_path.display());
+                    (
+                        SharedString::from(k_str.clone()),
+                        SharedString::from(format!("{k_str}-close")),
+                        label,
+                        Some(pro_icon(ProIcon::Code, 13., s.pro.purple).into_any_element()),
+                        false,
+                        false,
+                        None,
+                    )
+                }
+            };
+
+            let close_label = format!("{} {title_text}", loc.pick("关闭", "Close"));
+            let close_key = key.clone();
+            let close_btn = close_button(close_id, close_label, &s)
+                .size(px(18.))
+                .on_press(cx, move |wb, win, cx| match &close_key {
+                    DockTabKey::Browser => wb.close_surface(&RightPaneSurface::Browser, cx),
+                    DockTabKey::GitWorkbench => {
+                        wb.close_surface(&RightPaneSurface::GitWorkbench, cx)
+                    }
+                    DockTabKey::Files => wb.close_surface(&RightPaneSurface::Files, cx),
+                    DockTabKey::Terminal => wb.close_surface(&RightPaneSurface::Terminal, cx),
+                    DockTabKey::Office(tid) => wb.close_office_tab(*tid, win, cx),
+                    DockTabKey::CodeFile(p) => wb.close_workspace_code_tab(p, cx),
+                });
+
+            let pill_shadow = if is_dragged {
+                vec![BoxShadow {
+                    color: gpui::black().opacity(if s.dark { 0.45 } else { 0.16 }),
+                    offset: point(px(0.), px(4.)),
+                    blur_radius: px(14.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }]
+            } else if selected {
+                vec![BoxShadow {
+                    color: gpui::black().opacity(if s.dark { 0.24 } else { 0.06 }),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(4.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }]
+            } else {
+                Vec::new()
+            };
+
+            let hover_k = key.clone();
+            let press_k = key.clone();
+            let mid_k = key.clone();
+            let ctx_menu_info = office_ctx.map(|(o_idx, tid, is_demo, path)| {
+                (Menu::OfficeTabActions(tid), o_idx, tid, is_demo, path)
+            });
+            let ctx_open = ctx_menu_info
+                .as_ref()
+                .is_some_and(|(m, ..)| self.open_menu == Some(*m));
+            let grp_name = SharedString::from(format!("dock-tab-grp-{key_hash}"));
+
+            let mut tab_pill = div()
+                .id(elem_id)
+                .role(Role::Tab)
+                .w(px(pill_w))
+                .h(px(CTRL_SM_H))
+                .pl(px(9.))
+                .pr(px(25.))
+                .rounded(px(R_SM))
+                .bg(if selected || is_dragged {
+                    active_pill_bg
+                } else if is_hovered {
+                    hover_pill_bg
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(selected || is_dragged, |d| {
+                    d.border_1()
+                        .border_color(active_pill_border)
+                        .shadow(pill_shadow)
+                })
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(render_office_chip(tab.kind, &s))
+                .cursor_pointer()
+                .on_hover(cx.listener(move |wb, hovered: &bool, _, cx| {
+                    if *hovered {
+                        if wb.hovered_dock_tab.as_ref() != Some(&hover_k) {
+                            wb.hovered_dock_tab = Some(hover_k.clone());
+                            cx.notify();
+                        }
+                    } else if wb.hovered_dock_tab.as_ref() == Some(&hover_k) {
+                        wb.hovered_dock_tab = None;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
+                        wb.close_menu(cx);
+                        match &press_k {
+                            DockTabKey::Browser => {
+                                wb.open_surface(&RightPaneSurface::Browser, cx);
+                            }
+                            DockTabKey::GitWorkbench => {
+                                wb.open_surface(&RightPaneSurface::GitWorkbench, cx);
+                            }
+                            DockTabKey::Files => {
+                                wb.open_surface(&RightPaneSurface::Files, cx);
+                            }
+                            DockTabKey::Terminal => {
+                                wb.open_surface(&RightPaneSurface::Terminal, cx);
+                            }
+                            DockTabKey::Office(tid) => {
+                                if let Some(o_idx) =
+                                    wb.office_tabs.iter().position(|t| t.id == *tid)
+                                {
+                                    let is_demo = wb.office_tabs[o_idx].is_demo;
+                                    let already_sel = wb.right_surface == RightPaneSurface::Office
+                                        && wb.active_office_tab == Some(o_idx);
+                                    if already_sel && !is_demo && ev.click_count >= 2 {
+                                        wb.open_rename_office_tab_dialog(*tid, win, cx);
+                                    } else {
+                                        wb.activate_office_tab(o_idx, win, cx);
+                                    }
+                                }
+                            }
+                            DockTabKey::CodeFile(p) => {
+                                wb.right_surface = RightPaneSurface::CodeFile(p.clone());
+                                cx.notify();
+                            }
+                        }
+                        if ev.click_count < 2
+                            && let Some(cur_pos) =
+                                wb.dock_tab_order.iter().position(|k| k == &press_k)
+                        {
+                            let max_x = ((wb.dock_tab_order.len().saturating_sub(1)) as f32)
+                                * tab_stride;
+                            wb.dock_tab_drag = Some(DockTabDrag {
+                                key: press_k.clone(),
+                                press_mouse_x: f32::from(ev.position.x),
+                                current_mouse_x: f32::from(ev.position.x),
+                                origin_slot_x: (cur_pos as f32) * tab_stride,
+                                tab_stride,
+                                max_x,
+                                active: false,
+                            });
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |wb, _, win, cx| {
+                        wb.close_menu(cx);
+                        match &mid_k {
+                            DockTabKey::Browser => wb.close_surface(&RightPaneSurface::Browser, cx),
+                            DockTabKey::GitWorkbench => {
+                                wb.close_surface(&RightPaneSurface::GitWorkbench, cx)
+                            }
+                            DockTabKey::Files => wb.close_surface(&RightPaneSurface::Files, cx),
+                            DockTabKey::Terminal => {
+                                wb.close_surface(&RightPaneSurface::Terminal, cx)
+                            }
+                            DockTabKey::Office(tid) => wb.close_office_tab(*tid, win, cx),
+                            DockTabKey::CodeFile(p) => wb.close_workspace_code_tab(p, cx),
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .when_some(lead_icon, |d, ic| {
+                    d.child(div().flex_none().flex().items_center().child(ic))
+                })
                 .child(
                     div()
-                        .map(|d| {
-                            if uniform_multi {
-                                d.w(px(name_max_w)).text_left()
-                            } else {
-                                d.max_w(px(name_max_w))
-                            }
-                        })
+                        .flex_1()
+                        .min_w_0()
                         .truncate()
-                        .child(name.clone()),
+                        .text_left()
+                        .text_size(s.font_size(FS_CONTROL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if selected || is_hovered { s.ink } else { s.muted })
+                        .child(title_text),
                 )
-                .when(tab.is_dirty(cx), |d| {
-                    d.child(div().size(px(6.)).rounded_full().bg(s.pro.amber))
+                .when(dirty_dot, |d| {
+                    d.child(div().flex_none().size(px(6.)).rounded_full().bg(s.pro.amber))
                 })
-                .when(tab.is_demo && selected, |d| d.child(render_sample_tag(&s)));
-            let close_label = format!("{} {name}", loc.pick("关闭", "Close"));
-            let mut item = Item::new(
-                format!("office-tab-{tab_id}"),
-                name,
-                selected,
-                cx,
-                move |wb, win, cx| {
-                    if selected && !is_demo {
-                        wb.open_rename_office_tab_dialog(tab_id, win, cx);
-                    } else {
-                        wb.activate_office_tab(idx, win, cx);
-                    }
-                },
-            )
-            .on_right_click(cx, move |wb, _, cx| {
-                wb.toggle_menu(ctx_menu, cx);
-            })
-            .content(label)
-            .close(
-                close_button(SharedString::from(format!("office-tab-close-{tab_id}")), close_label, &s)
-                    .on_press(cx, move |wb, win, cx| wb.close_office_tab(tab_id, win, cx)),
-            );
-            if ctx_open {
-                item = item.popup(self.render_office_tab_context_menu(
-                    ctx_menu,
-                    idx,
-                    tab_id,
-                    is_demo,
-                    tab.path(cx),
-                    MenuPlacement::BelowStart,
-                    &s,
-                    cx,
-                ));
+                .when(demo_badge, |d| d.child(render_sample_tag(&s)));
+
+            if let Some((ctx_menu, ..)) = &ctx_menu_info {
+                let cm = *ctx_menu;
+                tab_pill = tab_pill.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
+                        wb.open_context_menu_at(cm, ev.position, win, cx);
+                        cx.stop_propagation();
+                    }),
+                );
             }
-            tabs.push(item);
-        }
-        for rel_path in &self.code_tab_order {
-            let selected = self.right_surface == RightPaneSurface::CodeFile(rel_path.clone());
-            let label = rel_path
-                .file_name()
-                .unwrap_or(rel_path.as_os_str())
-                .to_string_lossy()
-                .into_owned();
-            let select = rel_path.clone();
-            let close = rel_path.clone();
-            let key = format!("code-tab-{}", rel_path.display());
-            let close_label = format!("{} {label}", loc.pick("关闭", "Close"));
-            tabs.push(
-                Item::new(
-                    key.clone(),
-                    label.clone(),
-                    selected,
-                    cx,
-                    move |wb, _, cx| {
-                        wb.right_surface = RightPaneSurface::CodeFile(select.clone());
-                        cx.notify();
-                    },
-                )
-                .content(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .child(pro_icon(ProIcon::Code, 13., s.pro.purple))
-                        .child(
-                            div()
-                                .map(|d| {
-                                    if uniform_multi {
-                                        d.w(px(name_max_w)).text_left()
-                                    } else {
-                                        d.max_w(px(name_max_w))
-                                    }
-                                })
-                                .truncate()
-                                .child(label),
+
+            let tab_with_menu: AnyElement =
+                if let Some((ctx_menu, o_idx, tid, is_demo, disk_path)) = ctx_menu_info
+                    && ctx_open
+                {
+                    menu_host(
+                        tab_pill,
+                        self.render_office_tab_context_menu(
+                            ctx_menu,
+                            o_idx,
+                            tid,
+                            is_demo,
+                            disk_path,
+                            MenuPlacement::BelowStart,
+                            &s,
+                            cx,
                         ),
-                )
-                .close(
-                    close_button(SharedString::from(format!("{key}-close")), close_label, &s)
-                        .on_press(cx, move |wb, _, cx| wb.close_workspace_code_tab(&close, cx)),
-                ),
+                    )
+                    .into_any_element()
+                } else {
+                    tab_pill.into_any_element()
+                };
+
+            track = track.child(
+                div()
+                    .absolute()
+                    .left(px(slot_x + 1.5))
+                    .top(px(if is_dragged { -0.5 } else { 0.0 }))
+                    .w(px(pill_w))
+                    .h(px(CTRL_SM_H))
+                    .flex()
+                    .items_center()
+                    .group(grp_name.clone())
+                    .child(tab_with_menu)
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(4.))
+                            .top(px(4.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .when(!selected, |st_div| {
+                                st_div
+                                    .opacity(0.)
+                                    .group_hover(grp_name, |st| st.opacity(1.))
+                            })
+                            .child(close_btn),
+                    )
+                    .when(show_right_sep, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right(px(-2.0))
+                                .top(px(6.))
+                                .w(px(1.))
+                                .h(px(14.))
+                                .rounded_full()
+                                .bg(s.line_soft),
+                        )
+                    }),
             );
         }
-        let tabs_scroll = SelectionStrip::new(
-            "office-tabs-scroll",
-            loc.pick("工作区标签页", "Workspace tabs"),
-            Group::Documents,
-            tabs,
-            &s,
-        );
+
+        let tabs_scroll = div()
+            .id("office-tabs-scroll")
+            .role(Role::TabList)
+            .aria_label(loc.pick("工作区标签页", "Workspace tabs"))
+            .w(px(scroll_viewport_w))
+            .h(px(CTRL_SM_H))
+            .flex_none()
+            .overflow_x_scroll()
+            .flex()
+            .items_center()
+            .child(track);
 
         let add_doc_inline = if self.menu_uses_browser_floating_popup(Menu::DocAdd) {
             div().into_any_element()
@@ -299,13 +599,6 @@ impl KarWorkbench {
                 .on_press(cx, |this, _, cx| this.toggle_menu(Menu::DocMore, cx)),
             self.render_office_more_menu(&s, cx),
         );
-
-        let has_more = is_office_surface && active_tab.is_some() && !active_is_demo;
-        let browser_full =
-            self.right_surface == RightPaneSurface::Browser && self.browser.full_stage;
-        let traffic_clear = macos_traffic_pad(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
-        let left_pad = (traffic_clear - doc_left_x).max(10.);
-        let right_pad = TITLEBAR_EDGE_INSET + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
         let header_content = if single_dock && !browser_full && self.thread_details_open {
             // Leave the document's Save and More actions in their usual slots.
             let mut controls_w = pane_w - left_pad - right_pad - CTRL_SM_H - 8.;
@@ -984,7 +1277,7 @@ impl KarWorkbench {
             })
             .into_any_element(),
         );
-        self.render_menu(menu, placement, 204., rows, s, cx)
+        self.render_menu_at_cursor(menu, placement, 204., rows, s, cx)
     }
 
     fn render_office_more_menu(&self, s: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {

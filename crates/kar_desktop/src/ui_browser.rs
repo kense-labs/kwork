@@ -804,6 +804,9 @@ pub struct BrowserHost {
     pub find_current: usize,
     pub find_total: usize,
     pub full_stage: bool,
+    /// Constant layout width pinned on `WKWebView` during 120fps live `全宽浏览 <-> 恢复分栏`
+    /// transitions so WebKit performs zero mid-flight CSS reflows while keeping video playback live.
+    pub(crate) full_stage_slide_width: Option<f32>,
     pub offscreen_capture_active: bool,
     pub recent_urls: Vec<String>,
     pub recent_titles: HashMap<String, String>,
@@ -1662,6 +1665,7 @@ impl BrowserHost {
             find_current: 0,
             find_total: 0,
             full_stage: false,
+            full_stage_slide_width: None,
             offscreen_capture_active: false,
             recent_urls: Vec::new(),
             recent_titles: HashMap::new(),
@@ -2703,12 +2707,21 @@ impl KarWorkbench {
             }
             Menu::BrowserTabActions(tab_id) => {
                 let anchor = self
-                    .browser
-                    .tab_btn_bounds
-                    .try_borrow()
-                    .ok()
-                    .and_then(|m| m.get(&tab_id).copied())
-                    .map(bounds_to_rect)
+                    .menu_cursor_anchor
+                    .map(|p| LogicalRect {
+                        x: f32::from(p.x),
+                        y: (f32::from(p.y) - 6.0).max(0.0),
+                        width: 1.0,
+                        height: 1.0,
+                    })
+                    .or_else(|| {
+                        self.browser
+                            .tab_btn_bounds
+                            .try_borrow()
+                            .ok()
+                            .and_then(|m| m.get(&tab_id).copied())
+                            .map(bounds_to_rect)
+                    })
                     .unwrap_or(LogicalRect {
                         x: (vw * 0.52).max(16.0),
                         y: 44.0,
@@ -5355,7 +5368,10 @@ impl KarWorkbench {
                     self.scale_browser_zoom_by(tab_id, factor, cx);
                     false
                 }
-                BrowserIpcEvent::VideoFullscreen { active } => {
+                BrowserIpcEvent::VideoFullscreen {
+                    active,
+                    origin_rect,
+                } => {
                     if active {
                         self.open_menu = None;
                         self.dismiss_browser_floating_popup();
@@ -5370,7 +5386,7 @@ impl KarWorkbench {
                             tab.magnification = 1.0;
                         }
                         if let Some(ref wv) = tab.webview {
-                            wv.set_fullscreen_immediate(active);
+                            wv.set_fullscreen_immediate_with_origin(active, origin_rect);
                         }
                     }
                     changed
@@ -6084,7 +6100,7 @@ impl KarWorkbench {
             .into_any_element(),
         ];
 
-        self.render_menu(
+        self.render_menu_at_cursor(
             Menu::BrowserTabActions(tab_id),
             MenuPlacement::BelowStart,
             244.,
@@ -6412,8 +6428,8 @@ impl KarWorkbench {
                     )
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |wb, _, win, cx| {
-                            wb.toggle_menu_in_window(ctx_menu, win, cx);
+                        cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
+                            wb.open_context_menu_at(ctx_menu, ev.position, win, cx);
                             cx.stop_propagation();
                         }),
                     )
@@ -7314,6 +7330,7 @@ impl KarWorkbench {
             let user_zoom = zoom;
             let existing_wv = active_existing_wv;
             let last_dark_canvas = active_last_dark_canvas;
+            let slide_layout_width = self.browser.full_stage_slide_width;
 
             let win_h = f32::from(window.viewport_size().height);
             let extra_bars_h = if show_find_bar { 35. } else { 0. }
@@ -7422,6 +7439,11 @@ impl KarWorkbench {
                                             .1
                                     };
                                     let effective_user_zoom = if in_window_fs { 1.0 } else { user_zoom };
+                                    let slide_w = if !in_window_fs && !is_device_frame {
+                                        slide_layout_width
+                                    } else {
+                                        None
+                                    };
                                     // Fast path (99.99% of frames): atomic frame + visibility + base `pageZoom` (leaving GPU `magnification` untouched)!
                                     if let Some(ref wv) = existing_wv {
                                         if last_dark_canvas != Some(theme_is_dark) {
@@ -7434,6 +7456,7 @@ impl KarWorkbench {
                                             effective_user_zoom,
                                             sync_js_zoom,
                                             in_window_fs,
+                                            slide_w,
                                         );
                                         let _ = bench.update(cx, |wb, cx| {
                                             let hide_now =
@@ -7463,6 +7486,7 @@ impl KarWorkbench {
                                                     && !offscreen_now
                                                     && !dragging_now
                                                     && !in_window_fs
+                                                    && slide_w.is_none()
                                                     && resized
                                                     && !tab.loading
                                                     && let Some(ref wv_rc) = tab.webview
@@ -7562,6 +7586,7 @@ impl KarWorkbench {
                                                         effective_user_zoom,
                                                         sync_js_zoom,
                                                         in_window_fs,
+                                                        slide_w,
                                                     );
                                                     if !in_window_fs && user_zoom > 1.001 {
                                                         wv.set_user_zoom(live_fit_scale, user_zoom);

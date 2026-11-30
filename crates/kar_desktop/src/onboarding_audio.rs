@@ -1,6 +1,7 @@
-//! Non-blocking audio engine for the first-run Link Start film and tactile SAO-inspired UI chimes.
+//! Non-blocking pure-SFX audio engine for the first-run Link Start film and tactile SAO-inspired UI chimes.
 //! Opening or releasing an output device never blocks the GPUI main thread, including when the
 //! user skips before Core Audio has finished starting or when no output route exists.
+//! Pure synthesized sound effects only — zero spoken voice cues.
 
 use anyhow::{Context, Result, bail};
 use cpal::{
@@ -18,12 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Canonical 16-bit stereo PCM WAV (32 kHz, 6.20s), with a 44-byte RIFF header.
-const SOUNDTRACK: &[u8] = include_bytes!("../../../assets/audio/link-start.wav");
-const HEADER: usize = 44;
 pub(crate) const RATE: usize = 32_000;
-const FRAME_BYTES: usize = 4;
-const FRAMES: usize = (SOUNDTRACK.len() - HEADER) / FRAME_BYTES;
+const FILM_SECONDS: f64 = 6.20;
+const FRAMES: usize = (RATE * 31) / 5; // 6.20 seconds @ 32 kHz
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -273,13 +271,11 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
 
                 if let Some(clk) = &mut clock {
                     let position = clk.source_frame();
-                    let i = position as usize;
-                    if i + 1 < FRAMES {
-                        let a = stereo(i);
-                        let b = stereo(i + 1);
-                        let frac = (position - i as f64) as f32;
-                        left += a[0] + frac * (b[0] - a[0]);
-                        right += a[1] + frac * (b[1] - a[1]);
+                    if position < FRAMES as f64 {
+                        let t = (position / RATE as f64) as f32;
+                        let [fl, fr] = sample_film_sfx(t);
+                        left += fl;
+                        right += fr;
                         clk.device_frame += step;
                     } else {
                         clock = None;
@@ -364,9 +360,150 @@ pub(crate) fn sample_ui_sfx(kind: UiSfx, t: f32) -> Option<[f32; 2]> {
     }
 }
 
+/// Pure synthesized sci-fi/crystalline stereo SFX film soundtrack synchronized to all 4 acts
+/// of `ui_onboarding_film.rs` (`0.00s .. 6.20s`). Zero speech / zero voiceovers.
+pub(crate) fn sample_film_sfx(t: f32) -> [f32; 2] {
+    if t <= 0.0 || t >= FILM_SECONDS as f32 {
+        return [0.0, 0.0];
+    }
+
+    let crystal_bell = |dt: f32, freq: f32, dur: f32, amp: f32| -> f32 {
+        if dt <= 0.0 || dt >= dur {
+            return 0.0;
+        }
+        let attack = 1.0 - (-dt / 0.0022).exp();
+        let env = attack * (-dt / (dur * 0.36)).exp();
+        let mod_idx = (-dt / 0.045).exp() * 0.58;
+        let fm = (TAU * freq * 2.0 * dt).sin() * mod_idx;
+        let body = (TAU * freq * dt + fm).sin() * env;
+        let sparkle = (TAU * freq * 2.756 * dt).sin() * attack * (-dt / 0.055).exp() * 0.13;
+        let tail = 1.0 - ((dt - dur * 0.78) / (dur * 0.22)).clamp(0.0, 1.0);
+        (body + sparkle) * amp * tail
+    };
+
+    let pan_add = |acc: &mut [f32; 2], sig: f32, pan: f32| {
+        let p = pan.clamp(-1.0, 1.0);
+        let l_gain = ((1.0 - p) * 0.5).sqrt();
+        let r_gain = ((1.0 + p) * 0.5).sqrt();
+        acc[0] += sig * l_gain;
+        acc[1] += sig * r_gain;
+    };
+
+    let mut out = [0.0f32; 2];
+
+    // Act 1 (0.00s..0.90s): Visor ignition hum + 5 ascending crystalline calibration ticks.
+    if t < 1.05 {
+        let atk = (t / 0.045).clamp(0.0, 1.0);
+        let dec = (-t / 0.36).exp();
+        let sweep_phase = TAU * (62.0 * t + 34.0 * t * t);
+        let hum = (sweep_phase.sin() * 0.65 + (sweep_phase * 2.0).sin() * 0.25) * atk * dec * 0.14;
+        out[0] += hum;
+        out[1] += hum;
+
+        let init_ping = crystal_bell(t - 0.02, 880.0, 0.34, 0.10);
+        out[0] += init_ping;
+        out[1] += init_ping;
+    }
+    const CALIB_TICKS: [(f32, f32, f32); 5] = [
+        (0.14, 659.25, -0.36), // E5
+        (0.27, 739.99, -0.18), // F#5
+        (0.40, 830.61, 0.00),  // G#5
+        (0.53, 987.77, 0.18),  // B5
+        (0.66, 1318.51, 0.36), // E6
+    ];
+    for (at, freq, pan) in CALIB_TICKS {
+        let s = crystal_bell(t - at, freq, 0.24, 0.095);
+        pan_add(&mut out, s, pan);
+    }
+
+    // Act 2 (0.76s..3.76s): Prismatic curved wormhole stereo pad + rising velocity sweep + crystal pass-bys.
+    if t > 0.72 && t < 3.92 {
+        let u = ((t - 0.76) / (3.64 - 0.76)).clamp(0.0, 1.0);
+        let fade_in = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
+        let fade_out = (1.0 - ((t - 3.58) / 0.34).clamp(0.0, 1.0)).powi(2);
+        let env = fade_in * fade_out;
+
+        // Rising harmonic fifths pad with silky stereo drift
+        let swell = 0.55 + 0.45 * (u * u);
+        let drift_l = (TAU * 0.85 * t).sin() * 0.35;
+        let drift_r = (TAU * 0.85 * t + 1.57).sin() * 0.35;
+        let sub = (TAU * 123.47 * t).sin() * 0.13; // B2
+        let root_l = (TAU * 246.94 * t + drift_l).sin() * 0.09; // B3
+        let root_r = (TAU * 246.94 * t + drift_r).sin() * 0.09;
+        let fifth_l = (TAU * 369.99 * t + drift_r * 1.4).sin() * 0.075; // F#4
+        let fifth_r = (TAU * 369.99 * t - drift_l * 1.4).sin() * 0.075;
+        let ninth_l = (TAU * 554.37 * t + (TAU * 1.6 * t).sin() * 0.4).sin() * 0.045 * u;
+        let ninth_r = (TAU * 554.37 * t - (TAU * 1.6 * t).sin() * 0.4).sin() * 0.045 * u;
+
+        // Rising prismatic velocity whoosh (smooth detuned shimmer harmonics, stereo counter-sweeping)
+        let f_rise = 190.0 + 540.0 * u * u;
+        let p_rise = TAU * (190.0 * t + 180.0 * u * u * t * 0.35);
+        let whoosh_l = ((p_rise).sin() * 0.5 + (TAU * (f_rise * 1.007) * t).sin() * 0.5)
+            * (0.03 + 0.065 * u * u);
+        let whoosh_r = ((p_rise + 1.1).sin() * 0.5 + (TAU * (f_rise * 0.993) * t).sin() * 0.5)
+            * (0.03 + 0.065 * u * u);
+
+        out[0] += (sub + root_l + fifth_l + ninth_l + whoosh_l) * env * swell;
+        out[1] += (sub + root_r + fifth_r + ninth_r + whoosh_r) * env * swell;
+    }
+
+    // Holographic agent medallion crystalline pass-by glints
+    const PASSBYS: [(f32, f32, f32); 6] = [
+        (1.08, 1108.73, -0.58), // C#6
+        (1.52, 1479.98, 0.54),  // F#6
+        (1.96, 1318.51, -0.48), // E6
+        (2.40, 1661.22, 0.62),  // G#6
+        (2.84, 1975.53, -0.52), // B6
+        (3.22, 2217.46, 0.44),  // C#7
+    ];
+    for (at, freq, pan) in PASSBYS {
+        let s = crystal_bell(t - at, freq, 0.34, 0.075);
+        pan_add(&mut out, s, pan);
+    }
+
+    // Act 3 (3.44s..4.20s): Event horizon breakthrough crystalline bloom
+    if t > 3.44 && t < 4.30 {
+        let dt = t - 3.44;
+        let bloom_env = (dt / 0.16).clamp(0.0, 1.0) * (-((dt - 0.16).max(0.0)) / 0.24).exp();
+        let sub_drop = (TAU * (98.0 - 30.0 * (dt / 0.6).clamp(0.0, 1.0)) * dt).sin()
+            * bloom_env
+            * 0.16;
+        let chord_l = ((TAU * 493.88 * t).sin()
+            + (TAU * 739.99 * t).sin() * 0.7
+            + (TAU * 1108.73 * t).sin() * 0.5)
+            * bloom_env
+            * 0.055;
+        let chord_r = ((TAU * 494.6 * t).sin()
+            + (TAU * 739.1 * t).sin() * 0.7
+            + (TAU * 1109.9 * t).sin() * 0.5)
+            * bloom_env
+            * 0.055;
+        out[0] += sub_drop + chord_l;
+        out[1] += sub_drop + chord_r;
+    }
+
+    // Act 4 (3.78s..6.20s): Pure crystalline SAO major-9th resolving bell lockup (no speech)
+    const REVEAL_CHIMES: [(f32, f32, f32, f32, f32); 5] = [
+        (3.80, 493.88, 1.45, 0.085, -0.25), // B4
+        (3.90, 739.99, 1.50, 0.095, 0.22),  // F#5
+        (4.02, 1108.73, 1.55, 0.090, -0.18), // C#6
+        (4.15, 1244.51, 1.55, 0.085, 0.28),  // D#6
+        (4.30, 1975.53, 1.65, 0.105, 0.00),  // B6
+    ];
+    for (at, freq, dur, amp, pan) in REVEAL_CHIMES {
+        let s = crystal_bell(t - at, freq, dur, amp);
+        pan_add(&mut out, s, pan);
+    }
+
+    // Global gentle fade-in (first 12ms) and fade-out (last 180ms) for zero clicks
+    let edge_in = (t / 0.012).clamp(0.0, 1.0);
+    let edge_out = ((FILM_SECONDS as f32 - t) / 0.18).clamp(0.0, 1.0);
+    let edge = edge_in * edge_out;
+    [(out[0] * edge).clamp(-0.96, 0.96), (out[1] * edge).clamp(-0.96, 0.96)]
+}
+
 // A cold output route (for example, replaying from Settings before pre-warming) can take
-// hundreds of milliseconds to open. Preserve the syllables of "Link Start!" and ease back
-// onto the film clock during the unvoiced hyperspace wormhole before the Welcome reveal.
+// hundreds of milliseconds to open. Ease smoothly onto the film clock during the wormhole.
 struct MixClock {
     device_frame: f64,
     launch_delay: f64,
@@ -381,7 +518,6 @@ impl MixClock {
             0.
         };
         Self {
-            // If a route appears after the Welcome greeting has already begun, keep silent.
             device_frame: if elapsed > 3.80 {
                 FRAMES as f64
             } else {
@@ -400,12 +536,6 @@ impl MixClock {
     }
 }
 
-fn stereo(frame: usize) -> [f32; 2] {
-    let i = HEADER + frame * FRAME_BYTES;
-    let sample = |n| f32::from(i16::from_le_bytes([SOUNDTRACK[n], SOUNDTRACK[n + 1]])) / 32768.;
-    [sample(i), sample(i + 2)]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,24 +552,34 @@ mod tests {
     }
 
     #[test]
-    fn offline_mix_matches_film_clock_and_sample_layout() {
-        assert_eq!(&SOUNDTRACK[..4], b"RIFF");
-        assert_eq!(&SOUNDTRACK[8..16], b"WAVEfmt ");
-        assert_eq!(&SOUNDTRACK[20..24], &[1, 0, 2, 0]); // PCM, stereo
-        assert_eq!(&SOUNDTRACK[24..28], &(RATE as u32).to_le_bytes());
-        assert_eq!(&SOUNDTRACK[34..40], b"\x10\0data");
+    fn pure_sfx_film_soundtrack_is_bounded_stereo_and_click_free() {
         assert_eq!(FRAMES, RATE * 31 / 5); // 6.20 seconds @ 32 kHz
-        assert_eq!(stereo(0), [0.; 2]);
-        assert_eq!(stereo(FRAMES - 1), [0.; 2]);
-        // Both spoken cues ("Link Start!" and "Welcome to Kense Agent Online.") have strong center energy.
-        for (at, end) in [(0.08, 0.82), (3.86, 5.85)] {
-            assert!(
-                ((RATE as f32 * at) as usize..(RATE as f32 * end) as usize)
-                    .any(|i| stereo(i).iter().all(|v| v.abs() > 0.2))
-            );
+        assert_eq!(sample_film_sfx(0.0), [0.0, 0.0]);
+        assert_eq!(sample_film_sfx(FILM_SECONDS as f32), [0.0, 0.0]);
+
+        let mut peak = 0.0f32;
+        let mut wormhole_stereo = 0.0f32;
+        let mut act1_energy = 0.0f32;
+        let mut act4_energy = 0.0f32;
+        for frame in 0..FRAMES {
+            let t = frame as f32 / RATE as f32;
+            let [l, r] = sample_film_sfx(t);
+            assert!(l.is_finite() && r.is_finite());
+            peak = peak.max(l.abs()).max(r.abs());
+            if t >= 1.0 && t <= 3.0 {
+                wormhole_stereo = wormhole_stereo.max((l - r).abs());
+            }
+            if t >= 0.05 && t <= 0.85 {
+                act1_energy = act1_energy.max(l.abs().max(r.abs()));
+            }
+            if t >= 3.80 && t <= 5.50 {
+                act4_energy = act4_energy.max(l.abs().max(r.abs()));
+            }
         }
-        // Stereo motion is audible throughout the prismatic wormhole.
-        assert!((RATE..RATE * 3).any(|i| (stereo(i)[0] - stereo(i)[1]).abs() > 0.08));
+        assert!(peak > 0.12 && peak <= 0.96, "peak={peak}");
+        assert!(act1_energy > 0.08, "act1_energy={act1_energy}");
+        assert!(act4_energy > 0.06, "act4_energy={act4_energy}");
+        assert!(wormhole_stereo > 0.02, "wormhole_stereo={wormhole_stereo}");
     }
 
     #[test]

@@ -932,6 +932,68 @@ pub(crate) fn menu_popup(
     })
 }
 
+/// Right-click context menu anchored directly at the mouse cursor position (`cursor_pos`),
+/// automatically clamped inside window bounds with smooth entrance presence.
+pub(crate) fn menu_popup_at_point(
+    id: impl Into<ElementId>,
+    open: bool,
+    cursor_pos: Point<Pixels>,
+    dimensions: impl Into<MenuSize>,
+    rows: Vec<AnyElement>,
+    on_dismiss: DismissFn,
+    s: &StudioPalette,
+) -> AnyElement {
+    let MenuSize { width, max_height } = dimensions.into();
+    let id = id.into();
+    let surface_id = pro_eid(&id, "surface");
+    let s = *s;
+    pro_presence(id, open, 0.14, 0.10, move |amount| {
+        let travel = 3. * (1. - amount);
+        let dismiss = on_dismiss.clone();
+        let surface = crate::ui_primitives::frosted_panel(&s)
+            .id(surface_id)
+            .role(Role::Menu)
+            .w(px(width))
+            .opacity(amount)
+            .when(open, |d| {
+                d.occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out(move |_, window, cx| dismiss(window, cx))
+            })
+            .child(
+                div()
+                    .id("menu-rows")
+                    .max_h(px((max_height - 2.).max(0.)))
+                    .overflow_y_scroll()
+                    .p(px(4.))
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            );
+
+        div()
+            .absolute()
+            .size_0()
+            .when(open, |d| {
+                d.child(
+                    deferred(div().absolute().size_0().child(kantor_ui::overlay::shield()))
+                        .with_priority(3),
+                )
+            })
+            .child(
+                deferred(
+                    anchored()
+                        .position(point(cursor_pos.x + px(2.), cursor_pos.y + px(2. + travel)))
+                        .anchor(Anchor::TopLeft)
+                        .snap_to_window_with_margin(Edges::all(px(10.)))
+                        .child(surface),
+                )
+                .with_priority(3),
+            )
+            .into_any_element()
+    })
+}
+
 /// One row of a menu.
 pub fn menu_item(
     id: impl Into<ElementId>,

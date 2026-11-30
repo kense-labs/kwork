@@ -909,6 +909,32 @@ pub(crate) enum CatalogSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderQuotaWindow {
+    pub label: String,
+    pub used_pct: u8,
+    pub remaining_pct: u8,
+    pub resets_at: Option<String>,
+    pub model_scope: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ProviderQuotaState {
+    #[default]
+    Unknown,
+    Loading,
+    Available {
+        plan: Option<String>,
+        rate_limited: bool,
+        windows: Vec<ProviderQuotaWindow>,
+        credits_balance: Option<String>,
+        credits_unlimited: bool,
+    },
+    ReauthRequired,
+    Unavailable,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderStatusInfo {
     pub workspace_commands: Option<(PathBuf, Vec<crate::studio_hub::SlashCommandItem>)>,
     pub id: String,
@@ -924,6 +950,7 @@ pub struct ProviderStatusInfo {
     pub model_catalog: ModelCatalogState,
     pub(crate) catalog_workspace: Option<(PathBuf, CatalogSource)>,
     pub quota_summary: Option<String>,
+    pub quota_state: ProviderQuotaState,
 }
 
 /// Whether an agent can take a new chat right now, and if not, which step is missing.
@@ -986,6 +1013,14 @@ impl ProviderStatusInfo {
         let Some(previous) = previous.filter(|p| p.is_ready()) else {
             return;
         };
+        if matches!(self.quota_state, ProviderQuotaState::Unknown)
+            && !matches!(previous.quota_state, ProviderQuotaState::Unknown)
+        {
+            self.quota_state = previous.quota_state.clone();
+            if self.quota_summary.is_none() {
+                self.quota_summary = previous.quota_summary.clone();
+            }
+        }
         let Some((path, source)) = &previous.catalog_workspace else {
             return;
         };
@@ -1403,6 +1438,7 @@ mod tests {
             can_install: false,
             install_lines: vec![],
             quota_summary: None,
+            quota_state: ProviderQuotaState::Unknown,
             catalog_workspace: None,
             model_catalog: status,
             models: ids.iter().map(|id| row(id)).collect(),

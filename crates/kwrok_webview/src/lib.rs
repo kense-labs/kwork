@@ -10,7 +10,7 @@ use raw_window_handle::HasWindowHandle;
 use serde::{Deserialize, Serialize};
 
 /// Logical rectangle in window coordinates (top-left origin, logical points/pixels).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LogicalRect {
     pub x: f32,
     pub y: f32,
@@ -150,6 +150,8 @@ pub enum BrowserIpcEvent {
     InspectCancelled,
     VideoFullscreen {
         active: bool,
+        #[serde(default)]
+        origin_rect: Option<LogicalRect>,
     },
     CloseRequested,
 }
@@ -644,12 +646,40 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     : ((window.ipc && typeof window.ipc.postMessage === 'function') ? window.ipc.postMessage.bind(window.ipc) : null);
   const _stringify = JSON.stringify;
 
-  const notifyHostFullscreen = (active) => {
+  const notifyHostFullscreen = (active, originRect) => {
     try {
       if (_ipcPost) {
-        _ipcPost(_stringify({ kind: 'video_fullscreen', active: !!active }));
+        _ipcPost(_stringify({
+          kind: 'video_fullscreen',
+          active: !!active,
+          origin_rect: originRect || null,
+        }));
       }
     } catch (_) {}
+  };
+
+  const measureOriginRect = (el) => {
+    if (!isTopFrame || !el || el === document.documentElement || el === document.body) {
+      return null;
+    }
+    try {
+      const r = el.getBoundingClientRect();
+      if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height)) return null;
+      const vw = window.innerWidth || 0;
+      const vh = window.innerHeight || 0;
+      if (vw < 16 || vh < 16) return null;
+      const x1 = Math.max(0, r.left);
+      const y1 = Math.max(0, r.top);
+      const x2 = Math.min(vw, r.right);
+      const y2 = Math.min(vh, r.bottom);
+      const w = x2 - x1;
+      const h = y2 - y1;
+      if (w < 96 || h < 54) return null;
+      if (w >= vw * 0.96 && h >= vh * 0.96) return null;
+      return { x: x1, y: y1, width: w, height: h };
+    } catch (_) {
+      return null;
+    }
   };
 
   let fsEl = null;
@@ -1001,6 +1031,7 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
   const enterInWindowFullscreen = (el, nativeVideo) => {
     if (!el || el.nodeType !== 1) return Promise.reject(new TypeError('Invalid element'));
     if (fsEl === el) return Promise.resolve();
+    const originRect = measureOriginRect(el);
     if (!fsEl) {
       savedScrollX = window.scrollX || 0;
       savedScrollY = window.scrollY || 0;
@@ -1049,7 +1080,7 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     if (!isTopFrame) {
       try { window.parent.postMessage({ __kwrokIframeFs: true, active: true }, '*'); } catch (_) {}
     }
-    notifyHostFullscreen(true);
+    notifyHostFullscreen(true, originRect);
     if (el.tagName === 'VIDEO') {
       showRawVideoExitPill();
     }
@@ -2911,9 +2942,13 @@ mod native {
         #[cfg(target_os = "macos")]
         is_in_fullscreen: std::rc::Rc<std::cell::Cell<bool>>,
         #[cfg(target_os = "macos")]
+        pending_fs_exit_animate: std::cell::Cell<bool>,
+        #[cfg(target_os = "macos")]
         base_fit_scale: std::rc::Rc<std::cell::Cell<f64>>,
         #[cfg(target_os = "macos")]
         last_backing_scale: std::cell::Cell<f64>,
+        #[cfg(target_os = "macos")]
+        slide_mask_layer: std::cell::RefCell<Option<objc2::rc::Retained<objc2::runtime::AnyObject>>>,
         #[cfg(target_os = "macos")]
         in_flight_fast_backing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
@@ -3109,9 +3144,13 @@ mod native {
                 #[cfg(target_os = "macos")]
                 is_in_fullscreen,
                 #[cfg(target_os = "macos")]
+                pending_fs_exit_animate: std::cell::Cell::new(false),
+                #[cfg(target_os = "macos")]
                 base_fit_scale,
                 #[cfg(target_os = "macos")]
                 last_backing_scale: std::cell::Cell::new(initial_scale),
+                #[cfg(target_os = "macos")]
+                slide_mask_layer: std::cell::RefCell::new(None),
                 #[cfg(target_os = "macos")]
                 in_flight_fast_backing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                     false,
@@ -3275,12 +3314,14 @@ mod native {
                     &self.inner,
                     &self.edge_passthrough,
                     &self.last_backing_scale,
+                    &self.slide_mask_layer,
                     rect,
                     visible,
                     None,
                     false,
                     self.is_in_fullscreen.get(),
                     false,
+                    None,
                 );
             }
             #[cfg(not(target_os = "macos"))]
@@ -3292,6 +3333,10 @@ mod native {
 
         /// Atomic single-pass reconciler for bounds, visibility, in-window fullscreen, AND `pageZoom`
         /// (leaving GPU `magnification` untouched for native 120fps Safari pinch/smart-zoom).
+        ///
+        /// When `slide_layout_width` is `Some(w)` (during live 120fps `全宽浏览 <-> 恢复分栏` slide),
+        /// `WKWebView` keeps a constant layout width `>= w` so WebKit performs zero mid-flight CSS
+        /// reflows while sliding smoothly into place without hiding live video playback.
         pub fn sync_viewport(
             &self,
             rect: LogicalRect,
@@ -3300,6 +3345,7 @@ mod native {
             page_zoom: f64,
             sync_js_zoom: bool,
             in_fullscreen: bool,
+            slide_layout_width: Option<f32>,
         ) {
             let base_page_zoom = if in_fullscreen {
                 1.0
@@ -3309,22 +3355,26 @@ mod native {
             #[cfg(target_os = "macos")]
             {
                 let was_fs = self.is_in_fullscreen.replace(in_fullscreen);
+                let exited_fullscreen =
+                    !in_fullscreen && (self.pending_fs_exit_animate.replace(false) || was_fs);
                 self.base_fit_scale.set(fit_scale.clamp(0.15, 3.5));
                 macos_delegates::sync_bounds_and_visibility(
                     &self.inner,
                     &self.edge_passthrough,
                     &self.last_backing_scale,
+                    &self.slide_mask_layer,
                     rect,
                     visible,
                     Some(base_page_zoom),
                     sync_js_zoom,
                     in_fullscreen,
-                    was_fs && !in_fullscreen,
+                    exited_fullscreen,
+                    slide_layout_width,
                 );
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = sync_js_zoom;
+                let _ = (sync_js_zoom, slide_layout_width);
                 let _ = self.inner.set_bounds(to_wry_rect(rect));
                 let _ = self.inner.set_visible(visible);
                 let _ = self.inner.zoom(base_page_zoom);
@@ -3334,18 +3384,37 @@ mod native {
         /// Immediately expand/release WKWebView fullscreen geometry synchronously on the main thread
         /// (< 0.05ms) the moment `VideoFullscreen` IPC arrives, without waiting for the next VSync.
         pub fn set_fullscreen_immediate(&self, active: bool) {
+            self.set_fullscreen_immediate_with_origin(active, None);
+        }
+
+        /// Same as [`Self::set_fullscreen_immediate`], additionally accepting the video element's
+        /// pre-fullscreen viewport rect so Core Animation smoothly expands out of the player box
+        /// into the full Kwork window at 120Hz GPU.
+        pub fn set_fullscreen_immediate_with_origin(
+            &self,
+            active: bool,
+            origin_rect: Option<LogicalRect>,
+        ) {
             #[cfg(target_os = "macos")]
             {
-                self.is_in_fullscreen.set(active);
+                let was_fs = self.is_in_fullscreen.replace(active);
+                if active {
+                    self.pending_fs_exit_animate.set(false);
+                } else if was_fs {
+                    self.pending_fs_exit_animate.set(true);
+                }
                 macos_delegates::apply_fullscreen_immediate(
                     &self.inner,
                     &self.edge_passthrough,
+                    &self.slide_mask_layer,
                     active,
+                    was_fs,
+                    origin_rect,
                 );
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = active;
+                let _ = (active, origin_rect);
             }
         }
 
@@ -3366,15 +3435,7 @@ mod native {
         }
 
         pub fn exit_fullscreen(&self) {
-            #[cfg(target_os = "macos")]
-            {
-                self.is_in_fullscreen.set(false);
-                macos_delegates::apply_fullscreen_immediate(
-                    &self.inner,
-                    &self.edge_passthrough,
-                    false,
-                );
-            }
+            self.set_fullscreen_immediate_with_origin(false, None);
             let _ = self.eval_fire_and_forget(
                 "if (window.__kwrokExitFullscreen) { window.__kwrokExitFullscreen(); }",
             );
@@ -3672,6 +3733,7 @@ mod native {
                     &self.progress_observer,
                     self.zoom_monitor.take(),
                     self.is_in_fullscreen.replace(false),
+                    &self.slide_mask_layer,
                 );
             }
         }
@@ -3702,9 +3764,10 @@ mod native {
         };
         use block2::RcBlock;
         use objc2::{
-            AnyThread, DeclaredClass, MainThreadOnly, define_class, msg_send,
+            AnyThread, DeclaredClass, Encode, Encoding, MainThreadOnly, RefEncode, define_class,
+            msg_send,
             rc::Retained,
-            runtime::{AnyObject, Bool, NSObject, ProtocolObject},
+            runtime::{AnyClass, AnyObject, Bool, NSObject, ProtocolObject},
             sel,
         };
         use objc2_app_kit::{
@@ -4873,10 +4936,376 @@ mod native {
             observer
         }
 
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) struct CaTransform3D {
+            pub m11: f64,
+            pub m12: f64,
+            pub m13: f64,
+            pub m14: f64,
+            pub m21: f64,
+            pub m22: f64,
+            pub m23: f64,
+            pub m24: f64,
+            pub m31: f64,
+            pub m32: f64,
+            pub m33: f64,
+            pub m34: f64,
+            pub m41: f64,
+            pub m42: f64,
+            pub m43: f64,
+            pub m44: f64,
+        }
+
+        impl CaTransform3D {
+            pub const IDENTITY: Self = Self {
+                m11: 1.0,
+                m12: 0.0,
+                m13: 0.0,
+                m14: 0.0,
+                m21: 0.0,
+                m22: 1.0,
+                m23: 0.0,
+                m24: 0.0,
+                m31: 0.0,
+                m32: 0.0,
+                m33: 1.0,
+                m34: 0.0,
+                m41: 0.0,
+                m42: 0.0,
+                m43: 0.0,
+                m44: 1.0,
+            };
+        }
+
+        unsafe impl Encode for CaTransform3D {
+            const ENCODING: Encoding = Encoding::Struct("CATransform3D", &[f64::ENCODING; 16]);
+        }
+
+        unsafe impl RefEncode for CaTransform3D {
+            const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
+        }
+
+        pub(super) fn compute_rect_transition_transform(
+            from: NSRect,
+            to: NSRect,
+            anchor: NSPoint,
+        ) -> CaTransform3D {
+            let sx = (from.size.width / to.size.width.max(1.0)).clamp(0.08, 12.0);
+            let sy = (from.size.height / to.size.height.max(1.0)).clamp(0.08, 12.0);
+            let tx = (from.origin.x - to.origin.x) + anchor.x * (from.size.width - to.size.width);
+            let ty =
+                (from.origin.y - to.origin.y) + anchor.y * (from.size.height - to.size.height);
+            CaTransform3D {
+                m11: sx,
+                m12: 0.0,
+                m13: 0.0,
+                m14: 0.0,
+                m21: 0.0,
+                m22: sy,
+                m23: 0.0,
+                m24: 0.0,
+                m31: 0.0,
+                m32: 0.0,
+                m33: 1.0,
+                m34: 0.0,
+                m41: tx,
+                m42: ty,
+                m43: 0.0,
+                m44: 1.0,
+            }
+        }
+
+        fn with_ca_actions_disabled<R>(f: impl FnOnce() -> R) -> R {
+            if let Some(catx) = AnyClass::get(c"CATransaction") {
+                unsafe {
+                    let _: () = msg_send![catx, begin];
+                    let _: () = msg_send![catx, setDisableActions: true];
+                }
+                let res = f();
+                unsafe {
+                    let _: () = msg_send![catx, commit];
+                }
+                res
+            } else {
+                f()
+            }
+        }
+
+        fn read_wk_layer_frame(wk: &WKWebView, prefer_presentation: bool) -> NSRect {
+            let fallback = wk.frame();
+            let layer: *mut AnyObject = unsafe { msg_send![wk, layer] };
+            if layer.is_null() {
+                return fallback;
+            }
+            if prefer_presentation {
+                let active_anim: *mut AnyObject = unsafe {
+                    msg_send![layer, animationForKey: ns_string!("kwrokFsTransform")]
+                };
+                if !active_anim.is_null() {
+                    let pres: *mut AnyObject = unsafe { msg_send![layer, presentationLayer] };
+                    if !pres.is_null() {
+                        let pf: NSRect = unsafe { msg_send![pres, frame] };
+                        if pf.size.width >= 16.0 && pf.size.height >= 16.0 {
+                            return pf;
+                        }
+                    }
+                }
+            }
+            let lf: NSRect = unsafe { msg_send![layer, frame] };
+            if lf.size.width >= 1.0 && lf.size.height >= 1.0 {
+                lf
+            } else {
+                fallback
+            }
+        }
+
+        fn compute_fullscreen_origin_frame(
+            parent: &NSView,
+            dock_frame: NSRect,
+            target_frame: NSRect,
+            origin_rect: Option<LogicalRect>,
+            page_zoom: f64,
+        ) -> NSRect {
+            let Some(orig) = origin_rect else {
+                return dock_frame;
+            };
+            if !orig.x.is_finite()
+                || !orig.y.is_finite()
+                || !orig.width.is_finite()
+                || !orig.height.is_finite()
+            {
+                return dock_frame;
+            }
+            let z = if page_zoom.is_finite() {
+                page_zoom.clamp(0.25, 3.0)
+            } else {
+                1.0
+            };
+            let mut vw = f64::from(orig.width) * z;
+            let mut vh = f64::from(orig.height) * z;
+            if vw < 96.0 || vh < 54.0 {
+                return dock_frame;
+            }
+            let mut vx = dock_frame.origin.x + f64::from(orig.x) * z;
+            let mut vy = if parent.isFlipped() {
+                dock_frame.origin.y + f64::from(orig.y) * z
+            } else {
+                dock_frame.origin.y + dock_frame.size.height - f64::from(orig.y) * z - vh
+            };
+            let dock_right = dock_frame.origin.x + dock_frame.size.width;
+            let dock_top = dock_frame.origin.y + dock_frame.size.height;
+            if vx + vw < dock_frame.origin.x + 24.0
+                || vx > dock_right - 24.0
+                || vy + vh < dock_frame.origin.y + 24.0
+                || vy > dock_top - 24.0
+            {
+                return dock_frame;
+            }
+            // Gently soften extreme aspect mismatch so portrait/ultra-wide boxes expand without squish.
+            let target_w = target_frame.size.width.max(1.0);
+            let target_h = target_frame.size.height.max(1.0);
+            let sx = vw / target_w;
+            let sy = vh / target_h;
+            let max_ratio = 1.38;
+            if sy > 0.001 && sx / sy > max_ratio {
+                let desired_h = (vw / (target_w / target_h)) / max_ratio;
+                let dh = desired_h - vh;
+                vy -= dh * 0.5;
+                vh = desired_h;
+            } else if sx > 0.001 && sy / sx > max_ratio {
+                let desired_w = (vh * (target_w / target_h)) / max_ratio;
+                let dw = desired_w - vw;
+                vx -= dw * 0.5;
+                vw = desired_w;
+            }
+            NSRect::new(NSPoint::new(vx, vy), NSSize::new(vw, vh))
+        }
+
+        fn cancel_wk_layer_rect_transition(wk: &WKWebView) {
+            let layer: *mut AnyObject = unsafe { msg_send![wk, layer] };
+            if layer.is_null() {
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![layer, removeAnimationForKey: ns_string!("kwrokFsTransform")];
+                let _: () = msg_send![layer, removeAnimationForKey: ns_string!("kwrokFsRadius")];
+            }
+        }
+
+        /// Runs a 120Hz WindowServer GPU Core Animation transform + corner-radius glide on
+        /// `WKWebView`'s layer so entering/exiting video fullscreen expands out of the player box
+        /// into the full Kwork window and shrinks smoothly back into the docked pane with 0.0ms CPU
+        /// overhead and zero dropped video frames.
+        fn animate_wk_layer_rect_transition(
+            wk: &WKWebView,
+            from_frame: NSRect,
+            to_frame: NSRect,
+            entering: bool,
+        ) {
+            if from_frame.size.width < 16.0
+                || from_frame.size.height < 16.0
+                || to_frame.size.width < 16.0
+                || to_frame.size.height < 16.0
+            {
+                return;
+            }
+            let delta = (from_frame.origin.x - to_frame.origin.x).abs()
+                + (from_frame.origin.y - to_frame.origin.y).abs()
+                + (from_frame.size.width - to_frame.size.width).abs()
+                + (from_frame.size.height - to_frame.size.height).abs();
+            if delta < 4.0 {
+                return;
+            }
+            if !wk.wantsLayer() {
+                wk.setWantsLayer(true);
+            }
+            let layer: *mut AnyObject = unsafe { msg_send![wk, layer] };
+            if layer.is_null() {
+                return;
+            }
+            let (Some(anim_cls), Some(tf_cls), Some(ns_val_cls)) = (
+                AnyClass::get(c"CABasicAnimation"),
+                AnyClass::get(c"CAMediaTimingFunction"),
+                AnyClass::get(c"NSValue"),
+            ) else {
+                return;
+            };
+            let has_xform_val: bool = unsafe {
+                msg_send![ns_val_cls, respondsToSelector: sel!(valueWithCATransform3D:)]
+            };
+            if !has_xform_val {
+                return;
+            }
+            let anchor: NSPoint = unsafe { msg_send![layer, anchorPoint] };
+            let from_xform = compute_rect_transition_transform(from_frame, to_frame, anchor);
+            let from_val: Option<Retained<AnyObject>> =
+                unsafe { msg_send![ns_val_cls, valueWithCATransform3D: from_xform] };
+            let to_val: Option<Retained<AnyObject>> = unsafe {
+                msg_send![ns_val_cls, valueWithCATransform3D: CaTransform3D::IDENTITY]
+            };
+            let (Some(from_val), Some(to_val)) = (from_val, to_val) else {
+                return;
+            };
+            let timing: Option<Retained<AnyObject>> = unsafe {
+                let sel = objc2::runtime::Sel::register(c"functionWithControlPoints::::");
+                let raw: *mut AnyObject = objc2::runtime::MessageReceiver::send_message(
+                    tf_cls,
+                    sel,
+                    (0.22f32, 1.0f32, 0.36f32, 1.0f32),
+                );
+                Retained::retain(raw)
+            };
+            let duration: f64 = if entering { 0.30 } else { 0.26 };
+
+            with_ca_actions_disabled(|| unsafe {
+                let _: () =
+                    msg_send![layer, removeAnimationForKey: ns_string!("kwrokFsTransform")];
+                let _: () = msg_send![layer, removeAnimationForKey: ns_string!("kwrokFsRadius")];
+
+                let xform_anim: Option<Retained<AnyObject>> = msg_send![
+                    anim_cls,
+                    animationWithKeyPath: ns_string!("transform")
+                ];
+                if let Some(anim) = xform_anim {
+                    let _: () = msg_send![&*anim, setFromValue: &*from_val];
+                    let _: () = msg_send![&*anim, setToValue: &*to_val];
+                    let _: () = msg_send![&*anim, setDuration: duration];
+                    if let Some(ref tf) = timing {
+                        let _: () = msg_send![&*anim, setTimingFunction: &**tf];
+                    }
+                    let _: () = msg_send![&*anim, setRemovedOnCompletion: true];
+                    let _: () = msg_send![
+                        layer,
+                        addAnimation: &*anim,
+                        forKey: ns_string!("kwrokFsTransform")
+                    ];
+                }
+
+                let radius_anim: Option<Retained<AnyObject>> = msg_send![
+                    anim_cls,
+                    animationWithKeyPath: ns_string!("cornerRadius")
+                ];
+                if let Some(r_anim) = radius_anim {
+                    let from_r = NSNumber::numberWithDouble(if entering { 12.0 } else { 8.0 });
+                    let to_r = NSNumber::numberWithDouble(0.0);
+                    let _: () = msg_send![&*r_anim, setFromValue: &*from_r];
+                    let _: () = msg_send![&*r_anim, setToValue: &*to_r];
+                    let _: () = msg_send![&*r_anim, setDuration: duration];
+                    if let Some(ref tf) = timing {
+                        let _: () = msg_send![&*r_anim, setTimingFunction: &**tf];
+                    }
+                    let _: () = msg_send![&*r_anim, setRemovedOnCompletion: true];
+                    let _: () = msg_send![
+                        layer,
+                        addAnimation: &*r_anim,
+                        forKey: ns_string!("kwrokFsRadius")
+                    ];
+                }
+            });
+        }
+
+        fn sync_slide_clip_mask(
+            wk: &WKWebView,
+            mask_slot: &RefCell<Option<Retained<AnyObject>>>,
+            clip_rect: Option<(f64, f64)>,
+        ) {
+            let layer: *mut AnyObject = unsafe { msg_send![wk, layer] };
+            if layer.is_null() {
+                return;
+            }
+            let Some((clip_w, clip_h)) = clip_rect else {
+                if mask_slot.borrow().is_some() {
+                    with_ca_actions_disabled(|| unsafe {
+                        let nil: *mut AnyObject = std::ptr::null_mut();
+                        let _: () = msg_send![layer, setMask: nil];
+                    });
+                    *mask_slot.borrow_mut() = None;
+                }
+                return;
+            };
+            let mut slot = mask_slot.borrow_mut();
+            let mask = if let Some(ref existing) = *slot {
+                existing.clone()
+            } else {
+                let Some(layer_cls) = AnyClass::get(c"CALayer") else {
+                    return;
+                };
+                let created: Option<Retained<AnyObject>> = unsafe { msg_send![layer_cls, new] };
+                let Some(created) = created else {
+                    return;
+                };
+                let black = NSColor::blackColor();
+                let cg_color: *mut std::ffi::c_void = unsafe { msg_send![&*black, CGColor] };
+                if !cg_color.is_null() {
+                    unsafe {
+                        let _: () = msg_send![&*created, setBackgroundColor: cg_color];
+                    }
+                }
+                *slot = Some(created.clone());
+                created
+            };
+            let frame = NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(clip_w.max(1.0), clip_h.max(1.0)),
+            );
+            with_ca_actions_disabled(|| unsafe {
+                let _: () = msg_send![&*mask, setFrame: frame];
+                let cur_mask: *mut AnyObject = msg_send![layer, mask];
+                let desired_ptr = Retained::as_ptr(&mask).cast_mut();
+                if cur_mask != desired_ptr {
+                    let _: () = msg_send![layer, setMask: desired_ptr];
+                }
+            });
+        }
+
         pub fn apply_fullscreen_immediate(
             webview: &WebView,
             edge: &KwrokEdgePassthroughView,
+            slide_mask_layer: &RefCell<Option<Retained<AnyObject>>>,
             active: bool,
+            was_fullscreen: bool,
+            origin_rect: Option<LogicalRect>,
         ) {
             if MainThreadMarker::new().is_none() {
                 return;
@@ -4895,11 +5324,13 @@ mod native {
                 set_window_traffic_lights_hidden(&win, active);
             }
             if active {
+                sync_slide_clip_mask(&wk, slide_mask_layer, None);
+                let cur_page_zoom = unsafe { wk.pageZoom() };
                 unsafe {
                     if wk.magnification() > 1.002 {
                         wk.setMagnification(1.0);
                     }
-                    if (wk.pageZoom() - 1.0).abs() > 0.002 {
+                    if (cur_page_zoom - 1.0).abs() > 0.002 {
                         wk.setPageZoom(1.0);
                     }
                     if wk.allowsBackForwardNavigationGestures() {
@@ -4907,8 +5338,28 @@ mod native {
                     }
                 }
                 if let Some(parent) = unsafe { wk.superview() } {
-                    wk.setFrame(parent.bounds());
-                    wk.layoutSubtreeIfNeeded();
+                    let should_animate = !was_fullscreen && !wk.isHidden();
+                    let dock_frame = if should_animate {
+                        read_wk_layer_frame(&wk, true)
+                    } else {
+                        wk.frame()
+                    };
+                    let target = parent.bounds();
+                    with_ca_actions_disabled(|| {
+                        wk.setFrame(target);
+                        wk.layoutSubtreeIfNeeded();
+                    });
+                    if should_animate {
+                        let to_frame = read_wk_layer_frame(&wk, false);
+                        let from_frame = compute_fullscreen_origin_frame(
+                            &parent,
+                            dock_frame,
+                            to_frame,
+                            origin_rect,
+                            cur_page_zoom,
+                        );
+                        animate_wk_layer_rect_transition(&wk, from_frame, to_frame, true);
+                    }
                 }
                 edge.setHidden(true);
                 safe_eval_fire_and_forget(
@@ -5173,12 +5624,14 @@ mod native {
             webview: &WebView,
             edge: &KwrokEdgePassthroughView,
             last_backing_scale: &Cell<f64>,
+            slide_mask_layer: &RefCell<Option<Retained<AnyObject>>>,
             rect: LogicalRect,
             visible: bool,
             target_zoom: Option<f64>,
             sync_js_zoom: bool,
             in_fullscreen: bool,
             exited_fullscreen: bool,
+            slide_layout_width: Option<f32>,
         ) {
             if MainThreadMarker::new().is_none() {
                 debug_assert!(
@@ -5195,11 +5648,30 @@ mod native {
                 }
                 return;
             };
-            let target = if in_fullscreen {
-                parent.bounds()
+            let parent_bounds = parent.bounds();
+            let clip_target = if in_fullscreen {
+                parent_bounds
             } else {
                 target_ns_rect(&parent, rect)
             };
+            let effective_slide_w = if visible && !in_fullscreen && !exited_fullscreen {
+                slide_layout_width
+                    .filter(|w| w.is_finite() && *w > rect.width + 1.0)
+                    .map(f64::from)
+            } else {
+                None
+            };
+            let target = if let Some(layout_w) = effective_slide_w {
+                NSRect::new(
+                    clip_target.origin,
+                    NSSize::new(layout_w.max(clip_target.size.width), clip_target.size.height),
+                )
+            } else {
+                clip_target
+            };
+            let need_clip_mask = effective_slide_w.is_some()
+                && (clip_target.origin.x + clip_target.size.width)
+                    < (parent_bounds.size.width - 1.0);
             let desired_mask = if in_fullscreen {
                 NSAutoresizingMaskOptions::ViewWidthSizable
                     | NSAutoresizingMaskOptions::ViewHeightSizable
@@ -5214,7 +5686,7 @@ mod native {
             {
                 set_window_traffic_lights_hidden(&win, in_fullscreen && visible);
             }
-            let edge_target = edge_ns_rect(target);
+            let edge_target = edge_ns_rect(clip_target);
             let was_hidden = wk.isHidden();
             let cur = wk.frame();
             let frame_changed = (cur.origin.x - target.origin.x).abs() > 0.05
@@ -5257,6 +5729,8 @@ mod native {
             }
 
             if !visible {
+                cancel_wk_layer_rect_transition(&wk);
+                sync_slide_clip_mask(&wk, slide_mask_layer, None);
                 if frame_changed || scale_changed {
                     wk.setFrame(target);
                     edge.setFrame(edge_target);
@@ -5273,7 +5747,14 @@ mod native {
                 return;
             }
 
+            sync_slide_clip_mask(
+                &wk,
+                slide_mask_layer,
+                need_clip_mask.then_some((clip_target.size.width, clip_target.size.height)),
+            );
+
             if was_hidden {
+                cancel_wk_layer_rect_transition(&wk);
                 if frame_changed || scale_changed || zoom_changed {
                     wk.setFrame(target);
                     wk.layoutSubtreeIfNeeded();
@@ -5287,12 +5768,34 @@ mod native {
                 }
             } else {
                 if frame_changed || scale_changed {
-                    wk.setFrame(target);
-                    if !in_fullscreen {
-                        edge.setFrame(edge_target);
-                    }
-                    if scale_changed || exited_fullscreen {
-                        wk.layoutSubtreeIfNeeded();
+                    if exited_fullscreen && frame_changed {
+                        let from_frame = read_wk_layer_frame(&wk, true);
+                        with_ca_actions_disabled(|| {
+                            wk.setFrame(target);
+                            edge.setFrame(edge_target);
+                            wk.layoutSubtreeIfNeeded();
+                        });
+                        let to_frame = read_wk_layer_frame(&wk, false);
+                        animate_wk_layer_rect_transition(&wk, from_frame, to_frame, false);
+                    } else {
+                        if in_fullscreen && frame_changed {
+                            // Window resized while video is fullscreen: drop any in-flight expand transform.
+                            cancel_wk_layer_rect_transition(&wk);
+                        }
+                        if effective_slide_w.is_some() {
+                            with_ca_actions_disabled(|| {
+                                wk.setFrame(target);
+                                edge.setFrame(edge_target);
+                            });
+                        } else {
+                            wk.setFrame(target);
+                            if !in_fullscreen {
+                                edge.setFrame(edge_target);
+                            }
+                            if scale_changed {
+                                wk.layoutSubtreeIfNeeded();
+                            }
+                        }
                     }
                 }
                 if in_fullscreen {
@@ -5522,6 +6025,7 @@ mod native {
             progress_observer: &KwrokProgressObserver,
             zoom_monitor: Option<Retained<AnyObject>>,
             was_fullscreen: bool,
+            slide_mask_layer: &RefCell<Option<Retained<AnyObject>>>,
         ) {
             if let Some(monitor) = zoom_monitor {
                 unsafe {
@@ -5534,6 +6038,8 @@ mod native {
             edge.setHidden(true);
             edge.removeFromSuperview();
             let wk = webview.webview();
+            cancel_wk_layer_rect_transition(&wk);
+            sync_slide_clip_mask(&wk, slide_mask_layer, None);
             if was_fullscreen && let Some(win) = wk.window() {
                 set_window_traffic_lights_hidden(&win, false);
             }
@@ -5595,6 +6101,60 @@ mod native {
                 }
             }
         );
+
+        #[cfg(test)]
+        pub(super) fn verify_fullscreen_transform_math_and_abi() -> Result<(), String> {
+            let from = NSRect::new(NSPoint::new(620.0, 40.0), NSSize::new(720.0, 480.0));
+            let to = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0));
+            for anchor in [NSPoint::new(0.0, 0.0), NSPoint::new(0.5, 0.5)] {
+                let m = compute_rect_transition_transform(from, to, anchor);
+                let pos_x = to.origin.x + anchor.x * to.size.width;
+                let pos_y = to.origin.y + anchor.y * to.size.height;
+                for (u, v, exp_x, exp_y) in [
+                    (0.0, 0.0, from.origin.x, from.origin.y),
+                    (
+                        to.size.width,
+                        to.size.height,
+                        from.origin.x + from.size.width,
+                        from.origin.y + from.size.height,
+                    ),
+                ] {
+                    let dx = u - anchor.x * to.size.width;
+                    let dy = v - anchor.y * to.size.height;
+                    let wx = pos_x + dx * m.m11 + m.m41;
+                    let wy = pos_y + dy * m.m22 + m.m42;
+                    if (wx - exp_x).abs() > 0.01 || (wy - exp_y).abs() > 0.01 {
+                        return Err(format!(
+                            "corner mismatch for anchor ({}, {}): got ({wx}, {wy}), expected ({exp_x}, {exp_y})",
+                            anchor.x, anchor.y
+                        ));
+                    }
+                }
+                if let Some(ns_val_cls) = AnyClass::get(c"NSValue") {
+                    let ok: bool = unsafe {
+                        msg_send![ns_val_cls, respondsToSelector: sel!(valueWithCATransform3D:)]
+                    };
+                    if ok {
+                        let boxed: Option<Retained<AnyObject>> =
+                            unsafe { msg_send![ns_val_cls, valueWithCATransform3D: m] };
+                        let Some(boxed) = boxed else {
+                            return Err("valueWithCATransform3D returned nil".into());
+                        };
+                        let roundtrip: CaTransform3D =
+                            unsafe { msg_send![&*boxed, CATransform3DValue] };
+                        if (roundtrip.m11 - m.m11).abs() > 1e-9
+                            || (roundtrip.m22 - m.m22).abs() > 1e-9
+                            || (roundtrip.m41 - m.m41).abs() > 1e-9
+                            || (roundtrip.m42 - m.m42).abs() > 1e-9
+                            || (roundtrip.m44 - 1.0).abs() > 1e-9
+                        {
+                            return Err(format!("CATransform3D ABI roundtrip mismatch: {roundtrip:?}"));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
 
         pub fn verify_delegate_and_json_null_safety() -> Result<(), String> {
             let Some(mtm) = MainThreadMarker::new() else {
@@ -5984,6 +6544,11 @@ mod native {
         unsafe {
             wk.takeSnapshotWithConfiguration_completionHandler(cfg.as_deref(), &block);
         }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn verify_fullscreen_transform_math_and_abi() -> Result<(), String> {
+        macos_delegates::verify_fullscreen_transform_math_and_abi()
     }
 
     #[cfg(target_os = "macos")]
@@ -6445,9 +7010,16 @@ mod native {
             _user_zoom: f64,
             _sync_js_zoom: bool,
             _in_fullscreen: bool,
+            _slide_layout_width: Option<f32>,
         ) {
         }
         pub fn set_fullscreen_immediate(&self, _active: bool) {}
+        pub fn set_fullscreen_immediate_with_origin(
+            &self,
+            _active: bool,
+            _origin_rect: Option<LogicalRect>,
+        ) {
+        }
         pub fn set_overflow_probe_enabled(&self, _enabled: bool) {}
         pub fn set_telemetry_verbose(&self, _verbose: bool) {}
         pub fn exit_fullscreen(&self) {}
@@ -6758,6 +7330,42 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(picked, BrowserIpcEvent::ElementPicked { .. }));
+
+        let fs_legacy: BrowserIpcEvent =
+            serde_json::from_str(r#"{"kind":"video_fullscreen","active":true}"#).unwrap();
+        assert!(matches!(
+            fs_legacy,
+            BrowserIpcEvent::VideoFullscreen {
+                active: true,
+                origin_rect: None
+            }
+        ));
+
+        let fs_origin: BrowserIpcEvent = serde_json::from_str(
+            r#"{"kind":"video_fullscreen","active":true,"origin_rect":{"x":40.0,"y":60.0,"width":640.0,"height":360.0}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            fs_origin,
+            BrowserIpcEvent::VideoFullscreen {
+                active: true,
+                origin_rect: Some(LogicalRect {
+                    x,
+                    y,
+                    width,
+                    height
+                })
+            } if (x - 40.0).abs() < 0.01
+                && (y - 60.0).abs() < 0.01
+                && (width - 640.0).abs() < 0.01
+                && (height - 360.0).abs() < 0.01
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fullscreen_ca_transform_maps_all_corners_and_nsvalue_abi_matches() {
+        super::native::verify_fullscreen_transform_math_and_abi().unwrap();
     }
 
     #[cfg(target_os = "macos")]
