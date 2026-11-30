@@ -57,8 +57,8 @@ else
 fi
 codesign --force --sign - "$program"
 
-model=whisper-base-Q8_0.gguf
-asset "$model" 81c069428bc8a24551a8169cf31cf09bcfd9d4cf50389ae281323c9aa9648c81 \
-    "https://huggingface.co/handy-computer/whisper-base-gguf/resolve/e0f69524f648720eca44c024d1d0dbb7027d1fa0/$model"
+model=whisper-tiny-Q8_0.gguf
+asset "$model" 325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834 \
+    "https://huggingface.co/handy-computer/whisper-tiny-gguf/resolve/6687f30c99641ee265df421e582354adbc8848fc/$model"
 asset Apache-2.0.txt cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 \
     https://www.apache.org/licenses/LICENSE-2.0.txt

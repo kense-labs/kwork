@@ -117,11 +117,14 @@ fn preview_model(state: &VoiceState, program: &std::path::Path, language: &str) 
     if let Some(path) = super::bundled_model() {
         return Some(path);
     }
-    let sibling = program
-        .parent()?
-        .parent()?
-        .join("Resources/Dictation/whisper-base-Q8_0.gguf");
-    sibling.is_file().then_some(sibling)
+    let dir = program.parent()?.parent()?.join("Resources/Dictation");
+    for name in ["whisper-tiny-Q8_0.gguf", "whisper-base-Q8_0.gguf"] {
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    None
 }
 
 fn recognize(

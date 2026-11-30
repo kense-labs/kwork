@@ -153,6 +153,11 @@ pub enum BrowserIpcEvent {
         #[serde(default)]
         origin_rect: Option<LogicalRect>,
     },
+    ScrollTopState {
+        at_top: bool,
+        #[serde(default)]
+        inner_scrolled: bool,
+    },
     CloseRequested,
 }
 
@@ -193,6 +198,8 @@ pub enum WebViewEvent {
     MagnificationSynced(f64),
     /// Signals that a native pinch or smart-zoom gesture ended and should be synced after WebKit settles (~240ms).
     MagnificationSettleRequested,
+    /// Signals that Safari-style native trackpad pull-to-refresh triggered a reload.
+    PullToRefreshTriggered,
     Ipc(BrowserIpcEvent),
 }
 
@@ -1881,6 +1888,31 @@ pub const BRIDGE_INIT_JS: &str = r#"
     reportStateNow();
     scheduleOverflowProbe(56);
   });
+  // Zero-overhead Safari Pull-to-Refresh top-of-page detector: only posts on `at_top` edge
+  // transitions or throttled inner-container scrolls so normal scrolling emits 0 IPC traffic.
+  let lastAtTop = (window.scrollY || 0) <= 1;
+  let lastInnerNoticeMs = 0;
+  const emitScrollTopState = (atTop, innerScrolled) => {
+    post({ kind: 'scroll_top_state', at_top: !!atTop, inner_scrolled: !!innerScrolled });
+  };
+  emitScrollTopState(lastAtTop, false);
+  window.addEventListener('scroll', () => {
+    const nowAtTop = (window.scrollY || 0) <= 1;
+    if (nowAtTop !== lastAtTop) {
+      lastAtTop = nowAtTop;
+      emitScrollTopState(nowAtTop, false);
+    }
+  }, { passive: true });
+  document.addEventListener('scroll', (ev) => {
+    const tgt = ev && ev.target;
+    if (tgt && tgt !== document && tgt !== document.documentElement && tgt !== document.body) {
+      const nowMs = Date.now();
+      if (nowMs - lastInnerNoticeMs >= 160) {
+        lastInnerNoticeMs = nowMs;
+        emitScrollTopState(lastAtTop, true);
+      }
+    }
+  }, { capture: true, passive: true });
   if (document.readyState === 'interactive' || document.readyState === 'complete') {
     scheduleReportState();
     scheduleOverflowProbe(48);
@@ -2938,6 +2970,8 @@ mod native {
         #[cfg(target_os = "macos")]
         edge_passthrough: objc2::rc::Retained<macos_delegates::KwrokEdgePassthroughView>,
         #[cfg(target_os = "macos")]
+        pull_refresh: std::rc::Rc<std::cell::RefCell<macos_delegates::PullRefreshState>>,
+        #[cfg(target_os = "macos")]
         zoom_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
         #[cfg(target_os = "macos")]
         is_in_fullscreen: std::rc::Rc<std::cell::Cell<bool>>,
@@ -3100,11 +3134,14 @@ mod native {
                 .map_err(|err| format!("初始化系统浏览器组件失败：{err}"))?;
 
             #[cfg(target_os = "macos")]
+            let pull_refresh = macos_delegates::install_pull_refresh(mtm, &inner);
+            #[cfg(target_os = "macos")]
             let nav_proxy = macos_delegates::install_navigation_proxy(mtm, &inner, cb_nav);
             #[cfg(target_os = "macos")]
             let ui_proxy = macos_delegates::install_ui_proxy(mtm, &inner, cb_ui);
             #[cfg(target_os = "macos")]
-            let ipc_proxy = macos_delegates::install_ipc_handler(mtm, &inner, cb_ipc);
+            let ipc_proxy =
+                macos_delegates::install_ipc_handler(mtm, &inner, pull_refresh.clone(), cb_ipc);
             #[cfg(target_os = "macos")]
             let progress_observer =
                 macos_delegates::install_progress_observer(mtm, &inner, cb_progress);
@@ -3120,6 +3157,7 @@ mod native {
                 &inner,
                 is_in_fullscreen.clone(),
                 base_fit_scale.clone(),
+                pull_refresh.clone(),
                 cb_zoom,
             );
             #[cfg(target_os = "macos")]
@@ -3139,6 +3177,8 @@ mod native {
                 progress_observer,
                 #[cfg(target_os = "macos")]
                 edge_passthrough,
+                #[cfg(target_os = "macos")]
+                pull_refresh,
                 #[cfg(target_os = "macos")]
                 zoom_monitor,
                 #[cfg(target_os = "macos")]
@@ -3315,6 +3355,7 @@ mod native {
                     &self.edge_passthrough,
                     &self.last_backing_scale,
                     &self.slide_mask_layer,
+                    &self.pull_refresh,
                     rect,
                     visible,
                     None,
@@ -3363,6 +3404,7 @@ mod native {
                     &self.edge_passthrough,
                     &self.last_backing_scale,
                     &self.slide_mask_layer,
+                    &self.pull_refresh,
                     rect,
                     visible,
                     Some(base_page_zoom),
@@ -3407,6 +3449,7 @@ mod native {
                     &self.inner,
                     &self.edge_passthrough,
                     &self.slide_mask_layer,
+                    &self.pull_refresh,
                     active,
                     was_fs,
                     origin_rect,
@@ -3415,6 +3458,15 @@ mod native {
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = (active, origin_rect);
+            }
+        }
+
+        /// Smoothly springs `WKWebView` back to rest and hides the Safari pull-to-refresh spinner
+        /// once the reload finishes (or hits the safety timeout).
+        pub fn finish_pull_to_refresh(&self) {
+            #[cfg(target_os = "macos")]
+            {
+                macos_delegates::finish_pull_to_refresh(&self.inner, &self.pull_refresh, false);
             }
         }
 
@@ -3542,7 +3594,7 @@ mod native {
         pub fn set_canvas_dark(&self, dark: bool) {
             #[cfg(target_os = "macos")]
             {
-                macos_delegates::sync_under_page_bg(&self.inner, dark);
+                macos_delegates::sync_under_page_bg(&self.inner, &self.pull_refresh, dark);
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -3708,7 +3760,10 @@ mod native {
                     }
                 }
                 let guard = InFlightReset(self.in_flight_fast_backing.clone());
-                let logical_w = self.inner.webview().bounds().size.width.clamp(120.0, 960.0);
+                // Cap backing texture at 640pt (~1280px Retina -> ~3.5MB instead of 10-15MB),
+                // slashing GPUI MetalAtlas & Malloc Large footprint by ~2.5x while staying sharp
+                // underneath transient overlays (AI attachments still use full Retina snapshots).
+                let logical_w = self.inner.webview().bounds().size.width.clamp(120.0, 640.0);
                 capture_macos_wkwebview_png(&self.inner, Some(logical_w), false, true, move |res| {
                     drop(guard);
                     callback(res);
@@ -3734,6 +3789,7 @@ mod native {
                     self.zoom_monitor.take(),
                     self.is_in_fullscreen.replace(false),
                     &self.slide_mask_layer,
+                    &self.pull_refresh,
                 );
             }
         }
@@ -3792,6 +3848,7 @@ mod native {
 
         pub struct KwrokScriptMessageIvars {
             on_event: WebViewEventCallback,
+            pull_refresh: Option<std::rc::Rc<RefCell<PullRefreshState>>>,
         }
 
         define_class!(
@@ -3823,6 +3880,21 @@ mod native {
                     };
                     let raw = ns_str.to_string();
                     if let Ok(parsed) = serde_json::from_str::<BrowserIpcEvent>(&raw) {
+                        if let BrowserIpcEvent::ScrollTopState {
+                            at_top,
+                            inner_scrolled,
+                        } = parsed
+                        {
+                            if let Some(ref pr) = self.ivars().pull_refresh {
+                                let mut st = pr.borrow_mut();
+                                st.at_top = at_top;
+                                if inner_scrolled {
+                                    st.inner_scrolled_until =
+                                        Some(Instant::now() + std::time::Duration::from_millis(380));
+                                }
+                            }
+                            return;
+                        }
                         (self.ivars().on_event)(WebViewEvent::Ipc(parsed));
                     }
                 }
@@ -4644,6 +4716,543 @@ mod native {
             }
         }
 
+        const PULL_BAND_HEIGHT: f64 = 96.0;
+        const PULL_MAX_OFFSET: f64 = 80.0;
+        const PULL_RESISTANCE_K: f64 = 96.0;
+        const PULL_TRIGGER_Y: f64 = 50.0;
+        const PULL_HOLD_Y: f64 = 44.0;
+        const PULL_SPOKE_COUNT: usize = 12;
+
+        pub(super) fn pull_rubber_band(raw_pull: f64) -> f64 {
+            if !raw_pull.is_finite() || raw_pull <= 0.0 {
+                return 0.0;
+            }
+            PULL_MAX_OFFSET * (1.0 - (-raw_pull / PULL_RESISTANCE_K).exp())
+        }
+
+        define_class!(
+            #[unsafe(super(NSView))]
+            #[thread_kind = MainThreadOnly]
+            pub struct KwrokPullRefreshView;
+
+            impl KwrokPullRefreshView {
+                #[unsafe(method(hitTest:))]
+                fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+                    std::ptr::null_mut()
+                }
+            }
+        );
+
+        pub struct PullRefreshState {
+            pub at_top: bool,
+            pub inner_scrolled_until: Option<Instant>,
+            pub gesture_can_pull: bool,
+            pub pull_raw: f64,
+            pub visual_y: f64,
+            pub haptic_fired: bool,
+            pub refreshing: bool,
+            pub dark: bool,
+            pub pull_view: Retained<KwrokPullRefreshView>,
+            pub spinner_layer: Option<Retained<AnyObject>>,
+            pub spokes: Vec<Retained<AnyObject>>,
+        }
+
+        impl PullRefreshState {
+            fn is_engaged(&self) -> bool {
+                self.pull_raw > 0.01 || self.visual_y > 0.5 || self.refreshing
+            }
+
+            fn inner_scrolled_recently(&self, now: Instant) -> bool {
+                self.inner_scrolled_until.is_some_and(|until| now < until)
+            }
+        }
+
+        fn pull_band_ns_rect(parent: &NSView, wk_frame: NSRect) -> NSRect {
+            let h = PULL_BAND_HEIGHT.min(wk_frame.size.height.max(1.0));
+            let y = if parent.isFlipped() {
+                wk_frame.origin.y
+            } else {
+                wk_frame.origin.y + wk_frame.size.height - h
+            };
+            NSRect::new(
+                NSPoint::new(wk_frame.origin.x, y),
+                NSSize::new(wk_frame.size.width.max(1.0), h),
+            )
+        }
+
+        fn pull_bg_color(dark: bool) -> Retained<NSColor> {
+            if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.055, 0.058, 0.068, 1.0)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.965, 0.968, 0.975, 1.0)
+            }
+        }
+
+        fn pull_spoke_color(dark: bool) -> Retained<NSColor> {
+            if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.92, 0.93, 0.96, 1.0)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.24, 0.28, 1.0)
+            }
+        }
+
+        fn apply_pull_theme_colors(state: &PullRefreshState) {
+            let view_layer: *mut AnyObject = unsafe { msg_send![&*state.pull_view, layer] };
+            if !view_layer.is_null() {
+                let bg = pull_bg_color(state.dark);
+                let bg_cg: *mut std::ffi::c_void = unsafe { msg_send![&*bg, CGColor] };
+                if !bg_cg.is_null() {
+                    with_ca_actions_disabled(|| unsafe {
+                        let _: () = msg_send![view_layer, setBackgroundColor: bg_cg];
+                    });
+                }
+            }
+            let fg = pull_spoke_color(state.dark);
+            let fg_cg: *mut std::ffi::c_void = unsafe { msg_send![&*fg, CGColor] };
+            if !fg_cg.is_null() {
+                with_ca_actions_disabled(|| unsafe {
+                    for spoke in &state.spokes {
+                        let _: () = msg_send![&**spoke, setBackgroundColor: fg_cg];
+                    }
+                });
+            }
+        }
+
+        pub fn install_pull_refresh(
+            mtm: MainThreadMarker,
+            webview: &WebView,
+        ) -> std::rc::Rc<RefCell<PullRefreshState>> {
+            let wk = webview.webview();
+            let alloc = mtm.alloc::<KwrokPullRefreshView>().set_ivars(());
+            let pull_view: Retained<KwrokPullRefreshView> =
+                unsafe { msg_send![super(alloc), initWithFrame: NSRect::ZERO] };
+            pull_view.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
+            pull_view.setWantsLayer(true);
+            pull_view.setHidden(true);
+
+            let mut spinner_layer: Option<Retained<AnyObject>> = None;
+            let mut spokes: Vec<Retained<AnyObject>> = Vec::with_capacity(PULL_SPOKE_COUNT);
+            let root_layer: *mut AnyObject = unsafe { msg_send![&*pull_view, layer] };
+            if !root_layer.is_null()
+                && let Some(layer_cls) = AnyClass::get(c"CALayer")
+            {
+                let created: Option<Retained<AnyObject>> = unsafe { msg_send![layer_cls, new] };
+                if let Some(spin) = created {
+                    let spin_bounds = NSRect::new(NSPoint::ZERO, NSSize::new(24.0, 24.0));
+                    with_ca_actions_disabled(|| unsafe {
+                        let _: () = msg_send![&*spin, setBounds: spin_bounds];
+                        let _: () = msg_send![&*spin, setOpacity: 0.0f32];
+                        let _: () = msg_send![root_layer, addSublayer: &*spin];
+                    });
+                    let radius = 7.4f64;
+                    let spoke_bounds = NSRect::new(NSPoint::ZERO, NSSize::new(1.85, 5.2));
+                    for i in 0..PULL_SPOKE_COUNT {
+                        let spoke_opt: Option<Retained<AnyObject>> =
+                            unsafe { msg_send![layer_cls, new] };
+                        if let Some(spoke) = spoke_opt {
+                            let angle =
+                                (i as f64) * std::f64::consts::TAU / (PULL_SPOKE_COUNT as f64);
+                            let px = 12.0 + radius * angle.sin();
+                            let py = 12.0 + radius * angle.cos();
+                            let rot = CaTransform3D::rotation_z(-angle);
+                            with_ca_actions_disabled(|| unsafe {
+                                let _: () = msg_send![&*spoke, setBounds: spoke_bounds];
+                                let _: () = msg_send![&*spoke, setCornerRadius: 0.925f64];
+                                let _: () =
+                                    msg_send![&*spoke, setPosition: NSPoint::new(px, py)];
+                                let _: () = msg_send![&*spoke, setTransform: rot];
+                                let _: () = msg_send![&*spoke, setOpacity: 0.0f32];
+                                let _: () = msg_send![&*spin, addSublayer: &*spoke];
+                            });
+                            spokes.push(spoke);
+                        }
+                    }
+                    spinner_layer = Some(spin);
+                }
+            }
+
+            if let Some(parent) = unsafe { wk.superview() } {
+                pull_view.setFrame(pull_band_ns_rect(&parent, wk.frame()));
+                let wk_view: &NSView = &wk;
+                // -1isize == NSWindowBelow: place directly underneath `wk` so sliding `wk`
+                // downward uncovers the Safari overscroll band and 12-spoke Apple spinner seamlessly!
+                let _: () = unsafe {
+                    msg_send![
+                        &*parent,
+                        addSubview: &*pull_view,
+                        positioned: -1isize,
+                        relativeTo: wk_view
+                    ]
+                };
+            }
+
+            let state = PullRefreshState {
+                at_top: true,
+                inner_scrolled_until: None,
+                gesture_can_pull: false,
+                pull_raw: 0.0,
+                visual_y: 0.0,
+                haptic_fired: false,
+                refreshing: false,
+                dark: true,
+                pull_view,
+                spinner_layer,
+                spokes,
+            };
+            apply_pull_theme_colors(&state);
+            std::rc::Rc::new(RefCell::new(state))
+        }
+
+        fn fire_taptic_alignment_haptic() {
+            let Some(mgr_cls) = AnyClass::get(c"NSHapticFeedbackManager") else {
+                return;
+            };
+            let performer: *mut AnyObject = unsafe { msg_send![mgr_cls, defaultPerformer] };
+            if !performer.is_null() {
+                unsafe {
+                    let _: () = msg_send![
+                        performer,
+                        performFeedbackPattern: 1isize,
+                        performanceTime: 0usize
+                    ];
+                }
+            }
+        }
+
+        fn wk_pull_sign(wk: &WKWebView) -> f64 {
+            if let Some(parent) = unsafe { wk.superview() }
+                && parent.isFlipped()
+            {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+
+        fn animate_wk_pull_transform_spring(
+            wk: &WKWebView,
+            from_y: f64,
+            to_y: f64,
+            hide_on_complete: Option<std::rc::Rc<RefCell<PullRefreshState>>>,
+        ) {
+            if !wk.wantsLayer() {
+                wk.setWantsLayer(true);
+            }
+            let layer: *mut AnyObject = unsafe { msg_send![wk, layer] };
+            if layer.is_null() {
+                return;
+            }
+            let sign = wk_pull_sign(wk);
+            let from_xform = CaTransform3D::translation(0.0, sign * from_y);
+            let to_xform = CaTransform3D::translation(0.0, sign * to_y);
+
+            let can_box = AnyClass::get(c"NSValue").is_some_and(|cls| unsafe {
+                msg_send![cls, respondsToSelector: sel!(valueWithCATransform3D:)]
+            });
+            let anim_opt: Option<Retained<AnyObject>> = if can_box {
+                let ns_val_cls = AnyClass::get(c"NSValue");
+                let from_val: Option<Retained<AnyObject>> = ns_val_cls
+                    .and_then(|cls| unsafe { msg_send![cls, valueWithCATransform3D: from_xform] });
+                let to_val: Option<Retained<AnyObject>> = ns_val_cls
+                    .and_then(|cls| unsafe { msg_send![cls, valueWithCATransform3D: to_xform] });
+                if let (Some(fv), Some(tv)) = (from_val, to_val) {
+                    if let Some(spring_cls) = AnyClass::get(c"CASpringAnimation") {
+                        let a: Option<Retained<AnyObject>> = unsafe {
+                            msg_send![spring_cls, animationWithKeyPath: ns_string!("transform")]
+                        };
+                        if let Some(ref anim) = a {
+                            unsafe {
+                                let _: () = msg_send![&**anim, setMass: 1.0f64];
+                                let _: () = msg_send![&**anim, setStiffness: 290.0f64];
+                                let _: () = msg_send![&**anim, setDamping: 26.0f64];
+                                let _: () = msg_send![&**anim, setInitialVelocity: 0.0f64];
+                                let _: () = msg_send![&**anim, setFromValue: &*fv];
+                                let _: () = msg_send![&**anim, setToValue: &*tv];
+                                let settling: f64 = msg_send![&**anim, settlingDuration];
+                                let _: () =
+                                    msg_send![&**anim, setDuration: settling.clamp(0.24, 0.52)];
+                                let _: () = msg_send![&**anim, setRemovedOnCompletion: true];
+                            }
+                        }
+                        a
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(catx) = AnyClass::get(c"CATransaction") {
+                unsafe {
+                    let _: () = msg_send![catx, begin];
+                    let _: () = msg_send![catx, setDisableActions: true];
+                    if let Some(pr_rc) = hide_on_complete {
+                        let block = RcBlock::new(move || {
+                            let st = pr_rc.borrow();
+                            if !st.is_engaged() {
+                                st.pull_view.setHidden(true);
+                            }
+                        });
+                        let _: () = msg_send![catx, setCompletionBlock: &*block];
+                    }
+                    let _: () =
+                        msg_send![layer, removeAnimationForKey: ns_string!("kwrokPullTransform")];
+                    let _: () = msg_send![layer, setTransform: to_xform];
+                    if let Some(ref anim) = anim_opt {
+                        let _: () = msg_send![
+                            layer,
+                            addAnimation: &**anim,
+                            forKey: ns_string!("kwrokPullTransform")
+                        ];
+                    }
+                    let _: () = msg_send![catx, commit];
+                }
+            } else {
+                unsafe {
+                    let _: () = msg_send![layer, setTransform: to_xform];
+                }
+                if let Some(pr_rc) = hide_on_complete {
+                    let st = pr_rc.borrow();
+                    if !st.is_engaged() {
+                        st.pull_view.setHidden(true);
+                    }
+                }
+            }
+        }
+
+        fn update_pull_visuals(wk: &WKWebView, state: &mut PullRefreshState) {
+            let visual_y = pull_rubber_band(state.pull_raw);
+            state.visual_y = visual_y;
+            let Some(parent) = (unsafe { wk.superview() }) else {
+                return;
+            };
+            let wk_frame = wk.frame();
+            let band = pull_band_ns_rect(&parent, wk_frame);
+            state.pull_view.setFrame(band);
+            if visual_y > 0.5 && state.pull_view.isHidden() {
+                state.pull_view.setHidden(false);
+            }
+
+            if !wk.wantsLayer() {
+                wk.setWantsLayer(true);
+            }
+            let wk_layer: *mut AnyObject = unsafe { msg_send![wk, layer] };
+            let sign = wk_pull_sign(wk);
+            let xform = CaTransform3D::translation(0.0, sign * visual_y);
+
+            let progress = ((visual_y - 10.0) / (PULL_TRIGGER_Y - 10.0)).clamp(0.0, 1.0);
+            let crossed_threshold = progress >= 1.0 && !state.haptic_fired;
+            if crossed_threshold {
+                state.haptic_fired = true;
+                fire_taptic_alignment_haptic();
+            } else if progress < 0.85 {
+                state.haptic_fired = false;
+            }
+
+            with_ca_actions_disabled(|| unsafe {
+                if !wk_layer.is_null() {
+                    let _: () = msg_send![
+                        wk_layer,
+                        removeAnimationForKey: ns_string!("kwrokPullTransform")
+                    ];
+                    let _: () = msg_send![wk_layer, setTransform: xform];
+                }
+                if let Some(ref spin) = state.spinner_layer {
+                    let _: () =
+                        msg_send![&**spin, removeAnimationForKey: ns_string!("kwrokPullSpin")];
+                    let band_h = band.size.height;
+                    let cy = (band_h - visual_y * 0.5).clamp(14.0, band_h - 12.0);
+                    let _: () = msg_send![
+                        &**spin,
+                        setPosition: NSPoint::new(band.size.width * 0.5, cy)
+                    ];
+                    let spin_alpha = ((visual_y - 8.0) / 14.0).clamp(0.0, 1.0) as f32;
+                    let _: () = msg_send![&**spin, setOpacity: spin_alpha];
+                    let rot = CaTransform3D::rotation_z(-progress * 0.85);
+                    let _: () = msg_send![&**spin, setTransform: rot];
+
+                    for (i, spoke) in state.spokes.iter().enumerate() {
+                        let spoke_op =
+                            ((progress * (PULL_SPOKE_COUNT as f64) - (i as f64)).clamp(0.0, 1.0)
+                                * 0.90) as f32;
+                        let _: () = msg_send![&**spoke, setOpacity: spoke_op];
+                    }
+
+                    if crossed_threshold
+                        && let Some(anim_cls) = AnyClass::get(c"CABasicAnimation")
+                    {
+                        let pop_opt: Option<Retained<AnyObject>> = msg_send![
+                            anim_cls,
+                            animationWithKeyPath: ns_string!("transform.scale")
+                        ];
+                        if let Some(pop) = pop_opt {
+                            let from_s = NSNumber::numberWithDouble(1.22);
+                            let to_s = NSNumber::numberWithDouble(1.0);
+                            let _: () = msg_send![&*pop, setFromValue: &*from_s];
+                            let _: () = msg_send![&*pop, setToValue: &*to_s];
+                            let _: () = msg_send![&*pop, setDuration: 0.18f64];
+                            let _: () = msg_send![&*pop, setRemovedOnCompletion: true];
+                            let _: () = msg_send![
+                                &**spin,
+                                addAnimation: &*pop,
+                                forKey: ns_string!("kwrokPullPop")
+                            ];
+                        }
+                    }
+                }
+            });
+        }
+
+        fn trigger_pull_refresh(wk: &WKWebView, state: &mut PullRefreshState) {
+            let from_y = state.visual_y;
+            state.refreshing = true;
+            state.pull_raw = 0.0;
+            state.gesture_can_pull = false;
+            state.visual_y = PULL_HOLD_Y;
+
+            if let Some(parent) = unsafe { wk.superview() } {
+                let band = pull_band_ns_rect(&parent, wk.frame());
+                state.pull_view.setFrame(band);
+                state.pull_view.setHidden(false);
+                if let Some(ref spin) = state.spinner_layer {
+                    let cy = (band.size.height - PULL_HOLD_Y * 0.5)
+                        .clamp(14.0, band.size.height - 12.0);
+                    with_ca_actions_disabled(|| unsafe {
+                        let _: () = msg_send![
+                            &**spin,
+                            setPosition: NSPoint::new(band.size.width * 0.5, cy)
+                        ];
+                        let _: () = msg_send![&**spin, setOpacity: 1.0f32];
+                        let _: () = msg_send![&**spin, setTransform: CaTransform3D::IDENTITY];
+                        for (i, spoke) in state.spokes.iter().enumerate() {
+                            let t = ((PULL_SPOKE_COUNT - 1 - i) as f32)
+                                / ((PULL_SPOKE_COUNT - 1) as f32);
+                            let _: () = msg_send![&**spoke, setOpacity: 0.18f32 + 0.82f32 * t];
+                        }
+                    });
+                    if let Some(anim_cls) = AnyClass::get(c"CABasicAnimation") {
+                        let rot_opt: Option<Retained<AnyObject>> = unsafe {
+                            msg_send![
+                                anim_cls,
+                                animationWithKeyPath: ns_string!("transform.rotation.z")
+                            ]
+                        };
+                        if let Some(rot_anim) = rot_opt {
+                            let from_a = NSNumber::numberWithDouble(0.0);
+                            let to_a = NSNumber::numberWithDouble(-std::f64::consts::TAU);
+                            unsafe {
+                                let _: () = msg_send![&*rot_anim, setFromValue: &*from_a];
+                                let _: () = msg_send![&*rot_anim, setToValue: &*to_a];
+                                let _: () = msg_send![&*rot_anim, setDuration: 0.82f64];
+                                let _: () = msg_send![&*rot_anim, setRepeatCount: f32::INFINITY];
+                                let _: () = msg_send![&*rot_anim, setRemovedOnCompletion: false];
+                                let _: () = msg_send![
+                                    &**spin,
+                                    addAnimation: &*rot_anim,
+                                    forKey: ns_string!("kwrokPullSpin")
+                                ];
+                            }
+                        }
+                    }
+                }
+            }
+            animate_wk_pull_transform_spring(wk, from_y, PULL_HOLD_Y, None);
+            unsafe {
+                wk.reload();
+            }
+        }
+
+        pub fn finish_pull_to_refresh(
+            webview: &WebView,
+            pull_refresh: &std::rc::Rc<RefCell<PullRefreshState>>,
+            immediate: bool,
+        ) {
+            if MainThreadMarker::new().is_none() {
+                return;
+            }
+            let wk = webview.webview();
+            finish_pull_to_refresh_wk(&wk, pull_refresh, immediate);
+        }
+
+        fn finish_pull_to_refresh_wk(
+            wk: &WKWebView,
+            pull_refresh: &std::rc::Rc<RefCell<PullRefreshState>>,
+            immediate: bool,
+        ) {
+            let prev_y = {
+                let mut st = pull_refresh.borrow_mut();
+                let had = st.is_engaged() || !st.pull_view.isHidden();
+                let y = st.visual_y;
+                st.pull_raw = 0.0;
+                st.visual_y = 0.0;
+                st.gesture_can_pull = false;
+                st.haptic_fired = false;
+                st.refreshing = false;
+                if !had {
+                    return;
+                }
+                if immediate {
+                    with_ca_actions_disabled(|| unsafe {
+                        if let Some(ref spin) = st.spinner_layer {
+                            let _: () = msg_send![
+                                &**spin,
+                                removeAnimationForKey: ns_string!("kwrokPullSpin")
+                            ];
+                            let _: () = msg_send![&**spin, setOpacity: 0.0f32];
+                        }
+                    });
+                    st.pull_view.setHidden(true);
+                } else if let Some(ref spin) = st.spinner_layer {
+                    with_ca_actions_disabled(|| unsafe {
+                        let _: () = msg_send![
+                            &**spin,
+                            removeAnimationForKey: ns_string!("kwrokPullSpin")
+                        ];
+                        let _: () = msg_send![&**spin, setOpacity: 0.0f32];
+                    });
+                    if let Some(anim_cls) = AnyClass::get(c"CABasicAnimation") {
+                        let fade_opt: Option<Retained<AnyObject>> = unsafe {
+                            msg_send![anim_cls, animationWithKeyPath: ns_string!("opacity")]
+                        };
+                        if let Some(fade) = fade_opt {
+                            let from_o = NSNumber::numberWithDouble(1.0);
+                            let to_o = NSNumber::numberWithDouble(0.0);
+                            unsafe {
+                                let _: () = msg_send![&*fade, setFromValue: &*from_o];
+                                let _: () = msg_send![&*fade, setToValue: &*to_o];
+                                let _: () = msg_send![&*fade, setDuration: 0.18f64];
+                                let _: () = msg_send![&*fade, setRemovedOnCompletion: true];
+                                let _: () = msg_send![
+                                    &**spin,
+                                    addAnimation: &*fade,
+                                    forKey: ns_string!("kwrokPullFade")
+                                ];
+                            }
+                        }
+                    }
+                }
+                y
+            };
+            if immediate || prev_y < 1.0 {
+                let wk_layer: *mut AnyObject = unsafe { msg_send![wk, layer] };
+                if !wk_layer.is_null() {
+                    with_ca_actions_disabled(|| unsafe {
+                        let _: () = msg_send![
+                            wk_layer,
+                            removeAnimationForKey: ns_string!("kwrokPullTransform")
+                        ];
+                        let _: () = msg_send![wk_layer, setTransform: CaTransform3D::IDENTITY];
+                    });
+                }
+                pull_refresh.borrow().pull_view.setHidden(true);
+            } else {
+                animate_wk_pull_transform_spring(wk, prev_y, 0.0, Some(pull_refresh.clone()));
+            }
+        }
+
         /// Install a fast-path AppKit `NSEvent` local monitor providing:
         /// 1. Native Safari 120fps trackpad pinch (`NSEventType::Magnify`) & two-finger double-tap
         ///    smart zoom (`NSEventType::SmartMagnify`) delegated directly to WebKit's UIProcess
@@ -4654,12 +5263,15 @@ mod native {
         ///    panning stays 100% butter-smooth.
         /// 2. `⌘` / `⌃` + mouse scroll wheel zoom strictly floored at `100%` (`[100%, 250%]`),
         ///    with a ~2ns fast-path exit for normal scrolling (zero ObjC calls on horizontal/vertical pan!).
-        /// 3. Native macOS Edit chords (`⌘C`/`⌘V`/`⌘X`/`⌘A`/`⌘Z`/`⌘⇧Z`) dispatched cleanly into
+        /// 3. Native Safari 120Hz trackpad pull-to-refresh overscroll at top of page (`scrollY <= 1`)
+        ///    with progressive 12-spoke Apple spinner, Force Touch haptic bump & `CASpringAnimation`.
+        /// 4. Native macOS Edit chords (`⌘C`/`⌘V`/`⌘X`/`⌘A`/`⌘Z`/`⌘⇧Z`) dispatched cleanly into
         ///    focused `WKWebView` (since child `WryWebView::performKeyEquivalent:` returns `NO`).
         pub fn install_zoom_gesture_monitor(
             webview: &WebView,
             is_in_fullscreen: std::rc::Rc<Cell<bool>>,
             base_fit_scale: std::rc::Rc<Cell<f64>>,
+            pull_refresh: std::rc::Rc<RefCell<PullRefreshState>>,
             on_event: WebViewEventCallback,
         ) -> Option<Retained<AnyObject>> {
             let wk = webview.webview();
@@ -4675,14 +5287,29 @@ mod native {
                 let ev = unsafe { &*ev_ptr };
                 let ev_type = ev.r#type();
 
-                // ULTRA-FAST PATH (~2ns): 99.9% of all scroll & horizontal pan events have neither
-                // Command nor Control held — return immediately with ZERO ObjC calls or retains!
+                // ULTRA-FAST PATH (~2ns): normal scrolling without modifiers exits immediately
+                // unless we are at the top of the page on a live trackpad pull-to-refresh gesture!
+                let mut is_pull_scroll = false;
                 if ev_type == NSEventType::ScrollWheel {
                     let mods = ev.modifierFlags();
                     if !mods.contains(NSEventModifierFlags::Command)
                         && !mods.contains(NSEventModifierFlags::Control)
                     {
-                        return ev_ptr;
+                        if !ev.hasPreciseScrollingDeltas() || !ev.momentumPhase().is_empty() {
+                            return ev_ptr;
+                        }
+                        let st = pull_refresh.borrow();
+                        let phase = ev.phase();
+                        let active_or_can_start = st.pull_raw > 0.01
+                            || st.gesture_can_pull
+                            || (st.at_top
+                                && !st.refreshing
+                                && (phase.contains(NSEventPhase::Began)
+                                    || phase.contains(NSEventPhase::MayBegin)));
+                        if !active_or_can_start {
+                            return ev_ptr;
+                        }
+                        is_pull_scroll = true;
                     }
                 } else if ev_type == NSEventType::KeyDown {
                     let mods = ev.modifierFlags();
@@ -4773,7 +5400,8 @@ mod native {
                     && loc_in_wk.x <= b.origin.x + b.size.width
                     && loc_in_wk.y >= b.origin.y
                     && loc_in_wk.y <= b.origin.y + b.size.height;
-                if !inside {
+                let active_pull_gesture = is_pull_scroll && pull_refresh.borrow().pull_raw > 0.01;
+                if !inside && !active_pull_gesture {
                     return ev_ptr;
                 }
 
@@ -4827,6 +5455,81 @@ mod native {
                         on_event(WebViewEvent::MagnificationSettleRequested);
                         // Pass intact to Apple WebKit's native smart-column zoom!
                         ev_ptr
+                    }
+                    NSEventType::ScrollWheel if is_pull_scroll => {
+                        let cur_mag = unsafe { wk.magnification() };
+                        if cur_mag > 1.005 {
+                            return ev_ptr;
+                        }
+                        let phase = ev.phase();
+                        let dy = ev.scrollingDeltaY();
+                        let dx = ev.scrollingDeltaX();
+                        let ended = phase.contains(NSEventPhase::Ended)
+                            || phase.contains(NSEventPhase::Cancelled);
+
+                        if phase.contains(NSEventPhase::Began)
+                            || phase.contains(NSEventPhase::MayBegin)
+                        {
+                            let mut st = pull_refresh.borrow_mut();
+                            st.gesture_can_pull = st.at_top
+                                && !st.refreshing
+                                && !st.inner_scrolled_recently(now);
+                            if !st.gesture_can_pull {
+                                return ev_ptr;
+                            }
+                        }
+
+                        if ended {
+                            let (was_pulling, armed) = {
+                                let mut st = pull_refresh.borrow_mut();
+                                st.gesture_can_pull = false;
+                                let pulling = st.pull_raw > 0.01 || st.visual_y > 0.5;
+                                let ok = pulling
+                                    && !phase.contains(NSEventPhase::Cancelled)
+                                    && st.visual_y >= PULL_TRIGGER_Y;
+                                (pulling, ok)
+                            };
+                            if was_pulling {
+                                if armed {
+                                    {
+                                        let mut st = pull_refresh.borrow_mut();
+                                        trigger_pull_refresh(&wk, &mut st);
+                                    }
+                                    on_event(WebViewEvent::PullToRefreshTriggered);
+                                } else {
+                                    finish_pull_to_refresh_wk(&wk, &pull_refresh, false);
+                                }
+                                return std::ptr::null_mut();
+                            }
+                            return ev_ptr;
+                        }
+
+                        let mut st = pull_refresh.borrow_mut();
+                        if st.refreshing || st.inner_scrolled_recently(now) {
+                            st.gesture_can_pull = false;
+                            return ev_ptr;
+                        }
+                        if st.pull_raw <= 0.01 {
+                            if !st.gesture_can_pull || !st.at_top {
+                                return ev_ptr;
+                            }
+                            // Horizontal swipe back/forward or scrolling down into the page: pass straight through!
+                            if dy <= 0.05 || dy.abs() < dx.abs() * 1.25 {
+                                if dy < -0.5 || dx.abs() > 4.0 {
+                                    st.gesture_can_pull = false;
+                                }
+                                return ev_ptr;
+                            }
+                        }
+                        let next_raw = (st.pull_raw + dy).max(0.0);
+                        st.pull_raw = next_raw;
+                        if next_raw <= 0.01 {
+                            drop(st);
+                            finish_pull_to_refresh_wk(&wk, &pull_refresh, true);
+                            return ev_ptr;
+                        }
+                        update_pull_visuals(&wk, &mut st);
+                        std::ptr::null_mut()
                     }
                     NSEventType::ScrollWheel => {
                         if !ev.momentumPhase().is_empty() {
@@ -4976,6 +5679,26 @@ mod native {
                 m43: 0.0,
                 m44: 1.0,
             };
+
+            pub fn translation(tx: f64, ty: f64) -> Self {
+                Self {
+                    m41: tx,
+                    m42: ty,
+                    ..Self::IDENTITY
+                }
+            }
+
+            pub fn rotation_z(radians: f64) -> Self {
+                let c = radians.cos();
+                let s = radians.sin();
+                Self {
+                    m11: c,
+                    m12: s,
+                    m21: -s,
+                    m22: c,
+                    ..Self::IDENTITY
+                }
+            }
         }
 
         unsafe impl Encode for CaTransform3D {
@@ -5303,6 +6026,7 @@ mod native {
             webview: &WebView,
             edge: &KwrokEdgePassthroughView,
             slide_mask_layer: &RefCell<Option<Retained<AnyObject>>>,
+            pull_refresh: &std::rc::Rc<RefCell<PullRefreshState>>,
             active: bool,
             was_fullscreen: bool,
             origin_rect: Option<LogicalRect>,
@@ -5324,6 +6048,7 @@ mod native {
                 set_window_traffic_lights_hidden(&win, active);
             }
             if active {
+                finish_pull_to_refresh_wk(&wk, pull_refresh, true);
                 sync_slide_clip_mask(&wk, slide_mask_layer, None);
                 let cur_page_zoom = unsafe { wk.pageZoom() };
                 unsafe {
@@ -5451,12 +6176,16 @@ mod native {
         pub fn install_ipc_handler(
             mtm: MainThreadMarker,
             webview: &WebView,
+            pull_refresh: std::rc::Rc<RefCell<PullRefreshState>>,
             on_event: WebViewEventCallback,
         ) -> Retained<KwrokScriptMessageHandler> {
             let wk = webview.webview();
             let alloc = mtm
                 .alloc::<KwrokScriptMessageHandler>()
-                .set_ivars(KwrokScriptMessageIvars { on_event });
+                .set_ivars(KwrokScriptMessageIvars {
+                    on_event,
+                    pull_refresh: Some(pull_refresh),
+                });
             let handler: Retained<KwrokScriptMessageHandler> =
                 unsafe { msg_send![super(alloc), init] };
             unsafe {
@@ -5485,7 +6214,18 @@ mod native {
             }
         }
 
-        pub fn sync_under_page_bg(webview: &WebView, dark: bool) {
+        pub fn sync_under_page_bg(
+            webview: &WebView,
+            pull_refresh: &std::rc::Rc<RefCell<PullRefreshState>>,
+            dark: bool,
+        ) {
+            {
+                let mut st = pull_refresh.borrow_mut();
+                if st.dark != dark {
+                    st.dark = dark;
+                    apply_pull_theme_colors(&st);
+                }
+            }
             let wk = webview.webview();
             unsafe {
                 if wk.respondsToSelector(sel!(setUnderPageBackgroundColor:)) {
@@ -5625,6 +6365,7 @@ mod native {
             edge: &KwrokEdgePassthroughView,
             last_backing_scale: &Cell<f64>,
             slide_mask_layer: &RefCell<Option<Retained<AnyObject>>>,
+            pull_refresh: &std::rc::Rc<RefCell<PullRefreshState>>,
             rect: LogicalRect,
             visible: bool,
             target_zoom: Option<f64>,
@@ -5729,6 +6470,7 @@ mod native {
             }
 
             if !visible {
+                finish_pull_to_refresh_wk(&wk, pull_refresh, true);
                 cancel_wk_layer_rect_transition(&wk);
                 sync_slide_clip_mask(&wk, slide_mask_layer, None);
                 if frame_changed || scale_changed {
@@ -5767,6 +6509,9 @@ mod native {
                     edge.setHidden(false);
                 }
             } else {
+                if frame_changed && pull_refresh.borrow().is_engaged() {
+                    finish_pull_to_refresh_wk(&wk, pull_refresh, true);
+                }
                 if frame_changed || scale_changed {
                     if exited_fullscreen && frame_changed {
                         let from_frame = read_wk_layer_frame(&wk, true);
@@ -6026,6 +6771,7 @@ mod native {
             zoom_monitor: Option<Retained<AnyObject>>,
             was_fullscreen: bool,
             slide_mask_layer: &RefCell<Option<Retained<AnyObject>>>,
+            pull_refresh: &std::rc::Rc<RefCell<PullRefreshState>>,
         ) {
             if let Some(monitor) = zoom_monitor {
                 unsafe {
@@ -6038,6 +6784,8 @@ mod native {
             edge.setHidden(true);
             edge.removeFromSuperview();
             let wk = webview.webview();
+            finish_pull_to_refresh_wk(&wk, pull_refresh, true);
+            pull_refresh.borrow().pull_view.removeFromSuperview();
             cancel_wk_layer_rect_transition(&wk);
             sync_slide_clip_mask(&wk, slide_mask_layer, None);
             if was_fullscreen && let Some(win) = wk.window() {
@@ -6305,6 +7053,7 @@ mod native {
                 .alloc::<KwrokScriptMessageHandler>()
                 .set_ivars(KwrokScriptMessageIvars {
                     on_event: std::sync::Arc::new(|_| {}),
+                    pull_refresh: None,
                 });
             let ipc_proxy: Retained<KwrokScriptMessageHandler> =
                 unsafe { msg_send![super(ipc_alloc), init] };
@@ -6549,6 +7298,22 @@ mod native {
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn verify_fullscreen_transform_math_and_abi() -> Result<(), String> {
         macos_delegates::verify_fullscreen_transform_math_and_abi()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn verify_pull_rubber_band_curve() -> Result<(), String> {
+        let y0 = macos_delegates::pull_rubber_band(0.0);
+        let y_neg = macos_delegates::pull_rubber_band(-25.0);
+        let y1 = macos_delegates::pull_rubber_band(30.0);
+        let y2 = macos_delegates::pull_rubber_band(100.0);
+        let y3 = macos_delegates::pull_rubber_band(600.0);
+        if y0 != 0.0 || y_neg != 0.0 {
+            return Err(format!("non-zero at rest: y0={y0}, y_neg={y_neg}"));
+        }
+        if !(y1 > 0.0 && y2 > y1 && y3 > y2 && y3 < 80.5) {
+            return Err(format!("invalid curve: y1={y1}, y2={y2}, y3={y3}"));
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -7020,6 +7785,7 @@ mod native {
             _origin_rect: Option<LogicalRect>,
         ) {
         }
+        pub fn finish_pull_to_refresh(&self) {}
         pub fn set_overflow_probe_enabled(&self, _enabled: bool) {}
         pub fn set_telemetry_verbose(&self, _verbose: bool) {}
         pub fn exit_fullscreen(&self) {}
@@ -7360,6 +8126,24 @@ mod tests {
                 && (width - 640.0).abs() < 0.01
                 && (height - 360.0).abs() < 0.01
         ));
+
+        let top_ev: BrowserIpcEvent = serde_json::from_str(
+            r#"{"kind":"scroll_top_state","at_top":true,"inner_scrolled":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            top_ev,
+            BrowserIpcEvent::ScrollTopState {
+                at_top: true,
+                inner_scrolled: false
+            }
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pull_to_refresh_rubber_band_is_monotonic_and_bounded() {
+        assert_eq!(super::native::verify_pull_rubber_band_curve(), Ok(()));
     }
 
     #[cfg(target_os = "macos")]

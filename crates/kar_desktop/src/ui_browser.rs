@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{prelude::*, *};
+use gpui_kit::component::tooltip::Tooltip;
 use kui::{
     components::pro_chrome::{
         pro_fold, pro_mix_color, pro_spring_f32, pro_view_transition_fill,
@@ -52,8 +53,13 @@ const MAX_CONSOLE_ITEMS: usize = 200;
 const MAX_NETWORK_ITEMS: usize = 200;
 const MAX_RECENT_URLS: usize = 12;
 const MAX_RECENT_TITLES: usize = 128;
-const MAX_FAVICON_CACHE: usize = 128;
-const MAX_RESIDENT_TAB_BACKINGS: usize = 3;
+const MAX_FAVICON_CACHE: usize = 96;
+const MAX_RESIDENT_TAB_BACKINGS: usize = 2;
+/// Safari-style live WebContent process cap: beyond 5 tabs, oldest idle background tabs
+/// cleanly hibernate (releasing `com.apple.WebKit.WebContent` RAM + `WebKit LayerBacking`
+/// IOSurfaces) and seamlessly revive on click without losing URL, title, favicon, or zoom.
+pub const MAX_LIVE_WEBVIEWS: usize = 5;
+pub(crate) const IDLE_TAB_HIBERNATE_SECS: u64 = 600;
 const MAX_ANNOTATIONS_PER_TAB: usize = 12;
 pub const MAX_BROWSER_TABS: usize = 24;
 
@@ -96,13 +102,13 @@ pub(crate) fn render_browser_svg_atlas_prewarm(s: &StudioPalette, cx: &App) -> A
         .child(pro_symbol("0 0 24 24", SVG_DEVICE_MOBILE, 13.5, c))
         .child(pro_symbol(
             "0 0 24 24",
-            "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7",
+            r#"<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
             12.5,
             c,
         ))
         .child(pro_symbol(
             "0 0 24 24",
-            "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7",
+            r#"<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#,
             12.5,
             c,
         ))
@@ -426,6 +432,8 @@ pub struct BrowserTab {
     pub wv_epoch: u64,
     pub custom_title_pinned: bool,
     pub opened_by_script: bool,
+    pub last_active_at: Instant,
+    pub pull_refresh_started_at: Option<Instant>,
 }
 
 impl BrowserTab {
@@ -474,6 +482,8 @@ impl BrowserTab {
             wv_epoch: 0,
             custom_title_pinned: false,
             opened_by_script: false,
+            last_active_at: Instant::now(),
+            pull_refresh_started_at: None,
         }
     }
 
@@ -773,6 +783,93 @@ pub(crate) struct WorkspaceHtmlCache {
     pub(crate) files: Arc<[PathBuf]>,
     pub(crate) updated_at: Option<Instant>,
     pub(crate) refreshing: bool,
+}
+
+/// macOS Safari adaptive tab-bar geometry solver:
+/// - Single tab: spacious consistent pill (`single_w`, avoiding single-tab collapse).
+/// - Comfortable multi-tab (`avail_w / tab_count >= min_comfortable_w`): uniform readable pills.
+/// - Crowded Safari mode (`avail_w / tab_count < min_comfortable_w`): active tab stays expanded
+///   as a readable centered capsule (`132..active_crowded_max`) while inactive tabs gracefully
+///   compress into crisp centered favicon-only tiles (`38..73px`) separated by thin hairlines.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SafariTabLayout {
+    pub active_w: f32,
+    pub inactive_w: f32,
+    pub compact_inactive: bool,
+    pub total_w: f32,
+}
+
+impl SafariTabLayout {
+    pub(crate) fn compute(
+        avail_w: f32,
+        tab_count: usize,
+        single_w: f32,
+        min_comfortable_w: f32,
+        max_w: f32,
+        active_crowded_max: f32,
+    ) -> Self {
+        if tab_count == 0 {
+            return Self {
+                active_w: 0.0,
+                inactive_w: 0.0,
+                compact_inactive: false,
+                total_w: 0.0,
+            };
+        }
+        if tab_count == 1 {
+            let w = single_w.min(avail_w).max(112.0).floor();
+            return Self {
+                active_w: w,
+                inactive_w: w,
+                compact_inactive: false,
+                total_w: w,
+            };
+        }
+        let uniform = (avail_w / (tab_count as f32)).floor();
+        if uniform >= min_comfortable_w {
+            let w = uniform.clamp(min_comfortable_w, max_w).floor();
+            return Self {
+                active_w: w,
+                inactive_w: w,
+                compact_inactive: false,
+                total_w: w * (tab_count as f32),
+            };
+        }
+        let inactive_count = (tab_count - 1) as f32;
+        let max_active_fit = (avail_w - inactive_count * 38.0).max(124.0);
+        let active_w = (avail_w * 0.34)
+            .clamp(132.0, active_crowded_max)
+            .min(max_active_fit)
+            .max(124.0)
+            .floor();
+        let inactive_w = ((avail_w - active_w) / inactive_count)
+            .clamp(38.0, (min_comfortable_w - 2.0).max(38.0))
+            .floor();
+        let compact_inactive = inactive_w < 74.0;
+        let total_w = active_w + inactive_w * inactive_count;
+        Self {
+            active_w,
+            inactive_w,
+            compact_inactive,
+            total_w,
+        }
+    }
+
+    pub(crate) fn slot_x(&self, idx: usize, active_idx: usize) -> f32 {
+        if idx <= active_idx {
+            (idx as f32) * self.inactive_w
+        } else {
+            self.active_w + ((idx - 1) as f32) * self.inactive_w
+        }
+    }
+
+    pub(crate) fn slot_w(&self, idx: usize, active_idx: usize) -> f32 {
+        if idx == active_idx {
+            self.active_w
+        } else {
+            self.inactive_w
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1772,6 +1869,93 @@ impl BrowserHost {
         }
     }
 
+    /// Evict all non-active tab backing images immediately when leaving the Browser pane
+    /// so background GPU/CPU buffers return to the OS instead of sitting idle.
+    pub(crate) fn evict_inactive_tab_backings(&mut self) {
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if idx != self.active_idx && tab.backing_image.is_some() {
+                tab.clear_backing_into(&mut self.retired_images);
+            }
+        }
+    }
+
+    /// Safari-style Tab Hibernation: cap simultaneous live `WKWebView` instances to `max_live`
+    /// (protecting the active tab, fullscreen/loading tabs, and the most recently visited tabs),
+    /// tearing down excess idle `com.apple.WebKit.WebContent` processes while preserving URL,
+    /// title, favicon, viewport, and zoom for instant revival on click.
+    pub(crate) fn hibernate_excess_live_webviews(&mut self, max_live: usize) -> usize {
+        let mut evicted = 0usize;
+        loop {
+            let live_count = self.tabs.iter().filter(|t| t.webview.is_some()).count();
+            if live_count <= max_live {
+                break;
+            }
+            let victim_idx = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|&(idx, t)| {
+                    idx != self.active_idx
+                        && t.webview.is_some()
+                        && !t.in_window_fullscreen
+                        && !t.loading
+                })
+                .min_by_key(|&(_, t)| t.last_active_at)
+                .map(|(idx, _)| idx);
+            let Some(idx) = victim_idx else {
+                break;
+            };
+            let tab = &mut self.tabs[idx];
+            if let Some(ref wv) = tab.webview {
+                if wv.is_focused() {
+                    wv.focus_parent();
+                }
+                wv.set_visible(false);
+            }
+            tab.wv_epoch = tab.wv_epoch.wrapping_add(1);
+            tab.webview = None;
+            tab.last_visible = false;
+            tab.pull_refresh_started_at = None;
+            tab.clear_backing_into(&mut self.retired_images);
+            evicted += 1;
+        }
+        if evicted > 0 {
+            kantor_mem::release_free_memory_soon(Duration::from_millis(900));
+        }
+        evicted
+    }
+
+    /// Periodically hibernate background tabs untouched for longer than `idle_after`
+    /// (called off the hot render path from the existing background ticker).
+    pub(crate) fn hibernate_idle_background_tabs(&mut self, idle_after: Duration) -> usize {
+        let now = Instant::now();
+        let mut evicted = 0usize;
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if idx == self.active_idx
+                || tab.webview.is_none()
+                || tab.in_window_fullscreen
+                || tab.loading
+            {
+                continue;
+            }
+            if now.saturating_duration_since(tab.last_active_at) >= idle_after {
+                if let Some(ref wv) = tab.webview {
+                    wv.set_visible(false);
+                }
+                tab.wv_epoch = tab.wv_epoch.wrapping_add(1);
+                tab.webview = None;
+                tab.last_visible = false;
+                tab.pull_refresh_started_at = None;
+                tab.clear_backing_into(&mut self.retired_images);
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            kantor_mem::release_free_memory_soon(Duration::from_millis(900));
+        }
+        evicted
+    }
+
     pub(crate) fn insert_favicon(&mut self, domain_key: String, slot: FaviconSlot) {
         if let Some(FaviconSlot::Ready { image, .. }) =
             self.favicons.insert(domain_key.clone(), slot)
@@ -2010,8 +2194,8 @@ pub fn decode_favicon_bytes_to_rgba(raw_bytes: &[u8]) -> Option<image::RgbaImage
     if w < 8 || h < 8 {
         return None;
     }
-    let resized = if w > 64 || h > 64 {
-        dyn_img.resize(64, 64, image::imageops::FilterType::Lanczos3)
+    let resized = if w > 48 || h > 48 {
+        dyn_img.resize(48, 48, image::imageops::FilterType::Lanczos3)
     } else {
         dyn_img
     };
@@ -3033,6 +3217,10 @@ impl KarWorkbench {
         let suppressed = !browser_pane_mounted || occluded;
         let was_suppressed = self.browser.webview_suppressed;
         self.browser.webview_suppressed = suppressed;
+        if !browser_pane_mounted && !was_suppressed {
+            self.browser.evict_inactive_tab_backings();
+            self.browser.flush_retired_images(window);
+        }
         if was_suppressed && !suppressed {
             window.request_animation_frame();
         }
@@ -3934,8 +4122,10 @@ impl KarWorkbench {
         let touch = self.browser.next_backing_seq();
         if let Some(tab) = self.browser.tabs.get_mut(idx) {
             tab.backing_touch_seq = touch;
+            tab.last_active_at = Instant::now();
         }
         self.browser.evict_excess_tab_backings();
+        self.browser.hibernate_excess_live_webviews(MAX_LIVE_WEBVIEWS);
         self.browser.flush_retired_images(window);
         self.browser
             .address_editor
@@ -4994,6 +5184,7 @@ impl KarWorkbench {
             }
             WebViewEvent::LoadFinished(url) => {
                 let tx = self.browser.snapshot_tx.clone();
+                let mut settle_pull: Option<(Duration, Rc<BrowserWebView>)> = None;
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                     tab.pending_navigation_url = None;
                     tab.loading = false;
@@ -5006,6 +5197,17 @@ impl KarWorkbench {
                     }
                     tab.sync_pins_to_webview();
                     if let Some(ref wv) = tab.webview {
+                        if let Some(started) = tab.pull_refresh_started_at.take() {
+                            let min_show = Duration::from_millis(360);
+                            if started.elapsed() >= min_show {
+                                wv.finish_pull_to_refresh();
+                            } else {
+                                settle_pull = Some((
+                                    min_show.saturating_sub(started.elapsed()),
+                                    wv.clone(),
+                                ));
+                            }
+                        }
                         tab.can_go_back = wv.can_go_back();
                         tab.can_go_forward = wv.can_go_forward();
                         if is_active && !tab.in_window_fullscreen {
@@ -5014,6 +5216,15 @@ impl KarWorkbench {
                             });
                         }
                     }
+                }
+                if let Some((wait, wv_rc)) = settle_pull {
+                    cx.spawn_in(window, async move |_, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = cx.update(|_, _| {
+                            wv_rc.finish_pull_to_refresh();
+                        });
+                    })
+                    .detach();
                 }
                 if is_active
                     && !url.is_empty()
@@ -5065,6 +5276,11 @@ impl KarWorkbench {
                     tab.load_progress = 0.0;
                     tab.inspect_mode = false;
                     tab.in_window_fullscreen = false;
+                    if tab.pull_refresh_started_at.take().is_some()
+                        && let Some(ref wv) = tab.webview
+                    {
+                        wv.finish_pull_to_refresh();
+                    }
                     tab.page_load_failed = true;
                     tab.last_error_banner = Some(friendly.clone());
                     if let Some(ref wv) = tab.webview {
@@ -5212,6 +5428,44 @@ impl KarWorkbench {
                 })
                 .detach();
                 changed
+            }
+            WebViewEvent::PullToRefreshTriggered => {
+                if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                    tab.loading = true;
+                    tab.load_progress = 0.14;
+                    tab.page_load_failed = false;
+                    tab.last_error_banner = None;
+                    tab.pull_refresh_started_at = Some(std::time::Instant::now());
+                    // Safety fallback: if a cached / SPA / aborted reload never emits
+                    // `LoadFinished` or `LoadFailed`, settle the pull-to-refresh spring
+                    // back smoothly so the spinner can never hang indefinitely.
+                    cx.spawn_in(window, async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(2600))
+                            .await;
+                        let _ = weak.update(cx, |wb, cx| {
+                            if let Some(t) = wb.browser.tab_by_id_mut(tab_id)
+                                && t.wv_epoch == wv_epoch
+                                && t.pull_refresh_started_at.is_some()
+                            {
+                                let still_loading = t.webview.as_ref().is_some_and(|w| w.is_loading());
+                                if !still_loading {
+                                    t.pull_refresh_started_at = None;
+                                    t.loading = false;
+                                    t.load_progress = 0.0;
+                                    if let Some(ref wv) = t.webview {
+                                        wv.finish_pull_to_refresh();
+                                    }
+                                    if wb.browser.active_tab().is_some_and(|a| a.id == tab_id) {
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                is_active
             }
             WebViewEvent::Ipc(ipc) => match ipc {
                 BrowserIpcEvent::State {
@@ -5532,6 +5786,7 @@ impl KarWorkbench {
                     self.send_browser_annotations_to_chat(submit_immediately, window, cx);
                     false
                 }
+                BrowserIpcEvent::ScrollTopState { .. } => false,
                 BrowserIpcEvent::CloseRequested => {
                     let script_opened = self
                         .browser
@@ -6174,20 +6429,20 @@ impl KarWorkbench {
         let compact_toolbar = pane_w < 680.;
         let ultra_compact_toolbar = pane_w < 460.;
 
-        // ── 1. Safari-Grade Interactive Tab Strip (Live Drag-to-Reorder, Spring Glide & Real Favicons) ─
+        // ── 1. Safari-Grade Interactive Tab Strip (Crowded Favicon Tiles, Active Expansion, Live Drag & Spring Glide) ─
         let subtab_strip = {
             let avail_w = (pane_w - 12. - 34.).max(120.);
-            let tab_stride = (avail_w / (tab_count as f32)).clamp(108., 206.).floor();
-            let total_tabs_w = tab_stride * (tab_count as f32);
-            let animated_track_slots = pro_spring_f32(
-                "browser-subtab-track-slots",
-                tab_count as f32,
+            let layout = SafariTabLayout::compute(avail_w, tab_count, 196.0, 96.0, 206.0, 204.0);
+            let drag_stride = layout.inactive_w.max(38.0);
+            let animated_track_w = pro_spring_f32(
+                "browser-subtab-track-w",
+                layout.total_w.max(1.0),
                 0.18,
                 window,
                 cx,
             )
-            .max(1.0);
-            let track_visual_w = (animated_track_slots * tab_stride).max(total_tabs_w);
+            .max(layout.total_w);
+            let track_visual_w = animated_track_w.max(layout.total_w);
             let scroll_viewport_w = track_visual_w.min(avail_w);
 
             let active_drag = self
@@ -6247,7 +6502,9 @@ impl KarWorkbench {
                 let selected = idx == active_idx;
                 let is_dragged = active_drag_tid == Some(tid);
                 let is_hovered = hovered_tid == Some(tid) && active_drag_tid.is_none();
+                let is_compact_tile = layout.compact_inactive && !selected && !is_dragged;
                 let title = t.display_title(zh);
+                let tip_title = SharedString::from(title.clone());
                 let tab_url = t.url.clone();
                 let loading = t.loading;
                 let show_close = tab_count > 1 || !tab_url.is_empty();
@@ -6263,28 +6520,37 @@ impl KarWorkbench {
                         && hovered_tid != Some(ntid)
                 });
 
-                let max_drag_x = ((tab_count.saturating_sub(1)) as f32) * tab_stride;
+                let max_drag_x = ((tab_count.saturating_sub(1)) as f32) * drag_stride;
                 let drag_visual_x = active_drag.as_ref().and_then(|d| {
                     (d.tab_id == tid).then(|| {
                         (d.origin_slot_x + (d.current_mouse_x - d.press_mouse_x))
                             .clamp(0.0, max_drag_x)
                     })
                 });
-                let target_slot_f = match drag_visual_x {
-                    Some(dx) => dx / tab_stride.max(1.0),
-                    None => idx as f32,
+                let target_x = match drag_visual_x {
+                    Some(dx) => dx,
+                    None => layout.slot_x(idx, active_idx),
                 };
-                let spring_slot_f = pro_spring_f32(
-                    ("browser-tab-slot-pos", tid as usize),
-                    target_slot_f,
+                let target_w = layout.slot_w(idx, active_idx);
+                let spring_x = pro_spring_f32(
+                    ("browser-tab-slot-x", tid as usize),
+                    target_x,
+                    if is_dragged { 0.001 } else { 0.19 },
+                    window,
+                    cx,
+                );
+                let spring_w = pro_spring_f32(
+                    ("browser-tab-slot-w", tid as usize),
+                    target_w,
                     if is_dragged { 0.001 } else { 0.19 },
                     window,
                     cx,
                 );
                 let slot_x = match drag_visual_x {
                     Some(dx) => dx,
-                    None => spring_slot_f * tab_stride,
+                    None => spring_x,
                 };
+                let slot_w = if is_dragged { target_w } else { spring_w };
 
                 let seeded = window.use_keyed_state(
                     ("browser-tab-appear-seed", tid as usize),
@@ -6304,28 +6570,32 @@ impl KarWorkbench {
                     cx,
                 )
                 .clamp(0.0, 1.0);
-                let pill_w = ((tab_stride - 3.0).max(64.0) * (0.82 + 0.18 * entry_t)).round();
+                let outer_w = (slot_w - 3.0).max(34.0);
+                let pill_w = (outer_w * (0.82 + 0.18 * entry_t)).round().max(32.0);
+                let icon_size = if is_compact_tile { 15. } else { 14. };
+                let center_active_safari = layout.compact_inactive && (selected || is_dragged);
 
                 let icon_el: AnyElement = if loading {
                     isolated_spinner(
                         ("browser-subtab-spin", tid as usize),
-                        12.,
+                        if is_compact_tile { 13. } else { 12. },
                         s.pro.accent_info,
                         window,
                         cx,
                     )
                     .into_any_element()
                 } else {
-                    render_site_favicon(&tab_url, &self.browser.favicons, 14., s)
+                    render_site_favicon(&tab_url, &self.browser.favicons, icon_size, s)
                 };
 
                 let group_name = SharedString::from(format!("browser-subtab-grp-{tid}"));
+                let mini_close = is_compact_tile && outer_w < 56.0;
                 let close_btn = close_button(
                     SharedString::from(format!("browser-subtab-close-{tid}")),
                     format!("{} {title}", loc.pick("关闭", "Close")),
                     s,
                 )
-                .size(px(18.))
+                .size(px(if mini_close { 14. } else { 18. }))
                 .tip_above(loc.pick("关闭标签页", "Close tab"))
                 .on_press(cx, move |wb, win, cx| {
                     wb.close_browser_subtab(tid, win, cx);
@@ -6357,8 +6627,17 @@ impl KarWorkbench {
                     .relative()
                     .w(px(pill_w))
                     .h(px(28.))
-                    .pl(px(9.))
-                    .pr(px(if show_close { 25. } else { 9. }))
+                    .map(|d| {
+                        if is_compact_tile {
+                            d.px(px(4.)).justify_center()
+                        } else if center_active_safari {
+                            d.pl(px(22.))
+                                .pr(px(if show_close { 24. } else { 22. }))
+                                .justify_center()
+                        } else {
+                            d.pl(px(9.)).pr(px(if show_close { 25. } else { 9. }))
+                        }
+                    })
                     .rounded(px(7.5))
                     .opacity(0.35 + 0.65 * entry_t)
                     .bg(if selected || is_dragged {
@@ -6377,6 +6656,9 @@ impl KarWorkbench {
                     .items_center()
                     .gap(px(6.5))
                     .cursor_pointer()
+                    .when(is_compact_tile, |d| {
+                        d.tooltip(move |window, cx| Tooltip::new(tip_title.clone()).build(window, cx))
+                    })
                     .child(capture_tab_anchor_bounds(tab_bounds_map, tid))
                     .on_hover(cx.listener(move |wb, hovered: &bool, _, cx| {
                         if *hovered {
@@ -6400,13 +6682,13 @@ impl KarWorkbench {
                                     wb.select_browser_subtab(cur_pos, win, cx);
                                 }
                                 let max_x = ((wb.browser.tabs.len().saturating_sub(1)) as f32)
-                                    * tab_stride;
+                                    * drag_stride;
                                 wb.browser.tab_drag = Some(BrowserTabDrag {
                                     tab_id: tid,
                                     press_mouse_x: f32::from(ev.position.x),
                                     current_mouse_x: f32::from(ev.position.x),
-                                    origin_slot_x: (cur_pos as f32) * tab_stride,
-                                    tab_stride,
+                                    origin_slot_x: (cur_pos as f32) * drag_stride,
+                                    tab_stride: drag_stride,
                                     max_x,
                                     active: false,
                                 });
@@ -6434,25 +6716,27 @@ impl KarWorkbench {
                         }),
                     )
                     .child(div().flex_none().flex().items_center().child(icon_el))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_left()
-                            .text_size(s.font_size(FS_META))
-                            .font_weight(if selected {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if selected || is_hovered {
-                                s.ink
-                            } else {
-                                s.muted
-                            })
-                            .child(title),
-                    );
+                    .when(!is_compact_tile, |d| {
+                        d.child(
+                            div()
+                                .when(!center_active_safari, |t| t.flex_1())
+                                .min_w_0()
+                                .truncate()
+                                .text_left()
+                                .text_size(s.font_size(FS_META))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if selected || is_hovered {
+                                    s.ink
+                                } else {
+                                    s.muted
+                                })
+                                .child(title),
+                        )
+                    });
 
                 let tab_with_menu: AnyElement =
                     if ctx_open && !self.menu_uses_browser_floating_popup(ctx_menu) {
@@ -6470,7 +6754,7 @@ impl KarWorkbench {
                         .absolute()
                         .left(px(slot_x + 1.5))
                         .top(px(if is_dragged { -0.5 } else { 0.0 }))
-                        .w(px((tab_stride - 3.0).max(64.0)))
+                        .w(px(outer_w))
                         .h(px(28.))
                         .flex()
                         .items_center()
@@ -6480,8 +6764,17 @@ impl KarWorkbench {
                             d.child(
                                 div()
                                     .absolute()
-                                    .right(px(5.))
-                                    .top(px(5.))
+                                    .right(px(if mini_close { 1. } else { 5. }))
+                                    .top(px(if mini_close { 1. } else { 5. }))
+                                    .when(mini_close, |badge| {
+                                        badge
+                                            .rounded_full()
+                                            .bg(if s.dark {
+                                                s.card.opacity(0.92)
+                                            } else {
+                                                s.card.opacity(0.96)
+                                            })
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -7595,7 +7888,11 @@ impl KarWorkbench {
                                                     tab.last_fit_scale = live_fit_scale;
                                                     tab.last_bounds = rect;
                                                     tab.last_visible = show_initially;
+                                                    tab.last_active_at = Instant::now();
                                                     tab.webview = Some(Rc::new(wv));
+                                                    wb.browser.hibernate_excess_live_webviews(
+                                                        MAX_LIVE_WEBVIEWS,
+                                                    );
                                                 }
                                                 Err(err) => {
                                                     tab.loading = false;
@@ -8926,6 +9223,42 @@ mod tests {
             .unwrap();
         let decoded_png =
             decode_favicon_bytes_to_rgba(hi_res_png.get_ref()).expect("valid 180x180 apple-touch-icon");
-        assert_eq!((decoded_png.width(), decoded_png.height()), (64, 64));
+        assert_eq!((decoded_png.width(), decoded_png.height()), (48, 48));
+    }
+
+    #[test]
+    fn safari_tab_layout_expands_active_and_compresses_inactive_when_crowded() {
+        use super::SafariTabLayout;
+        // 1. Single tab keeps generous consistent width
+        let single = SafariTabLayout::compute(700.0, 1, 160.0, 96.0, 168.0, 176.0);
+        assert_eq!(single.active_w, 160.0);
+        assert!(!single.compact_inactive);
+
+        // 2. Comfortable 3 tabs share uniform width
+        let comfy = SafariTabLayout::compute(600.0, 3, 196.0, 96.0, 206.0, 204.0);
+        assert_eq!(comfy.active_w, 200.0);
+        assert_eq!(comfy.inactive_w, 200.0);
+        assert!(!comfy.compact_inactive);
+
+        // 3. Crowded 10 tabs in 600px: Safari expands active tab (`>=132px`) & compacts inactive to favicon tiles (`38..73px`)
+        let crowded = SafariTabLayout::compute(600.0, 10, 196.0, 96.0, 206.0, 204.0);
+        assert!(crowded.compact_inactive);
+        assert!(crowded.active_w >= 132.0 && crowded.active_w <= 204.0);
+        assert!(crowded.inactive_w >= 38.0 && crowded.inactive_w < 74.0);
+        // Active slot geometry is contiguous across all 10 tabs
+        let active_i = 6;
+        assert_eq!(crowded.slot_x(0, active_i), 0.0);
+        assert_eq!(
+            crowded.slot_x(active_i, active_i),
+            (active_i as f32) * crowded.inactive_w
+        );
+        assert_eq!(
+            crowded.slot_x(active_i + 1, active_i),
+            crowded.slot_x(active_i, active_i) + crowded.active_w
+        );
+        assert_eq!(
+            crowded.slot_x(9, active_i) + crowded.slot_w(9, active_i),
+            crowded.total_w
+        );
     }
 }

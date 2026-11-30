@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::ui_motion::selection::{Group, SelectionStrip};
 use gpui::{prelude::*, *};
+use gpui_kit::component::tooltip::Tooltip;
 use kui::{
     components::pro_chrome::{
         pro_fold, pro_mix_color, pro_presence, pro_spring_f32, pro_view_transition_fill,
@@ -94,26 +95,36 @@ impl KarWorkbench {
         let ordered_keys = self.dock_tab_order.clone();
         let tab_count = ordered_keys.len();
         let avail_w = (pane_w - left_pad - right_pad - right_ctrl_w - 8.0).max(120.0);
-        // Consistent full-length Safari tab pill even when only 1 tab (`浏览器`) is open,
-        // eliminating the cramped single-tab jump when opening or closing a second tab!
-        let tab_stride = if tab_count <= 1 {
-            160.0_f32.min(avail_w).max(112.0).floor()
-        } else {
-            (avail_w / (tab_count as f32)).clamp(112.0, 168.0).floor()
+
+        let active_key = match &self.right_surface {
+            RightPaneSurface::Browser => Some(DockTabKey::Browser),
+            RightPaneSurface::GitWorkbench => Some(DockTabKey::GitWorkbench),
+            RightPaneSurface::Files => Some(DockTabKey::Files),
+            RightPaneSurface::Terminal => Some(DockTabKey::Terminal),
+            RightPaneSurface::Office => active_tab.as_ref().map(|t| DockTabKey::Office(t.id)),
+            RightPaneSurface::CodeFile(p) => Some(DockTabKey::CodeFile(p.clone())),
         };
-        let total_tabs_w = tab_stride * (tab_count as f32);
-        let animated_slots = pro_spring_f32(
-            "office-dock-track-slots",
-            (tab_count.max(1)) as f32,
+        let active_slot_idx = active_key
+            .as_ref()
+            .and_then(|ak| ordered_keys.iter().position(|k| k == ak))
+            .unwrap_or(0)
+            .min(tab_count.saturating_sub(1));
+
+        let layout = crate::ui_browser::SafariTabLayout::compute(
+            avail_w, tab_count, 160.0, 96.0, 168.0, 176.0,
+        );
+        let drag_stride = layout.inactive_w.max(38.0);
+        let animated_track_w = pro_spring_f32(
+            "office-dock-track-w",
+            layout.total_w.max(1.0),
             0.18,
             window,
             cx,
-        )
-        .max(1.0);
+        );
         let track_visual_w = if tab_count == 0 {
             0.0
         } else {
-            (animated_slots * tab_stride).max(total_tabs_w)
+            animated_track_w.max(layout.total_w)
         };
         let scroll_viewport_w = track_visual_w.min(avail_w);
 
@@ -138,15 +149,6 @@ impl KarWorkbench {
             s.ink.opacity(0.06)
         } else {
             s.card.opacity(0.65)
-        };
-
-        let active_key = match &self.right_surface {
-            RightPaneSurface::Browser => Some(DockTabKey::Browser),
-            RightPaneSurface::GitWorkbench => Some(DockTabKey::GitWorkbench),
-            RightPaneSurface::Files => Some(DockTabKey::Files),
-            RightPaneSurface::Terminal => Some(DockTabKey::Terminal),
-            RightPaneSurface::Office => active_tab.as_ref().map(|t| DockTabKey::Office(t.id)),
-            RightPaneSurface::CodeFile(p) => Some(DockTabKey::CodeFile(p.clone())),
         };
 
         let mut render_order: Vec<usize> = (0..tab_count).collect();
@@ -174,29 +176,39 @@ impl KarWorkbench {
             let selected = active_key.as_ref() == Some(&key);
             let is_dragged = active_drag.as_ref().is_some_and(|d| d.key == key);
             let is_hovered = hovered_key.as_ref() == Some(&key) && active_drag.is_none();
+            let is_compact_tile = layout.compact_inactive && !selected && !is_dragged;
 
-            let max_drag_x = ((tab_count.saturating_sub(1)) as f32) * tab_stride;
+            let max_drag_x = ((tab_count.saturating_sub(1)) as f32) * drag_stride;
             let drag_visual_x = active_drag.as_ref().and_then(|d| {
                 (d.key == key).then(|| {
                     (d.origin_slot_x + (d.current_mouse_x - d.press_mouse_x)).clamp(0.0, max_drag_x)
                 })
             });
-            let target_slot_f = match drag_visual_x {
-                Some(dx) => dx / tab_stride.max(1.0),
-                None => idx as f32,
+            let target_x = match drag_visual_x {
+                Some(dx) => dx,
+                None => layout.slot_x(idx, active_slot_idx),
             };
-            let spring_slot_f = pro_spring_f32(
-                ("dock-tab-slot-pos", key_hash),
-                target_slot_f,
+            let target_w = layout.slot_w(idx, active_slot_idx);
+            let spring_x = pro_spring_f32(
+                ("dock-tab-slot-x", key_hash),
+                target_x,
+                if is_dragged { 0.001 } else { 0.19 },
+                window,
+                cx,
+            );
+            let spring_w = pro_spring_f32(
+                ("dock-tab-slot-w", key_hash),
+                target_w,
                 if is_dragged { 0.001 } else { 0.19 },
                 window,
                 cx,
             );
             let slot_x = match drag_visual_x {
                 Some(dx) => dx,
-                None => spring_slot_f * tab_stride,
+                None => spring_x,
             };
-            let pill_w = (tab_stride - 3.0).max(80.0).round();
+            let slot_w = if is_dragged { target_w } else { spring_w };
+            let pill_w = (slot_w - 3.0).max(34.0).round();
 
             let next_key = ordered_keys.get(idx + 1);
             let show_right_sep = next_key.is_some_and(|nk| {
@@ -229,7 +241,15 @@ impl KarWorkbench {
                     "dock-browser".into(),
                     "dock-browser-close".into(),
                     loc.pick("浏览器", "Browser").to_owned(),
-                    None,
+                    is_compact_tile.then(|| {
+                        pro_symbol(
+                            "0 0 24 24",
+                            r#"<circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.7"/><path d="M14.9 9.1l-1.7 4.1-4.1 1.7 1.7-4.1 4.1-1.7Z" stroke="currentColor" stroke-linejoin="round" stroke-width="1.5"/>"#,
+                            14.,
+                            s.muted,
+                        )
+                        .into_any_element()
+                    }),
                     false,
                     false,
                     None,
@@ -301,9 +321,11 @@ impl KarWorkbench {
             };
 
             let close_label = format!("{} {title_text}", loc.pick("关闭", "Close"));
+            let tip_title = SharedString::from(title_text.clone());
             let close_key = key.clone();
+            let mini_close = is_compact_tile && pill_w < 56.0;
             let close_btn = close_button(close_id, close_label, &s)
-                .size(px(18.))
+                .size(px(if mini_close { 14. } else { 18. }))
                 .on_press(cx, move |wb, win, cx| match &close_key {
                     DockTabKey::Browser => wb.close_surface(&RightPaneSurface::Browser, cx),
                     DockTabKey::GitWorkbench => {
@@ -351,8 +373,13 @@ impl KarWorkbench {
                 .role(Role::Tab)
                 .w(px(pill_w))
                 .h(px(CTRL_SM_H))
-                .pl(px(9.))
-                .pr(px(25.))
+                .map(|d| {
+                    if is_compact_tile {
+                        d.px(px(4.)).justify_center()
+                    } else {
+                        d.pl(px(9.)).pr(px(25.))
+                    }
+                })
                 .rounded(px(R_SM))
                 .bg(if selected || is_dragged {
                     active_pill_bg
@@ -370,6 +397,9 @@ impl KarWorkbench {
                 .items_center()
                 .gap(px(6.))
                 .cursor_pointer()
+                .when(is_compact_tile, |d| {
+                    d.tooltip(move |window, cx| Tooltip::new(tip_title.clone()).build(window, cx))
+                })
                 .on_hover(cx.listener(move |wb, hovered: &bool, _, cx| {
                     if *hovered {
                         if wb.hovered_dock_tab.as_ref() != Some(&hover_k) {
@@ -422,13 +452,13 @@ impl KarWorkbench {
                                 wb.dock_tab_order.iter().position(|k| k == &press_k)
                         {
                             let max_x = ((wb.dock_tab_order.len().saturating_sub(1)) as f32)
-                                * tab_stride;
+                                * drag_stride;
                             wb.dock_tab_drag = Some(DockTabDrag {
                                 key: press_k.clone(),
                                 press_mouse_x: f32::from(ev.position.x),
                                 current_mouse_x: f32::from(ev.position.x),
-                                origin_slot_x: (cur_pos as f32) * tab_stride,
-                                tab_stride,
+                                origin_slot_x: (cur_pos as f32) * drag_stride,
+                                tab_stride: drag_stride,
                                 max_x,
                                 active: false,
                             });
@@ -458,21 +488,23 @@ impl KarWorkbench {
                 .when_some(lead_icon, |d, ic| {
                     d.child(div().flex_none().flex().items_center().child(ic))
                 })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_left()
-                        .text_size(s.font_size(FS_CONTROL))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if selected || is_hovered { s.ink } else { s.muted })
-                        .child(title_text),
-                )
-                .when(dirty_dot, |d| {
+                .when(!is_compact_tile, |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_left()
+                            .text_size(s.font_size(FS_CONTROL))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if selected || is_hovered { s.ink } else { s.muted })
+                            .child(title_text),
+                    )
+                })
+                .when(dirty_dot && !is_compact_tile, |d| {
                     d.child(div().flex_none().size(px(6.)).rounded_full().bg(s.pro.amber))
                 })
-                .when(demo_badge, |d| d.child(render_sample_tag(&s)));
+                .when(demo_badge && !is_compact_tile, |d| d.child(render_sample_tag(&s)));
 
             if let Some((ctx_menu, ..)) = &ctx_menu_info {
                 let cm = *ctx_menu;
@@ -521,8 +553,11 @@ impl KarWorkbench {
                     .child(
                         div()
                             .absolute()
-                            .right(px(4.))
-                            .top(px(4.))
+                            .right(px(if mini_close { 1. } else { 4. }))
+                            .top(px(if mini_close { 1. } else { 4. }))
+                            .when(mini_close, |badge| {
+                                badge.rounded_full().bg(s.card.opacity(0.94))
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -679,8 +714,8 @@ impl KarWorkbench {
                         self.right_surface == RightPaneSurface::Browser
                             && (!single_dock || browser_full),
                         |d| {
-                            const SVG_FULLSTAGE_EXPAND: &str = "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7";
-                            const SVG_FULLSTAGE_SPLIT: &str = "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7";
+                            const SVG_FULLSTAGE_EXPAND: &str = r#"<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
+                            const SVG_FULLSTAGE_SPLIT: &str = r#"<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
                             let fg = if browser_full { s.pro.accent_info } else { s.text };
                             let ic = if browser_full { s.pro.accent_info } else { s.muted };
                             d.child(
@@ -693,9 +728,10 @@ impl KarWorkbench {
                                     &s,
                                 )
                                 .h(px(CTRL_SM_H))
-                                .px(px(7.5))
+                                .px(px(8.5))
+                                .justify_center()
                                 .radius(R_CTRL)
-                                .gap(px(4.5))
+                                .gap(px(5.))
                                 .lit(browser_full)
                                 .tip(if browser_full {
                                     loc.pick(

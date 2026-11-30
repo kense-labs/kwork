@@ -1015,6 +1015,14 @@ impl MacWindow {
     ) -> Result<Self> {
         autoreleasepool(|_| unsafe {
             let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
+            // KANTOR PATCH: Double-buffer the Metal swapchain (`maximumDrawableCount = 2`) instead
+            // of triple-buffering (`3`). On 5K/6K Retina displays each BGRA8 drawable IOSurface is
+            // ~54 MB; GPUI UI frames finish in <1.5 ms on Apple Silicon (well within 8.33 ms @ 120 Hz),
+            // so double-buffering saves 54-108 MB of unified/GPU RAM per window at full 120fps.
+            let layer_ptr = renderer.layer_ptr() as *mut AnyObject;
+            if !layer_ptr.is_null() {
+                let _: () = msg_send![layer_ptr, setMaximumDrawableCount: 2 as NSUInteger];
+            }
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];

@@ -1932,13 +1932,19 @@ impl KarWorkbench {
             }
         }
 
-        // Background ticker (checks due `ScheduledTask`s and deferred chat deletions off the hot path)
+        // Background ticker (checks due `ScheduledTask`s, deferred chat deletions, and idle browser tab hibernation off the hot path)
         cx.spawn_in(window, async move |weak, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(1200)).await;
-                let keep_going = weak.update_in(cx, |this, _, cx| {
+                let keep_going = weak.update_in(cx, |this, window, cx| {
                     this.poll_due_schedules(cx);
                     this.poll_deferred_delete_chat(cx);
+                    if this.browser.hibernate_idle_background_tabs(
+                        Duration::from_secs(crate::ui_browser::IDLE_TAB_HIBERNATE_SECS),
+                    ) > 0
+                    {
+                        this.browser.flush_retired_images(window);
+                    }
                 });
                 if keep_going.is_err() {
                     break;

@@ -17,7 +17,7 @@ use unicode_script::{Script, UnicodeScript};
 const RATE: usize = 16_000;
 const MAX_FRAMES: usize = RATE * 300;
 pub(crate) const VOICE_METER_BARS: usize = 14;
-const BUNDLED_MODEL: &str = "handy-computer/whisper-base-gguf";
+const BUNDLED_MODEL: &str = "handy-computer/whisper-tiny-gguf";
 const KAR_INITIAL_MODEL: &str = "handy-computer/parakeet-unified-en-0.6b-gguf";
 
 #[cfg(target_os = "macos")]
@@ -75,7 +75,7 @@ fn supported_speech_model(id: &str) -> bool {
     matches!(
         id,
         BUNDLED_MODEL
-            | "handy-computer/whisper-tiny-gguf"
+            | "handy-computer/whisper-base-gguf"
             | "handy-computer/whisper-tiny.en-gguf"
             | "handy-computer/whisper-base.en-gguf"
             | "handy-computer/whisper-small-gguf"
@@ -136,8 +136,14 @@ impl LocalVoiceIssue {
 
 #[cfg(target_os = "macos")]
 fn bundled_model() -> Option<PathBuf> {
-    let model = bundle_contents()?.join("Resources/Dictation/whisper-base-Q8_0.gguf");
-    model.is_file().then_some(model)
+    let dir = bundle_contents()?.join("Resources/Dictation");
+    for name in ["whisper-tiny-Q8_0.gguf", "whisper-base-Q8_0.gguf"] {
+        let model = dir.join(name);
+        if model.is_file() {
+            return Some(model);
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]

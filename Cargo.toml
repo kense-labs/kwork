@@ -126,11 +126,70 @@ opt-level = 3
 opt-level = 2
 
 [profile.release]
-# Fat LTO + one codegen unit: 60.3 MB -> 51.0 MB on x86_64 Linux (2026-11-08),
-# keeping the install under the 60 MB budget. Costs build time, not speed.
+# Fat LTO + single codegen unit + size-first default (`opt-level = "z"`) across the 800+
+# dependency graph, with explicit `opt-level = 3` overrides on the 120fps render/layout/calc
+# and local Whisper inference hot crates below. Keeps `panic = "unwind"` because `sheets_engine`
+# uses `catch_unwind` around untrusted `.xls` imports.
 lto = "fat"
 codegen-units = 1
 strip = true
+opt-level = "z"
+
+[profile.release.package.gpui-pre]
+opt-level = 3
+
+[profile.release.package.gpui-base]
+opt-level = 3
+
+[profile.release.package.gpui-pre-macos]
+opt-level = 3
+
+[profile.release.package.gpui-pre-apple]
+opt-level = 3
+
+[profile.release.package.gpui-pre-wgpu]
+opt-level = 3
+
+[profile.release.package.taffy]
+opt-level = 3
+
+[profile.release.package.resvg]
+opt-level = 3
+
+[profile.release.package.usvg]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia-path]
+opt-level = 3
+
+[profile.release.package.lyon_tessellation]
+opt-level = 3
+
+[profile.release.package.gpui-component]
+opt-level = 3
+
+[profile.release.package.kense-kui]
+opt-level = 3
+
+[profile.release.package.ironcalc_base]
+opt-level = 3
+
+[profile.release.package.sheets_engine]
+opt-level = 3
+
+[profile.release.package.docs_layout]
+opt-level = 3
+
+[profile.release.package.kwrok_webview]
+opt-level = 3
+
+[profile.release.package.candle-core]
+opt-level = 3
+
+[profile.release.package.candle-nn]
 opt-level = 3
 
 # GPUI's wgpu renderer with Kantor's memory patches (see vendor/gpui-pre-wgpu/KANTOR_PATCHES.md).

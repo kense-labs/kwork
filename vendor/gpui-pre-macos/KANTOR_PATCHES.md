@@ -31,4 +31,8 @@ in the workspace `Cargo.toml`. Changes (search for `KANTOR PATCH`):
    `/usr/bin/open`. A sandboxed app shouldn't start other programs (App Review guideline
    2.5.2), and `NSWorkspace` passes the sandbox's access to the file on to the viewer.
 
+4. Double-buffered `CAMetalLayer` (`setMaximumDrawableCount: 2`): caps the swapchain to 2
+   drawables instead of `gpui-pre-apple`'s default 3. Cuts ~54–108 MB of 5K Retina `IOSurface`
+   backing memory per window while maintaining full 120Hz frame pacing.
+
 Drop this vendor copy once upstream offers a switch for it (or stops using the selectors).
