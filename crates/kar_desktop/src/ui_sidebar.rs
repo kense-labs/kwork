@@ -989,6 +989,7 @@ impl KarWorkbench {
                         .child(label),
                 )
         };
+        let docs_selected = self.main_stage_view == MainStageView::OfficeGallery && !self.settings_open;
         let more = menu_host(
             nav_row(
                 "side-more",
@@ -997,7 +998,13 @@ impl KarWorkbench {
                 self.open_menu == Some(Menu::SidebarMore),
             )
             .on_press(cx, |this, _, cx| this.toggle_menu(Menu::SidebarMore, cx)),
-            self.render_sidebar_more_menu(&s, cx),
+            self.render_sidebar_more_menu(
+                docs_selected,
+                browser_selected && !self.settings_open,
+                git_selected && !self.settings_open,
+                &s,
+                cx,
+            ),
         );
         let space_attention = self.agent_space.attention_count();
         let space_running = self.agent_space.running_count();
@@ -1060,36 +1067,6 @@ impl KarWorkbench {
                     )
                 })
                 .on_press(cx, |this, _, cx| this.open_tasks_inbox_stage(cx)),
-            )
-            .child(
-                nav_row(
-                    "side-nav-office-docs",
-                    ProIcon::PageDoc,
-                    loc.pick("文档", "Documents"),
-                    self.main_stage_view == MainStageView::OfficeGallery,
-                )
-                .on_press(cx, |this, _, cx| this.open_office_gallery_stage(cx)),
-            )
-            .child(
-                nav_row(
-                    "side-nav-browser",
-                    ProIcon::Globe,
-                    loc.pick("浏览器", "Browser"),
-                    browser_selected && !self.settings_open,
-                )
-                .when(!self.detected_dev_ports.is_empty(), |row| {
-                    row.child(status_dot(s.pro.green))
-                })
-                .on_press(cx, |this, _, cx| this.open_browser_dock_tab(cx)),
-            )
-            .child(
-                nav_row(
-                    "side-nav-git-changes",
-                    ProIcon::GitBranch,
-                    loc.pick("Git 变更", "Git changes"),
-                    git_selected && !self.settings_open,
-                )
-                .on_press(cx, |this, _, cx| this.open_git_workbench_tab(cx)),
             )
             .child(more);
         let settings_footer = div()
@@ -2057,11 +2034,54 @@ impl KarWorkbench {
 
     fn render_sidebar_more_menu(
         &self,
+        docs_selected: bool,
+        browser_selected: bool,
+        git_selected: bool,
         s: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loc = self.ui_locale;
         let rows = vec![
+            menu_icon_item(
+                "side-more-office-docs",
+                ProIcon::PageDoc,
+                loc.pick("文档", "Documents"),
+                s,
+            )
+            .when(docs_selected, |row| row.child(menu_check(s)))
+            .on_press(cx, |this, _, cx| {
+                this.open_menu = None;
+                this.open_office_gallery_stage(cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
+                "side-more-browser",
+                ProIcon::Globe,
+                loc.pick("浏览器", "Browser"),
+                s,
+            )
+            .when(!self.detected_dev_ports.is_empty(), |row| {
+                row.child(status_dot(s.pro.green))
+            })
+            .when(browser_selected, |row| row.child(menu_check(s)))
+            .on_press(cx, |this, _, cx| {
+                this.open_menu = None;
+                this.open_browser_dock_tab(cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
+                "side-more-git-changes",
+                ProIcon::GitBranch,
+                loc.pick("Git 变更", "Git changes"),
+                s,
+            )
+            .when(git_selected, |row| row.child(menu_check(s)))
+            .on_press(cx, |this, _, cx| {
+                this.open_menu = None;
+                this.open_git_workbench_tab(cx);
+            })
+            .into_any_element(),
+            menu_divider(s).into_any_element(),
             menu_icon_item(
                 "side-more-palette",
                 ProIcon::Search,
@@ -2119,29 +2139,6 @@ impl KarWorkbench {
             )
             .on_press(cx, |this, window, cx| {
                 this.open_shared_link_dialog(window, cx)
-            })
-            .into_any_element(),
-            menu_divider(s).into_any_element(),
-            menu_caption(loc.pick("演示与实验", "Demos & workshops"), s).into_any_element(),
-            menu_icon_item(
-                "side-more-sample-chat",
-                ProIcon::Thread,
-                loc.pick("示例对话", "Demo showcase thread"),
-                s,
-            )
-            .on_press(cx, |this, window, cx| {
-                this.open_menu = None;
-                this.open_sample_chat(window, cx);
-            })
-            .into_any_element(),
-            menu_icon_item(
-                "side-more-coedit",
-                ProIcon::GitBranch,
-                loc.pick("双写协同演练", "Co-editing workshop"),
-                s,
-            )
-            .on_press(cx, |this, window, cx| {
-                this.enter_coedit_demo_workshop(window, cx)
             })
             .into_any_element(),
         ];
