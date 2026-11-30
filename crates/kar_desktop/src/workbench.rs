@@ -847,7 +847,9 @@ pub struct KarWorkbench {
     // ── Complete Preferences, PTY, Voice, Forge, Devices & Search ───────────
     pub prefs: crate::prefs::DesktopPreferences,
     pub active_pty: Option<std::sync::Arc<crate::pty_terminal::InteractivePtySession>>,
+    pub terminal_surface: Entity<crate::ui_terminal::TerminalSurface>,
     pub pty_focus: FocusHandle,
+    pub pty_needs_focus: bool,
     pub detected_dev_ports: Vec<u16>,
     pub active_voice_rec: Option<crate::hardware::Recording>,
     voice_capture_id: Option<Uuid>,
@@ -1554,6 +1556,32 @@ impl KarWorkbench {
         )
         .detach();
 
+        let terminal_surface = cx.new(|cx| crate::ui_terminal::TerminalSurface::new(window, cx));
+        let pty_focus = terminal_surface.read(cx).focus_handle.clone();
+        cx.subscribe_in(
+            &terminal_surface,
+            window,
+            |this, _, event: &crate::ui_terminal::TerminalSurfaceEvent, window, cx| match event {
+                crate::ui_terminal::TerminalSurfaceEvent::ViewportReady(rows, cols) => {
+                    let (rows, cols) = (*rows, *cols);
+                    cx.defer_in(window, move |wb, _, cx| {
+                        wb.ensure_interactive_pty_with_size(rows, cols, cx);
+                    });
+                }
+                crate::ui_terminal::TerminalSurfaceEvent::OpenUrl(url) => {
+                    this.open_url_in_browser(url, false, window, cx);
+                }
+                crate::ui_terminal::TerminalSurfaceEvent::AskAi(selection) => {
+                    let q = format!("请分析以下终端输出：\n```\n{selection}\n```");
+                    this.fill_starter_prompt(&q, window, cx);
+                }
+                crate::ui_terminal::TerminalSurfaceEvent::Toast(msg) => {
+                    this.notify_toast(msg.clone(), cx);
+                }
+            },
+        )
+        .detach();
+
         let agent_choice =
             crate::client_store::desktop_preference(&config.chat_dir, "agent-choice")
                 .and_then(|s| serde_json::from_str::<AgentChoice>(&s).ok())
@@ -1882,7 +1910,9 @@ impl KarWorkbench {
             selected_skill_inspector: None,
             prefs: loaded_prefs,
             active_pty: None,
-            pty_focus: cx.focus_handle(),
+            terminal_surface,
+            pty_focus,
+            pty_needs_focus: false,
             detected_dev_ports: Vec::new(),
             active_voice_rec: None,
             voice_capture_id: None,
@@ -2163,6 +2193,9 @@ impl KarWorkbench {
     pub fn set_bottom_terminal_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if open && self.right_surface == RightPaneSurface::Terminal && self.layout_mode != WorkspaceLayoutMode::ChatFocus {
             self.set_layout_mode(WorkspaceLayoutMode::ChatFocus, cx);
+        }
+        if open {
+            self.pty_needs_focus = true;
         }
         if self.bottom_terminal_open != open {
             self.bottom_terminal_open = open;
@@ -6825,6 +6858,14 @@ impl KarWorkbench {
         if self.any_dialog_open(cx) {
             return;
         }
+        // When the interactive PTY terminal owns focus, pure Ctrl chords (Ctrl+Q, Ctrl+K, Ctrl+N,
+        // Ctrl+J, Ctrl+W, etc.) belong to the shell/TUI, never to desktop app shortcuts.
+        if self.pty_focus.is_focused(window)
+            && ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.platform
+        {
+            return;
+        }
         let cmd = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
         let shift = ev.keystroke.modifiers.shift;
         let key = ev.keystroke.key.as_str();
@@ -8435,6 +8476,7 @@ impl KarWorkbench {
         self.main_stage_view = MainStageView::Conversation;
         self.terminal_tab_open = true;
         self.right_surface = RightPaneSurface::Terminal;
+        self.pty_needs_focus = true;
         if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
             self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
         }
@@ -9157,6 +9199,7 @@ impl Render for KarWorkbench {
                         && !this.handoff_sheet_open
                         && !this.side_question_open
                         && !this.github_issue_sheet.open
+                        && !this.pty_focus.is_focused(window)
                         && !this.browser.address_editor.read(cx).focus.is_focused(window)
                         && !this.browser.start_address_editor.read(cx).focus.is_focused(window)
                         && !this.browser.find_editor.read(cx).focus.is_focused(window)
@@ -9166,7 +9209,11 @@ impl Render for KarWorkbench {
                         return;
                     }
                 }
-                if (ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control)
+                let pty_owns_ctrl = this.pty_focus.is_focused(window)
+                    && ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.platform;
+                if !pty_owns_ctrl
+                    && (ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control)
                     && matches!(ev.keystroke.key.as_str(), "n" | "j")
                 {
                     this.handle_global_key(ev, window, cx);

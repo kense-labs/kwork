@@ -46,6 +46,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$version</string>
     <key>CFBundleIconFile</key><string>Kwork.icns</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>LSEnvironment</key>
+    <dict>
+        <key>LC_CTYPE</key><string>UTF-8</string>
+    </dict>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key><true/>
