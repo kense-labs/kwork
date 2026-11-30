@@ -999,6 +999,8 @@ impl KarWorkbench {
             .on_press(cx, |this, _, cx| this.toggle_menu(Menu::SidebarMore, cx)),
             self.render_sidebar_more_menu(&s, cx),
         );
+        let space_attention = self.agent_space.attention_count();
+        let space_running = self.agent_space.running_count();
         let navigation = div()
             .w_full()
             .flex()
@@ -1018,6 +1020,28 @@ impl KarWorkbench {
                         this.start_new_chat(win, cx);
                     }
                 }),
+            )
+            .child(
+                nav_row(
+                    "side-nav-agent-space",
+                    ProIcon::Grid,
+                    loc.pick("智能体空间", "Agent Space"),
+                    self.main_stage_view == MainStageView::AgentSpace,
+                )
+                .when(space_attention > 0 || space_running > 0, |row| {
+                    row.child(
+                        div()
+                            .text_size(s.font_size(FS_META))
+                            .font_features(tnum_features())
+                            .text_color(if space_attention > 0 {
+                                s.pro.amber_ink
+                            } else {
+                                s.primary
+                            })
+                            .child((space_attention + space_running).to_string()),
+                    )
+                })
+                .on_press(cx, |this, _, cx| this.open_agent_space_stage(cx)),
             )
             .child(
                 nav_row(

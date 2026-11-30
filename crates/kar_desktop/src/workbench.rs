@@ -169,11 +169,12 @@ pub enum GitSubMode {
     Issues,
 }
 
-/// Primary stage surface inside the floating sheet (`Conversation` | `TasksInbox` | `OfficeGallery`).
+/// Primary stage surface inside the floating sheet (`Conversation` | `AgentSpace` | `TasksInbox` | `OfficeGallery`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MainStageView {
     #[default]
     Conversation,
+    AgentSpace,
     TasksInbox,
     OfficeGallery,
 }
@@ -183,6 +184,7 @@ enum WorkspaceLocation {
     Draft(PathBuf),
     Thread(Uuid),
     Live(String),
+    AgentSpace,
     Inbox,
     Documents,
     Demo,
@@ -739,6 +741,10 @@ pub struct KarWorkbench {
     pub remote_sheet_open: bool,
     pub(crate) remote_tab_connect: bool,
     pub remote_telemetry: RemoteHostTelemetry,
+    pub agent_space: crate::agent_space::AgentSpaceState,
+    pub agent_space_ui: crate::ui_agent_space::AgentSpaceUiState,
+    pub remote_infra: crate::agent_space::RemoteInfraSnapshot,
+    pub remote_infra_ui: crate::ui_remote::RemoteInfraUiState,
     pub(crate) remote_mode_segmented: Entity<GlassSegmented>,
     pub(crate) remote_connect_url_input: Entity<Input>,
     pub(crate) kremote_invite_input: Entity<Input>,
@@ -1609,6 +1615,13 @@ impl KarWorkbench {
         } else if config.open_office_gallery {
             navigation.push(WorkspaceLocation::Documents);
         }
+        let agent_space = crate::agent_space::AgentSpaceState::load_or_default(&config.chat_dir);
+        let agent_space_ui = crate::ui_agent_space::AgentSpaceUiState::new(window, cx);
+        let remote_infra_ui = crate::ui_remote::RemoteInfraUiState::new(window, cx);
+        bridge.send(KarCommand::SyncAgentSpaceSnapshot(Box::new(
+            agent_space.clone(),
+        )));
+
         let mut this = Self {
             config: config.clone(),
             bridge: bridge.clone(),
@@ -1758,6 +1771,10 @@ impl KarWorkbench {
             remote_tab_connect: false,
             kremote_invite_input,
             remote_telemetry: RemoteHostTelemetry::default(),
+            agent_space,
+            agent_space_ui,
+            remote_infra: crate::agent_space::RemoteInfraSnapshot::default(),
+            remote_infra_ui,
             remote_mode_segmented,
             remote_connect_url_input,
             remote_connect_code_input,
@@ -3462,6 +3479,8 @@ impl KarWorkbench {
                     self.selected_runtime = aster.id.clone();
                 }
                 self.providers = list;
+                self.agent_space.sync_providers_into_pool(&self.providers);
+                self.persist_and_sync_agent_space();
                 self.reconcile_selected_model();
                 self.refresh_agent_notice(cx);
             }
@@ -4099,6 +4118,18 @@ impl KarWorkbench {
                             .with_size(PresenceSize::Small)
                     }));
                 }
+                // Sync online paired peer devices into Agent Space member presence
+                for m in &mut self.agent_space.members {
+                    if m.role != crate::agent_space::SpaceRole::Owner {
+                        m.online = telem.peers.iter().any(|p| {
+                            !p.revoked
+                                && (m.device_label
+                                    .as_deref()
+                                    .is_some_and(|d| d.eq_ignore_ascii_case(&p.device_name))
+                                    || m.name.eq_ignore_ascii_case(&p.device_name))
+                        });
+                    }
+                }
                 self.remote_telemetry = telem;
             }
             KarBridgeEvent::RemoteQueueCopied {
@@ -4493,6 +4524,134 @@ impl KarWorkbench {
                             self.notify_warning(format!("提交 Issue 失败：{err}"), cx);
                         }
                     }
+                }
+            }
+            KarBridgeEvent::RemoteInfraUpdated(snap) => {
+                self.remote_infra = *snap;
+            }
+            KarBridgeEvent::SpaceRunStarted {
+                issue_id,
+                chat_id,
+                workspace,
+            } => {
+                self.agent_space.link_issue_chat(issue_id, chat_id, workspace);
+                self.persist_and_sync_agent_space();
+                self.bridge.send(KarCommand::ListChats);
+            }
+            KarBridgeEvent::SpaceRunFinished {
+                issue_id,
+                agent_id,
+                chat_id,
+                succeeded,
+                summary,
+                tokens,
+                elapsed_ms,
+            } => {
+                if let Some(cid) = chat_id
+                    && let Some(issue) = self.agent_space.issues.iter_mut().find(|i| i.id == issue_id)
+                {
+                    issue.linked_chat_id = Some(cid);
+                }
+                let (next_dispatch, notify_msg) = self.agent_space.finish_issue_run(
+                    issue_id,
+                    &agent_id,
+                    succeeded,
+                    summary,
+                    tokens,
+                    elapsed_ms,
+                );
+                self.persist_and_sync_agent_space();
+                if let Some(msg) = notify_msg {
+                    self.notify_enabled_channels(msg, succeeded, !succeeded, false);
+                }
+                if let Some(next_id) = next_dispatch {
+                    self.dispatch_agent_space_issue(next_id, cx);
+                } else {
+                    self.claim_next_agent_space_queued(cx);
+                }
+                self.bridge.send(KarCommand::ListChats);
+            }
+            KarBridgeEvent::InboundSpaceAction(cmd) => {
+                let ws = self.effective_workspace_dir();
+                if let Some(cid) = cmd.channel_id
+                    && let Some(ch) = self
+                        .agent_space
+                        .channels
+                        .iter_mut()
+                        .find(|c| c.id == cid)
+                {
+                    ch.deliveries_in += 1;
+                    ch.last_event_ms = Some(crate::remote_link::now_epoch_ms());
+                }
+                let steer_payload = match &cmd.action {
+                    crate::agent_space::RemoteSpaceAction::AddComment {
+                        issue_id,
+                        body,
+                        steer_if_running: true,
+                    } => self
+                        .agent_space
+                        .issues
+                        .iter()
+                        .find(|i| {
+                            i.id == *issue_id
+                                && i.column == crate::agent_space::IssueColumn::InProgress
+                        })
+                        .and_then(|i| i.linked_chat_id.map(|cid| (cid, body.clone()))),
+                    _ => None,
+                };
+                match self
+                    .agent_space
+                    .apply_remote_action(cmd.action, &cmd.actor, cmd.role, &ws)
+                {
+                    Ok((msg, maybe_dispatch)) => {
+                        self.persist_and_sync_agent_space();
+                        self.notify_toast(format!("{} · {msg}", cmd.actor), cx);
+                        if let Some((chat_id, text)) = steer_payload {
+                            self.bridge.send(KarCommand::SteerSpaceIssue { chat_id, text });
+                        }
+                        if let Some(issue_id) = maybe_dispatch {
+                            self.dispatch_agent_space_issue(issue_id, cx);
+                        }
+                    }
+                    Err(err) => {
+                        self.notify_warning(format!("远端任务操作被拒绝：{err}"), cx);
+                    }
+                }
+            }
+            KarBridgeEvent::SkillCompounded {
+                issue_id,
+                slug,
+                path: _,
+            } => {
+                if !self.agent_space.compounded_skills.contains(&slug) {
+                    self.agent_space.compounded_skills.push(slug.clone());
+                }
+                if let Some(iid) = issue_id
+                    && let Some(issue) = self.agent_space.issues.iter().find(|i| i.id == iid).cloned()
+                    && let Some(aid) = self.agent_space.effective_agent_for_issue(&issue)
+                    && let Some(agent) = self.agent_space.agents.iter_mut().find(|a| a.id == aid)
+                    && !agent.bound_skills.contains(&slug)
+                {
+                    agent.bound_skills.push(slug.clone());
+                }
+                self.persist_and_sync_agent_space();
+                let rt = self.active_or_selected_runtime_id().to_owned();
+                self.bridge.send(KarCommand::ProbeWorkspaceInventory {
+                    workspace: self.effective_workspace_dir(),
+                    runtime_id: rt,
+                });
+            }
+            KarBridgeEvent::ChannelNotificationSent { channel_id, ok } => {
+                if ok
+                    && let Some(ch) = self
+                        .agent_space
+                        .channels
+                        .iter_mut()
+                        .find(|c| c.id == channel_id)
+                {
+                    ch.deliveries_out += 1;
+                    ch.last_event_ms = Some(crate::remote_link::now_epoch_ms());
+                    self.persist_and_sync_agent_space();
                 }
             }
         }
@@ -4947,10 +5106,31 @@ impl KarWorkbench {
                 self.main_stage_view = MainStageView::Conversation;
                 cx.notify();
             }
+            WorkspaceLocation::AgentSpace => self.open_agent_space_stage(cx),
             WorkspaceLocation::Inbox => self.open_tasks_inbox_stage(cx),
             WorkspaceLocation::Documents => self.open_office_gallery_stage(cx),
             WorkspaceLocation::Demo => self.open_sample_chat(window, cx),
         }
+    }
+
+    pub fn open_agent_space_stage(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_compact_sidebar(cx);
+        self.record_location(WorkspaceLocation::AgentSpace);
+        self.close_all_overlays(cx);
+        self.main_stage_view = MainStageView::AgentSpace;
+        self.agent_space.sync_providers_into_pool(&self.providers);
+        self.persist_and_sync_agent_space();
+        self.bridge.send(KarCommand::RemoteInfra(
+            crate::kar_bridge::RemoteInfraAction::RefreshAll,
+        ));
+        if self.workspace_inventory.skills.is_empty() {
+            let rt = self.active_or_selected_runtime_id().to_owned();
+            self.bridge.send(KarCommand::ProbeWorkspaceInventory {
+                workspace: self.effective_workspace_dir(),
+                runtime_id: rt,
+            });
+        }
+        cx.notify();
     }
 
     pub fn open_tasks_inbox_stage(&mut self, cx: &mut Context<Self>) {
@@ -5574,29 +5754,24 @@ impl KarWorkbench {
 
     // ── Sharing ─────────────────────────────────────────────────────────────
 
-    pub(crate) fn start_sharing(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_sharing(&mut self, _cx: &mut Context<Self>) {
         self.open_menu = None;
         let bind_addr = if self.prefs.lan_listen_enabled {
             "0.0.0.0:0"
         } else {
             "127.0.0.1:0"
         };
-        if let ChatAccessMode::WriteController { chat_id }
-        | ChatAccessMode::LocalReadOnlySubscriber { chat_id, .. }
-        | ChatAccessMode::ArchivedReadOnly { chat_id, .. } = self.access_mode
-        {
-            self.bridge.send(KarCommand::StartHttpServer {
-                chat_id,
-                listen_addr: bind_addr.into(),
-            });
-        } else if matches!(self.access_mode, ChatAccessMode::DemoShowcase) {
-            self.bridge.send(KarCommand::StartHttpServer {
-                chat_id: Uuid::nil(),
-                listen_addr: bind_addr.into(),
-            });
-        } else {
-            self.notify_warning("先打开一个本地对话，再开启节点共享", cx);
-        }
+        let chat_id = match self.access_mode {
+            ChatAccessMode::WriteController { chat_id }
+            | ChatAccessMode::LocalReadOnlySubscriber { chat_id, .. }
+            | ChatAccessMode::ArchivedReadOnly { chat_id, .. } => chat_id,
+            _ => Uuid::nil(),
+        };
+        self.persist_and_sync_agent_space();
+        self.bridge.send(KarCommand::StartHttpServer {
+            chat_id,
+            listen_addr: bind_addr.into(),
+        });
     }
 
     pub(crate) fn stop_sharing(&mut self, cx: &mut Context<Self>) {
@@ -6777,6 +6952,9 @@ impl KarWorkbench {
                 "view.toggle_sidebar" => self.toggle_sidebar(cx),
                 "view.toggle_terminal" => self.toggle_bottom_terminal(cx),
                 "view.toggle_right_dock" => self.toggle_document_pane(cx),
+                "view.open_agent_space" => {
+                    self.open_agent_space_stage(cx);
+                }
                 "view.open_inbox" => {
                     self.main_stage_view = MainStageView::TasksInbox;
                     cx.notify();
@@ -8688,6 +8866,9 @@ impl Render for KarWorkbench {
             MainStageView::Conversation => {
                 let (chat, rail) = self.render_chat_pane(rail_space, pinned_chat_layout_w, revealed_width, window, cx);
                 ("stage-conversation", chat, rail)
+            }
+            MainStageView::AgentSpace => {
+                ("stage-agent-space", self.render_agent_space_screen(usable, window, cx), false)
             }
             MainStageView::TasksInbox => {
                 ("stage-tasks-inbox", self.render_tasks_inbox_screen(usable, window, cx), false)

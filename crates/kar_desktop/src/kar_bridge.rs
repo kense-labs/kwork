@@ -4,6 +4,8 @@
 //! Every disk, subprocess, and HTTP/SSE operation runs on a dedicated Tokio runtime thread,
 //! communicating with GPUI strictly over `async_channel`.
 
+pub(crate) mod agent_space_bridge;
+pub use agent_space_bridge::RemoteInfraAction;
 pub(crate) mod session_commands;
 mod planner;
 mod sidebar;
@@ -430,6 +432,31 @@ pub enum KarCommand {
         body: String,
         labels: Vec<String>,
     },
+    /// T3 Code remote infrastructure actions (SSH workspaces, Tailscale, Cloudflared Relay, Peer links).
+    RemoteInfra(RemoteInfraAction),
+    /// Dispatch an Agent Space issue in the background (Local Kar / SSH tunnel / Peer host).
+    DispatchSpaceIssue(Box<crate::agent_space::DispatchPlan>),
+    /// Live-steer or enqueue follow-up guidance into a running Agent Space task's linked chat.
+    SteerSpaceIssue {
+        chat_id: Uuid,
+        text: String,
+    },
+    /// Mirror latest Agent Space state into the embedded HTTP remote server for mobile/web/webhooks.
+    SyncAgentSpaceSnapshot(Box<crate::agent_space::AgentSpaceState>),
+    /// Compound a solved issue or workflow playbook into `<workspace>/.agents/skills/<slug>/SKILL.md`.
+    CompoundSkill {
+        issue_id: Option<Uuid>,
+        workspace: PathBuf,
+        name: String,
+        description: String,
+        playbook_body: String,
+    },
+    /// Deliver an outbound notification or test ping to a configured Feishu/DingTalk/WeCom/Slack/Telegram/Webhook channel.
+    SendChannelNotification {
+        connector: crate::agent_space::ChannelConnector,
+        message: String,
+        is_test_ping: bool,
+    },
     Shutdown,
 }
 
@@ -656,6 +683,31 @@ pub enum KarBridgeEvent {
         request_id: Uuid,
         workspace: PathBuf,
         result: Result<crate::ui_github_issue::GitHubIssueSubmitOutcome, String>,
+    },
+    RemoteInfraUpdated(Box<crate::agent_space::RemoteInfraSnapshot>),
+    SpaceRunStarted {
+        issue_id: Uuid,
+        chat_id: Uuid,
+        workspace: PathBuf,
+    },
+    SpaceRunFinished {
+        issue_id: Uuid,
+        agent_id: String,
+        chat_id: Option<Uuid>,
+        succeeded: bool,
+        summary: String,
+        tokens: u64,
+        elapsed_ms: u64,
+    },
+    InboundSpaceAction(crate::remote_link::InboundSpaceCommand),
+    SkillCompounded {
+        issue_id: Option<Uuid>,
+        slug: String,
+        path: PathBuf,
+    },
+    ChannelNotificationSent {
+        channel_id: Uuid,
+        ok: bool,
     },
 }
 
@@ -3013,11 +3065,23 @@ async fn worker_loop(
         .or_else(|_| std::env::var("USERNAME"))
         .map(|u| format!("{} ({u})", crate::APP_NAME))
         .unwrap_or_else(|_| "Kwork 桌面主机".into());
-    let remote_link = Arc::new(std::sync::Mutex::new(RemoteLinkCore::new_persistent(
+    let (space_action_tx, space_action_rx) =
+        async_channel::bounded::<crate::remote_link::InboundSpaceCommand>(128);
+    let forward_space_evt_tx = evt_tx.clone();
+    tokio::spawn(async move {
+        while let Ok(cmd) = space_action_rx.recv().await {
+            let _ = forward_space_evt_tx
+                .send(KarBridgeEvent::InboundSpaceAction(cmd))
+                .await;
+        }
+    });
+    let mut remote_core = RemoteLinkCore::new_persistent(
         &initial_store_dir,
         host_label,
         Some(remote_dispatch_tx),
-    )));
+    );
+    remote_core.set_space_action_tx(space_action_tx);
+    let remote_link = Arc::new(std::sync::Mutex::new(remote_core));
 
     let prompt_suggestions = kar::PromptSuggestions::new(true);
     let mut state = WorkerState {
@@ -6355,6 +6419,61 @@ async fn worker_loop(
                         })
                         .await;
                 });
+            }
+            KarCommand::RemoteInfra(action) => {
+                agent_space_bridge::spawn_remote_infra_action(
+                    state.engine.clone(),
+                    action,
+                    state.evt_tx.clone(),
+                );
+            }
+            KarCommand::DispatchSpaceIssue(plan) => {
+                agent_space_bridge::spawn_space_issue_dispatch(
+                    state.engine.clone(),
+                    state.store_dir.clone(),
+                    *plan,
+                    state.evt_tx.clone(),
+                );
+            }
+            KarCommand::SteerSpaceIssue { chat_id, text } => {
+                agent_space_bridge::spawn_steer_space_issue(
+                    state.engine.clone(),
+                    chat_id,
+                    text,
+                    state.evt_tx.clone(),
+                );
+            }
+            KarCommand::SyncAgentSpaceSnapshot(space) => {
+                let mut guard = state.remote_link.lock().unwrap_or_else(|e| e.into_inner());
+                guard.update_space_snapshot(*space);
+            }
+            KarCommand::CompoundSkill {
+                issue_id,
+                workspace,
+                name,
+                description,
+                playbook_body,
+            } => {
+                agent_space_bridge::spawn_compound_skill(
+                    issue_id,
+                    workspace,
+                    name,
+                    description,
+                    playbook_body,
+                    state.evt_tx.clone(),
+                );
+            }
+            KarCommand::SendChannelNotification {
+                connector,
+                message,
+                is_test_ping,
+            } => {
+                agent_space_bridge::spawn_channel_notify(
+                    connector,
+                    message,
+                    is_test_ping,
+                    state.evt_tx.clone(),
+                );
             }
             KarCommand::Shutdown => {
                 for (_, probe) in std::mem::take(&mut inventory_probes) {

@@ -31,9 +31,13 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    agent_space::{
+        AgentSpaceState, InboundChannelResult, RemoteSpaceAction, SpaceRole,
+        parse_inbound_channel_payload,
+    },
     brief::KarBrief,
-    engine::Engine,
     client_store::{SessionAssociation, TurnCapture},
+    engine::Engine,
     types::SelectionTarget,
 };
 
@@ -292,6 +296,14 @@ impl RemoteExtendedSnapshot {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct InboundSpaceCommand {
+    pub actor: String,
+    pub role: SpaceRole,
+    pub action: RemoteSpaceAction,
+    pub channel_id: Option<Uuid>,
+}
+
 /// Cryptographic pairing & command admission state shared with the embedded Axum server.
 pub struct RemoteLinkCore {
     signing_key: hmac::Key,
@@ -309,9 +321,11 @@ pub struct RemoteLinkCore {
     writable_chat: Option<Option<Uuid>>,
     ledger: BTreeMap<Uuid, RemoteCommandReceipt>,
     pub extended_snapshot: RemoteExtendedSnapshot,
+    pub space_snapshot: AgentSpaceState,
     pub total_events_broadcast: u64,
     pub total_commands_admitted: u64,
     dispatch_tx: Option<async_channel::Sender<(Uuid, RemoteCommandEnvelope)>>,
+    space_action_tx: Option<async_channel::Sender<InboundSpaceCommand>>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -364,9 +378,11 @@ impl RemoteLinkCore {
                 host_name,
                 ..Default::default()
             },
+            space_snapshot: AgentSpaceState::default(),
             total_events_broadcast: 0,
             total_commands_admitted: 0,
             dispatch_tx,
+            space_action_tx: None,
         }
     }
 
@@ -411,6 +427,7 @@ impl RemoteLinkCore {
             peers.insert(p.peer_id, (p, digest));
         }
         let host_name = host_name.into();
+        let space_snapshot = AgentSpaceState::load_or_default(store_dir);
         Self {
             signing_key,
             rng,
@@ -429,10 +446,20 @@ impl RemoteLinkCore {
                 host_name,
                 ..Default::default()
             },
+            space_snapshot,
             total_events_broadcast: 0,
             total_commands_admitted: 0,
             dispatch_tx,
+            space_action_tx: None,
         }
+    }
+
+    pub fn set_space_action_tx(&mut self, tx: async_channel::Sender<InboundSpaceCommand>) {
+        self.space_action_tx = Some(tx);
+    }
+
+    pub fn update_space_snapshot(&mut self, snapshot: AgentSpaceState) {
+        self.space_snapshot = snapshot;
     }
 
     fn persist_peers(&self) {
@@ -941,6 +968,317 @@ async fn handle_guest_view(
     ).into_response()
 }
 
+fn peer_to_space_role(peer: &PairedPeerInfo, space: &AgentSpaceState) -> SpaceRole {
+    if let Some(member) = space.members.iter().find(|m| {
+        m.device_label
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case(&peer.device_name))
+            || m.name.eq_ignore_ascii_case(&peer.device_name)
+    }) {
+        return member.role;
+    }
+    match peer.role {
+        PeerRole::Controller => SpaceRole::Member,
+        PeerRole::Viewer => SpaceRole::Viewer,
+    }
+}
+
+async fn handle_v1_space(State(link): State<SharedRemoteLink>, headers: HeaderMap) -> Response {
+    let Some(token) = extract_bearer(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "缺少 Authorization 令牌" })),
+        )
+            .into_response();
+    };
+    let mut guard = link.lock().unwrap_or_else(|e| e.into_inner());
+    let peer = match guard.authenticate_token(&token, now_epoch_ms()) {
+        Ok(peer) => peer,
+        Err((code, msg)) => {
+            return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+    };
+    let role = peer_to_space_role(&peer, &guard.space_snapshot);
+    let mut safe_space = guard.space_snapshot.clone();
+    // Never expose channel secrets or webhook URLs to non-admin remote clients
+    if !role.can_manage_team() {
+        for ch in &mut safe_space.channels {
+            ch.inbound_secret.clear();
+            ch.outbound_webhook_url.clear();
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "role": role,
+            "peer": peer,
+            "space": safe_space,
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_v1_space_action(
+    State(link): State<SharedRemoteLink>,
+    headers: HeaderMap,
+    Json(action): Json<RemoteSpaceAction>,
+) -> Response {
+    let Some(token) = extract_bearer(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "缺少 Authorization 令牌" })),
+        )
+            .into_response();
+    };
+    let now = now_epoch_ms();
+    let (peer, role, tx) = {
+        let mut guard = link.lock().unwrap_or_else(|e| e.into_inner());
+        let peer = match guard.authenticate_token(&token, now) {
+            Ok(peer) => peer,
+            Err((code, msg)) => {
+                return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+            }
+        };
+        let role = peer_to_space_role(&peer, &guard.space_snapshot);
+        if !peer.role.can_mutate() || role == SpaceRole::Viewer {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "当前接入角色为只读观察，无权修改 Agent Space" })),
+            )
+                .into_response();
+        }
+        // Validate action permissions before accepting into host queue
+        let mut preview = guard.space_snapshot.clone();
+        let ws = guard
+            .persist_dir
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        if let Err(err) = preview.apply_remote_action(action.clone(), &peer.device_name, role, &ws)
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+        guard.space_snapshot = preview;
+        (peer, role, guard.space_action_tx.clone())
+    };
+    let cmd = InboundSpaceCommand {
+        actor: peer.device_name,
+        role,
+        action,
+        channel_id: None,
+    };
+    if let Some(tx) = tx
+        && tx.try_send(cmd).is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "主机调度通道繁忙，请稍后重试" })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "message": "操作已受理并同步至主机" })),
+    )
+        .into_response()
+}
+
+async fn handle_v1_chat_messages(
+    State(link): State<SharedRemoteLink>,
+    headers: HeaderMap,
+    shared_queue: Option<(Uuid, ChatStore)>,
+) -> Response {
+    let Some(token) = extract_bearer(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "缺少 Authorization 令牌" })),
+        )
+            .into_response();
+    };
+    let chat_id = {
+        let mut guard = link.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err((code, msg)) = guard.authenticate_token(&token, now_epoch_ms()) {
+            return (code, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+        guard.chat_id
+    };
+    let Some((shared_id, store)) = shared_queue else {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "chat_id": chat_id, "messages": [], "pending_permissions": [] })),
+        )
+            .into_response();
+    };
+    if chat_id != Some(shared_id) {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "chat_id": chat_id, "messages": [], "pending_permissions": [] })),
+        )
+            .into_response();
+    }
+    let payload = tokio::task::spawn_blocking(move || {
+        let Ok(snap) = store.feed_snapshot(shared_id) else {
+            return serde_json::json!({ "chat_id": shared_id, "messages": [], "pending_permissions": [] });
+        };
+        let mut messages = Vec::new();
+        for turn in snap.history.turns.iter().rev().take(12).rev() {
+            let status = format!("{:?}", turn.status);
+            for item in &turn.items {
+                if let kar::chat::Item::Message { role, text, .. } = &item.item {
+                    let role_str = match role {
+                        kar::chat::Role::User => "user",
+                        kar::chat::Role::Assistant => "assistant",
+                        kar::chat::Role::Reasoning => continue,
+                    };
+                    messages.push(serde_json::json!({
+                        "role": role_str,
+                        "text": text,
+                        "status": status,
+                    }));
+                }
+            }
+        }
+        let perms: Vec<serde_json::Value> = snap
+            .history
+            .pending_requests
+            .iter()
+            .map(|req| {
+                let summary = ["command", "reason", "question"]
+                    .iter()
+                    .find_map(|k| req.body[*k].as_str().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or(&req.method);
+                serde_json::json!({
+                    "id": req.id,
+                    "method": req.method,
+                    "summary": summary,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "chat_id": shared_id,
+            "messages": messages,
+            "pending_permissions": perms,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| serde_json::json!({ "messages": [], "pending_permissions": [] }));
+    (StatusCode::OK, Json(payload)).into_response()
+}
+
+async fn handle_channel_webhook(
+    State(link): State<SharedRemoteLink>,
+    axum::extract::Path(channel_id): axum::extract::Path<Uuid>,
+    headers: HeaderMap,
+    Json(payload): Json<serde_json::Value>,
+) -> Response {
+    let (connector, tx) = {
+        let guard = link.lock().unwrap_or_else(|e| e.into_inner());
+        let found = guard
+            .space_snapshot
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .cloned();
+        (found, guard.space_action_tx.clone())
+    };
+    let Some(connector) = connector else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "未知渠道 Webhook ID" })),
+        )
+            .into_response();
+    };
+    if !connector.enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "该渠道连接器已停用" })),
+        )
+            .into_response();
+    }
+    let secret = connector.inbound_secret.trim();
+    if !secret.is_empty() {
+        let provided = headers
+            .get("x-kwork-secret")
+            .or_else(|| headers.get("x-webhook-secret"))
+            .or_else(|| headers.get("authorization"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.strip_prefix("Bearer ").unwrap_or(s).trim())
+            .or_else(|| payload["token"].as_str().map(str::trim));
+        if provided != Some(secret) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "Webhook 校验密钥不匹配" })),
+            )
+                .into_response();
+        }
+    }
+
+    match parse_inbound_channel_payload(connector.kind, &payload) {
+        InboundChannelResult::Challenge(reply) => (StatusCode::OK, Json(reply)).into_response(),
+        InboundChannelResult::Ignored(reason) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "ignored": reason })),
+        )
+            .into_response(),
+        InboundChannelResult::CreateTask {
+            title,
+            description,
+            sender,
+            priority,
+        } => {
+            let source_label = format!("{} · {}", connector.kind.label(true), connector.name);
+            let action = RemoteSpaceAction::CreateIssue {
+                title,
+                description,
+                priority,
+                assignee: connector.default_assignee.clone(),
+                worktree_isolation: false,
+                auto_dispatch: connector.auto_dispatch_inbound,
+                labels: vec![connector.kind.label(false).to_owned()],
+                source_channel: Some(source_label),
+            };
+            {
+                let mut guard = link.lock().unwrap_or_else(|e| e.into_inner());
+                let ws = guard
+                    .persist_dir
+                    .clone()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let _ = guard.space_snapshot.apply_remote_action(
+                    action.clone(),
+                    &sender,
+                    SpaceRole::Member,
+                    &ws,
+                );
+                if let Some(ch) = guard
+                    .space_snapshot
+                    .channels
+                    .iter_mut()
+                    .find(|c| c.id == channel_id)
+                {
+                    ch.deliveries_in += 1;
+                    ch.last_event_ms = Some(now_epoch_ms());
+                }
+            }
+            if let Some(tx) = tx {
+                let _ = tx.try_send(InboundSpaceCommand {
+                    actor: sender,
+                    role: SpaceRole::Member,
+                    action,
+                    channel_id: Some(channel_id),
+                });
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "dispatched": connector.auto_dispatch_inbound })),
+            )
+                .into_response()
+        }
+    }
+}
+
 /// Build the `/v1/*` bidirectional pairing & control router to merge onto Kar's `HttpChatFeed` router.
 pub fn remote_link_router(link: SharedRemoteLink) -> Router {
     remote_link_router_with_updates(link, None, None, |_| {})
@@ -952,7 +1290,9 @@ pub(crate) fn remote_link_router_with_updates(
     shared_queue: Option<(Uuid, ChatStore)>,
     notify: impl Fn(RemoteHostTelemetry) + Clone + Send + Sync + 'static,
 ) -> Router {
+    let chat_queue_for_messages = shared_queue.clone();
     Router::new()
+        .route("/remote", get(crate::remote_web::handle_remote_companion_page))
         .route(
             "/v1/pair",
             post(move |state, req| handle_pair(state, req, notify.clone())),
@@ -962,6 +1302,15 @@ pub(crate) fn remote_link_router_with_updates(
             get(move |state, headers| handle_v1_state(state, headers, shared_queue.clone())),
         )
         .route("/v1/command", post(handle_v1_command))
+        .route("/v1/space", get(handle_v1_space))
+        .route("/v1/space/action", post(handle_v1_space_action))
+        .route(
+            "/v1/chat/messages",
+            get(move |state, headers| {
+                handle_v1_chat_messages(state, headers, chat_queue_for_messages.clone())
+            }),
+        )
+        .route("/v1/channels/{channel_id}/webhook", post(handle_channel_webhook))
         .route(
             "/guest/{share_id}",
             get(move |state, path, query| {
@@ -1170,5 +1519,191 @@ mod tests {
         // Revoking peer immediately blocks token!
         assert!(core.revoke_peer(paired.peer_id));
         assert!(core.authenticate_token(&paired.token, 6_000).is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_space_api_rbac_mobile_page_and_channel_webhooks_work() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt as _;
+
+        let (space_tx, space_rx) = async_channel::bounded(16);
+        let mut core = RemoteLinkCore::new("Kwork-Studio", None);
+        core.set_space_action_tx(space_tx);
+        core.space_snapshot.mode = crate::agent_space::SpaceMode::SharedTeam;
+
+        let channel_id = Uuid::new_v4();
+        core.space_snapshot.channels.push(crate::agent_space::ChannelConnector {
+            id: channel_id,
+            kind: crate::agent_space::ChannelKind::Feishu,
+            name: "研发群".into(),
+            enabled: true,
+            outbound_webhook_url: String::new(),
+            inbound_secret: "feishu-secret-99".into(),
+            default_assignee: crate::agent_space::IssueAssignee::Agent {
+                agent_id: "codex".into(),
+            },
+            auto_dispatch_inbound: true,
+            notify_on_review: true,
+            notify_on_blocked: true,
+            notify_on_done: false,
+            deliveries_in: 0,
+            deliveries_out: 0,
+            last_event_ms: None,
+        });
+
+        let now = now_epoch_ms();
+        let t1 = core.issue_pairing_ticket(now);
+        let ctrl = core
+            .redeem_pairing_ticket(
+                PairRequest {
+                    code: t1.code,
+                    device_name: "iPhone-Controller".into(),
+                    requested_role: PeerRole::Controller,
+                },
+                now + 100,
+            )
+            .unwrap();
+
+        let t2 = core.issue_pairing_ticket(now + 200);
+        let viewer = core
+            .redeem_pairing_ticket(
+                PairRequest {
+                    code: t2.code,
+                    device_name: "Guest-Viewer".into(),
+                    requested_role: PeerRole::Viewer,
+                },
+                now + 300,
+            )
+            .unwrap();
+
+        let link = Arc::new(Mutex::new(core));
+        let app = remote_link_router(link.clone());
+
+        // 1. Mobile companion HTML renders cleanly
+        let page_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/remote").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(page_resp.status(), StatusCode::OK);
+
+        // 2. Viewer can read /v1/space (and channel secret is scrubbed!)
+        let get_space = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/space")
+                    .header("authorization", format!("Bearer {}", viewer.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_space.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(get_space.into_body(), 1024 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["space"]["channels"][0]["inbound_secret"].as_str(), Some(""));
+
+        // 3. Viewer is forbidden from mutating /v1/space/action
+        let viewer_act = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/space/action")
+                    .header("authorization", format!("Bearer {}", viewer.token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "action": "create_issue",
+                            "title": "Should fail"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer_act.status(), StatusCode::FORBIDDEN);
+
+        // 4. Controller creates an issue via /v1/space/action -> forwarded to host channel
+        let ctrl_act = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/space/action")
+                    .header("authorization", format!("Bearer {}", ctrl.token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "action": "create_issue",
+                            "title": "手机远程派单测试",
+                            "auto_dispatch": true,
+                            "assignee": { "kind": "agent", "agent_id": "codex" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl_act.status(), StatusCode::OK);
+        let forwarded = space_rx.try_recv().expect("forwarded space command");
+        assert_eq!(forwarded.actor, "iPhone-Controller");
+
+        // 5. Feishu webhook rejects bad secret, answers url_verification, and creates task on valid message
+        let bad_hook = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/channels/{channel_id}/webhook"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"type":"url_verification","challenge":"xyz"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_hook.status(), StatusCode::UNAUTHORIZED);
+
+        let challenge_hook = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/channels/{channel_id}/webhook"))
+                    .header("x-kwork-secret", "feishu-secret-99")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"type":"url_verification","challenge":"xyz"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(challenge_hook.status(), StatusCode::OK);
+
+        let msg_hook = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/channels/{channel_id}/webhook"))
+                    .header("x-kwork-secret", "feishu-secret-99")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "event": {
+                                "sender": { "sender_id": { "open_id": "ou_feishu_1" } },
+                                "message": { "content": "{\"text\":\"紧急：排查线上接口 500\"}" }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(msg_hook.status(), StatusCode::OK);
+        let hook_cmd = space_rx.try_recv().expect("webhook forwarded command");
+        assert_eq!(hook_cmd.channel_id, Some(channel_id));
     }
 }

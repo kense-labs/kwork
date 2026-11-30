@@ -6,7 +6,7 @@ use kui::{
     components::{
         glass_segmented::{GlassSegmentChanged, GlassSegmentOption, GlassSegmented},
         input::Input,
-        pro_chrome::{pro_person_avatar, pro_progress_ring},
+        pro_chrome::{ProTone, pro_badge, pro_person_avatar, pro_progress_ring},
     },
     primitives::{
         glyph::Glyph,
@@ -16,22 +16,61 @@ use kui::{
 use uuid::Uuid;
 
 use crate::{
-    kar_bridge::KarCommand,
+    kar_bridge::{KarCommand, RemoteInfraAction},
     prefs::SavedRemoteEnv,
     qr::render_qr_canvas,
     remote_link::{PeerRole, now_epoch_ms},
     types::ChatAccessMode,
     ui_motion::{
-        danger_button_sm, morph_glyph, outline_button, primary_button, pulse_beacon,
-        soft_button_sm, text_button,
+        danger_button_sm, morph_glyph, outline_button, primary_button, primary_button_sm,
+        pulse_beacon, soft_button_sm, text_button,
     },
     ui_primitives::{
-        FS_METRIC, FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_XS, LH_META, R_CTRL, R_PILL, StudioPalette, UiLocale,
-        card_box, mono_font, settings_divider, settings_page_shell, settings_row_item,
-        settings_section_title, tnum_features,
+        FS_CONTROL, FS_METRIC, FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_XS, LH_META, R_CTRL, R_PILL,
+        StudioPalette, UiLocale, card_box, mono_font, settings_divider, settings_page_shell,
+        settings_row_item, settings_section_title, sub_card_box, tnum_features,
     },
     workbench::KarWorkbench,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RemoteInfraTab {
+    #[default]
+    Pairing,
+    Ssh,
+    TailscaleTunnel,
+    PeerEnvs,
+    Connect,
+}
+
+pub struct RemoteInfraUiState {
+    pub tab: RemoteInfraTab,
+    pub ssh_dest_input: Entity<Input>,
+    pub ssh_root_input: Entity<Input>,
+    pub ssh_label_input: Entity<Input>,
+    pub relay_url_input: Entity<Input>,
+    pub relay_token_input: Entity<Input>,
+    pub peer_url_input: Entity<Input>,
+    pub peer_cred_input: Entity<Input>,
+}
+
+impl RemoteInfraUiState {
+    pub fn new(window: &mut Window, cx: &mut Context<KarWorkbench>) -> Self {
+        let mk = |id: &'static str, label: &'static str, ph: &'static str, window: &mut Window, cx: &mut Context<KarWorkbench>| {
+            cx.new(|cx| Input::new(id, label, window, cx).with_placeholder(ph, cx))
+        };
+        Self {
+            tab: RemoteInfraTab::Pairing,
+            ssh_dest_input: mk("remote-ssh-dest", "SSH 目标", "例如：dev-box 或 user@10.0.0.12", window, cx),
+            ssh_root_input: mk("remote-ssh-root", "远端项目目录", "例如：~/projects/app", window, cx),
+            ssh_label_input: mk("remote-ssh-label", "显示名称（可选）", "例如：Linux GPU 构建机", window, cx),
+            relay_url_input: mk("remote-relay-url", "公网中继地址", "https://connect.example.com", window, cx),
+            relay_token_input: mk("remote-relay-token", "Cloudflared Tunnel Token（可选）", "eyJhIjoi...", window, cx),
+            peer_url_input: mk("remote-peer-url", "远端 Kar 主机地址", "https://studio.tailnet.ts.net 或 http://127.0.0.1:4777", window, cx),
+            peer_cred_input: mk("remote-peer-cred", "Peer 配对凭证", "粘贴远端主机签发的 5 分钟互连凭证", window, cx),
+        }
+    }
+}
 
 impl KarWorkbench {
     pub(crate) fn remote_mode_selector(
@@ -110,17 +149,28 @@ impl KarWorkbench {
 
         let mode_strip = SelectionStrip::options(
             "remote-mode-strip",
-            loc.pick("远端连接模式", "Connection mode"),
-            Group::Choices,
+            loc.pick("远端协同模块", "Remote sections"),
+            Group::Tabs,
             [
-                (false, loc.pick("本机作为主机共享", "Host & Share")),
-                (true, loc.pick("连接远端主机 / 环境", "Connect to Host")),
+                (RemoteInfraTab::Pairing, loc.pick("手机扫码派活", "Mobile & QR")),
+                (RemoteInfraTab::Ssh, loc.pick("SSH 开发机", "SSH Hosts")),
+                (RemoteInfraTab::TailscaleTunnel, loc.pick("Tailscale / 隧道", "Tailscale & Tunnel")),
+                (RemoteInfraTab::PeerEnvs, loc.pick("跨机 Peer 互连", "Peer Hosts")),
+                (RemoteInfraTab::Connect, loc.pick("连接远端主机", "Connect")),
             ],
-            self.remote_tab_connect,
+            self.remote_infra_ui.tab,
             s,
             cx,
-            |wb, connect, _, cx| {
-                wb.remote_tab_connect = connect;
+            |wb, tab, _, cx| {
+                wb.remote_infra_ui.tab = tab;
+                wb.remote_tab_connect = tab == RemoteInfraTab::Connect;
+                if matches!(
+                    tab,
+                    RemoteInfraTab::Ssh | RemoteInfraTab::TailscaleTunnel | RemoteInfraTab::PeerEnvs
+                ) {
+                    wb.bridge
+                        .send(KarCommand::RemoteInfra(RemoteInfraAction::RefreshAll));
+                }
                 cx.notify();
             },
         );
@@ -133,26 +183,42 @@ impl KarWorkbench {
             .flex_wrap()
             .gap(px(10.))
             .child(mode_strip)
-            .when(hosting || remote_connected, |row| {
-                row.child(
-                    div()
-                        .font_features(tnum_features())
-                        .text_size(s.font_size(FS_META))
-                        .text_color(s.muted)
-                        .child(format!(
-                            "{} {} · {} {}",
-                            self.client_reducer.synced_event_count + telem.total_events_broadcast,
-                            loc.pick("个事件", "events"),
-                            telem.total_commands_admitted,
-                            loc.pick("条指令", "commands")
-                        )),
-                )
-            });
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(hosting || remote_connected, |row| {
+                        row.child(
+                            div()
+                                .font_features(tnum_features())
+                                .text_size(s.font_size(FS_META))
+                                .text_color(s.muted)
+                                .child(format!(
+                                    "{} {} · {} {}",
+                                    self.client_reducer.synced_event_count
+                                        + telem.total_events_broadcast,
+                                    loc.pick("个事件", "events"),
+                                    telem.total_commands_admitted,
+                                    loc.pick("条指令", "commands")
+                                )),
+                        )
+                    })
+                    .child(
+                        soft_button_sm("remote-infra-refresh", loc.pick("刷新状态", "Refresh"), s)
+                            .on_press(cx, |wb, _, _| {
+                                wb.bridge
+                                    .send(KarCommand::RemoteInfra(RemoteInfraAction::RefreshAll));
+                            }),
+                    ),
+            );
 
-        let body = if self.remote_tab_connect {
-            self.render_remote_connect_tab(s, window, cx)
-        } else {
-            self.render_remote_host_tab(now_ms, s, window, cx)
+        let body = match self.remote_infra_ui.tab {
+            RemoteInfraTab::Pairing => self.render_remote_host_tab(now_ms, s, window, cx),
+            RemoteInfraTab::Ssh => self.render_remote_ssh_tab(s, window, cx),
+            RemoteInfraTab::TailscaleTunnel => self.render_remote_tailscale_tunnel_tab(s, window, cx),
+            RemoteInfraTab::PeerEnvs => self.render_remote_peers_tab(s, window, cx),
+            RemoteInfraTab::Connect => self.render_remote_connect_tab(s, window, cx),
         };
 
         settings_page_shell()
@@ -315,7 +381,8 @@ impl KarWorkbench {
                 let frac = ticket.remaining_fraction(now_ms);
                 let secs = ticket.remaining_seconds(now_ms);
                 let code_raw = ticket.code.clone();
-                let qr_payload = format!("{url}/?pair_code={code_raw}");
+                let qr_payload = format!("{}/remote?code={code_raw}", url.trim_end_matches('/'));
+                let remote_web_url = format!("{}/remote", url.trim_end_matches('/'));
                 let code_copied =
                     self.remote_code_copied_at
                         .as_ref()
@@ -433,6 +500,25 @@ impl KarWorkbench {
                                                             std::time::Instant::now(),
                                                         ));
                                                         cx.notify();
+                                                    }),
+                                                )
+                                                .child(
+                                                    soft_button_sm(
+                                                        "remote-copy-mobile-url",
+                                                        loc.pick("复制手机派活页", "Copy /remote"),
+                                                        s,
+                                                    )
+                                                    .on_press(cx, move |this, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                                            remote_web_url.clone(),
+                                                        ));
+                                                        this.notify_toast(
+                                                            this.ui_locale.pick(
+                                                                "已复制手机/浏览器双向控制地址（/remote）",
+                                                                "Copied mobile companion URL (/remote)",
+                                                            ),
+                                                            cx,
+                                                        );
                                                     }),
                                                 )
                                                 .child(
@@ -591,13 +677,6 @@ impl KarWorkbench {
             }
             col = col.child(guest_card);
         } else {
-            let has_chat = matches!(
-                self.access_mode,
-                ChatAccessMode::WriteController { .. }
-                    | ChatAccessMode::LocalReadOnlySubscriber { .. }
-                    | ChatAccessMode::ArchivedReadOnly { .. }
-                    | ChatAccessMode::DemoShowcase
-            );
             col = col.child(
                 card_box(s)
                     .w_full()
@@ -610,26 +689,21 @@ impl KarWorkbench {
                             .text_size(s.font_size(FS_UI))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(s.ink)
-                            .child(loc.pick("共享当前对话与扫码配对", "Share this thread & QR pair")),
+                            .child(loc.pick("开启手机双向派活与 Agent Space 远端共享", "Start Mobile Companion & Agent Space Sharing")),
                     )
                     .child(
                         div()
                             .text_size(s.font_size(FS_META))
                             .line_height(s.line_height(LH_META))
                             .text_color(s.muted)
-                            .child(if has_chat {
-                                loc.pick(
-                                    "启动后自动签发 60 秒一次性 6 位配对码与二维码；已授权设备凭证持久化保存，重启无需重配。",
-                                    "Starts local/LAN listener with a 60s QR code & 6-digit ticket.",
-                                )
-                            } else {
-                                loc.pick("请先打开或新建一个本地对话，再开启配对。", "Open a local thread first to start sharing.")
-                            }),
+                            .child(loc.pick(
+                                "启动后自动签发 60 秒一次性 6 位配对码与二维码；手机扫码即打开双向控制页（/remote），可远程派发看板任务、审批权限与评审交付，并同时启用飞书/Slack/企微入站 Webhook。",
+                                "Starts the HTTP/HMAC remote companion (/remote) with a 60s QR code & 6-digit ticket for mobile dispatch, permission approvals, Review Gates, and IM webhooks.",
+                            )),
                     )
                     .child(
                         div().flex().justify_end().child(
-                            primary_button("remote-start-host", loc.pick("开启共享并生成二维码", "Start sharing"), s)
-                                .disabled(!has_chat)
+                            primary_button("remote-start-host", loc.pick("开启共享并生成手机扫码二维码", "Start sharing & QR"), s)
                                 .child(pro_icon(ProIcon::Bolt, ICON_XS, s.on_primary))
                                 .on_press(cx, |this, _, cx| {
                                     this.start_sharing_and_issue_code(cx);
@@ -1053,6 +1127,706 @@ impl KarWorkbench {
         }
 
         col
+    }
+
+    // ── SSH Remote Workspaces (OpenSSH ControlMaster + Kar Workbench) ────────
+
+    fn render_remote_ssh_tab(
+        &mut self,
+        s: &StudioPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let loc = self.ui_locale;
+        let infra = self.remote_infra.clone();
+        let mut col = div().flex().flex_col().gap(px(16.));
+
+        // Connect form card
+        col = col.child(
+            card_box(s)
+                .w_full()
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(s.font_size(FS_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(s.ink)
+                        .child(loc.pick("连接 SSH 远端开发机（OpenSSH ControlMaster）", "Connect SSH Remote Workspace")),
+                )
+                .child(
+                    div()
+                        .text_size(s.font_size(FS_META))
+                        .text_color(s.muted)
+                        .child(loc.pick(
+                            "通过本地端口转发自动拉起或附着远端服务器上的 Kar 工作台，连接后自动成为 Agent Space 可选算力主机。",
+                            "Bootstraps or attaches to a remote Kar workbench over an OpenSSH ControlMaster tunnel and registers it in Agent Space.",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(self.remote_infra_ui.ssh_dest_input.clone()))
+                        .child(div().flex_1().child(self.remote_infra_ui.ssh_root_input.clone())),
+                )
+                .child(self.remote_infra_ui.ssh_label_input.clone())
+                .when_some(infra.last_ssh_probe.clone(), |c, note| {
+                    c.child(
+                        sub_card_box(s)
+                            .px(px(10.))
+                            .py(px(8.))
+                            .font_family(mono_font(cx))
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.text)
+                            .child(note),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            outline_button("ssh-probe-btn", loc.pick("探测连通与 Kar 版本", "Probe Host"), s)
+                                .on_press(cx, |wb, _, cx| {
+                                    let dest = wb.remote_infra_ui.ssh_dest_input.read(cx).value(cx).trim().to_owned();
+                                    if dest.is_empty() {
+                                        wb.notify_warning(wb.ui_locale.pick("请先输入 SSH 目标主机", "Enter SSH destination"), cx);
+                                        return;
+                                    }
+                                    wb.bridge.send(KarCommand::RemoteInfra(RemoteInfraAction::ProbeSsh {
+                                        destination: dest,
+                                        port: None,
+                                    }));
+                                }),
+                        )
+                        .child(
+                            primary_button_sm("ssh-connect-btn", loc.pick("建立 SSH 隧道连接", "Connect SSH"), s)
+                                .child(pro_icon(ProIcon::Terminal, ICON_XS, s.on_primary))
+                                .on_press(cx, |wb, _, cx| {
+                                    let dest = wb.remote_infra_ui.ssh_dest_input.read(cx).value(cx).trim().to_owned();
+                                    let root = wb.remote_infra_ui.ssh_root_input.read(cx).value(cx).trim().to_owned();
+                                    let label = wb.remote_infra_ui.ssh_label_input.read(cx).value(cx).trim().to_owned();
+                                    if dest.is_empty() {
+                                        wb.notify_warning(wb.ui_locale.pick("请输入 SSH 目标主机", "Enter SSH destination"), cx);
+                                        return;
+                                    }
+                                    wb.bridge.send(KarCommand::RemoteInfra(RemoteInfraAction::ConnectSsh {
+                                        destination: dest,
+                                        port: None,
+                                        remote_root: if root.is_empty() { "~".into() } else { root },
+                                        label: (!label.is_empty()).then_some(label),
+                                    }));
+                                }),
+                        ),
+                ),
+        );
+
+        // Active SSH sessions
+        if !infra.ssh_sessions.is_empty() {
+            let mut active_card = card_box(s).flex().flex_col();
+            for (idx, sess) in infra.ssh_sessions.iter().enumerate() {
+                if idx > 0 {
+                    active_card = active_card.child(settings_divider(s));
+                }
+                let sid = sess.id;
+                let url = sess.local_url.clone();
+                active_card = active_card.child(
+                    div()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(s.font_size(FS_UI))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(s.ink)
+                                                .child(sess.label.clone().unwrap_or_else(|| sess.destination.clone())),
+                                        )
+                                        .child(pro_badge(sess.status.clone(), ProTone::Green, true, cx)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font(cx))
+                                        .text_size(s.font_size(FS_META))
+                                        .text_color(s.muted)
+                                        .child(format!("{} · {} → {}", sess.destination, sess.remote_root, sess.local_url)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    soft_button_sm(("ssh-copy", idx), loc.pick("复制地址", "Copy URL"), s)
+                                        .on_press(cx, move |wb, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                                            wb.notify_toast(wb.ui_locale.pick("已复制 SSH 本地转发地址", "Copied tunnel URL"), cx);
+                                        }),
+                                )
+                                .child(
+                                    danger_button_sm(("ssh-disc", idx), loc.pick("断开", "Disconnect"), s)
+                                        .on_press(cx, move |wb, _, _| {
+                                            wb.bridge.send(KarCommand::RemoteInfra(
+                                                RemoteInfraAction::DisconnectSsh { session_id: sid },
+                                            ));
+                                        }),
+                                ),
+                        ),
+                );
+            }
+            col = col.child(
+                div()
+                    .child(settings_section_title(loc.pick("已建立的 SSH 远端工作区", "Active SSH Tunnels"), s))
+                    .child(active_card),
+            );
+        }
+
+        // Discovered ~/.ssh/config hosts
+        let mut hosts_card = card_box(s).flex().flex_col();
+        if infra.ssh_hosts.is_empty() {
+            hosts_card = hosts_card.child(
+                div()
+                    .p(px(16.))
+                    .text_size(s.font_size(FS_META))
+                    .text_color(s.muted)
+                    .child(loc.pick(
+                        "未在 ~/.ssh/config 中发现预设主机，可直接在上方表单输入 user@host 连接。",
+                        "No preset hosts discovered in ~/.ssh/config. Enter user@host above.",
+                    )),
+            );
+        } else {
+            for (idx, host) in infra.ssh_hosts.iter().enumerate() {
+                if idx > 0 {
+                    hosts_card = hosts_card.child(settings_divider(s));
+                }
+                let alias = host.alias.clone();
+                let alias_probe = host.alias.clone();
+                let detail = format!(
+                    "{}{}{}",
+                    host.user.as_deref().map(|u| format!("{u}@")).unwrap_or_default(),
+                    host.hostname.as_deref().unwrap_or(&host.alias),
+                    host.port.map(|p| format!(":{p}")).unwrap_or_default()
+                );
+                hosts_card = hosts_card.child(
+                    div()
+                        .px(px(16.))
+                        .py(px(10.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(s.font_size(FS_CONTROL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(s.ink)
+                                        .child(host.alias.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font(cx))
+                                        .text_size(s.font_size(FS_META))
+                                        .text_color(s.muted)
+                                        .child(detail),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    soft_button_sm(("ssh-fill", idx), loc.pick("填入表单", "Use"), s)
+                                        .on_press(cx, move |wb, window, cx| {
+                                            wb.remote_infra_ui
+                                                .ssh_dest_input
+                                                .update(cx, |f, cx| f.set_value(alias.clone(), window, cx));
+                                            cx.notify();
+                                        }),
+                                )
+                                .child(
+                                    soft_button_sm(("ssh-probe-row", idx), loc.pick("探测", "Probe"), s)
+                                        .on_press(cx, move |wb, _, _| {
+                                            wb.bridge.send(KarCommand::RemoteInfra(
+                                                RemoteInfraAction::ProbeSsh {
+                                                    destination: alias_probe.clone(),
+                                                    port: None,
+                                                },
+                                            ));
+                                        }),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        col.child(
+            div()
+                .child(settings_section_title(loc.pick("~/.ssh/config 已发现主机", "Discovered ~/.ssh/config Hosts"), s))
+                .child(hosts_card),
+        )
+    }
+
+    // ── Tailscale Mesh & Cloudflared Managed Relay ───────────────────────────
+
+    fn render_remote_tailscale_tunnel_tab(
+        &mut self,
+        s: &StudioPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let loc = self.ui_locale;
+        let ts = self.remote_infra.tailscale.clone();
+        let relay = self.remote_infra.relay.clone();
+        let listening_port: Option<u16> = self
+            .remote_telemetry
+            .listen_url
+            .as_deref()
+            .and_then(|u| url::Url::parse(u).ok())
+            .and_then(|u| u.port());
+
+        let mut col = div().flex().flex_col().gap(px(16.));
+
+        // Tailscale Card
+        let mut ts_card = card_box(s)
+            .w_full()
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(s.font_size(FS_UI))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(s.ink)
+                                    .child("Tailscale Mesh & HTTPS Serve"),
+                            )
+                            .child(pro_badge(
+                                if ts.online {
+                                    loc.pick("在线", "Online")
+                                } else if ts.installed {
+                                    loc.pick("未连接", "Offline")
+                                } else {
+                                    loc.pick("未安装", "Not installed")
+                                },
+                                if ts.online { ProTone::Green } else { ProTone::Neutral },
+                                true,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        primary_button_sm("ts-serve-btn", loc.pick("一键启用 Tailscale HTTPS Serve", "Enable Tailscale Serve"), s)
+                            .disabled(!ts.online)
+                            .on_press(cx, move |wb, _, cx| {
+                                let Some(port) = listening_port else {
+                                    wb.notify_warning(
+                                        wb.ui_locale.pick("请先在「手机扫码派活」中开启本机共享监听端口", "Start local sharing first"),
+                                        cx,
+                                    );
+                                    return;
+                                };
+                                wb.bridge.send(KarCommand::RemoteInfra(
+                                    RemoteInfraAction::ConfigureTailscaleServe {
+                                        local_port: port,
+                                        https_port: Some(443),
+                                    },
+                                ));
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .font_family(mono_font(cx))
+                    .text_size(s.font_size(FS_META))
+                    .text_color(s.muted)
+                    .child(format!(
+                        "Tailnet: {}  ·  MagicDNS: {}  ·  IPs: {}",
+                        ts.tailnet_name.as_deref().unwrap_or("—"),
+                        ts.magic_dns_name.as_deref().unwrap_or("—"),
+                        if ts.tailscale_ips.is_empty() {
+                            "—".into()
+                        } else {
+                            ts.tailscale_ips.join(", ")
+                        }
+                    )),
+            );
+
+        for (idx, ep) in ts.https_endpoints.iter().enumerate() {
+            let remote_ep = format!("{}/remote", ep.trim_end_matches('/'));
+            ts_card = ts_card.child(
+                sub_card_box(s)
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .font_family(mono_font(cx))
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.ink)
+                            .child(remote_ep.clone()),
+                    )
+                    .child(
+                        soft_button_sm(("ts-ep-copy", idx), loc.pick("复制手机访问链接", "Copy /remote"), s)
+                            .on_press(cx, move |wb, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(remote_ep.clone()));
+                                wb.notify_toast(wb.ui_locale.pick("已复制 Tailscale HTTPS 手机访问地址", "Copied Tailscale HTTPS URL"), cx);
+                            }),
+                    ),
+            );
+        }
+        col = col.child(ts_card);
+
+        // Cloudflared & Connect Relay Card
+        col = col.child(
+            card_box(s)
+                .w_full()
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(s.font_size(FS_UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(s.ink)
+                                        .child(loc.pick("Cloudflared 受管隧道与公网中继", "Cloudflared Tunnel & Public Relay")),
+                                )
+                                .child(pro_badge(
+                                    if relay.tunnel_connected {
+                                        loc.pick("隧道已连通", "Connected")
+                                    } else if relay.installed {
+                                        loc.pick("已安装", "Installed")
+                                    } else {
+                                        loc.pick("未安装", "Not installed")
+                                    },
+                                    if relay.tunnel_connected {
+                                        ProTone::Green
+                                    } else if relay.installed {
+                                        ProTone::Blue
+                                    } else {
+                                        ProTone::Neutral
+                                    },
+                                    true,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            outline_button("relay-install-cf", loc.pick("安装/检查 cloudflared", "Install cloudflared"), s)
+                                .on_press(cx, |wb, _, _| {
+                                    wb.bridge.send(KarCommand::RemoteInfra(
+                                        RemoteInfraAction::InstallRelayClient,
+                                    ));
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font(cx))
+                        .text_size(s.font_size(FS_META))
+                        .text_color(s.muted)
+                        .child(format!(
+                            "cloudflared: {}  ·  状态: {}  ·  中继: {}",
+                            relay.version.as_deref().unwrap_or("—"),
+                            relay.tunnel_state,
+                            relay.relay_url.as_deref().unwrap_or("未绑定")
+                        )),
+                )
+                .child(self.remote_infra_ui.relay_url_input.clone())
+                .child(self.remote_infra_ui.relay_token_input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .when(relay.relay_linked, |r| {
+                            r.child(
+                                danger_button_sm("relay-unlink", loc.pick("解绑中继", "Unlink"), s)
+                                    .on_press(cx, |wb, _, _| {
+                                        wb.bridge.send(KarCommand::RemoteInfra(
+                                            RemoteInfraAction::UnlinkConnectRelay,
+                                        ));
+                                    }),
+                            )
+                        })
+                        .child(
+                            primary_button_sm("relay-save-cfg", loc.pick("保存公网中继配置", "Save Relay Config"), s)
+                                .on_press(cx, |wb, _, cx| {
+                                    let url = wb.remote_infra_ui.relay_url_input.read(cx).value(cx).trim().to_owned();
+                                    let tok = wb.remote_infra_ui.relay_token_input.read(cx).value(cx).trim().to_owned();
+                                    if url.is_empty() {
+                                        wb.notify_warning(wb.ui_locale.pick("请输入中继服务 URL", "Enter relay URL"), cx);
+                                        return;
+                                    }
+                                    wb.bridge.send(KarCommand::RemoteInfra(
+                                        RemoteInfraAction::ConfigureConnectRelay {
+                                            relay_url: url,
+                                            connector_token: (!tok.is_empty()).then_some(tok),
+                                        },
+                                    ));
+                                }),
+                        ),
+                ),
+        );
+
+        col
+    }
+
+    // ── Cross-Machine Peer Kar Environment Links ─────────────────────────────
+
+    fn render_remote_peers_tab(
+        &mut self,
+        s: &StudioPalette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let loc = self.ui_locale;
+        let infra = self.remote_infra.clone();
+        let mut col = div().flex().flex_col().gap(px(16.));
+
+        // Mint credential on THIS machine
+        col = col.child(
+            card_box(s)
+                .w_full()
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(s.font_size(FS_UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(s.ink)
+                                        .child(loc.pick("让其他 Kar / Kwork 主机连接本机", "Accept Peer Kar Links")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(s.font_size(FS_META))
+                                        .text_color(s.muted)
+                                        .child(loc.pick(
+                                            "签发 5 分钟一次性 Peer-Link 凭证，供另一台机器配对并跨机委派 Agent 任务（/peer/mcp & kar_delegate_task）。",
+                                            "Mint a 5-minute peer-link credential so another Kwork/Kar machine can pair and delegate tasks here.",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            primary_button_sm("peer-mint-token", loc.pick("签发互连凭证", "Mint Peer Token"), s)
+                                .child(pro_icon(ProIcon::KeyLock, ICON_XS, s.on_primary))
+                                .on_press(cx, |wb, _, _| {
+                                    wb.bridge.send(KarCommand::RemoteInfra(
+                                        RemoteInfraAction::MintPeerPairingToken {
+                                            label: wb.agent_space.owner_name(),
+                                        },
+                                    ));
+                                }),
+                        ),
+                )
+                .when_some(infra.minted_peer_token.clone(), |c, tok| {
+                    let copy_tok = tok.clone();
+                    c.child(
+                        sub_card_box(s)
+                            .px(px(12.))
+                            .py(px(8.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono_font(cx))
+                                    .text_size(s.font_size(FS_META))
+                                    .text_color(s.ink)
+                                    .child(tok),
+                            )
+                            .child(
+                                soft_button_sm("peer-copy-tok", loc.pick("复制凭证", "Copy"), s)
+                                    .on_press(cx, move |wb, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(copy_tok.clone()));
+                                        wb.notify_toast(wb.ui_locale.pick("已复制 Peer 互连凭证", "Copied peer token"), cx);
+                                    }),
+                            ),
+                    )
+                }),
+        );
+
+        // Pair with a remote Kar host
+        col = col.child(
+            card_box(s)
+                .w_full()
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(s.font_size(FS_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(s.ink)
+                        .child(loc.pick("配对远端 Kar / Kwork 主机", "Pair Remote Peer Host")),
+                )
+                .child(self.remote_infra_ui.peer_url_input.clone())
+                .child(self.remote_infra_ui.peer_cred_input.clone())
+                .child(
+                    div().flex().justify_end().child(
+                        primary_button_sm("peer-link-submit", loc.pick("建立 Peer 互连", "Link Peer Host"), s)
+                            .child(pro_icon(ProIcon::Link, ICON_XS, s.on_primary))
+                            .on_press(cx, |wb, window, cx| {
+                                let url = wb.remote_infra_ui.peer_url_input.read(cx).value(cx).trim().to_owned();
+                                let cred = wb.remote_infra_ui.peer_cred_input.read(cx).value(cx).trim().to_owned();
+                                if url.is_empty() || cred.is_empty() {
+                                    wb.notify_warning(wb.ui_locale.pick("请输入远端地址和配对凭证", "Enter remote URL and credential"), cx);
+                                    return;
+                                }
+                                wb.bridge.send(KarCommand::RemoteInfra(
+                                    RemoteInfraAction::CreatePeerLink {
+                                        url,
+                                        credential: cred,
+                                    },
+                                ));
+                                wb.remote_infra_ui
+                                    .peer_cred_input
+                                    .update(cx, |f, cx| f.set_value("", window, cx));
+                            }),
+                    ),
+                ),
+        );
+
+        // Linked peer hosts list
+        let mut list_card = card_box(s).flex().flex_col();
+        if infra.peer_links.is_empty() {
+            list_card = list_card.child(
+                div()
+                    .p(px(16.))
+                    .text_size(s.font_size(FS_META))
+                    .text_color(s.muted)
+                    .child(loc.pick("尚未配对远端 Peer 主机。", "No linked peer environments yet.")),
+            );
+        } else {
+            for (idx, p) in infra.peer_links.iter().enumerate() {
+                if idx > 0 {
+                    list_card = list_card.child(settings_divider(s));
+                }
+                let pid = p.environment_id;
+                list_card = list_card.child(
+                    div()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(s.font_size(FS_UI))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(s.ink)
+                                                .child(p.label.clone()),
+                                        )
+                                        .child(pro_badge(
+                                            if p.reachable {
+                                                loc.pick("已连通", "Reachable")
+                                            } else {
+                                                loc.pick("离线", "Offline")
+                                            },
+                                            if p.reachable { ProTone::Green } else { ProTone::Red },
+                                            true,
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font(cx))
+                                        .text_size(s.font_size(FS_META))
+                                        .text_color(s.muted)
+                                        .child(p.origin.clone()),
+                                ),
+                        )
+                        .child(
+                            danger_button_sm(("peer-unlink", idx), loc.pick("移除", "Unlink"), s)
+                                .on_press(cx, move |wb, _, _| {
+                                    wb.bridge.send(KarCommand::RemoteInfra(
+                                        RemoteInfraAction::RemovePeerLink {
+                                            environment_id: pid,
+                                        },
+                                    ));
+                                }),
+                        ),
+                );
+            }
+        }
+
+        col.child(
+            div()
+                .child(settings_section_title(loc.pick("已互连的远端 Kar 环境", "Linked Peer Environments"), s))
+                .child(list_card),
+        )
     }
 }
 

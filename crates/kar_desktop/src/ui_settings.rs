@@ -276,9 +276,9 @@ const SETTINGS_DEEP_INDEX: &[DeepSettingItem] = &[
     },
     DeepSettingItem {
         tab: SettingsTab::Remote,
-        title_zh: "局域网扫码配对二维码、多远端环境与限时访客分享链接",
-        title_en: "LAN QR pairing, saved environments & guest web share links",
-        keywords: "remote pair qr lan share guest 远端 配对 二维码 局域网 访客 分享",
+        title_zh: "手机双向派活二维码、SSH 开发机、Tailscale、Cloudflared 隧道与跨机 Peer 互连",
+        title_en: "Mobile /remote QR pairing, SSH hosts, Tailscale, Cloudflared tunnel & Peer links",
+        keywords: "remote pair qr lan share guest ssh tailscale cloudflared tunnel relay peer mobile 远端 配对 二维码 局域网 访客 分享 手机 隧道 跨机",
     },
     DeepSettingItem {
         tab: SettingsTab::Logs,
@@ -369,6 +369,11 @@ impl KarWorkbench {
                     self.detected_dev_ports =
                         crate::forge_devices_voice::probe_local_dev_ports(&[]);
                 }
+            }
+            SettingsTab::Remote => {
+                self.bridge.send(KarCommand::RemoteInfra(
+                    crate::kar_bridge::RemoteInfraAction::RefreshAll,
+                ));
             }
             _ => {}
         }

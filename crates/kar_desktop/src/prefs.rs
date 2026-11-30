@@ -932,6 +932,14 @@ pub const KEYBINDING_COMMANDS: &[KeybindingDef] = &[
         default_chord: "cmd+j",
     },
     KeybindingDef {
+        id: "view.open_agent_space",
+        category_zh: "面板与布局",
+        category_en: "Panels & Layout",
+        label_zh: "打开智能体空间（看板 / 编排小队 / 智能体池 / 渠道）",
+        label_en: "Open Agent Space (Board, Squads, Pool & Channels)",
+        default_chord: "cmd+shift+s",
+    },
+    KeybindingDef {
         id: "view.open_inbox",
         category_zh: "面板与布局",
         category_en: "Panels & Layout",

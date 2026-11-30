@@ -6,6 +6,7 @@
 
 extern crate gpui_kit as gpui;
 
+pub mod agent_space;
 mod aster;
 pub mod brief;
 pub mod client_store;
@@ -25,10 +26,12 @@ pub mod pty_terminal;
 pub mod qr;
 pub mod registry;
 pub mod remote_link;
+mod remote_web;
 pub mod schedules;
 pub mod studio_hub;
 pub mod types;
 pub mod turn_review;
+pub mod ui_agent_space;
 pub mod ui_agents;
 pub mod ui_brief;
 pub mod ui_browser;

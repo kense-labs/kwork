@@ -11,11 +11,12 @@ use kui::{
 };
 
 use crate::{
+    kar_bridge::KarCommand,
     studio_hub::{
         InventoryTab, localized_command_description, localized_skill_presentation,
         localized_tool_presentation,
     },
-    ui_motion::{Tactile, icon_button_sm, pulse_beacon, soft_button_sm},
+    ui_motion::{Tactile, icon_button_sm, primary_button_sm, pulse_beacon, soft_button_sm},
     ui_primitives::{
         CTRL_H, FS_CONTROL, FS_META, FS_TAG, FS_UI, R_PILL, SkillCardGlyph,
         StudioPalette, card_box, mono_font, search_input_box, settings_page_shell, tnum_features,
@@ -100,16 +101,35 @@ impl KarWorkbench {
             .flex_wrap()
             .child(tabs_row)
             .child(
-                search_input_box(
-                    "skills-search-box",
-                    self.skills_search_editor.clone(),
-                    self.skills_search_editor.read(cx).focus.is_focused(window),
-                    true,
-                    s,
-                )
-                .flex_1()
-                .min_w(px(140.))
-                .max_w(px(216.)),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        search_input_box(
+                            "skills-search-box",
+                            self.skills_search_editor.clone(),
+                            self.skills_search_editor.read(cx).focus.is_focused(window),
+                            true,
+                            s,
+                        )
+                        .flex_1()
+                        .min_w(px(140.))
+                        .max_w(px(216.)),
+                    )
+                    .child(
+                        primary_button_sm(
+                            "skills-compound-new",
+                            loc.pick("沉淀 SKILL.md", "New SKILL.md"),
+                            s,
+                        )
+                        .child(pro_icon(ProIcon::Plus, 12., s.on_primary))
+                        .on_press(cx, |wb, _, cx| {
+                            wb.agent_space_ui.skill_drawer_open =
+                                !wb.agent_space_ui.skill_drawer_open;
+                            cx.notify();
+                        }),
+                    ),
             );
 
         let show_skills = matches!(
@@ -191,6 +211,67 @@ impl KarWorkbench {
 
         let mut matched = 0usize;
         let mut body = settings_page_shell();
+
+        if self.agent_space_ui.skill_drawer_open {
+            body = body.child(
+                card_box(s)
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(s.font_size(FS_UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(s.ink)
+                            .child(loc.pick(
+                                "沉淀可复用团队技能（写入 .agents/skills/<slug>/SKILL.md）",
+                                "Compound Team Skill (.agents/skills/<slug>/SKILL.md)",
+                            )),
+                    )
+                    .child(self.agent_space_ui.skill_name_input.clone())
+                    .child(self.agent_space_ui.skill_desc_input.clone())
+                    .child(self.agent_space_ui.skill_body_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                soft_button_sm("skills-compound-cancel", loc.pick("取消", "Cancel"), s)
+                                    .on_press(cx, |wb, _, cx| {
+                                        wb.agent_space_ui.skill_drawer_open = false;
+                                        cx.notify();
+                                    }),
+                            )
+                            .child(
+                                primary_button_sm(
+                                    "skills-compound-save",
+                                    loc.pick("保存为 SKILL.md 并同步到空间", "Save SKILL.md"),
+                                    s,
+                                )
+                                .on_press(cx, |wb, window, cx| {
+                                    let name = wb.agent_space_ui.skill_name_input.read(cx).value(cx).to_string();
+                                    let desc = wb.agent_space_ui.skill_desc_input.read(cx).value(cx).to_string();
+                                    let body = wb.agent_space_ui.skill_body_input.read(cx).value(cx).to_string();
+                                    let ws = wb.effective_workspace_dir();
+                                    wb.bridge.send(KarCommand::CompoundSkill {
+                                        issue_id: None,
+                                        workspace: ws,
+                                        name,
+                                        description: desc,
+                                        playbook_body: body,
+                                    });
+                                    wb.agent_space_ui.skill_name_input.update(cx, |f, cx| f.set_value("", window, cx));
+                                    wb.agent_space_ui.skill_desc_input.update(cx, |f, cx| f.set_value("", window, cx));
+                                    wb.agent_space_ui.skill_body_input.update(cx, |f, cx| f.set_value("", window, cx));
+                                    wb.agent_space_ui.skill_drawer_open = false;
+                                    cx.notify();
+                                }),
+                            ),
+                    ),
+            );
+        }
 
         // ── Section 1: MCP Servers (`integrations.rs` Sculpted Cards) ────────
         if show_mcp {
