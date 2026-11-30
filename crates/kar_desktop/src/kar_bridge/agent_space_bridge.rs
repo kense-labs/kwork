@@ -763,7 +763,7 @@ pub(super) fn spawn_compound_skill(
                     path: path.clone(),
                 });
                 let _ = evt_tx.send_blocking(KarBridgeEvent::ToastMessage {
-                    text: format!("已沉淀团队技能 `{slug}` → {}", path.display()),
+                    text: format!("已保存团队经验「{name}」至共享经验库"),
                     warning: false,
                 });
             }

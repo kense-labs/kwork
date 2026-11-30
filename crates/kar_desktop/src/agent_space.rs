@@ -350,6 +350,192 @@ impl IssueColumn {
     pub fn is_done(self) -> bool {
         matches!(self, Self::Done)
     }
+
+    pub fn focus_lane(self) -> FocusLane {
+        match self {
+            Self::InReview | Self::Blocked => FocusLane::NeedsYou,
+            Self::InProgress | Self::Queued => FocusLane::Active,
+            Self::Backlog => FocusLane::UpNext,
+            Self::Done => FocusLane::Delivered,
+        }
+    }
+}
+
+/// Calm 4-lane human-centric collaboration lanes so non-AI teammates never have to decipher
+/// 6 engineering workflow columns (power users can still toggle the full 6-column view anytime).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusLane {
+    NeedsYou,
+    Active,
+    UpNext,
+    Delivered,
+}
+
+impl FocusLane {
+    pub const ALL: [Self; 4] = [
+        Self::NeedsYou,
+        Self::Active,
+        Self::UpNext,
+        Self::Delivered,
+    ];
+
+    pub fn label(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::NeedsYou, true) => "待我拍板",
+            (Self::NeedsYou, false) => "Needs You",
+            (Self::Active, true) => "正在推进",
+            (Self::Active, false) => "In Progress",
+            (Self::UpNext, true) => "计划中",
+            (Self::UpNext, false) => "Up Next",
+            (Self::Delivered, true) => "已交付",
+            (Self::Delivered, false) => "Delivered",
+        }
+    }
+
+    pub fn subtitle(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::NeedsYou, true) => "成果已好或需补充信息",
+            (Self::NeedsYou, false) => "Ready for your decision",
+            (Self::Active, true) => "团队正在处理或接力",
+            (Self::Active, false) => "Team is working on these",
+            (Self::UpNext, true) => "随时可点击开始推进",
+            (Self::UpNext, false) => "Ready to start anytime",
+            (Self::Delivered, true) => "已验收，可存为团队经验",
+            (Self::Delivered, false) => "Approved & ready to save",
+        }
+    }
+
+    pub fn empty_hint(self, zh: bool) -> &'static str {
+        match (self, zh) {
+            (Self::NeedsYou, true) => "暂无需要你拍板的事项",
+            (Self::NeedsYou, false) => "Nothing waiting on you",
+            (Self::Active, true) => "交代一件事，团队会立刻开工",
+            (Self::Active, false) => "Assign a task to get started",
+            (Self::UpNext, true) => "还没有排期的待办",
+            (Self::UpNext, false) => "No upcoming items yet",
+            (Self::Delivered, true) => "完成的成果会沉淀在这里",
+            (Self::Delivered, false) => "Completed work lands here",
+        }
+    }
+}
+
+/// Plain-language team persona (role title + helpful tagline) for AI assistants so non-technical
+/// teammates immediately know who is good at what without decoding CLI runtime IDs.
+pub fn friendly_agent_persona(runtime_id: &str, zh: bool) -> (&'static str, &'static str) {
+    match (runtime_id, zh) {
+        ("aster", true) => ("全能协作助理", "文档起草、计划拆解、文件整理与日常执行"),
+        ("aster", false) => ("General Copilot", "Drafting docs, organizing files & multi-step tasks"),
+        ("claude", true) => ("深度审校专家", "长文润色、逻辑把关、合同复核与细致审查"),
+        ("claude", false) => ("Review & Writing Lead", "Polished writing, critical review & careful synthesis"),
+        ("codex", true) => ("高效执行专家", "表格处理、脚本自动化、数据分析与代码实现"),
+        ("codex", false) => ("Execution Specialist", "Structured data, automation & rapid delivery"),
+        ("cursor", true) => ("产品与页面搭档", "界面打磨、原型迭代与跨文件协作"),
+        ("cursor", false) => ("Product & UI Partner", "Interface polish, prototyping & project edits"),
+        ("kimi", true) => ("长资料调研专家", "超长文档阅读、竞品对比与要点提炼"),
+        ("kimi", false) => ("Research Analyst", "Long-document reading, synthesis & market briefs"),
+        ("qwen", true) => ("中文方案与运营助手", "中文文案、活动方案、汇报材料与业务梳理"),
+        ("qwen", false) => ("Strategy & Content", "Campaign plans, briefs & business writing"),
+        (_, true) => ("智能协作伙伴", "协助团队拆解任务、整理交付并持续复盘"),
+        (_, false) => ("AI Teammate", "Helps break down goals, deliver drafts & improve"),
+    }
+}
+
+/// Natural-language intent routing result for the zero-friction "交代一件事" composer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SmartRouteRecommendation {
+    pub assignee: IssueAssignee,
+    pub display_label: String,
+    pub reason: String,
+    pub suggested_tag: String,
+}
+
+/// Persistent human-readable metadata for a compounded Team Playbook (`SKILL.md`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamPlaybookRecord {
+    pub slug: String,
+    pub title: String,
+    #[serde(default)]
+    pub when_to_use: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub source_issue_key: Option<String>,
+    #[serde(default)]
+    pub created_ms: u64,
+    #[serde(default)]
+    pub usage_count: u64,
+    #[serde(default = "default_true")]
+    pub apply_to_all: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimizationSuggestionKind {
+    FromRevision,
+    FromGreatDelivery,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimizationSuggestion {
+    pub issue_id: Uuid,
+    pub issue_key: String,
+    pub issue_title: String,
+    pub kind: OptimizationSuggestionKind,
+    pub headline: String,
+    pub lesson_preview: String,
+    pub draft_title: String,
+    pub draft_when: String,
+    pub draft_body: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TeamOptimizationPulse {
+    pub delivered_count: usize,
+    pub first_pass_count: usize,
+    pub first_pass_rate: f32,
+    pub total_revisions: u32,
+    pub playbooks_count: usize,
+    pub suggestions: Vec<OptimizationSuggestion>,
+}
+
+/// Curated one-click starter Team Playbooks so non-AI teams immediately feel continuous optimization.
+pub fn starter_team_playbooks(zh: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    if zh {
+        vec![
+            (
+                "汇报结论先行规范",
+                "撰写周报、方案、汇报 PPT 或总结材料时自动遵循",
+                "## 团队约定：结论先行\n- 开头先用 3 条要点给出核心结论与关键数据，不要长篇铺垫。\n- 对比项优先使用清晰表格呈现（现状 / 方案 / 预期收益 / 负责人）。\n- 结尾明确列出「需要你拍板的事项」和「下一步时间点」。",
+            ),
+            (
+                "会议纪要与行动项模板",
+                "整理会议录音、讨论纪要或项目同步时自动遵循",
+                "## 团队约定：会议纪要标准\n- 按「核心决议 → 行动项清单（事项 / 负责人 / 截止时间）→ 待确认风险」三段输出。\n- 剔除寒暄与重复口水话，每条行动项必须具体可执行。\n- 未达成一致的分歧点单独标红提醒。",
+            ),
+            (
+                "交付前自查清单",
+                "任何文档、方案或代码在提交人工拍板前自动自检",
+                "## 团队约定：交付前自查\n- 检查数据口径、日期、人名与链接是否准确无误。\n- 说明本次改动/产出的核心变化、已验证项以及仍需人工确认的风险点。\n- 若存在多种可行方案，给出推荐选项及一句理由，降低决策成本。",
+            ),
+        ]
+    } else {
+        vec![
+            (
+                "Executive Summary First",
+                "Apply whenever drafting reports, proposals, or slide decks",
+                "## Team Standard: Conclusion First\n- Start with 3 crisp bullets covering key takeaways and numbers.\n- Use clean comparison tables for options, trade-offs, and owners.\n- End with explicit Decisions Needed and Next Milestones.",
+            ),
+            (
+                "Actionable Meeting Notes",
+                "Apply when summarizing meetings, calls, or team syncs",
+                "## Team Standard: Meeting Notes\n- Structure into: Key Decisions -> Action Items (Owner + Due Date) -> Open Risks.\n- Strip filler chatter and keep every action concrete and assignable.",
+            ),
+            (
+                "Pre-Delivery Quality Check",
+                "Apply before submitting any deliverable for human approval",
+                "## Team Standard: Pre-Review Self-Check\n- Verify numbers, dates, links, and formatting consistency.\n- Summarize what changed, what was verified, and any open questions for fast sign-off.",
+            ),
+        ]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -503,6 +689,12 @@ pub struct SpaceIssue {
     pub last_output_summary: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub revision_count: u16,
+    #[serde(default)]
+    pub compounded_skill_slug: Option<String>,
+    #[serde(default)]
+    pub liked_by_human: bool,
     #[serde(default)]
     pub created_by: String,
     pub created_ms: u64,
@@ -758,6 +950,8 @@ pub struct AgentSpaceState {
     pub channels: Vec<ChannelConnector>,
     #[serde(default)]
     pub compounded_skills: Vec<String>,
+    #[serde(default)]
+    pub playbook_notes: Vec<TeamPlaybookRecord>,
 }
 
 fn default_space_name() -> String {
@@ -799,6 +993,7 @@ impl Default for AgentSpaceState {
             issues: Vec::new(),
             channels: Vec::new(),
             compounded_skills: Vec::new(),
+            playbook_notes: Vec::new(),
         };
         state.ensure_default_squads();
         state
@@ -874,15 +1069,31 @@ impl AgentSpaceState {
         if !self.squads.is_empty() {
             return;
         }
+        self.install_starter_teams();
+    }
+
+    /// Add ready-made non-technical + technical collaboration teams without duplicating existing ones.
+    pub fn install_starter_teams(&mut self) -> usize {
         let primary = self
             .agents
-            .first()
+            .iter()
+            .find(|a| a.status != AgentPoolStatus::Offline)
+            .or_else(|| self.agents.first())
             .map(|a| a.id.clone())
             .unwrap_or_else(|| "aster".into());
         let reviewer = self
             .agents
             .iter()
-            .find(|a| a.id == "claude" || a.id == "codex")
+            .find(|a| {
+                a.status != AgentPoolStatus::Offline
+                    && matches!(a.id.as_str(), "claude" | "codex" | "kimi")
+                    && a.id != primary
+            })
+            .or_else(|| {
+                self.agents
+                    .iter()
+                    .find(|a| matches!(a.id.as_str(), "claude" | "codex"))
+            })
             .map(|a| a.id.clone())
             .unwrap_or_else(|| primary.clone());
         let owner_ids: Vec<Uuid> = self
@@ -892,30 +1103,93 @@ impl AgentSpaceState {
             .map(|m| m.id)
             .collect();
 
-        self.squads.push(AgentSquad {
-            id: Uuid::new_v4(),
-            name: "研发交付小队 · Full-Stack Delivery".into(),
-            description: "实现智能体完成编码与测试后，自动交接给评审智能体做代码审查，最终进入人工 Review Gate。".into(),
-            leader_agent_id: primary.clone(),
-            stages: vec![
-                SquadStage {
-                    name: "编码与验证 · Implement".into(),
-                    agent_id: primary.clone(),
-                    instruction: "理解需求，修改代码并运行相关测试，输出清晰变更摘要。".into(),
-                    require_review_gate: false,
-                },
-                SquadStage {
-                    name: "交叉审查 · Review".into(),
-                    agent_id: reviewer,
-                    instruction: "检查上一阶段改动、边界条件、回归风险与代码风格，补充必要修复并总结评审结论。".into(),
-                    require_review_gate: true,
-                },
-            ],
-            human_reviewer_ids: owner_ids,
-            bound_skills: Vec::new(),
-            color_rgb: 0x4779e9,
-            total_handoffs: 0,
-        });
+        let templates = vec![
+            AgentSquad {
+                id: Uuid::new_v4(),
+                name: "文档与汇报团队".into(),
+                description: "适合周报、方案、PPT 大纲、会议纪要与对外文案：先由全能助理起草整理，再自动交给审校专家把关逻辑与表达，最后等你拍板。".into(),
+                leader_agent_id: primary.clone(),
+                stages: vec![
+                    SquadStage {
+                        name: "起草整理".into(),
+                        agent_id: primary.clone(),
+                        instruction: "理解业务目标与受众，产出结构清晰、结论先行的初稿文档或汇报大纲。".into(),
+                        require_review_gate: false,
+                    },
+                    SquadStage {
+                        name: "审校润色".into(),
+                        agent_id: reviewer.clone(),
+                        instruction: "站在决策者视角检查逻辑漏洞、数据一致性与表达精炼度，打磨最终版并给出关键决策摘要。".into(),
+                        require_review_gate: true,
+                    },
+                ],
+                human_reviewer_ids: owner_ids.clone(),
+                bound_skills: Vec::new(),
+                color_rgb: 0x0070d6,
+                total_handoffs: 0,
+            },
+            AgentSquad {
+                id: Uuid::new_v4(),
+                name: "调研与分析团队".into(),
+                description: "适合竞品调研、行业分析、数据表格梳理与风险排查：先深度收集整理资料，再提炼对比表格与可执行建议，最后交你确认。".into(),
+                leader_agent_id: primary.clone(),
+                stages: vec![
+                    SquadStage {
+                        name: "资料深挖".into(),
+                        agent_id: primary.clone(),
+                        instruction: "全面梳理相关文档、数据或公开信息，列出客观事实与关键差异点。".into(),
+                        require_review_gate: false,
+                    },
+                    SquadStage {
+                        name: "提炼结论".into(),
+                        agent_id: reviewer.clone(),
+                        instruction: "将原始资料提炼成清晰对比表格、核心结论与 2-3 条可落地的下一步建议。".into(),
+                        require_review_gate: true,
+                    },
+                ],
+                human_reviewer_ids: owner_ids.clone(),
+                bound_skills: Vec::new(),
+                color_rgb: 0x13b3a0,
+                total_handoffs: 0,
+            },
+            AgentSquad {
+                id: Uuid::new_v4(),
+                name: "研发交付团队".into(),
+                description: "适合功能开发、缺陷修复与重构：编码实现并跑通测试后，自动交接给审查专家复核边界条件与风险，最终等你拍板。".into(),
+                leader_agent_id: primary.clone(),
+                stages: vec![
+                    SquadStage {
+                        name: "编码验证".into(),
+                        agent_id: primary.clone(),
+                        instruction: "理解需求，修改代码并运行相关测试，输出清晰变更摘要。".into(),
+                        require_review_gate: false,
+                    },
+                    SquadStage {
+                        name: "交叉审查".into(),
+                        agent_id: reviewer,
+                        instruction: "检查上一阶段改动、边界条件、回归风险与代码风格，补充必要修复并总结评审结论。".into(),
+                        require_review_gate: true,
+                    },
+                ],
+                human_reviewer_ids: owner_ids,
+                bound_skills: Vec::new(),
+                color_rgb: 0x7c3aed,
+                total_handoffs: 0,
+            },
+        ];
+
+        let mut added = 0usize;
+        for tpl in templates {
+            let exists = self
+                .squads
+                .iter()
+                .any(|s| s.name == tpl.name || (tpl.name == "研发交付团队" && s.name.contains("研发交付")));
+            if !exists {
+                self.squads.push(tpl);
+                added += 1;
+            }
+        }
+        added
     }
 
     pub fn reconcile_active_counts(&mut self) {
@@ -976,18 +1250,44 @@ impl AgentSpaceState {
                 });
             }
         }
-        // Re-bind default squad leader if an actual ready agent exists
+        // Re-bind starter squad stages if an actual ready agent exists
         if let Some(best) = self
             .agents
             .iter()
             .find(|a| a.status != AgentPoolStatus::Offline)
             .map(|a| a.id.clone())
-            && let Some(first_squad) = self.squads.first_mut()
-            && !self.agents.iter().any(|a| a.id == first_squad.leader_agent_id && a.status != AgentPoolStatus::Offline)
         {
-            first_squad.leader_agent_id = best.clone();
-            if let Some(stage0) = first_squad.stages.first_mut() {
-                stage0.agent_id = best;
+            let reviewer = self
+                .agents
+                .iter()
+                .find(|a| {
+                    a.status != AgentPoolStatus::Offline
+                        && matches!(a.id.as_str(), "claude" | "codex" | "kimi")
+                        && a.id != best
+                })
+                .map(|a| a.id.clone())
+                .unwrap_or_else(|| best.clone());
+            for sq in &mut self.squads {
+                if !self
+                    .agents
+                    .iter()
+                    .any(|a| a.id == sq.leader_agent_id && a.status != AgentPoolStatus::Offline)
+                {
+                    sq.leader_agent_id = best.clone();
+                }
+                for (idx, stage) in sq.stages.iter_mut().enumerate() {
+                    if !self
+                        .agents
+                        .iter()
+                        .any(|a| a.id == stage.agent_id && a.status != AgentPoolStatus::Offline)
+                    {
+                        stage.agent_id = if idx == 0 {
+                            best.clone()
+                        } else {
+                            reviewer.clone()
+                        };
+                    }
+                }
             }
         }
         self.reconcile_active_counts();
@@ -1163,6 +1463,9 @@ impl AgentSpaceState {
             retry_count: 0,
             last_output_summary: None,
             last_error: None,
+            revision_count: 0,
+            compounded_skill_slug: None,
+            liked_by_human: false,
             created_by: actor.to_owned(),
             created_ms: now,
             updated_ms: now,
@@ -1386,6 +1689,7 @@ impl AgentSpaceState {
             .find(|i| i.id == issue_id)
             .context("未找到对应任务")?;
         issue.column = IssueColumn::Queued;
+        issue.revision_count = issue.revision_count.saturating_add(1);
         issue.review_state = ReviewGateState::ChangesRequested {
             by: actor.to_owned(),
             note: note.to_owned(),
@@ -1395,13 +1699,13 @@ impl AgentSpaceState {
             id: Uuid::new_v4(),
             author: actor.to_owned(),
             is_agent: false,
-            body: format!("[Review 退回修改] {note}"),
+            body: format!("[修改意见] {note}"),
             created_ms: now,
         });
         issue.activity.push(IssueActivity {
             id: Uuid::new_v4(),
             actor: actor.to_owned(),
-            summary: "Review Gate 要求修改，已重新入队".into(),
+            summary: "提出修改意见，已交给团队继续优化".into(),
             created_ms: now,
         });
         issue.updated_ms = now;
@@ -1531,6 +1835,14 @@ impl AgentSpaceState {
         }
         for s in &squad_skills {
             all_skills.insert(s.clone());
+        }
+        for pb in &mut self.playbook_notes {
+            if pb.apply_to_all {
+                all_skills.insert(pb.slug.clone());
+            }
+            if all_skills.contains(&pb.slug) {
+                pb.usage_count = pb.usage_count.saturating_add(1);
+            }
         }
         let skill_context = load_bound_skill_playbooks(&workspace, &all_skills);
 
@@ -1696,14 +2008,14 @@ impl AgentSpaceState {
                 issue.activity.push(IssueActivity {
                     id: Uuid::new_v4(),
                     actor: runtime_display_name(agent_id),
-                    summary: "执行完成，已提交人工 Review Gate 待评审".into(),
+                    summary: "成果已做好，等待你拍板确认".into(),
                     created_ms: now,
                 });
                 notify_message = Some(format!(
-                    "[待评审] {} · {} 已由 {} 完成，等待你的 Review Gate 审批。\n摘要：{}",
+                    "[待拍板] {} · {} 已由 {} 做好，等你确认。\n摘要：{}",
                     issue.key,
                     issue.title,
-                    runtime_display_name(agent_id),
+                    friendly_agent_persona(agent_id, true).0,
                     truncate_chars(&summary, 280)
                 ));
             }
@@ -1773,15 +2085,25 @@ impl AgentSpaceState {
                 if title.trim().is_empty() {
                     bail!("任务标题不能为空");
                 }
+                let mut resolved_assignee = assignee;
+                let mut resolved_labels = labels;
+                if resolved_assignee == IssueAssignee::Unassigned {
+                    let combined = format!("{title} {description}");
+                    let rec = self.smart_route_intent(&combined, true);
+                    resolved_assignee = rec.assignee;
+                    if resolved_labels.is_empty() && !rec.suggested_tag.is_empty() {
+                        resolved_labels.push(rec.suggested_tag);
+                    }
+                }
                 let issue = self.create_issue(
                     title,
                     description,
                     priority,
-                    assignee,
+                    resolved_assignee,
                     MachineTarget::Local,
                     worktree_isolation,
                     Vec::new(),
-                    labels,
+                    resolved_labels,
                     actor,
                     source_channel,
                     Some(default_workspace.to_path_buf()),
@@ -1855,14 +2177,538 @@ impl AgentSpaceState {
             .filter(|i| i.column == IssueColumn::InProgress)
             .count()
     }
+
+    pub fn focus_lane_count(&self, lane: FocusLane) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.column.focus_lane() == lane)
+            .count()
+    }
+
+    /// Understand plain-language intent (Chinese or English) and route automatically to the
+    /// most suitable collaboration team or AI assistant, so non-AI teammates never need to guess models.
+    pub fn smart_route_intent(&self, raw_text: &str, zh: bool) -> SmartRouteRecommendation {
+        let lower = raw_text.trim().to_ascii_lowercase();
+        let has_any = |keys: &[&str]| keys.iter().any(|k| lower.contains(k));
+
+        let is_code = has_any(&[
+            "代码", "修复", "bug", "接口", "前端", "后端", "单测", "测试", "重构", "部署",
+            "api", "fix", "refactor", "test", "implement", "compile", "rust", "react", "css",
+            "sql", "pr", "commit", "开发", "报错", "崩溃",
+        ]);
+        let is_research = has_any(&[
+            "调研", "竞品", "分析", "行业", "市场", "对比", "趋势", "数据", "洞察", "资料",
+            "research", "competitor", "benchmark", "analysis", "market", "compare", "survey",
+        ]);
+        let is_docs = has_any(&[
+            "周报", "汇报", "方案", "纪要", "ppt", "幻灯片", "文档", "文案", "邮件", "合同",
+            "整理", "总结", "起草", "润色", "审批", "报告", "表格", "excel", "word", "slide",
+            "deck", "report", "doc", "email", "summary", "brief", "proposal", "review", "审校",
+        ]);
+
+        let find_squad = |keywords: &[&str]| -> Option<&AgentSquad> {
+            self.squads.iter().find(|sq| {
+                let hay = format!("{} {}", sq.name, sq.description).to_ascii_lowercase();
+                keywords.iter().any(|k| hay.contains(k))
+            })
+        };
+
+        if is_code
+            && let Some(sq) = find_squad(&["研发", "delivery", "开发", "code", "full-stack"])
+        {
+            return SmartRouteRecommendation {
+                assignee: IssueAssignee::Squad { squad_id: sq.id },
+                display_label: sq.name.clone(),
+                reason: if zh {
+                    "识别到研发类事项，将自动完成实现并交叉复核"
+                } else {
+                    "Matched engineering task — will implement & cross-review"
+                }
+                .into(),
+                suggested_tag: if zh { "研发交付" } else { "Engineering" }.into(),
+            };
+        }
+
+        if is_research
+            && let Some(sq) = find_squad(&["调研", "分析", "research", "analysis"])
+        {
+            return SmartRouteRecommendation {
+                assignee: IssueAssignee::Squad { squad_id: sq.id },
+                display_label: sq.name.clone(),
+                reason: if zh {
+                    "识别到调研分析事项，将自动深挖资料并提炼结论表"
+                } else {
+                    "Matched research task — will gather sources & synthesize"
+                }
+                .into(),
+                suggested_tag: if zh { "调研分析" } else { "Research" }.into(),
+            };
+        }
+
+        if is_docs
+            && let Some(sq) = find_squad(&["文档", "汇报", "content", "docs", "writing"])
+        {
+            return SmartRouteRecommendation {
+                assignee: IssueAssignee::Squad { squad_id: sq.id },
+                display_label: sq.name.clone(),
+                reason: if zh {
+                    "识别到文档/汇报事项，将先起草再自动审校润色"
+                } else {
+                    "Matched writing/deck task — will draft then polish"
+                }
+                .into(),
+                suggested_tag: if zh { "文档汇报" } else { "Docs" }.into(),
+            };
+        }
+
+        // Default: pick the best ready AI assistant (or first available team)
+        if let Some(agent) = self
+            .agents
+            .iter()
+            .find(|a| a.status != AgentPoolStatus::Offline && a.has_capacity())
+            .or_else(|| self.agents.iter().find(|a| a.status != AgentPoolStatus::Offline))
+            .or_else(|| self.agents.first())
+        {
+            let (role_title, _) = friendly_agent_persona(&agent.runtime_id, zh);
+            return SmartRouteRecommendation {
+                assignee: IssueAssignee::Agent {
+                    agent_id: agent.id.clone(),
+                },
+                display_label: format!("{role_title} ({})", agent.display_name),
+                reason: if zh {
+                    "智能匹配当前空闲的最强协作助理"
+                } else {
+                    "Auto-matched to your ready AI teammate"
+                }
+                .into(),
+                suggested_tag: if zh { "日常协作" } else { "General" }.into(),
+            };
+        }
+
+        if let Some(sq) = self.squads.first() {
+            return SmartRouteRecommendation {
+                assignee: IssueAssignee::Squad { squad_id: sq.id },
+                display_label: sq.name.clone(),
+                reason: if zh {
+                    "将交给默认协作团队接力推进"
+                } else {
+                    "Will route to your default collaboration team"
+                }
+                .into(),
+                suggested_tag: if zh { "团队协作" } else { "Team" }.into(),
+            };
+        }
+
+        SmartRouteRecommendation {
+            assignee: IssueAssignee::Unassigned,
+            display_label: if zh { "待指派" } else { "Unassigned" }.into(),
+            reason: if zh {
+                "先放入计划中，随时指定负责人"
+            } else {
+                "Saved to Up Next until assigned"
+            }
+            .into(),
+            suggested_tag: String::new(),
+        }
+    }
+
+    /// Record a newly compounded Team Playbook, link it to its origin issue, and optionally
+    /// auto-apply it across all AI teammates so the whole team immediately improves.
+    pub fn record_compounded_playbook(
+        &mut self,
+        slug: String,
+        title: String,
+        when_to_use: String,
+        summary: String,
+        source_issue_id: Option<Uuid>,
+        apply_to_all: bool,
+    ) {
+        let now = now_epoch_ms();
+        let owner = self.owner_name();
+        if !self.compounded_skills.contains(&slug) {
+            self.compounded_skills.push(slug.clone());
+        }
+        let source_issue_key = source_issue_id.and_then(|id| {
+            self.issues.iter_mut().find(|i| i.id == id).map(|issue| {
+                issue.compounded_skill_slug = Some(slug.clone());
+                issue.updated_ms = now;
+                issue.activity.push(IssueActivity {
+                    id: Uuid::new_v4(),
+                    actor: owner.clone(),
+                    summary: format!("已沉淀为团队经验「{title}」"),
+                    created_ms: now,
+                });
+                issue.key.clone()
+            })
+        });
+        if let Some(existing) = self.playbook_notes.iter_mut().find(|p| p.slug == slug) {
+            existing.title = title;
+            existing.when_to_use = when_to_use;
+            existing.summary = summary;
+            existing.apply_to_all = apply_to_all;
+        } else {
+            self.playbook_notes.insert(
+                0,
+                TeamPlaybookRecord {
+                    slug: slug.clone(),
+                    title,
+                    when_to_use,
+                    summary,
+                    source_issue_key,
+                    created_ms: now,
+                    usage_count: 0,
+                    apply_to_all,
+                },
+            );
+        }
+        if apply_to_all {
+            for agent in &mut self.agents {
+                if !agent.bound_skills.contains(&slug) {
+                    agent.bound_skills.push(slug.clone());
+                }
+            }
+        }
+    }
+
+    /// Compute the team's Continuous Optimization Pulse (first-pass quality rate + actionable
+    /// lessons automatically detected from revision feedback and great completed deliveries).
+    pub fn optimization_pulse(&self, zh: bool) -> TeamOptimizationPulse {
+        let delivered: Vec<&SpaceIssue> = self
+            .issues
+            .iter()
+            .filter(|i| i.column == IssueColumn::Done)
+            .collect();
+        let delivered_count = delivered.len();
+        let first_pass_count = delivered.iter().filter(|i| i.revision_count == 0).count();
+        let first_pass_rate = if delivered_count == 0 {
+            1.0
+        } else {
+            (first_pass_count as f32 / delivered_count as f32).clamp(0.0, 1.0)
+        };
+        let total_revisions: u32 = self.issues.iter().map(|i| u32::from(i.revision_count)).sum();
+        let playbooks_count = self
+            .playbook_notes
+            .len()
+            .max(self.compounded_skills.len());
+
+        let mut suggestions = Vec::new();
+        for issue in &self.issues {
+            if issue.compounded_skill_slug.is_some() {
+                continue;
+            }
+            if issue.revision_count > 0 {
+                let latest_feedback = issue
+                    .comments
+                    .iter()
+                    .rev()
+                    .find(|c| {
+                        !c.is_agent
+                            && (c.body.starts_with("[修改意见]")
+                                || c.body.starts_with("[Review 退回修改]"))
+                    })
+                    .map(|c| {
+                        c.body
+                            .trim_start_matches("[修改意见]")
+                            .trim_start_matches("[Review 退回修改]")
+                            .trim()
+                            .to_owned()
+                    })
+                    .unwrap_or_else(|| issue.title.clone());
+                let (draft_title, draft_when, draft_body) =
+                    draft_playbook_from_revision(issue, zh);
+                suggestions.push(OptimizationSuggestion {
+                    issue_id: issue.id,
+                    issue_key: issue.key.clone(),
+                    issue_title: issue.title.clone(),
+                    kind: OptimizationSuggestionKind::FromRevision,
+                    headline: if zh {
+                        format!(
+                            "从「{}」的 {} 次修改中提炼团队规范",
+                            truncate_chars(&issue.title, 26),
+                            issue.revision_count
+                        )
+                    } else {
+                        format!(
+                            "Turn {} revision(s) on \"{}\" into a team rule",
+                            issue.revision_count,
+                            truncate_chars(&issue.title, 26)
+                        )
+                    },
+                    lesson_preview: truncate_chars(&latest_feedback, 110),
+                    draft_title,
+                    draft_when,
+                    draft_body,
+                });
+            } else if issue.column == IssueColumn::Done
+                && issue
+                    .last_output_summary
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                let (draft_title, draft_when, draft_body) = draft_skill_from_issue(issue);
+                let clean_title = if zh {
+                    format!("{} · 标准做法", truncate_chars(&issue.title, 20))
+                } else {
+                    draft_title
+                };
+                suggestions.push(OptimizationSuggestion {
+                    issue_id: issue.id,
+                    issue_key: issue.key.clone(),
+                    issue_title: issue.title.clone(),
+                    kind: OptimizationSuggestionKind::FromGreatDelivery,
+                    headline: if zh {
+                        format!("把「{}」的优质做法存为团队经验", truncate_chars(&issue.title, 26))
+                    } else {
+                        format!(
+                            "Save \"{}\" as a reusable team playbook",
+                            truncate_chars(&issue.title, 26)
+                        )
+                    },
+                    lesson_preview: truncate_chars(
+                        issue.last_output_summary.as_deref().unwrap_or(""),
+                        110,
+                    ),
+                    draft_title: clean_title,
+                    draft_when,
+                    draft_body,
+                });
+            }
+            if suggestions.len() >= 4 {
+                break;
+            }
+        }
+
+        TeamOptimizationPulse {
+            delivered_count,
+            first_pass_count,
+            first_pass_rate,
+            total_revisions,
+            playbooks_count,
+            suggestions,
+        }
+    }
+
+    /// Populate 3 realistic, non-technical demo items (tagged `Demo`) so first-time users can
+    /// experience approval, smart routing, and continuous optimization in 10 seconds — and clear them anytime.
+    pub fn seed_friendly_demo_showcase(&mut self, zh: bool) -> usize {
+        if self.issues.iter().any(|i| i.labels.iter().any(|l| l == "示例" || l == "Demo")) {
+            return 0;
+        }
+        self.install_starter_teams();
+        let owner = self.owner_name();
+        let now = now_epoch_ms();
+        let demo_tag = if zh { "示例" } else { "Demo" }.to_owned();
+        let doc_sq = self
+            .squads
+            .first()
+            .map(|s| IssueAssignee::Squad { squad_id: s.id })
+            .unwrap_or(IssueAssignee::Unassigned);
+        let research_sq = self
+            .squads
+            .get(1)
+            .map(|s| IssueAssignee::Squad { squad_id: s.id })
+            .unwrap_or_else(|| doc_sq.clone());
+
+        // 1. Ready for decision (NeedsYou / InReview)
+        let i1 = self.create_issue(
+            if zh {
+                "整理本周项目进展并生成 6 页汇报 PPT 大纲"
+            } else {
+                "Prepare 6-slide weekly executive progress deck"
+            }
+            .into(),
+            if zh {
+                "面向管理层周会，突出关键交付、当前风险与需要拍板的资源事项。"
+            } else {
+                "For leadership sync: highlight key outcomes, blockers, and decisions needed."
+            }
+            .into(),
+            IssuePriority::High,
+            doc_sq.clone(),
+            MachineTarget::Local,
+            false,
+            vec![],
+            vec![demo_tag.clone(), if zh { "文档汇报" } else { "Docs" }.into()],
+            &owner,
+            None,
+            None,
+            false,
+        );
+        if let Some(it) = self.issues.iter_mut().find(|x| x.id == i1.id) {
+            it.column = IssueColumn::InReview;
+            it.current_stage_idx = 1;
+            let summary = if zh {
+                "已完成 6 页大纲并经审校润色：\n1. 核心结论：本周 3 项核心里程碑均按期交付，客户满意度升至 94%；\n2. 需拍板项：下周渠道投放预算分配方案（附 A/B 对比表）。"
+            } else {
+                "6-slide deck drafted & reviewed:\n1. Highlights: All 3 weekly milestones delivered on schedule (94% CSAT).\n2. Decision needed: Next week's channel budget split (Option A vs B table included)."
+            };
+            it.last_output_summary = Some(summary.into());
+            it.review_state = ReviewGateState::PendingReview {
+                summary: summary.into(),
+                requested_ms: now.saturating_sub(420_000),
+            };
+            it.updated_ms = now.saturating_sub(420_000);
+        }
+
+        // 2. Up Next (Backlog)
+        self.create_issue(
+            if zh {
+                "做一份主要竞品的功能与定价对比表"
+            } else {
+                "Compare top 3 competitors on features and pricing"
+            }
+            .into(),
+            if zh {
+                "整理团队协作场景、价格档位与目标客群差异，给出 3 条差异化建议。"
+            } else {
+                "Focus on team collaboration workflows, pricing tiers, and 3 differentiators."
+            }
+            .into(),
+            IssuePriority::Medium,
+            research_sq,
+            MachineTarget::Local,
+            false,
+            vec![],
+            vec![demo_tag.clone(), if zh { "调研分析" } else { "Research" }.into()],
+            &owner,
+            None,
+            None,
+            false,
+        );
+
+        // 3. Delivered with a real revision feedback note so Continuous Optimization shines immediately!
+        let i3 = self.create_issue(
+            if zh {
+                "整理产品周会纪要与行动项清单"
+            } else {
+                "Summarize weekly product sync & action items"
+            }
+            .into(),
+            if zh {
+                "提炼核心决议、负责人与截止时间，方便发到项目群里同步。"
+            } else {
+                "Extract key decisions, owners, and due dates ready to share with the team."
+            }
+            .into(),
+            IssuePriority::Medium,
+            doc_sq,
+            MachineTarget::Local,
+            false,
+            vec![],
+            vec![demo_tag, if zh { "文档汇报" } else { "Docs" }.into()],
+            &owner,
+            None,
+            None,
+            false,
+        );
+        if let Some(it) = self.issues.iter_mut().find(|x| x.id == i3.id) {
+            it.column = IssueColumn::Done;
+            it.revision_count = 1;
+            it.last_output_summary = Some(
+                if zh {
+                    "已按「3 条核心决议 → 行动项表（负责人/截止日期）→ 待确认风险」整理完毕。"
+                } else {
+                    "Organized into 3 Key Decisions -> Action Table (Owner / Due) -> Open Risks."
+                }
+                .into(),
+            );
+            it.comments.push(IssueComment {
+                id: Uuid::new_v4(),
+                author: owner.clone(),
+                is_agent: false,
+                body: if zh {
+                    "[修改意见] 开头请结论先行，先用 3 条要点概括核心决议，再列负责人与截止时间表"
+                } else {
+                    "[修改意见] Put 3 key decisions at the very top before the action-item table"
+                }
+                .into(),
+                created_ms: now.saturating_sub(3_600_000),
+            });
+            it.review_state = ReviewGateState::Approved {
+                by: owner,
+                at_ms: now.saturating_sub(1_800_000),
+            };
+            it.updated_ms = now.saturating_sub(1_800_000);
+        }
+        3
+    }
+
+    pub fn has_demo_issues(&self) -> bool {
+        self.issues
+            .iter()
+            .any(|i| i.labels.iter().any(|l| l == "示例" || l == "Demo"))
+    }
+
+    pub fn clear_demo_issues(&mut self) -> usize {
+        let before = self.issues.len();
+        self.issues
+            .retain(|i| !i.labels.iter().any(|l| l == "示例" || l == "Demo"));
+        self.reconcile_active_counts();
+        before.saturating_sub(self.issues.len())
+    }
+}
+
+/// Distill human revision feedback on an issue into a clear, readable Team Playbook so the same
+/// mistake never happens twice.
+pub fn draft_playbook_from_revision(issue: &SpaceIssue, zh: bool) -> (String, String, String) {
+    let notes: Vec<String> = issue
+        .comments
+        .iter()
+        .filter(|c| {
+            !c.is_agent
+                && (c.body.starts_with("[修改意见]") || c.body.starts_with("[Review 退回修改]"))
+        })
+        .map(|c| {
+            c.body
+                .trim_start_matches("[修改意见]")
+                .trim_start_matches("[Review 退回修改]")
+                .trim()
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let title = if zh {
+        format!("避坑指南 · {}", truncate_chars(&issue.title, 18))
+    } else {
+        format!("Quality rule - {}", truncate_chars(&issue.title, 24))
+    };
+    let when = if zh {
+        format!("处理类似「{}」的任务时自动遵守", truncate_chars(&issue.title, 28))
+    } else {
+        format!("Apply automatically to tasks similar to {}", issue.title)
+    };
+    let mut body = String::new();
+    if zh {
+        body.push_str("## 团队沉淀的改进要点\n");
+        if notes.is_empty() {
+            body.push_str(&format!("- 交付「{}」前务必二次核对关键细节与排版。\n", issue.title));
+        } else {
+            for note in &notes {
+                body.push_str(&format!("- 必须满足：{note}\n"));
+            }
+        }
+        if let Some(ref out) = issue.last_output_summary {
+            body.push_str("\n## 最终验收通过的参考结果\n");
+            body.push_str(&truncate_chars(out, 600));
+            body.push('\n');
+        }
+    } else {
+        body.push_str("## Team Lessons Learned\n");
+        for note in &notes {
+            body.push_str(&format!("- Always enforce: {note}\n"));
+        }
+    }
+    (title, when, body)
 }
 
 // ── Skills Compounding (`SKILL.md` Writer & Reader) ──────────────────────────
 
 pub fn sanitize_skill_slug(raw: &str) -> String {
+    let trimmed = raw.trim();
     let mut slug = String::new();
     let mut last_dash = false;
-    for ch in raw.trim().to_ascii_lowercase().chars() {
+    for ch in trimmed.to_ascii_lowercase().chars() {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch);
             last_dash = false;
@@ -1873,7 +2719,13 @@ pub fn sanitize_skill_slug(raw: &str) -> String {
     }
     let slug = slug.trim_matches('-').to_owned();
     if slug.is_empty() {
-        format!("skill-{}", &Uuid::new_v4().to_string()[..8])
+        // Deterministic FNV-1a hash so non-ASCII (e.g. Chinese) titles always map to the same slug
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in trimmed.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("playbook-{:08x}", (h & 0xffff_ffff) as u32)
     } else {
         slug
     }
@@ -2543,5 +3395,131 @@ mod tests {
         assert_eq!(loaded.issues.len(), 1);
         assert_eq!(loaded.issues[0].key, "KW-1");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn smart_route_intent_routes_docs_research_and_code_to_matching_teams() {
+        let mut state = AgentSpaceState::default();
+        assert_eq!(state.squads.len(), 3);
+        // Calling install_starter_teams again is idempotent
+        assert_eq!(state.install_starter_teams(), 0);
+
+        let doc_rec = state.smart_route_intent("帮我整理本周产品周报并出一份汇报 PPT 大纲", true);
+        assert!(doc_rec.display_label.contains("文档与汇报"));
+        assert_eq!(doc_rec.suggested_tag, "文档汇报");
+
+        let research_rec = state.smart_route_intent("做一份竞品定价调研和市场对比分析", true);
+        assert!(research_rec.display_label.contains("调研与分析"));
+        assert_eq!(research_rec.suggested_tag, "调研分析");
+
+        let code_rec = state.smart_route_intent("修复登录接口报错并补齐单元测试", true);
+        assert!(code_rec.display_label.contains("研发交付"));
+        assert_eq!(code_rec.suggested_tag, "研发交付");
+    }
+
+    #[test]
+    fn continuous_optimization_tracks_revisions_and_auto_injects_team_playbooks() {
+        let mut state = test_state();
+        let tmp = std::env::temp_dir().join(format!("kwork-opt-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let issue = state.create_issue(
+            "整理季度业务复盘".into(),
+            "需要给管理层汇报".into(),
+            IssuePriority::High,
+            IssueAssignee::Agent { agent_id: "codex".into() },
+            MachineTarget::Local,
+            false,
+            vec![],
+            vec![],
+            "Leon",
+            None,
+            Some(tmp.clone()),
+            true,
+        );
+        // Simulate first completion -> NeedsYou (InReview)
+        state.finish_issue_run(issue.id, "codex", true, "初稿已完成".into(), 500, 2000);
+        assert_eq!(state.focus_lane_count(FocusLane::NeedsYou), 1);
+
+        // Human requests revision -> increments revision_count
+        state
+            .request_changes(
+                issue.id,
+                "Leon",
+                SpaceRole::Owner,
+                "开头请结论先行，用 3 条要点概括核心数据".into(),
+            )
+            .unwrap();
+        let pulse = state.optimization_pulse(true);
+        assert_eq!(pulse.total_revisions, 1);
+        assert_eq!(pulse.suggestions.len(), 1);
+        assert_eq!(pulse.suggestions[0].kind, OptimizationSuggestionKind::FromRevision);
+        assert!(pulse.suggestions[0].lesson_preview.contains("结论先行"));
+
+        // Save suggestion as Team Playbook with apply_to_all = true
+        let sugg = pulse.suggestions[0].clone();
+        let (slug, path) = compound_skill_to_workspace(
+            &tmp,
+            &sugg.draft_title,
+            &sugg.draft_when,
+            &sugg.draft_body,
+        )
+        .unwrap();
+        assert!(path.is_file());
+        state.record_compounded_playbook(
+            slug.clone(),
+            sugg.draft_title,
+            sugg.draft_when,
+            sugg.lesson_preview,
+            Some(issue.id),
+            true,
+        );
+
+        // Next issue dispatched to ANY agent automatically inherits the new playbook!
+        let next = state.create_issue(
+            "整理月度增长汇报".into(),
+            "".into(),
+            IssuePriority::Medium,
+            IssueAssignee::Agent { agent_id: "claude".into() },
+            MachineTarget::Local,
+            false,
+            vec![],
+            vec![],
+            "Leon",
+            None,
+            Some(tmp.clone()),
+            true,
+        );
+        let plan = state.prepare_dispatch(next.id, &tmp, "Leon", SpaceRole::Owner).unwrap();
+        assert!(plan.prompt.contains("结论先行"));
+        assert_eq!(state.playbook_notes[0].usage_count, 1);
+
+        // Suggestion is cleared once compounded
+        let pulse_after = state.optimization_pulse(true);
+        assert!(pulse_after.suggestions.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn demo_showcase_seeds_and_clears_cleanly_and_chinese_slugs_are_deterministic() {
+        let s1 = sanitize_skill_slug("汇报结论先行规范");
+        let s2 = sanitize_skill_slug("汇报结论先行规范");
+        assert_eq!(s1, s2);
+        assert!(s1.starts_with("playbook-"));
+
+        let mut state = AgentSpaceState::default();
+        assert_eq!(state.seed_friendly_demo_showcase(true), 3);
+        assert!(state.has_demo_issues());
+        assert_eq!(state.focus_lane_count(FocusLane::NeedsYou), 1);
+        assert_eq!(state.focus_lane_count(FocusLane::UpNext), 1);
+        assert_eq!(state.focus_lane_count(FocusLane::Delivered), 1);
+        // Demo includes a past revision so Continuous Optimization lights up right away
+        assert!(!state.optimization_pulse(true).suggestions.is_empty());
+        // Idempotent seeding
+        assert_eq!(state.seed_friendly_demo_showcase(true), 0);
+        // Clean wipe
+        assert_eq!(state.clear_demo_issues(), 3);
+        assert!(!state.has_demo_issues());
     }
 }
