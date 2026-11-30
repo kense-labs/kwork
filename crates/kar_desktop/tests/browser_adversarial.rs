@@ -174,16 +174,28 @@ const VIDEO_PLAYER_HTML: &str = r#"<!doctype html>
   <title>Kwork In-Window Video Player</title>
   <style>
     html, body { margin: 0; padding: 16px; background: #0f172a; color: #f8fafc; }
-    #player { width: 480px; height: 270px; background: #020617; position: relative; }
+    #sticky-nav { position: fixed; top: 0; left: 0; right: 0; height: 48px; z-index: 2147483647; background: #ef4444; }
+    #player { width: 480px; height: 270px; background: #020617; position: relative; margin-top: 56px; }
     #player:fullscreen { background: rgb(12, 34, 56); }
     #vid { width: 100%; height: 100%; display: block; }
   </style>
 </head>
 <body>
+  <div id="sticky-nav">Sticky Navbar</div>
   <div id="player">
     <video id="vid" controls playsinline></video>
   </div>
+  <div id="shadow-host"></div>
   <iframe id="embed-frame" src="/video-iframe" allowfullscreen style="width:320px;height:180px;border:0;margin-top:12px;"></iframe>
+  <script>
+    (function() {
+      const host = document.getElementById('shadow-host');
+      if (host && host.attachShadow) {
+        const sr = host.attachShadow({ mode: 'open' });
+        sr.innerHTML = '<div id="shadow-player" style="width:320px;height:180px;background:#1e293b;"><video id="shadow-vid" playsinline></video></div>';
+      }
+    })();
+  </script>
 </body>
 </html>
 "#;
@@ -713,7 +725,7 @@ fn run_macos_adversarial_suite() {
                                 ));
                             }
                             let _ = wv.eval(
-                                "({ fsId: document.fullscreenElement ? document.fullscreenElement.id : '', w: document.getElementById('player').getBoundingClientRect().width, h: document.getElementById('player').getBoundingClientRect().height, bg: getComputedStyle(document.getElementById('player')).backgroundColor })",
+                                "({ fsId: document.fullscreenElement ? document.fullscreenElement.id : '', w: document.getElementById('player').getBoundingClientRect().width, h: document.getElementById('player').getBoundingClientRect().height, bg: getComputedStyle(document.getElementById('player')).backgroundColor, navVis: getComputedStyle(document.getElementById('sticky-nav')).visibility })",
                                 move |res| {
                                     let _ = fs_tx.try_send(res);
                                 },
@@ -729,13 +741,15 @@ fn run_macos_adversarial_suite() {
                         let pw = fv["w"].as_f64().unwrap_or(0.0);
                         let ph = fv["h"].as_f64().unwrap_or(0.0);
                         let bg = fv["bg"].as_str().unwrap_or("");
+                        let nav_vis = fv["navVis"].as_str().unwrap_or("");
                         if fs_id != "player"
                             || (pw - 1280.0).abs() > 2.0
                             || (ph - 820.0).abs() > 2.0
                             || !bg.contains("12, 34, 56")
+                            || nav_vis != "hidden"
                         {
                             ui_outcome = Err(format!(
-                                "In-Kwork fullscreen DOM/CSS mismatch: {fs_json}"
+                                "In-Kwork fullscreen DOM/CSS/TopLayer mismatch: {fs_json}"
                             ));
                         }
                     }
@@ -877,8 +891,189 @@ fn run_macos_adversarial_suite() {
                             win.draw(cx).clear(cx);
                         });
                         cx.background_executor()
-                            .timer(Duration::from_millis(50))
+                            .timer(Duration::from_millis(60))
                             .await;
+                        // Verify bidirectional iframe exit cleared child iframe's `fullscreenElement`!
+                        let (if_tx, if_rx) = async_channel::bounded::<String>(1);
+                        let _ = window.update(cx, |_, _, cx| {
+                            if let Some(wv) = wb_ui
+                                .read(cx)
+                                .browser
+                                .active_tab()
+                                .and_then(|t| t.webview.as_ref())
+                            {
+                                let _ = wv.eval(
+                                    "({ childFs: document.getElementById('embed-frame').contentDocument.fullscreenElement === null, navVis: getComputedStyle(document.getElementById('sticky-nav')).visibility })",
+                                    move |res| {
+                                        let _ = if_tx.try_send(res);
+                                    },
+                                );
+                            } else {
+                                let _ = if_tx.try_send(String::new());
+                            }
+                        });
+                        let if_json = if_rx.recv().await.unwrap_or_default();
+                        let if_v: Value = serde_json::from_str(&if_json).unwrap_or(Value::Null);
+                        if if_v["childFs"] != Value::Bool(true)
+                            || if_v["navVis"].as_str() != Some("visible")
+                        {
+                            ui_outcome = Err(format!(
+                                "Bidirectional iframe exit or sticky-nav restore failed: {if_json}"
+                            ));
+                        }
+                    }
+
+                    // 6) Shadow DOM Player Fullscreen + SPA Unmount Auto-Exit (MutationObserver safety!)
+                    if ui_outcome.is_ok() {
+                        let _ = window.update(cx, |_, win, cx| {
+                            if let Some(wv) = wb_ui
+                                .read(cx)
+                                .browser
+                                .active_tab()
+                                .and_then(|t| t.webview.as_ref())
+                            {
+                                let _ = wv.eval_fire_and_forget(
+                                    "document.getElementById('shadow-host').shadowRoot.getElementById('shadow-player').requestFullscreen()",
+                                );
+                            }
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                        });
+                        for _ in 0..10 {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(40))
+                                .await;
+                            let mut entered = false;
+                            let _ = window.update(cx, |_, win, cx| {
+                                win.refresh();
+                                win.draw(cx).clear(cx);
+                                entered = wb_ui.read(cx).is_browser_video_fullscreen();
+                            });
+                            if entered {
+                                break;
+                            }
+                        }
+                        let (sh_tx, sh_rx) = async_channel::bounded::<String>(1);
+                        let _ = window.update(cx, |_, win, cx| {
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                            let wb = wb_ui.read(cx);
+                            if !wb.is_browser_video_fullscreen() {
+                                ui_outcome =
+                                    Err("Shadow DOM video player failed to enter fullscreen!".into());
+                                let _ = sh_tx.try_send(String::new());
+                                return;
+                            }
+                            if let Some(wv) = wb.browser.active_tab().and_then(|t| t.webview.as_ref()) {
+                                let _ = wv.eval(
+                                    "({ srFs: document.getElementById('shadow-host').shadowRoot.fullscreenElement ? document.getElementById('shadow-host').shadowRoot.fullscreenElement.id : '', navVis: getComputedStyle(document.getElementById('sticky-nav')).visibility })",
+                                    move |res| {
+                                        let _ = sh_tx.try_send(res);
+                                    },
+                                );
+                            } else {
+                                let _ = sh_tx.try_send(String::new());
+                            }
+                        });
+                        let sh_json = sh_rx.recv().await.unwrap_or_default();
+                        if ui_outcome.is_ok() {
+                            let sv: Value = serde_json::from_str(&sh_json).unwrap_or(Value::Null);
+                            if sv["srFs"].as_str() != Some("shadow-player")
+                                || sv["navVis"].as_str() != Some("hidden")
+                            {
+                                ui_outcome = Err(format!(
+                                    "Shadow DOM fullscreen state mismatch: {sh_json}"
+                                ));
+                            }
+                        }
+                        // Unmount `#shadow-host` while fullscreen (simulates SPA route switch) -> MUST auto-exit!
+                        if ui_outcome.is_ok() {
+                            let _ = window.update(cx, |_, _, cx| {
+                                if let Some(wv) = wb_ui
+                                    .read(cx)
+                                    .browser
+                                    .active_tab()
+                                    .and_then(|t| t.webview.as_ref())
+                                {
+                                    let _ = wv.eval_fire_and_forget(
+                                        "document.getElementById('shadow-host').remove()",
+                                    );
+                                }
+                            });
+                            for _ in 0..10 {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(40))
+                                    .await;
+                                let mut exited = false;
+                                let _ = window.update(cx, |_, win, cx| {
+                                    win.refresh();
+                                    win.draw(cx).clear(cx);
+                                    exited = !wb_ui.read(cx).is_browser_video_fullscreen();
+                                });
+                                if exited {
+                                    break;
+                                }
+                            }
+                            let _ = window.update(cx, |_, _, cx| {
+                                if wb_ui.read(cx).is_browser_video_fullscreen() {
+                                    ui_outcome = Err(
+                                        "SPA unmount of fullscreen element left Kwork trapped in video fullscreen!".into(),
+                                    );
+                                }
+                            });
+                        }
+                    }
+
+                    // 7) Safari KVO LoadProgress + Tab Switching (`⌘1..9`, `⌘⇧[`, `⌘⇧]`) + `⌘⇧T` Reopen Closed Tab!
+                    if ui_outcome.is_ok() {
+                        let _ = window.update(cx, |_, win, cx| {
+                            let closed_url = format!("http://{http_addr}/hist-2");
+                            wb_ui.update(cx, |wb, cx| {
+                                let lp = wb.browser.active_tab().map_or(0.0, |t| t.load_progress);
+                                if lp < 0.99 {
+                                    ui_outcome = Err(format!(
+                                        "KVO LoadProgress did not reach 1.0 after page load: got {lp}"
+                                    ));
+                                    return;
+                                }
+                                wb.open_url_in_browser(&closed_url, true, win, cx);
+                                wb.new_browser_subtab(win, cx);
+                                // 3 tabs now: idx 0 (/video-player), idx 1 (/hist-2), idx 2 (new tab)
+                                wb.select_browser_subtab_by_number(1, win, cx);
+                                if wb.browser.active_idx != 0 {
+                                    ui_outcome = Err("⌘1 did not select tab index 0".into());
+                                    return;
+                                }
+                                wb.select_browser_subtab_by_number(9, win, cx);
+                                if wb.browser.active_idx != 2 {
+                                    ui_outcome = Err("⌘9 did not select last tab".into());
+                                    return;
+                                }
+                                wb.select_adjacent_browser_subtab(-1, win, cx);
+                                if wb.browser.active_idx != 1 {
+                                    ui_outcome = Err("⌘⇧[ did not select previous tab".into());
+                                    return;
+                                }
+                                let mid_id = wb.browser.tabs[1].id;
+                                wb.close_browser_subtab(mid_id, win, cx);
+                                if !wb.reopen_closed_browser_tab(win, cx) {
+                                    ui_outcome = Err("⌘⇧T failed to reopen closed tab".into());
+                                    return;
+                                }
+                                let restored = wb
+                                    .browser
+                                    .active_tab()
+                                    .map(|t| t.url.clone())
+                                    .unwrap_or_default();
+                                if !restored.contains("/hist-2") {
+                                    ui_outcome = Err(format!(
+                                        "⌘⇧T restored wrong URL: {restored:?}"
+                                    ));
+                                }
+                            });
+                            win.refresh();
+                            win.draw(cx).clear(cx);
+                        });
                     }
                 }
             }
@@ -1545,7 +1740,6 @@ fn verify_ui_focus_zoom_subtabs_and_teardown(
         let tab = wb.browser.active_tab().unwrap();
         if tab.webview.is_some()
             || !tab.url.is_empty()
-            || tab.snapshot.is_some()
             || tab.backing_image.is_some()
         {
             return Err(

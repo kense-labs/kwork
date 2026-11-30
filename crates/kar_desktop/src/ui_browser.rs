@@ -49,6 +49,9 @@ pub(crate) const DEVTOOLS_MAX_H: f32 = 460.0;
 const MAX_CONSOLE_ITEMS: usize = 200;
 const MAX_NETWORK_ITEMS: usize = 200;
 const MAX_RECENT_URLS: usize = 12;
+const MAX_RECENT_TITLES: usize = 128;
+const MAX_FAVICON_CACHE: usize = 128;
+const MAX_RESIDENT_TAB_BACKINGS: usize = 3;
 const MAX_ANNOTATIONS_PER_TAB: usize = 12;
 pub const MAX_BROWSER_TABS: usize = 24;
 
@@ -381,6 +384,7 @@ pub struct BrowserTab {
     pub title: String,
     pub favicon_url: String,
     pub loading: bool,
+    pub load_progress: f32,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub zoom: f64,
@@ -405,8 +409,9 @@ pub struct BrowserTab {
     pub last_bounds: LogicalRect,
     pub last_visible: bool,
     pub last_dark_canvas: Option<bool>,
-    pub snapshot: Option<Arc<Image>>,
     pub backing_image: Option<Arc<RenderImage>>,
+    pub backing_dirty: bool,
+    pub backing_touch_seq: u64,
     pub last_backing_refresh_at: Option<Instant>,
     pub snapshot_dims: Option<(u32, u32)>,
     pub resize_snap_seq: u64,
@@ -426,6 +431,7 @@ impl BrowserTab {
             title: String::new(),
             favicon_url: String::new(),
             loading: false,
+            load_progress: 0.0,
             can_go_back: false,
             can_go_forward: false,
             zoom: 1.0,
@@ -450,8 +456,9 @@ impl BrowserTab {
             last_bounds: LogicalRect::default(),
             last_visible: false,
             last_dark_canvas: None,
-            snapshot: None,
             backing_image: None,
+            backing_dirty: true,
+            backing_touch_seq: 0,
             last_backing_refresh_at: None,
             snapshot_dims: None,
             resize_snap_seq: 0,
@@ -462,6 +469,29 @@ impl BrowserTab {
             custom_title_pinned: false,
             opened_by_script: false,
         }
+    }
+
+    pub(crate) fn clear_backing_into(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
+        if let Some(old) = self.backing_image.take() {
+            retired.push(old);
+        }
+        self.snapshot_dims = None;
+        self.backing_dirty = true;
+    }
+
+    pub(crate) fn replace_backing_into(
+        &mut self,
+        next: Arc<RenderImage>,
+        dims: (u32, u32),
+        touch_seq: u64,
+        retired: &mut Vec<Arc<RenderImage>>,
+    ) {
+        if let Some(old) = self.backing_image.replace(next) {
+            retired.push(old);
+        }
+        self.snapshot_dims = Some(dims);
+        self.backing_dirty = false;
+        self.backing_touch_seq = touch_seq;
     }
 
     pub fn display_title(&self, zh: bool) -> String {
@@ -735,10 +765,18 @@ pub(crate) struct WorkspaceHtmlCache {
     pub(crate) refreshing: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct ClosedBrowserTab {
+    pub url: String,
+    pub title: String,
+    pub viewport: BrowserViewportPreset,
+}
+
 pub struct BrowserHost {
     pub tabs: Vec<BrowserTab>,
     pub active_idx: usize,
     next_id: u64,
+    pub recently_closed_tabs: Vec<ClosedBrowserTab>,
     pub address_editor: Entity<Editor>,
     pub start_address_editor: Entity<Editor>,
     pub eval_editor: Entity<Editor>,
@@ -760,7 +798,10 @@ pub struct BrowserHost {
     pub recent_urls: Vec<String>,
     pub recent_titles: HashMap<String, String>,
     pub favicons: HashMap<String, FaviconSlot>,
+    favicon_order: VecDeque<String>,
     favicon_req_tx: async_channel::Sender<(String, Vec<String>)>,
+    pub(crate) retired_images: Vec<Arc<RenderImage>>,
+    backing_clock: u64,
     pub tab_drag: Option<BrowserTabDrag>,
     pub hovered_tab_id: Option<u64>,
     pub(crate) workspace_html_cache: Option<WorkspaceHtmlCache>,
@@ -938,8 +979,13 @@ impl BrowserHost {
                     batch.push(next_item);
                 }
                 let Ok(()) = weak.update_in(cx, |wb, window, cx| {
+                    let mut ui_changed = false;
                     for (tab_id, wv_epoch, event) in batch {
-                        wb.handle_browser_webview_event(tab_id, wv_epoch, event, window, cx);
+                        ui_changed |=
+                            wb.handle_browser_webview_event(tab_id, wv_epoch, event, window, cx);
+                    }
+                    if ui_changed {
+                        cx.notify();
                     }
                 }) else {
                     break;
@@ -986,22 +1032,23 @@ impl BrowserHost {
         let (favicon_req_tx, favicon_res_rx) = spawn_favicon_worker();
         cx.spawn_in(window, async move |weak, cx| {
             while let Ok((domain_key, img_opt)) = favicon_res_rx.recv().await {
-                let Ok(()) = weak.update_in(cx, |wb, _, cx| {
+                let Ok(()) = weak.update_in(cx, |wb, window, cx| {
                     match img_opt {
                         Some((image, dark_on_transparent)) => {
-                            wb.browser.favicons.insert(
+                            wb.browser.insert_favicon(
                                 domain_key,
                                 FaviconSlot::Ready {
                                     image,
                                     dark_on_transparent,
                                 },
                             );
+                            wb.browser.flush_retired_images(window);
                             cx.notify();
                         }
                         None => {
                             wb.browser
-                                .favicons
-                                .insert(domain_key, FaviconSlot::Failed(Instant::now()));
+                                .insert_favicon(domain_key, FaviconSlot::Failed(Instant::now()));
+                            wb.browser.flush_retired_images(window);
                         }
                     }
                 }) else {
@@ -1049,6 +1096,7 @@ impl BrowserHost {
             tabs: vec![BrowserTab::new(1)],
             active_idx: 0,
             next_id: 2,
+            recently_closed_tabs: Vec::new(),
             address_editor,
             start_address_editor,
             eval_editor,
@@ -1070,7 +1118,10 @@ impl BrowserHost {
             recent_urls: Vec::new(),
             recent_titles: HashMap::new(),
             favicons: HashMap::new(),
+            favicon_order: VecDeque::new(),
             favicon_req_tx,
+            retired_images: Vec::new(),
+            backing_clock: 0,
             tab_drag: None,
             hovered_tab_id: None,
             workspace_html_cache: None,
@@ -1111,10 +1162,85 @@ impl BrowserHost {
         }
     }
 
+    pub(crate) fn next_backing_seq(&mut self) -> u64 {
+        self.backing_clock = self.backing_clock.wrapping_add(1);
+        self.backing_clock
+    }
+
+    /// Deterministically remove retired `RenderImage` textures from GPUI's `MetalAtlas`
+    /// and schedule background C-allocator pressure relief when viewport-sized rasters free.
+    pub(crate) fn flush_retired_images(&mut self, window: &mut Window) {
+        if self.retired_images.is_empty() {
+            return;
+        }
+        let mut released_large = false;
+        for img in self.retired_images.drain(..) {
+            if img.size(0).width.0 > 256 {
+                released_large = true;
+            }
+            let _ = window.drop_image(img);
+        }
+        if released_large {
+            kantor_mem::release_free_memory_soon(Duration::from_millis(1200));
+        }
+    }
+
+    /// Cap resident Retina backing textures across tabs to `MAX_RESIDENT_TAB_BACKINGS`
+    /// so opening up to 24 tabs never accumulates gigabytes of background GPU/CPU frames.
+    pub(crate) fn evict_excess_tab_backings(&mut self) {
+        loop {
+            let live_count = self
+                .tabs
+                .iter()
+                .filter(|t| t.backing_image.is_some())
+                .count();
+            if live_count <= MAX_RESIDENT_TAB_BACKINGS {
+                break;
+            }
+            let victim_idx = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|&(idx, t)| idx != self.active_idx && t.backing_image.is_some())
+                .min_by_key(|&(_, t)| t.backing_touch_seq)
+                .map(|(idx, _)| idx);
+            let Some(idx) = victim_idx else {
+                break;
+            };
+            self.tabs[idx].clear_backing_into(&mut self.retired_images);
+        }
+    }
+
+    pub(crate) fn insert_favicon(&mut self, domain_key: String, slot: FaviconSlot) {
+        if let Some(FaviconSlot::Ready { image, .. }) =
+            self.favicons.insert(domain_key.clone(), slot)
+        {
+            self.retired_images.push(image);
+        }
+        self.favicon_order.retain(|k| k != &domain_key);
+        self.favicon_order.push_back(domain_key);
+        while self.favicon_order.len() > MAX_FAVICON_CACHE {
+            let Some(evicted_key) = self.favicon_order.pop_front() else {
+                break;
+            };
+            if let Some(FaviconSlot::Ready { image, .. }) = self.favicons.remove(&evicted_key) {
+                self.retired_images.push(image);
+            }
+        }
+    }
+
     fn record_recent_title(&mut self, url: &str, title: &str) {
         let clean = title.trim();
         if url.is_empty() || clean.is_empty() {
             return;
+        }
+        if self.recent_titles.len() >= MAX_RECENT_TITLES && !self.recent_titles.contains_key(url) {
+            let keep: std::collections::HashSet<&str> = self
+                .recent_urls
+                .iter()
+                .flat_map(|u| [u.as_str(), u.trim_end_matches('/')])
+                .collect();
+            self.recent_titles.retain(|k, _| keep.contains(k.as_str()));
         }
         self.recent_titles.insert(url.to_owned(), clean.to_owned());
         let trimmed = url.trim_end_matches('/');
@@ -1145,9 +1271,10 @@ impl BrowserHost {
         if candidates.is_empty() {
             return;
         }
-        self.favicons.insert(domain_key.clone(), FaviconSlot::Loading);
+        self.insert_favicon(domain_key.clone(), FaviconSlot::Loading);
         if let Err(err) = self.favicon_req_tx.try_send((domain_key.clone(), candidates)) {
             self.favicons.remove(&domain_key);
+            self.favicon_order.retain(|k| k != &domain_key);
             log::debug!("favicon queue busy or closed for {domain_key}: {err}");
         }
     }
@@ -1916,6 +2043,7 @@ impl KarWorkbench {
     pub fn teardown_browser_on_dock_close(&mut self) {
         self.browser.full_stage = false;
         self.browser.find_open = false;
+        let retired = &mut self.browser.retired_images;
         for tab in &mut self.browser.tabs {
             if let Some(ref wv) = tab.webview
                 && wv.is_focused()
@@ -1930,10 +2058,9 @@ impl KarWorkbench {
             tab.in_window_fullscreen = false;
             tab.annotations.clear();
             tab.selected_annotation_idx = None;
-            tab.snapshot = None;
-            tab.backing_image = None;
-            tab.snapshot_dims = None;
+            tab.clear_backing_into(retired);
         }
+        kantor_mem::release_free_memory_soon(Duration::from_millis(800));
     }
 
     pub(crate) fn blur_active_browser_webview(&self) {
@@ -1970,6 +2097,7 @@ impl KarWorkbench {
         occluded: bool,
         window: &mut Window,
     ) {
+        self.browser.flush_retired_images(window);
         if occluded && !self.browser.was_occluded {
             if let Some(tab) = self.browser.active_tab()
                 && (tab.backing_image.is_none() || tab.in_window_fullscreen)
@@ -2116,6 +2244,7 @@ impl KarWorkbench {
     }
 
     pub fn focus_browser_address_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.exit_browser_video_fullscreen(cx);
         let fallback_url = if let Some(tab) = self.browser.active_tab() {
             if let Some(ref wv) = tab.webview {
                 wv.focus_parent();
@@ -2136,6 +2265,20 @@ impl KarWorkbench {
         cx.notify();
     }
 
+    fn set_address_editor_if_changed(
+        &self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.browser.address_editor.read(cx).value() != url {
+            let owned = url.to_owned();
+            self.browser
+                .address_editor
+                .update(cx, |ed, cx| ed.set_value(owned, window, cx));
+        }
+    }
+
     pub fn focus_browser_start_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.browser.active_tab()
             && let Some(ref wv) = tab.webview
@@ -2149,6 +2292,7 @@ impl KarWorkbench {
     }
 
     pub fn open_browser_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.exit_browser_video_fullscreen(cx);
         let has_page = self
             .browser
             .active_tab()
@@ -2171,6 +2315,16 @@ impl KarWorkbench {
             self.run_browser_find(&existing, false, true, cx);
         }
         cx.notify();
+    }
+
+    pub fn browser_find_step(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        if !self.browser.find_open {
+            return;
+        }
+        let q = self.browser.find_editor.read(cx).value().to_owned();
+        if !q.trim().is_empty() {
+            self.run_browser_find(&q, backwards, false, cx);
+        }
     }
 
     pub fn close_browser_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2238,6 +2392,9 @@ impl KarWorkbench {
             } else if let Some(ref wv) = tab.webview {
                 tab.nav_seq = tab.nav_seq.wrapping_add(1);
                 tab.loading = true;
+                tab.load_progress = 0.08;
+                tab.in_window_fullscreen = false;
+                wv.set_fullscreen_immediate(false);
                 tab.page_load_failed = false;
                 tab.last_error_banner = None;
                 tab.detected_content_width = None;
@@ -2254,6 +2411,7 @@ impl KarWorkbench {
                     Err(err) => {
                         log::warn!("browser reload failed for {}: {err}", tab.url);
                         tab.loading = false;
+                        tab.load_progress = 0.0;
                         tab.page_load_failed = true;
                         tab.last_error_banner = Some(err);
                     }
@@ -2278,18 +2436,28 @@ impl KarWorkbench {
     }
 
     pub fn browser_go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.exit_browser_video_fullscreen(cx);
         let mut watch_info = None;
+        let mut synced_url = None;
         if let Some(tab) = self.browser.active_tab_mut()
             && let Some(ref wv) = tab.webview
             && wv.can_go_back()
         {
             tab.nav_seq = tab.nav_seq.wrapping_add(1);
+            let was_failed = tab.page_load_failed;
             tab.page_load_failed = false;
             tab.last_error_banner = None;
             match wv.go_back() {
                 Ok(()) => {
                     tab.can_go_back = wv.can_go_back();
                     tab.can_go_forward = wv.can_go_forward();
+                    if was_failed
+                        && let Some(cur) = wv.current_url()
+                        && !cur.starts_with("about:blank")
+                    {
+                        tab.url = cur.clone();
+                        synced_url = Some(cur);
+                    }
                     watch_info = Some((tab.id, tab.nav_seq));
                 }
                 Err(err) => {
@@ -2298,6 +2466,9 @@ impl KarWorkbench {
                 }
             }
         }
+        if let Some(u) = synced_url {
+            self.set_address_editor_if_changed(&u, window, cx);
+        }
         if let Some((tid, seq)) = watch_info {
             self.spawn_browser_loading_watchdog(tid, seq, window, cx);
         }
@@ -2305,18 +2476,28 @@ impl KarWorkbench {
     }
 
     pub fn browser_go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.exit_browser_video_fullscreen(cx);
         let mut watch_info = None;
+        let mut synced_url = None;
         if let Some(tab) = self.browser.active_tab_mut()
             && let Some(ref wv) = tab.webview
             && wv.can_go_forward()
         {
             tab.nav_seq = tab.nav_seq.wrapping_add(1);
+            let was_failed = tab.page_load_failed;
             tab.page_load_failed = false;
             tab.last_error_banner = None;
             match wv.go_forward() {
                 Ok(()) => {
                     tab.can_go_back = wv.can_go_back();
                     tab.can_go_forward = wv.can_go_forward();
+                    if was_failed
+                        && let Some(cur) = wv.current_url()
+                        && !cur.starts_with("about:blank")
+                    {
+                        tab.url = cur.clone();
+                        synced_url = Some(cur);
+                    }
                     watch_info = Some((tab.id, tab.nav_seq));
                 }
                 Err(err) => {
@@ -2324,6 +2505,9 @@ impl KarWorkbench {
                     tab.last_error_banner = Some(err);
                 }
             }
+        }
+        if let Some(u) = synced_url {
+            self.set_address_editor_if_changed(&u, window, cx);
         }
         if let Some((tid, seq)) = watch_info {
             self.spawn_browser_loading_watchdog(tid, seq, window, cx);
@@ -2454,19 +2638,22 @@ impl KarWorkbench {
                 if emulation_changed {
                     wv.set_device_emulation(next_emulation);
                 }
+                wv.set_overflow_probe_enabled(preset.base_device_size().is_some());
                 wv.set_user_zoom(fit, uz);
                 if will_reload {
                     // Reload remote websites (e.g. baidu.com, taobao.com) with the new iPhone/iPad/Mac
                     // User-Agent so server-side mobile/desktop templates switch authentically like Safari!
                     tab.nav_seq = tab.nav_seq.wrapping_add(1);
                     tab.loading = true;
+                    tab.load_progress = 0.08;
                     tab.page_load_failed = false;
                     tab.last_error_banner = None;
                     if let Err(err) = wv.reload() {
                         log::warn!("viewport emulation reload failed for {}: {err}", tab.url);
                         tab.loading = false;
+                        tab.load_progress = 0.0;
                     }
-                } else if preset_changed
+                } else if preset_changed && preset.base_device_size().is_some()
                     && let Err(err) = wv.eval_fire_and_forget(
                         "if (window.__kwrokReportState) { setTimeout(window.__kwrokReportState, 80); setTimeout(window.__kwrokReportState, 220); }",
                     )
@@ -2483,7 +2670,8 @@ impl KarWorkbench {
         self.browser.find_open = false;
         self.browser.find_current = 0;
         self.browser.find_total = 0;
-        if let Some(tab) = self.browser.active_tab_mut() {
+        let active_idx = self.browser.active_idx;
+        if let Some(tab) = self.browser.tabs.get_mut(active_idx) {
             tab.nav_seq = tab.nav_seq.wrapping_add(1);
             tab.wv_epoch = tab.wv_epoch.wrapping_add(1);
             tab.url.clear();
@@ -2500,11 +2688,10 @@ impl KarWorkbench {
             tab.clear_detected_widths();
             tab.page_load_failed = false;
             tab.last_error_banner = None;
-            tab.snapshot = None;
-            tab.backing_image = None;
-            tab.snapshot_dims = None;
+            tab.clear_backing_into(&mut self.browser.retired_images);
             tab.webview = None;
         }
+        self.browser.flush_retired_images(window);
         self.browser.address_editor.update(cx, |ed, cx| {
             ed.set_value("", window, cx);
             ed.focus(window, cx);
@@ -2578,7 +2765,8 @@ impl KarWorkbench {
         self.browser
             .address_editor
             .update(cx, |ed, cx| ed.set_value(synthetic_url.clone(), window, cx));
-        if let Some(tab) = self.browser.active_tab_mut() {
+        let active_idx = self.browser.active_idx;
+        if let Some(tab) = self.browser.tabs.get_mut(active_idx) {
             tab.nav_seq = tab.nav_seq.wrapping_add(1);
             tab.url = synthetic_url;
             tab.title = title.to_owned();
@@ -2591,9 +2779,7 @@ impl KarWorkbench {
             tab.clear_detected_widths();
             tab.last_error_banner = None;
             tab.page_load_failed = false;
-            tab.snapshot = None;
-            tab.backing_image = None;
-            tab.snapshot_dims = None;
+            tab.clear_backing_into(&mut self.browser.retired_images);
             if let Some(ref wv) = tab.webview {
                 if let Err(err) = wv.load_html(&html) {
                     log::warn!("browser load_html failed: {err}");
@@ -2604,6 +2790,7 @@ impl KarWorkbench {
                 tab.pending_html = Some(html);
             }
         }
+        self.browser.flush_retired_images(window);
         cx.notify();
     }
 
@@ -2652,31 +2839,35 @@ impl KarWorkbench {
 
         let composer_focused = self.composer_editor.read(cx).focus.is_focused(window);
         let suppressed = self.browser.webview_suppressed;
+        let active_idx = self.browser.active_idx;
         let mut watch_info = None;
-        if let Some(tab) = self.browser.active_tab_mut() {
+        if let Some(tab) = self.browser.tabs.get_mut(active_idx) {
             tab.nav_seq = tab.nav_seq.wrapping_add(1);
             watch_info = Some((tab.id, tab.nav_seq));
             if tab.url != url {
                 tab.favicon_url.clear();
-                tab.snapshot = None;
-                tab.backing_image = None;
-                tab.snapshot_dims = None;
+                tab.clear_backing_into(&mut self.browser.retired_images);
                 tab.annotations.clear();
                 tab.selected_annotation_idx = None;
                 tab.clear_detected_widths();
+            } else {
+                tab.backing_dirty = true;
             }
             tab.url.clone_from(&url);
             tab.pending_navigation_url = Some(url.clone());
             tab.custom_title_pinned = false;
             tab.pending_html = None;
             tab.loading = true;
+            tab.load_progress = 0.08;
             tab.inspect_mode = false;
             tab.in_window_fullscreen = false;
             tab.last_error_banner = None;
             tab.page_load_failed = false;
             if let Some(ref wv) = tab.webview {
+                wv.set_fullscreen_immediate(false);
                 if let Err(err) = wv.load_url(&url) {
                     tab.loading = false;
+                    tab.load_progress = 0.0;
                     tab.page_load_failed = true;
                     tab.last_error_banner = Some(err);
                 } else if focus_webview && !composer_focused && !suppressed {
@@ -2778,6 +2969,12 @@ impl KarWorkbench {
         };
         self.hide_all_browser_webviews();
         self.browser.active_idx = idx;
+        let touch = self.browser.next_backing_seq();
+        if let Some(tab) = self.browser.tabs.get_mut(idx) {
+            tab.backing_touch_seq = touch;
+        }
+        self.browser.evict_excess_tab_backings();
+        self.browser.flush_retired_images(window);
         self.browser
             .address_editor
             .update(cx, |ed, cx| ed.set_value(url, window, cx));
@@ -2799,7 +2996,22 @@ impl KarWorkbench {
             }
             wv.set_visible(false);
         }
-        self.browser.tabs.remove(pos);
+        let mut removed = self.browser.tabs.remove(pos);
+        if !removed.url.is_empty() && !removed.url.starts_with("about:") {
+            self.browser.recently_closed_tabs.push(ClosedBrowserTab {
+                url: removed.url.clone(),
+                title: removed.title.clone(),
+                viewport: removed.viewport,
+            });
+            if self.browser.recently_closed_tabs.len() > 16 {
+                let overflow = self.browser.recently_closed_tabs.len() - 16;
+                self.browser.recently_closed_tabs.drain(0..overflow);
+            }
+        }
+        removed.clear_backing_into(&mut self.browser.retired_images);
+        drop(removed);
+        self.browser.flush_retired_images(window);
+        kantor_mem::release_free_memory_soon(Duration::from_millis(1000));
         if self.browser.tabs.is_empty() {
             let id = self.browser.next_id;
             self.browser.next_id += 1;
@@ -2814,10 +3026,73 @@ impl KarWorkbench {
             .browser
             .active_tab()
             .map_or_else(String::new, |t| t.url.clone());
-        self.browser
-            .address_editor
-            .update(cx, |ed, cx| ed.set_value(url, window, cx));
+        self.set_address_editor_if_changed(&url, window, cx);
         cx.notify();
+    }
+
+    pub fn reopen_closed_browser_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(closed) = self.browser.recently_closed_tabs.pop() else {
+            return false;
+        };
+        let _ = self.exit_browser_video_fullscreen(cx);
+        let reuse_empty = self.browser.tabs.len() == 1
+            && self
+                .browser
+                .active_tab()
+                .is_some_and(|t| t.url.is_empty());
+        if self
+            .open_url_in_browser_checked(&closed.url, !reuse_empty, true, window, cx)
+            .is_ok()
+        {
+            if let Some(tab) = self.browser.active_tab_mut() {
+                if !closed.title.is_empty() {
+                    tab.title = closed.title;
+                }
+                tab.viewport = closed.viewport;
+            }
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub fn select_adjacent_browser_subtab(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.browser.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let cur = self.browser.active_idx as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.select_browser_subtab(next, window, cx);
+    }
+
+    pub fn select_browser_subtab_by_number(
+        &mut self,
+        number: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.browser.tabs.len();
+        if len == 0 || number == 0 {
+            return;
+        }
+        let target = if number == 9 {
+            len - 1
+        } else {
+            (number - 1).min(len - 1)
+        };
+        if target != self.browser.active_idx {
+            self.select_browser_subtab(target, window, cx);
+        }
     }
 
     pub fn duplicate_browser_subtab(
@@ -2929,25 +3204,39 @@ impl KarWorkbench {
         if !self.browser.tabs.iter().any(|t| t.id == keep_tab_id) {
             return;
         }
+        let retired = &mut self.browser.retired_images;
+        let closed_buf = &mut self.browser.recently_closed_tabs;
         for tab in &mut self.browser.tabs {
-            if tab.id != keep_tab_id
-                && let Some(ref wv) = tab.webview
-            {
-                if wv.is_focused() {
-                    wv.focus_parent();
+            if tab.id != keep_tab_id {
+                if !tab.url.is_empty() && !tab.url.starts_with("about:") {
+                    closed_buf.push(ClosedBrowserTab {
+                        url: tab.url.clone(),
+                        title: tab.title.clone(),
+                        viewport: tab.viewport,
+                    });
                 }
-                wv.set_visible(false);
+                if let Some(ref wv) = tab.webview {
+                    if wv.is_focused() {
+                        wv.focus_parent();
+                    }
+                    wv.set_visible(false);
+                }
+                tab.clear_backing_into(retired);
             }
+        }
+        if closed_buf.len() > 16 {
+            let overflow = closed_buf.len() - 16;
+            closed_buf.drain(0..overflow);
         }
         self.browser.tabs.retain(|t| t.id == keep_tab_id);
         self.browser.active_idx = 0;
+        self.browser.flush_retired_images(window);
+        kantor_mem::release_free_memory_soon(Duration::from_millis(1000));
         let url = self
             .browser
             .active_tab()
             .map_or_else(String::new, |t| t.url.clone());
-        self.browser
-            .address_editor
-            .update(cx, |ed, cx| ed.set_value(url, window, cx));
+        self.set_address_editor_if_changed(&url, window, cx);
         cx.notify();
     }
 
@@ -2963,17 +3252,33 @@ impl KarWorkbench {
         if pos + 1 >= self.browser.tabs.len() {
             return;
         }
+        let retired = &mut self.browser.retired_images;
+        let closed_buf = &mut self.browser.recently_closed_tabs;
         if let Some(tail) = self.browser.tabs.get_mut((pos + 1)..) {
             for tab in tail {
+                if !tab.url.is_empty() && !tab.url.starts_with("about:") {
+                    closed_buf.push(ClosedBrowserTab {
+                        url: tab.url.clone(),
+                        title: tab.title.clone(),
+                        viewport: tab.viewport,
+                    });
+                }
                 if let Some(ref wv) = tab.webview {
                     if wv.is_focused() {
                         wv.focus_parent();
                     }
                     wv.set_visible(false);
                 }
+                tab.clear_backing_into(retired);
             }
         }
+        if closed_buf.len() > 16 {
+            let overflow = closed_buf.len() - 16;
+            closed_buf.drain(0..overflow);
+        }
         self.browser.tabs.truncate(pos + 1);
+        self.browser.flush_retired_images(window);
+        kantor_mem::release_free_memory_soon(Duration::from_millis(1000));
         if self.browser.active_idx >= self.browser.tabs.len() {
             self.browser.active_idx = self.browser.tabs.len() - 1;
         }
@@ -2981,9 +3286,7 @@ impl KarWorkbench {
             .browser
             .active_tab()
             .map_or_else(String::new, |t| t.url.clone());
-        self.browser
-            .address_editor
-            .update(cx, |ed, cx| ed.set_value(url, window, cx));
+        self.set_address_editor_if_changed(&url, window, cx);
         cx.notify();
     }
 
@@ -3027,6 +3330,7 @@ impl KarWorkbench {
     }
 
     pub fn toggle_browser_inspect_mode(&mut self, cx: &mut Context<Self>) {
+        let _ = self.exit_browser_video_fullscreen(cx);
         if let Some(tab) = self.browser.active_tab_mut() {
             if tab.webview.is_none() || tab.url.is_empty() {
                 return;
@@ -3196,8 +3500,9 @@ impl KarWorkbench {
         }
     }
 
-    /// Pre-warm the GPU-resident BGRA backing texture on toolbar hover or before layout slides
-    /// (debounced to 450ms so WebKit compositor is never spammed).
+    /// Pre-warm the GPU-resident BGRA backing texture on toolbar hover or before layout slides.
+    /// Uses a 450ms cooldown when dirty/missing and a calm 2500ms cooldown on static pages so
+    /// casual mouse movement across headers/toolbars never triggers redundant Retina snapshots.
     pub fn refresh_active_browser_snapshot_debounced(&mut self) {
         let tx = self.browser.snapshot_tx.clone();
         if let Some(tab) = self.browser.active_tab_mut()
@@ -3206,13 +3511,19 @@ impl KarWorkbench {
             && let Some(ref wv) = tab.webview
         {
             let now = Instant::now();
+            let min_interval = if tab.backing_image.is_none() || tab.backing_dirty {
+                Duration::from_millis(450)
+            } else {
+                Duration::from_millis(2500)
+            };
             if tab
                 .last_backing_refresh_at
-                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(450))
+                .is_some_and(|t| now.duration_since(t) < min_interval)
             {
                 return;
             }
             tab.last_backing_refresh_at = Some(now);
+            tab.backing_dirty = false;
             let tab_id = tab.id;
             wv.capture_snapshot_png_fast_backing(move |res| {
                 let _ = tx.try_send((tab_id, SnapshotPurpose::CacheOnly, res));
@@ -3220,13 +3531,38 @@ impl KarWorkbench {
         }
     }
 
+    pub fn refresh_active_browser_snapshot_for_transition(&mut self) {
+        if let Some(tab) = self.browser.active_tab_mut() {
+            tab.backing_dirty = true;
+        }
+        self.refresh_active_browser_snapshot_debounced();
+    }
+
+    pub fn replace_active_browser_backing(
+        &mut self,
+        backing: Arc<RenderImage>,
+        dims: (u32, u32),
+        window: &mut Window,
+    ) {
+        let touch_seq = self.browser.next_backing_seq();
+        let active_idx = self.browser.active_idx;
+        if let Some(tab) = self.browser.tabs.get_mut(active_idx) {
+            tab.replace_backing_into(backing, dims, touch_seq, &mut self.browser.retired_images);
+        } else {
+            self.browser.retired_images.push(backing);
+        }
+        self.browser.evict_excess_tab_backings();
+        self.browser.flush_retired_images(window);
+    }
+
     pub fn prepare_for_offscreen_screenshot(&mut self) {
         self.browser.offscreen_capture_active = true;
         let tx = self.browser.snapshot_tx.clone();
-        if let Some(tab) = self.browser.active_tab_mut() {
-            // Clear any earlier pre-transition BGRA backing texture so `render_to_image()`
-            // paints the freshly captured settled PNG snapshot rather than an older backing frame.
-            tab.backing_image = None;
+        let active_idx = self.browser.active_idx;
+        if let Some(tab) = self.browser.tabs.get_mut(active_idx) {
+            // Retire any earlier pre-transition BGRA backing texture so `render_to_image()`
+            // paints the freshly captured settled snapshot rather than an older backing frame.
+            tab.clear_backing_into(&mut self.browser.retired_images);
             if let Some(ref wv) = tab.webview {
                 let tab_id = tab.id;
                 wv.capture_snapshot_png(move |res| {
@@ -3513,11 +3849,29 @@ impl KarWorkbench {
             "r" if shift => self.hard_reload_active_browser(window, cx),
             "[" if !shift => self.browser_go_back(window, cx),
             "]" if !shift => self.browser_go_forward(window, cx),
+            "arrowleft" if !shift => self.browser_go_back(window, cx),
+            "arrowright" if !shift => self.browser_go_forward(window, cx),
+            "[" if shift => self.select_adjacent_browser_subtab(-1, window, cx),
+            "]" if shift => self.select_adjacent_browser_subtab(1, window, cx),
+            "1" if !shift => self.select_browser_subtab_by_number(1, window, cx),
+            "2" if !shift => self.select_browser_subtab_by_number(2, window, cx),
+            "3" if !shift => self.select_browser_subtab_by_number(3, window, cx),
+            "4" if !shift => self.select_browser_subtab_by_number(4, window, cx),
+            "5" if !shift => self.select_browser_subtab_by_number(5, window, cx),
+            "6" if !shift => self.select_browser_subtab_by_number(6, window, cx),
+            "7" if !shift => self.select_browser_subtab_by_number(7, window, cx),
+            "8" if !shift => self.select_browser_subtab_by_number(8, window, cx),
+            "9" if !shift => self.select_browser_subtab_by_number(9, window, cx),
             "=" | "+" => self.adjust_browser_zoom(Some(0.15), cx),
             "-" if !shift => self.adjust_browser_zoom(Some(-0.15), cx),
             "0" if !shift => self.adjust_browser_zoom(None, cx),
             "f" if !shift => self.open_browser_find_bar(window, cx),
+            "g" if !shift => self.browser_find_step(false, cx),
+            "g" if shift => self.browser_find_step(true, cx),
             "t" if !shift => self.new_browser_subtab(window, cx),
+            "t" if shift => {
+                let _ = self.reopen_closed_browser_tab(window, cx);
+            }
             "w" if !shift => {
                 if self.browser.tabs.len() > 1 {
                     if let Some(tid) = self.browser.active_tab().map(|t| t.id) {
@@ -3548,7 +3902,7 @@ impl KarWorkbench {
         event: WebViewEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self
             .browser
             .tabs
@@ -3556,7 +3910,7 @@ impl KarWorkbench {
             .find(|t| t.id == tab_id)
             .is_none_or(|t| t.wv_epoch != wv_epoch)
         {
-            return;
+            return false;
         }
         let is_active = self.browser.active_tab().is_some_and(|t| t.id == tab_id);
         match event {
@@ -3564,54 +3918,83 @@ impl KarWorkbench {
                 if !url.is_empty() && !url.starts_with("about:blank") {
                     self.browser.record_recent(&url);
                     self.browser.ensure_favicon_loaded(&url, None);
+                    let mut changed = false;
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                         if tab.url != url {
+                            changed = true;
                             tab.favicon_url.clear();
-                            tab.in_window_fullscreen = false;
+                            if tab.in_window_fullscreen {
+                                tab.in_window_fullscreen = false;
+                                if let Some(ref wv) = tab.webview {
+                                    wv.set_fullscreen_immediate(false);
+                                }
+                            }
                             tab.annotations.clear();
                             tab.selected_annotation_idx = None;
                             tab.clear_detected_widths();
+                            tab.url.clone_from(&url);
                         }
-                        tab.url.clone_from(&url);
                         if tab.pending_navigation_url.is_some() {
                             tab.pending_navigation_url = Some(url.clone());
                         }
                         if let Some(ref wv) = tab.webview {
-                            tab.can_go_back = wv.can_go_back();
-                            tab.can_go_forward = wv.can_go_forward();
+                            let b = wv.can_go_back();
+                            let f = wv.can_go_forward();
+                            if tab.can_go_back != b || tab.can_go_forward != f {
+                                tab.can_go_back = b;
+                                tab.can_go_forward = f;
+                                changed = true;
+                            }
                         }
                     }
                     if is_active && !self.is_browser_address_effectively_focused(window, cx) {
-                        self.browser
-                            .address_editor
-                            .update(cx, |ed, cx| ed.set_value(url, window, cx));
+                        self.set_address_editor_if_changed(&url, window, cx);
                     }
+                    return changed;
                 }
+                false
             }
             WebViewEvent::TitleChanged(title) => {
                 let mut url_for_title = String::new();
+                let mut changed = false;
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                     if !title.trim().is_empty() {
                         tab.custom_title_pinned = false;
-                        tab.title.clone_from(&title);
+                        if tab.title != title {
+                            tab.title.clone_from(&title);
+                            changed = true;
+                        }
                         url_for_title.clone_from(&tab.url);
-                    } else if !tab.custom_title_pinned {
+                    } else if !tab.custom_title_pinned && !tab.title.is_empty() {
                         tab.title.clear();
+                        changed = true;
                     }
                     if let Some(ref wv) = tab.webview {
-                        tab.can_go_back = wv.can_go_back();
-                        tab.can_go_forward = wv.can_go_forward();
+                        let b = wv.can_go_back();
+                        let f = wv.can_go_forward();
+                        if tab.can_go_back != b || tab.can_go_forward != f {
+                            tab.can_go_back = b;
+                            tab.can_go_forward = f;
+                            changed = true;
+                        }
                     }
                 }
                 if !url_for_title.is_empty() {
                     self.browser.record_recent_title(&url_for_title, &title);
                 }
+                changed
             }
             WebViewEvent::LoadStarted(url) => {
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                     tab.loading = true;
+                    tab.load_progress = tab.load_progress.max(0.08);
                     tab.inspect_mode = false;
-                    tab.in_window_fullscreen = false;
+                    if tab.in_window_fullscreen {
+                        tab.in_window_fullscreen = false;
+                        if let Some(ref wv) = tab.webview {
+                            wv.set_fullscreen_immediate(false);
+                        }
+                    }
                     tab.page_load_failed = false;
                     tab.last_error_banner = None;
                     if !url.is_empty() && !url.starts_with("about:blank") {
@@ -3627,17 +4010,34 @@ impl KarWorkbench {
                     && !url.starts_with("about:blank")
                     && !self.is_browser_address_effectively_focused(window, cx)
                 {
-                    self.browser
-                        .address_editor
-                        .update(cx, |ed, cx| ed.set_value(url, window, cx));
+                    self.set_address_editor_if_changed(&url, window, cx);
                 }
+                true
+            }
+            WebViewEvent::LoadProgress(progress) => {
+                let p = progress.clamp(0.0, 1.0);
+                let mut changed = false;
+                if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                    let prev = tab.load_progress;
+                    if (p - prev).abs() >= 0.015 || p >= 0.999 || (p <= 0.001 && prev > 0.001) {
+                        tab.load_progress = p;
+                        if p >= 0.999 {
+                            tab.loading = false;
+                        }
+                        changed = is_active;
+                    }
+                }
+                changed
             }
             WebViewEvent::LoadFinished(url) => {
                 let tx = self.browser.snapshot_tx.clone();
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                     tab.pending_navigation_url = None;
                     tab.loading = false;
+                    tab.load_progress = 1.0;
                     tab.page_load_failed = false;
+                    tab.backing_dirty = true;
+                    tab.last_backing_refresh_at = Some(Instant::now());
                     if !url.is_empty() && !url.starts_with("about:blank") {
                         tab.url.clone_from(&url);
                     }
@@ -3645,9 +4045,11 @@ impl KarWorkbench {
                     if let Some(ref wv) = tab.webview {
                         tab.can_go_back = wv.can_go_back();
                         tab.can_go_forward = wv.can_go_forward();
-                        wv.capture_snapshot_png_fast_backing(move |res| {
-                            let _ = tx.try_send((tab_id, SnapshotPurpose::CacheOnly, res));
-                        });
+                        if is_active && !tab.in_window_fullscreen {
+                            wv.capture_snapshot_png_fast_backing(move |res| {
+                                let _ = tx.try_send((tab_id, SnapshotPurpose::CacheOnly, res));
+                            });
+                        }
                     }
                 }
                 if is_active
@@ -3655,22 +4057,26 @@ impl KarWorkbench {
                     && !url.starts_with("about:blank")
                     && !self.is_browser_address_effectively_focused(window, cx)
                 {
-                    self.browser
-                        .address_editor
-                        .update(cx, |ed, cx| ed.set_value(url, window, cx));
+                    self.set_address_editor_if_changed(&url, window, cx);
                 }
+                true
             }
             WebViewEvent::HistoryStateChanged {
                 url,
                 can_go_back,
                 can_go_forward,
             } => {
+                let mut changed = false;
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                     tab.pending_navigation_url = None;
-                    tab.can_go_back = can_go_back;
-                    tab.can_go_forward = can_go_forward;
-                    if !url.is_empty() && !url.starts_with("about:blank") {
+                    if tab.can_go_back != can_go_back || tab.can_go_forward != can_go_forward {
+                        tab.can_go_back = can_go_back;
+                        tab.can_go_forward = can_go_forward;
+                        changed = true;
+                    }
+                    if !url.is_empty() && !url.starts_with("about:blank") && tab.url != url {
                         tab.url.clone_from(&url);
+                        changed = true;
                     }
                 }
                 if is_active
@@ -3678,10 +4084,9 @@ impl KarWorkbench {
                     && !url.starts_with("about:blank")
                     && !self.is_browser_address_effectively_focused(window, cx)
                 {
-                    self.browser
-                        .address_editor
-                        .update(cx, |ed, cx| ed.set_value(url, window, cx));
+                    self.set_address_editor_if_changed(&url, window, cx);
                 }
+                changed
             }
             WebViewEvent::LoadFailed { url, code, message } => {
                 let zh = self.ui_locale == crate::ui_primitives::UiLocale::Zh;
@@ -3694,11 +4099,13 @@ impl KarWorkbench {
                     };
                     let friendly = format_browser_load_error(code, &effective_url, &message, zh);
                     tab.loading = false;
+                    tab.load_progress = 0.0;
                     tab.inspect_mode = false;
                     tab.in_window_fullscreen = false;
                     tab.page_load_failed = true;
                     tab.last_error_banner = Some(friendly.clone());
                     if let Some(ref wv) = tab.webview {
+                        wv.set_fullscreen_immediate(false);
                         if wv.is_focused() {
                             wv.focus_parent();
                         }
@@ -3712,6 +4119,7 @@ impl KarWorkbench {
                         timestamp_ms: epoch_ms_now(),
                     });
                 }
+                true
             }
             WebViewEvent::NewWindowRequested(url) => {
                 if !url.is_empty() && !url.starts_with("about:blank") {
@@ -3722,6 +4130,7 @@ impl KarWorkbench {
                         t.opened_by_script = true;
                     }
                 }
+                true
             }
             WebViewEvent::CloseRequested => {
                 if self.browser.tabs.len() > 1 {
@@ -3729,6 +4138,7 @@ impl KarWorkbench {
                 } else if is_active {
                     self.reset_active_browser_to_home(window, cx);
                 }
+                true
             }
             WebViewEvent::DownloadStarted { url: _, file_name } => {
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
@@ -3736,6 +4146,7 @@ impl KarWorkbench {
                         && !wv.is_loading()
                     {
                         tab.loading = false;
+                        tab.load_progress = 0.0;
                     }
                 }
                 let msg = match self.ui_locale {
@@ -3743,6 +4154,7 @@ impl KarWorkbench {
                     crate::ui_primitives::UiLocale::En => format!("Downloading {file_name}…"),
                 };
                 self.notify_toast(msg, cx);
+                true
             }
             WebViewEvent::DownloadCompleted {
                 url: _,
@@ -3771,32 +4183,28 @@ impl KarWorkbench {
                         cx,
                     );
                 }
+                true
             }
             WebViewEvent::ZoomBy(factor) => {
                 self.scale_browser_zoom_by(tab_id, factor, cx);
-                return;
+                false
             }
             WebViewEvent::ZoomToggleSmart => {
                 self.toggle_browser_smart_zoom(tab_id, cx);
-                return;
+                false
             }
             WebViewEvent::MagnificationSynced(mag) => {
                 if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                     if tab.in_window_fullscreen {
-                        return;
+                        return false;
                     }
-                    let next = mag.clamp(1.0, 2.5);
-                    if tab.zoom < 0.999
-                        && let Some(ref wv) = tab.webview
-                    {
-                        wv.set_user_zoom(tab.last_fit_scale, next);
-                    }
+                    let next = mag.clamp(0.4, 2.5);
                     if (tab.zoom - next).abs() > 0.008 {
                         tab.zoom = next;
-                        cx.notify();
+                        return is_active;
                     }
                 }
-                return;
+                false
             }
             WebViewEvent::Ipc(ipc) => match ipc {
                 BrowserIpcEvent::State {
@@ -3813,6 +4221,7 @@ impl KarWorkbench {
                     let snap_tx = self.browser.snapshot_tx.clone();
                     let mut stale_unloading_ipc = false;
                     let mut effective_url_for_meta = String::new();
+                    let mut changed = false;
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                         // Guard against timers/observers in the previous document firing while
                         // a provisional cross-origin navigation (`pending_navigation_url`) has not yet committed!
@@ -3822,16 +4231,24 @@ impl KarWorkbench {
                         {
                             stale_unloading_ipc = true;
                         } else {
-                            if !url.is_empty() && !url.starts_with("about:blank") {
+                            if !url.is_empty()
+                                && !url.starts_with("about:blank")
+                                && tab.url != url
+                            {
                                 tab.url.clone_from(&url);
+                                changed = true;
                             }
-                            if !favicon_url.is_empty() {
+                            if !favicon_url.is_empty() && tab.favicon_url != favicon_url {
                                 tab.favicon_url.clone_from(&favicon_url);
+                                changed = true;
                             }
                             effective_url_for_meta.clone_from(&tab.url);
                             if !title.is_empty() {
                                 tab.custom_title_pinned = false;
-                                tab.title.clone_from(&title);
+                                if tab.title != title {
+                                    tab.title.clone_from(&title);
+                                    changed = true;
+                                }
                             }
                             let mut fit_changed = false;
                             let mut widths_updated = false;
@@ -3849,15 +4266,11 @@ impl KarWorkbench {
                                     widths_updated = true;
                                 }
                             }
-                            if widths_updated {
-                                let (sw, sh) = if tab.viewport.base_device_size().is_some() {
-                                    tab.stage_size.unwrap_or((
-                                        tab.last_bounds.width + 32.0,
-                                        tab.last_bounds.height + 62.0,
-                                    ))
-                                } else {
-                                    (tab.last_bounds.width, tab.last_bounds.height)
-                                };
+                            if widths_updated && tab.viewport.base_device_size().is_some() {
+                                let (sw, sh) = tab.stage_size.unwrap_or((
+                                    tab.last_bounds.width + 32.0,
+                                    tab.last_bounds.height + 62.0,
+                                ));
                                 if sw > 4.0 {
                                     let (_, new_fit) = tab.viewport.compute_fit_layout(
                                         sw,
@@ -3865,26 +4278,54 @@ impl KarWorkbench {
                                         tab.effective_detected_width(),
                                         tab.device_landscape,
                                     );
-                                    tab.last_fit_scale = new_fit;
-                                    fit_changed = true;
+                                    if (tab.last_fit_scale - new_fit).abs() > 0.002 {
+                                        tab.last_fit_scale = new_fit;
+                                        fit_changed = true;
+                                        changed = true;
+                                    }
                                 }
                             }
                             let dom_ready =
                                 matches!(ready_state.as_str(), "interactive" | "complete");
                             if dom_ready {
-                                tab.loading = false;
-                                tab.page_load_failed = false;
+                                if tab.loading {
+                                    tab.loading = false;
+                                    changed = true;
+                                }
+                                if ready_state == "complete" && tab.load_progress < 0.999 {
+                                    tab.load_progress = 1.0;
+                                    changed = true;
+                                }
+                                if tab.page_load_failed {
+                                    tab.page_load_failed = false;
+                                    changed = true;
+                                }
                             }
                             let uz = tab.zoom;
                             let fit = tab.last_fit_scale;
-                            let need_warm_snap = dom_ready && (tab.snapshot.is_none() || fit_changed);
+                            let now = Instant::now();
+                            let cooldown_ok = tab
+                                .last_backing_refresh_at
+                                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(800));
+                            // Only warm fast-backing snapshot on State when missing (or device-fit changed),
+                            // NEVER spamming GPU readbacks during video playback or SPA title updates!
+                            let need_warm_snap = is_active
+                                && dom_ready
+                                && !tab.in_window_fullscreen
+                                && (tab.backing_image.is_none() || (fit_changed && cooldown_ok));
                             if let Some(ref wv) = tab.webview {
                                 if fit_changed {
                                     wv.set_user_zoom(fit, uz);
                                 }
-                                tab.can_go_back = wv.can_go_back();
-                                tab.can_go_forward = wv.can_go_forward();
+                                let b = wv.can_go_back();
+                                let f = wv.can_go_forward();
+                                if tab.can_go_back != b || tab.can_go_forward != f {
+                                    tab.can_go_back = b;
+                                    tab.can_go_forward = f;
+                                    changed = true;
+                                }
                                 if need_warm_snap {
+                                    tab.last_backing_refresh_at = Some(now);
                                     wv.capture_snapshot_png_fast_backing(move |res| {
                                         let _ = snap_tx.try_send((
                                             tab_id,
@@ -3912,19 +4353,26 @@ impl KarWorkbench {
                         && !url.starts_with("about:blank")
                         && !self.is_browser_address_effectively_focused(window, cx)
                     {
-                        self.browser
-                            .address_editor
-                            .update(cx, |ed, cx| ed.set_value(url, window, cx));
+                        self.set_address_editor_if_changed(&url, window, cx);
                     }
+                    changed
                 }
                 BrowserIpcEvent::ZoomBy { factor } => {
                     self.scale_browser_zoom_by(tab_id, factor, cx);
-                    return;
+                    false
                 }
                 BrowserIpcEvent::VideoFullscreen { active } => {
+                    let mut changed = false;
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
-                        tab.in_window_fullscreen = active;
+                        if tab.in_window_fullscreen != active {
+                            tab.in_window_fullscreen = active;
+                            changed = true;
+                        }
+                        if let Some(ref wv) = tab.webview {
+                            wv.set_fullscreen_immediate(active);
+                        }
                     }
+                    changed
                 }
                 BrowserIpcEvent::Console {
                     level,
@@ -3940,9 +4388,7 @@ impl KarWorkbench {
                             timestamp_ms,
                         });
                     }
-                    if !self.browser.console_open {
-                        return;
-                    }
+                    self.browser.console_open
                 }
                 BrowserIpcEvent::Network {
                     method,
@@ -3966,9 +4412,7 @@ impl KarWorkbench {
                             timestamp_ms,
                         });
                     }
-                    if !self.browser.console_open {
-                        return;
-                    }
+                    self.browser.console_open
                 }
                 BrowserIpcEvent::FindResult {
                     query: _,
@@ -3978,7 +4422,9 @@ impl KarWorkbench {
                     if is_active {
                         self.browser.find_current = current;
                         self.browser.find_total = total;
+                        return true;
                     }
+                    false
                 }
                 BrowserIpcEvent::Shortcut {
                     key,
@@ -3987,17 +4433,21 @@ impl KarWorkbench {
                 } => {
                     if is_active {
                         self.handle_browser_shortcut(&key, shift, window, cx);
+                        return true;
                     }
+                    false
                 }
                 BrowserIpcEvent::InspectCancelled => {
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                         tab.inspect_mode = false;
                     }
+                    true
                 }
                 BrowserIpcEvent::AnnotationPickMore => {
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                         tab.inspect_mode = true;
                     }
+                    true
                 }
                 BrowserIpcEvent::AnnotationNoteUpdated { selector, note } => {
                     let mut updated_target = None;
@@ -4018,6 +4468,7 @@ impl KarWorkbench {
                             .annotation_editor
                             .update(cx, |ed, cx| ed.set_value(note, window, cx));
                     }
+                    true
                 }
                 BrowserIpcEvent::AnnotationRemoved { selector } => {
                     if let Some(pos) = self
@@ -4026,8 +4477,9 @@ impl KarWorkbench {
                         .and_then(|t| t.annotations.iter().position(|a| a.selector == selector))
                     {
                         self.remove_browser_annotation(pos, window, cx);
-                        return;
+                        return false;
                     }
+                    false
                 }
                 BrowserIpcEvent::AnnotationClearAll => {
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
@@ -4044,6 +4496,7 @@ impl KarWorkbench {
                     self.browser
                         .annotation_editor
                         .update(cx, |ed, cx| ed.set_value("", window, cx));
+                    true
                 }
                 BrowserIpcEvent::AnnotationDispatch {
                     submit_immediately,
@@ -4060,7 +4513,7 @@ impl KarWorkbench {
                         tab.sync_pins_to_webview();
                     }
                     self.send_browser_annotations_to_chat(submit_immediately, window, cx);
-                    return;
+                    false
                 }
                 BrowserIpcEvent::CloseRequested => {
                     let script_opened = self
@@ -4069,7 +4522,9 @@ impl KarWorkbench {
                         .is_some_and(|t| t.opened_by_script);
                     if script_opened && self.browser.tabs.len() > 1 {
                         self.close_browser_subtab(tab_id, window, cx);
+                        return true;
                     }
+                    false
                 }
                 BrowserIpcEvent::ElementPicked {
                     url,
@@ -4124,10 +4579,10 @@ impl KarWorkbench {
                             .annotation_editor
                             .update(cx, |ed, cx| ed.set_value(selected_note, window, cx));
                     }
+                    true
                 }
             },
         }
-        cx.notify();
     }
 
     fn handle_browser_snapshot_result(
@@ -4142,24 +4597,35 @@ impl KarWorkbench {
         let loc = self.ui_locale;
         match result {
             Ok(captured) => {
-                if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
-                    if !captured.png_bytes.is_empty() {
-                        let img = Arc::new(Image::from_bytes(
-                            ImageFormat::Png,
-                            captured.png_bytes.clone(),
-                        ));
-                        tab.snapshot = Some(img);
-                    }
+                let touch_seq = self.browser.next_backing_seq();
+                if let Some(pos) = self.browser.tabs.iter().position(|t| t.id == tab_id) {
+                    let tab = &mut self.browser.tabs[pos];
+                    let accept_backing = !matches!(purpose, SnapshotPurpose::CacheOnly)
+                        || (!tab.url.is_empty() && !tab.page_load_failed);
                     if let Some(backing) = decoded_backing {
-                        tab.backing_image = Some(backing);
+                        if accept_backing {
+                            tab.replace_backing_into(
+                                backing,
+                                (captured.width, captured.height),
+                                touch_seq,
+                                &mut self.browser.retired_images,
+                            );
+                        } else {
+                            self.browser.retired_images.push(backing);
+                        }
+                    } else if accept_backing {
+                        tab.snapshot_dims = Some((captured.width, captured.height));
                     }
-                    tab.snapshot_dims = Some((captured.width, captured.height));
                     if !matches!(purpose, SnapshotPurpose::CacheOnly)
                         && let Some(ref wv) = tab.webview
                     {
                         wv.focus_parent();
                     }
+                    self.browser.evict_excess_tab_backings();
+                } else if let Some(backing) = decoded_backing {
+                    self.browser.retired_images.push(backing);
                 }
+                self.browser.flush_retired_images(window);
                 if matches!(
                     purpose,
                     SnapshotPurpose::AttachToChat | SnapshotPurpose::AttachAndSubmitAnnotations
@@ -4212,7 +4678,15 @@ impl KarWorkbench {
                 }
             }
         }
-        cx.notify();
+        // Only wake GPUI render when the snapshot is actually needed on screen (e.g. offscreen
+        // capture, Chat attachment, or while WKWebView is hidden behind a menu/slide transition).
+        // When WKWebView is live on top, silently storing `backing_image` avoids redundant Metal redraws!
+        if !matches!(purpose, SnapshotPurpose::CacheOnly)
+            || self.browser.webview_suppressed
+            || self.browser.offscreen_capture_active
+        {
+            cx.notify();
+        }
     }
 
     fn render_browser_viewport_menu(
@@ -4514,6 +4988,19 @@ impl KarWorkbench {
             })
             .into_any_element(),
             menu_icon_item(
+                ("browser-tab-ctx-reopen", tab_id as usize),
+                ProIcon::Refresh,
+                loc.pick("重新打开关闭的标签页", "Reopen Closed Tab"),
+                s,
+            )
+            .disabled(self.browser.recently_closed_tabs.is_empty())
+            .child(menu_hint("⌘⇧T", s))
+            .on_press(cx, |wb, win, cx| {
+                wb.open_menu = None;
+                let _ = wb.reopen_closed_browser_tab(win, cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
                 ("browser-tab-ctx-reload", tab_id as usize),
                 ProIcon::Refresh,
                 loc.pick("重新加载标签页", "Reload Tab"),
@@ -4599,7 +5086,7 @@ impl KarWorkbench {
         self.render_menu(
             Menu::BrowserTabActions(tab_id),
             MenuPlacement::BelowStart,
-            216.,
+            244.,
             rows,
             s,
             cx,
@@ -4647,6 +5134,7 @@ impl KarWorkbench {
         let active_tab_id = active_tab_ref.id;
         let active_url = active_tab_ref.url.clone();
         let active_loading = active_tab_ref.loading;
+        let active_load_progress = active_tab_ref.load_progress;
         let can_back = active_tab_ref.can_go_back;
         let can_fwd = active_tab_ref.can_go_forward;
         let inspect_on = active_tab_ref.inspect_mode;
@@ -4661,7 +5149,6 @@ impl KarWorkbench {
         let err_banner = active_tab_ref.last_error_banner.clone();
         let active_failed = active_tab_ref.page_load_failed;
         let cached_backing = active_tab_ref.backing_image.clone();
-        let cached_snapshot = active_tab_ref.snapshot.clone();
         let snap_dims = active_tab_ref.snapshot_dims;
         let active_existing_wv = active_tab_ref.webview.clone();
         let active_last_dark_canvas = active_tab_ref.last_dark_canvas;
@@ -5357,8 +5844,30 @@ impl KarWorkbench {
             self.render_browser_more_menu(has_live_page, &active_url, s, cx),
         );
 
+        // Safari 2px hairline progress bar overlay anchored to the bottom edge of `toolbar`:
+        // ZERO layout shift on `WKWebView` (never pushes stage down by 1.5px!) and ZERO idle CPU wakeups!
+        let show_progress_hairline = active_loading && active_load_progress < 0.999;
+        let progress_target = if show_progress_hairline {
+            active_load_progress.clamp(0.08, 0.96)
+        } else {
+            1.0
+        };
+        let progress_frac = if show_progress_hairline {
+            pro_spring_f32(
+                "browser-safari-load-progress",
+                progress_target,
+                0.14,
+                window,
+                cx,
+            )
+            .clamp(0.06, 1.0)
+        } else {
+            0.0
+        };
+
         let toolbar = div()
             .id("browser-toolbar-row")
+            .relative()
             .h(px(40.))
             .px(px(8.))
             .border_b_1()
@@ -5369,7 +5878,10 @@ impl KarWorkbench {
             .items_center()
             .gap(px(4.))
             .on_hover(cx.listener(|wb, hovered: &bool, _, _| {
-                if *hovered {
+                if *hovered
+                    && !wb.is_browser_video_fullscreen()
+                    && wb.browser.active_tab().is_some_and(|t| !t.loading)
+                {
                     wb.refresh_active_browser_snapshot_debounced();
                 }
             }))
@@ -5443,7 +5955,19 @@ impl KarWorkbench {
             .child(inspect_btn)
             .child(shot_btn)
             .child(viewport_menu)
-            .child(more_menu);
+            .child(more_menu)
+            .when(show_progress_hairline, |bar| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .bottom_0()
+                        .h(px(2.))
+                        .w(relative(progress_frac))
+                        .rounded_r(px(1.))
+                        .bg(s.pro.accent_info.opacity(0.92)),
+                )
+            });
 
         // ── 2c. In-Page Find Bar (`⌘F`, smooth spring disclosure) ──────────────
         let show_find_bar = self.browser.find_open && has_live_page;
@@ -5608,17 +6132,8 @@ impl KarWorkbench {
             .into_any_element()
         };
 
-        // Zero-CPU subtle top hairline while loading (only the tab icon spins — no extra 60fps window redraw loop!)
-        let accent_bar = s.pro.accent_info;
-        let loading_bar = if active_loading {
-            div()
-                .h(px(1.5))
-                .w_full()
-                .bg(accent_bar.opacity(0.65))
-                .into_any_element()
-        } else {
-            div().into_any_element()
-        };
+        // Loading progress hairline is now rendered as a zero-layout-shift absolute 2px overlay on `toolbar`!
+        let loading_bar = div().into_any_element();
 
         // ── 4. Spring-Animated & Drag-Resizable DevTools Inspector Height ─────
         let desired_dt_h = if self.browser.console_open {
@@ -5829,17 +6344,6 @@ impl KarWorkbench {
                             Some(pw) => pic.w(px(pw)),
                             None => pic.w_full(),
                         })
-                    } else if let Some(snap) = cached_snapshot {
-                        let pic = img(snap)
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .h_full()
-                            .object_fit(ObjectFit::Fill);
-                        d.child(match proportional_backing_w {
-                            Some(pw) => pic.w(px(pw)),
-                            None => pic.w_full(),
-                        })
                     } else {
                         d
                     }
@@ -6021,6 +6525,9 @@ impl KarWorkbench {
                                             match BrowserWebView::build(win, init) {
                                                 Ok(wv) => {
                                                     wv.set_canvas_dark(theme_is_dark);
+                                                    wv.set_overflow_probe_enabled(
+                                                        tab.viewport.base_device_size().is_some(),
+                                                    );
                                                     wv.sync_viewport(
                                                         rect,
                                                         show_initially,

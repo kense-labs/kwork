@@ -381,6 +381,19 @@ impl Asset for FlightArtwork {
     }
 }
 
+pub(crate) fn evict_flight_artwork(window: &mut Window, cx: &mut App) {
+    let side = DevicePixels((208. * window.scale_factor()).ceil() as i32);
+    if let Some(art) = cx.fetch_asset::<FlightArtwork>(&side) {
+        let _ = window.drop_image(art.wormhole_backdrop.clone());
+        let _ = window.drop_image(art.core_bloom.clone());
+        let _ = window.drop_image(art.room_bloom.clone());
+        for mark in art.marks.iter().flatten() {
+            let _ = window.drop_image(mark.clone());
+        }
+    }
+    cx.remove_asset::<FlightArtwork>(&side);
+}
+
 pub(crate) fn welcome_ground(alpha: f32) -> Background {
     linear_gradient(
         162.,

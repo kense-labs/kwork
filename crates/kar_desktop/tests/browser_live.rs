@@ -196,9 +196,9 @@ fn run_macos_e2e() {
                             "WKWebView remained visible while Command Palette modal was open"
                                 .into(),
                         );
-                    } else if tab.snapshot.is_none() {
+                    } else if tab.backing_image.is_none() {
                         check = Err(
-                            "Retina PNG snapshot was not cached underneath Command Palette modal"
+                            "Retina BGRA backing_image was not cached underneath Command Palette modal"
                                 .into(),
                         );
                     }

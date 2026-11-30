@@ -22,3 +22,6 @@ tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-
 [[bin]]
 name = "kwrok-dictation"
 path = "src/main.rs"
+
+[lints]
+workspace = true

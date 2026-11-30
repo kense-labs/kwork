@@ -287,6 +287,7 @@ impl KarWorkbench {
         self.onboarding = Onboarding::Hidden;
         // The input handler is mounted when the welcome screen gives way to the workbench.
         cx.on_next_frame(window, |wb, window, cx| {
+            crate::ui_onboarding_film::evict_flight_artwork(window, cx);
             if !wb.settings_open && matches!(wb.onboarding, Onboarding::Hidden) {
                 wb.composer_editor
                     .update(cx, |editor, cx| editor.focus(window, cx));

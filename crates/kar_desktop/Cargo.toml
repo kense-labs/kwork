@@ -52,6 +52,7 @@ image = { workspace = true, features = ["png", "ico", "webp", "jpeg", "gif", "bm
 kar.workspace = true
 kar-documents.workspace = true
 kantor_core.workspace = true
+kantor_mem.workspace = true
 kantor_theme.workspace = true
 kantor_ui.workspace = true
 kui.workspace = true

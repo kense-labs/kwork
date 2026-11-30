@@ -158,6 +158,12 @@ impl Preview {
 }
 
 impl SheetsView {
+    pub fn release_gpu_resources(&mut self, window: &mut Window) {
+        if let Some(d) = self.page_setup.as_mut() {
+            d.preview.release(window);
+        }
+    }
+
     /// Keep the preview up to date with the card's settings: called each
     /// frame while Page Setup or Print is open.
     pub(crate) fn sync_print_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {

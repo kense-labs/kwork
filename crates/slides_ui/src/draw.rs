@@ -239,6 +239,20 @@ impl Painter {
         }
     }
 
+    /// Free all cached slide pictures, turned rasters, and painted scenes on tab close.
+    pub fn release_all(&self, window: &mut Window) {
+        self.scenes.borrow_mut().clear();
+        for (_, img_opt) in self.images.borrow_mut().drain() {
+            if let Some(img) = img_opt {
+                let _ = window.drop_image(img);
+            }
+        }
+        for (_, img) in self.turned.borrow_mut().drain() {
+            let _ = window.drop_image(img);
+        }
+        self.drop_evicted(window);
+    }
+
     /// Text placement of a resolved body inside `xfrm`.
     pub fn place(&self, t: &RenderText, xfrm: &Xfrm) -> LaidText {
         self.builder.place(&mut self.engine.borrow_mut(), t, xfrm)

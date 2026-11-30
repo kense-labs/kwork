@@ -1915,8 +1915,10 @@ impl KarWorkbench {
         let quit_tx = bridge.tx.clone();
         cx.on_app_quit(move |_, _| {
             let quit_tx = quit_tx.clone();
-            let _ = quit_tx.try_send(KarCommand::Shutdown);
-            async move { quit_tx.closed().await; }
+            async move {
+                let _ = quit_tx.send(KarCommand::Shutdown).await;
+                quit_tx.closed().await;
+            }
         }).detach();
         cx.on_release(|this, _| this.bridge.send(KarCommand::Shutdown)).detach();
 
@@ -2004,11 +2006,12 @@ impl KarWorkbench {
     /// Smoothly transition Browser between Split (`false`) and Full-Width (`true`),
     /// collapsing the Left Sidebar on enter and restoring it on exit at 120fps (`SHELL_SETTLE`).
     pub fn set_browser_full_stage(&mut self, full: bool, cx: &mut Context<Self>) {
+        let _ = self.exit_browser_video_fullscreen(cx);
         if self.browser.full_stage == full && self.browser_full_animated_target == full {
             return;
         }
         if full {
-            self.refresh_active_browser_snapshot_debounced();
+            self.refresh_active_browser_snapshot_for_transition();
             let was_sidebar_open = self.sidebar_open;
             if was_sidebar_open {
                 self.set_sidebar_open(false, cx);
@@ -2021,7 +2024,7 @@ impl KarWorkbench {
             self.browser_full_animated_target = true;
             self.browser_full_anim.duration(1.0, SHELL_SETTLE, cx);
         } else {
-            self.refresh_active_browser_snapshot_debounced();
+            self.refresh_active_browser_snapshot_for_transition();
             self.browser.full_stage = false;
             self.browser_full_animated_target = false;
             self.browser_full_anim.duration(0.0, SHELL_SETTLE, cx);
@@ -5343,7 +5346,10 @@ impl KarWorkbench {
             return;
         };
         let removed_active = self.active_office_tab == Some(idx) && self.right_surface == RightPaneSurface::Office;
-        self.office_tabs.remove(idx);
+        let removed_tab = self.office_tabs.remove(idx);
+        removed_tab.release_gpu_resources(window, cx);
+        drop(removed_tab);
+        kantor_mem::release_free_memory_soon(Duration::from_millis(800));
         self.active_office_tab = match self.active_office_tab {
             _ if self.office_tabs.is_empty() => None,
             Some(active) if active > idx => Some(active - 1),
@@ -5478,7 +5484,10 @@ impl KarWorkbench {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                self.office_tabs.remove(idx);
+                let removed_tab = self.office_tabs.remove(idx);
+                removed_tab.release_gpu_resources(window, cx);
+                drop(removed_tab);
+                kantor_mem::release_free_memory_soon(Duration::from_millis(800));
                 self.active_office_tab = None;
                 self.open_office_file_tab(copy_dest, false, None, window, cx);
                 self.notify_toast(format!("已保存副本 {name}"), cx);
@@ -5936,7 +5945,11 @@ impl KarWorkbench {
                 if let Some(dir) = self.coedit_demo_dir.take() {
                     let _ = std::fs::remove_dir_all(&dir);
                 }
+                for demo_tab in self.office_tabs.iter().filter(|t| t.is_demo) {
+                    demo_tab.release_gpu_resources(window, cx);
+                }
                 self.office_tabs.retain(|t| !t.is_demo);
+                kantor_mem::release_free_memory_soon(Duration::from_millis(800));
                 self.active_office_tab = self.office_tabs.len().checked_sub(1);
                 self.enter_coedit_demo_workshop(window, cx);
                 return;
@@ -6234,12 +6247,28 @@ impl KarWorkbench {
                     }
                     true
                 }
+                "g" if shift
+                    && self.browser.find_open
+                    && self.right_surface == RightPaneSurface::Browser
+                    && self.layout_mode != WorkspaceLayoutMode::ChatFocus =>
+                {
+                    self.browser_find_step(true, cx);
+                    true
+                }
+                "g" if !shift
+                    && self.browser.find_open
+                    && self.right_surface == RightPaneSurface::Browser
+                    && self.layout_mode != WorkspaceLayoutMode::ChatFocus =>
+                {
+                    self.browser_find_step(false, cx);
+                    true
+                }
                 "g" if shift => {
                     self.open_git_workbench_tab(cx);
                     true
                 }
                 "b" if shift => {
-                    self.open_browser_dock_tab(cx);
+                    self.toggle_browser_dock_tab(cx);
                     true
                 }
                 "l" if !shift
@@ -6270,8 +6299,18 @@ impl KarWorkbench {
                     self.open_browser_find_bar(window, cx);
                     true
                 }
-                "b" if shift => {
-                    self.toggle_browser_dock_tab(cx);
+                "[" if shift
+                    && self.right_surface == RightPaneSurface::Browser
+                    && self.layout_mode != WorkspaceLayoutMode::ChatFocus =>
+                {
+                    self.select_adjacent_browser_subtab(-1, window, cx);
+                    true
+                }
+                "]" if shift
+                    && self.right_surface == RightPaneSurface::Browser
+                    && self.layout_mode != WorkspaceLayoutMode::ChatFocus =>
+                {
+                    self.select_adjacent_browser_subtab(1, window, cx);
                     true
                 }
                 "[" if !shift
@@ -6286,6 +6325,17 @@ impl KarWorkbench {
                     && self.layout_mode != WorkspaceLayoutMode::ChatFocus =>
                 {
                     self.browser_go_forward(window, cx);
+                    true
+                }
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                    if !shift
+                        && self.right_surface == RightPaneSurface::Browser
+                        && self.layout_mode != WorkspaceLayoutMode::ChatFocus
+                        && !self.composer_editor.read(cx).focus.is_focused(window) =>
+                {
+                    if let Ok(num) = key.parse::<usize>() {
+                        self.select_browser_subtab_by_number(num, window, cx);
+                    }
                     true
                 }
                 "=" | "+"
@@ -6337,6 +6387,14 @@ impl KarWorkbench {
                 }
                 "e" if shift => {
                     self.open_files_dock_tab(cx);
+                    true
+                }
+                "t" if shift
+                    && self.right_surface == RightPaneSurface::Browser
+                    && self.layout_mode != WorkspaceLayoutMode::ChatFocus
+                    && !self.browser.recently_closed_tabs.is_empty() =>
+                {
+                    let _ = self.reopen_closed_browser_tab(window, cx);
                     true
                 }
                 "t" if shift => {
@@ -7220,10 +7278,9 @@ impl KarWorkbench {
                 self.notify_toast("已唤醒到期的「稍后提醒」对话", cx);
             }
         }
-        // Refresh PTY live output & sniff localhost dev ports when PTY is active
+        // Sniff localhost dev ports when PTY is active without rebuilding styled terminal spans
         if let Some(ref pty) = self.active_pty {
-            let snap = pty.snapshot(self.theme_mode == ThemeMode::Dark);
-            for port in snap.detected_ports {
+            for port in pty.detected_ports() {
                 if !self.detected_dev_ports.contains(&port) {
                     self.detected_dev_ports.push(port);
                 }
@@ -8300,10 +8357,6 @@ impl Render for KarWorkbench {
                     .browser
                     .active_tab()
                     .and_then(|t| t.backing_image.clone());
-                let fs_snap = self
-                    .browser
-                    .active_tab()
-                    .and_then(|t| t.snapshot.clone());
                 d.child(
                     div()
                         .id("browser-video-fs-backdrop")
@@ -8314,8 +8367,6 @@ impl Render for KarWorkbench {
                         .map(|bd| {
                             if let Some(b) = fs_backing {
                                 bd.child(img(b).size_full().object_fit(gpui::ObjectFit::Fill))
-                            } else if let Some(sn) = fs_snap {
-                                bd.child(img(sn).size_full().object_fit(gpui::ObjectFit::Fill))
                             } else {
                                 bd
                             }

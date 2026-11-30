@@ -295,6 +295,7 @@ pub struct PdfView {
     page_box: Entity<InputState>,
     find: find::PdfFind,
     zoom: Zoom,
+    gesture_zoom: Option<f32>,
     turn: Turn,
     /// Scroll offset into the column, px.
     scroll: Point<f32>,
@@ -455,6 +456,7 @@ impl PdfView {
             page_box,
             find,
             zoom: Zoom::FitWidth,
+            gesture_zoom: None,
             turn: Turn::default(),
             scroll: Point::default(),
             viewport: Rc::default(),
@@ -981,7 +983,32 @@ impl PdfView {
 
     /// Change the zoom keeping the point under `anchor` (window position;
     /// default the top middle of the view) where it is.
+    pub fn release_gpu_resources(&mut self, window: &mut Window) {
+        self.pages.clear();
+        for img in self.pages.take_evicted() {
+            window.drop_image(img).ok();
+        }
+        let evicted_thumbs = {
+            let mut thumbs = self.thumbs.borrow_mut();
+            thumbs.clear();
+            thumbs.take_evicted()
+        };
+        for img in evicted_thumbs {
+            window.drop_image(img).ok();
+        }
+    }
+
     pub fn set_zoom(&mut self, zoom: Zoom, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        self.gesture_zoom = None;
+        self.set_zoom_inner(zoom, anchor, cx);
+    }
+
+    fn set_zoom_inner(
+        &mut self,
+        zoom: Zoom,
+        anchor: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
         let vp = self.viewport.get();
         let a = anchor.map_or(point(vp.size.width / 2.0, px(0.)), |p| p - vp.origin);
         let (ax, ay) = (f32::from(a.x), f32::from(a.y));
@@ -1378,8 +1405,13 @@ impl PdfView {
     fn on_pinch(&mut self, ev: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if ev.delta.is_finite() && ev.delta.abs() > 0.0005 {
             let factor = (1.0 + ev.delta).clamp(0.75, 1.35);
-            let z = self.zoom_value() * factor;
-            self.set_zoom(Zoom::Percent(z), Some(ev.position), cx);
+            let raw = (self.gesture_zoom.unwrap_or_else(|| self.zoom_value()) * factor)
+                .clamp(layout::ZOOM_MIN, layout::ZOOM_MAX);
+            self.gesture_zoom = Some(raw);
+            let quantized = ((raw * 100.0).round() / 100.0).clamp(layout::ZOOM_MIN, layout::ZOOM_MAX);
+            if (quantized - self.zoom_value()).abs() >= 0.005 {
+                self.set_zoom_inner(Zoom::Percent(quantized), Some(ev.position), cx);
+            }
         }
     }
 

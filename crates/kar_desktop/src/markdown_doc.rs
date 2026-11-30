@@ -58,6 +58,7 @@ pub struct MarkdownDocView {
     pub mode: MarkdownViewMode,
     pub outline_open: bool,
     pub zoom: f32,
+    gesture_zoom: Option<f32>,
     headings: Vec<MarkdownHeadingItem>,
     status_msg: SharedString,
     preview_scroll: ScrollHandle,
@@ -130,6 +131,7 @@ impl MarkdownDocView {
             mode: default_mode,
             outline_open: false,
             zoom: 1.0,
+            gesture_zoom: None,
             headings,
             status_msg,
             preview_scroll: ScrollHandle::new(),
@@ -190,6 +192,11 @@ impl MarkdownDocView {
     }
 
     pub fn set_zoom(&mut self, next: f32, cx: &mut Context<Self>) {
+        self.gesture_zoom = None;
+        self.set_zoom_inner(next, cx);
+    }
+
+    fn set_zoom_inner(&mut self, next: f32, cx: &mut Context<Self>) {
         let clamped = next.clamp(0.55, 2.50);
         if (clamped - self.zoom).abs() < 0.002 {
             return;
@@ -206,6 +213,19 @@ impl MarkdownDocView {
     pub fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
         if factor.is_finite() && factor > 0.0 {
             self.set_zoom(self.zoom * factor, cx);
+        }
+    }
+
+    /// Quantize continuous trackpad pinch/scroll zoom to 1% steps while accumulating
+    /// smooth deltas so GPUI's monochrome glyph atlas never bloats with fractional CJK scales.
+    pub fn zoom_by_gesture(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if factor.is_finite() && factor > 0.0 {
+            let raw = (self.gesture_zoom.unwrap_or(self.zoom) * factor).clamp(0.55, 2.50);
+            self.gesture_zoom = Some(raw);
+            let quantized = ((raw * 100.0).round() / 100.0).clamp(0.55, 2.50);
+            if (quantized - self.zoom).abs() >= 0.005 {
+                self.set_zoom_inner(quantized, cx);
+            }
         }
     }
 
@@ -986,7 +1006,7 @@ impl Render for MarkdownDocView {
                             if l.y > 0.0 { 1.10 } else { 1.0 / 1.10 }
                         }
                     };
-                    let _ = wheel_weak.update(cx, |v, cx| v.zoom_by(factor, cx));
+                    let _ = wheel_weak.update(cx, |v, cx| v.zoom_by_gesture(factor, cx));
                 });
                 let pinch_weak = weak_self.clone();
                 window.on_mouse_event(move |e: &PinchEvent, phase, _, cx| {
@@ -996,7 +1016,7 @@ impl Render for MarkdownDocView {
                     cx.stop_propagation();
                     if e.delta.is_finite() && e.delta.abs() > 0.0005 {
                         let factor = (1.0 + e.delta).clamp(0.75, 1.35);
-                        let _ = pinch_weak.update(cx, |v, cx| v.zoom_by(factor, cx));
+                        let _ = pinch_weak.update(cx, |v, cx| v.zoom_by_gesture(factor, cx));
                     }
                 });
             },

@@ -41,6 +41,8 @@ struct SharedPtyScreen {
     detected_ports: BTreeSet<u16>,
     recent_raw: String,
     exited: bool,
+    revision: u64,
+    cached_snapshot: Option<(u64, bool, Arc<PtyRenderSnapshot>)>,
 }
 
 enum TerminalInput {
@@ -74,11 +76,17 @@ pub struct InteractivePtySession {
 }
 
 impl SharedPtyScreen {
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.cached_snapshot = None;
+    }
+
     fn reset(&mut self) {
         let (rows, cols) = self.parser.screen().size();
         self.parser = vt100::Parser::new(rows, cols, 1200);
         self.recent_raw.clear();
         self.detected_ports.clear();
+        self.bump();
     }
 
     fn append(&mut self, bytes: &[u8]) {
@@ -93,6 +101,7 @@ impl SharedPtyScreen {
                 .ceil_char_boundary(self.recent_raw.len() - 4096);
             self.recent_raw.drain(..boundary);
         }
+        self.bump();
     }
 }
 
@@ -119,29 +128,36 @@ fn drive_terminal(
     )?;
     let result = (|| {
         let mut cursor = 0;
+        let mut idle_polls: u32 = 0;
         loop {
             let mut mutated = false;
-            match input.recv_timeout(Duration::from_millis(65)) {
+            let poll_wait = match idle_polls {
+                0..=8 => Duration::from_millis(25),
+                9..=32 => Duration::from_millis(65),
+                _ => Duration::from_millis(220),
+            };
+            match input.recv_timeout(poll_wait) {
                 Ok(TerminalInput::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(TerminalInput::Bytes(bytes)) => {
+                    idle_polls = 0;
                     let body = json!({"id":Uuid::new_v4(), "data_base64":STANDARD.encode(bytes)});
                     call(Method::POST, &format!("{terminal}/input"), Some(body))?;
                 }
                 Ok(TerminalInput::Resize(rows, cols)) => {
+                    idle_polls = 0;
                     call(
                         Method::PUT,
                         &format!("{terminal}/size"),
                         Some(json!({"rows":rows, "cols":cols})),
                     )?;
-                    screen
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .parser
-                        .screen_mut()
-                        .set_size(rows, cols);
+                    let mut guard = screen.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.parser.screen_mut().set_size(rows, cols);
+                    guard.bump();
+                    drop(guard);
                     mutated = true;
                 }
                 Ok(TerminalInput::Clear) => {
+                    idle_polls = 0;
                     let receipt = call(Method::POST, &format!("{terminal}/clear"), None)?;
                     cursor = receipt["cursor"].as_u64().context("missing clear cursor")?;
                     screen.lock().unwrap_or_else(|e| e.into_inner()).reset();
@@ -157,6 +173,7 @@ fn drive_terminal(
             cursor = page.next;
             let bytes = STANDARD.decode(page.data_base64)?;
             if page.missed || !bytes.is_empty() {
+                idle_polls = 0;
                 let mut screen = screen.lock().unwrap_or_else(|e| e.into_inner());
                 if page.missed {
                     screen.reset();
@@ -165,6 +182,8 @@ fn drive_terminal(
                     screen.append(&bytes);
                 }
                 mutated = true;
+            } else if !mutated {
+                idle_polls = idle_polls.saturating_add(1);
             }
             if mutated {
                 let _ = dirty_tx.try_send(());
@@ -191,6 +210,8 @@ impl InteractivePtySession {
             detected_ports: BTreeSet::new(),
             recent_raw: String::new(),
             exited: false,
+            revision: 1,
+            cached_snapshot: None,
         }));
         let (tx, rx) = mpsc::channel();
         let (dirty_tx, dirty_rx) = async_channel::bounded::<()>(1);
@@ -211,6 +232,7 @@ impl InteractivePtySession {
                     screen.append(format!("\r\nKar: {error}\r\n").as_bytes());
                 }
                 screen.exited = true;
+                screen.bump();
                 let _ = dirty_tx.try_send(());
             })?;
         Ok(session)
@@ -251,11 +273,25 @@ impl InteractivePtySession {
         let _ = self.input.send(TerminalInput::Close);
     }
 
-    pub fn snapshot(&self, dark_theme: bool) -> PtyRenderSnapshot {
-        let alive = self.is_alive();
-        let Ok(guard) = self.screen.lock() else {
-            return PtyRenderSnapshot::default();
+    pub fn detected_ports(&self) -> Vec<u16> {
+        self.screen
+            .lock()
+            .map(|g| g.detected_ports.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn snapshot(&self, dark_theme: bool) -> Arc<PtyRenderSnapshot> {
+        let Ok(mut guard) = self.screen.lock() else {
+            return Arc::new(PtyRenderSnapshot::default());
         };
+        if let Some((rev, cached_dark, ref snap)) = guard.cached_snapshot
+            && rev == guard.revision
+            && cached_dark == dark_theme
+        {
+            return snap.clone();
+        }
+        let alive = !guard.exited;
+        let rev = guard.revision;
         let scr = guard.parser.screen();
         let (rows, cols) = scr.size();
         let (cursor_row, cursor_col) = scr.cursor_position();
@@ -328,7 +364,7 @@ impl InteractivePtySession {
             || plain.contains("command not found")
             || plain.contains("panicked at");
 
-        PtyRenderSnapshot {
+        let built = Arc::new(PtyRenderSnapshot {
             lines,
             cursor_row,
             cursor_col,
@@ -338,7 +374,9 @@ impl InteractivePtySession {
             detected_ports: guard.detected_ports.iter().copied().collect(),
             plain_tail: plain,
             has_error_hint,
-        }
+        });
+        guard.cached_snapshot = Some((rev, dark_theme, built.clone()));
+        built
     }
 }
 

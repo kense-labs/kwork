@@ -5881,6 +5881,18 @@ async fn worker_loop(
                 });
             }
             KarCommand::Shutdown => {
+                for (_, probe) in std::mem::take(&mut inventory_probes) {
+                    probe.abort();
+                }
+                for (_, kill_tx) in state.running_terminals.drain() {
+                    let _ = kill_tx.send(true);
+                }
+                if let Some(watcher) = state.sidebar_watcher.take() {
+                    watcher.abort();
+                }
+                if let Some(forge) = state.forge_read.take() {
+                    forge.abort();
+                }
                 state.stop_feed();
                 state.close_controller(true).await;
                 if let Some(srv) = state.http_server.take() {
@@ -5889,10 +5901,15 @@ async fn worker_loop(
                 if let Some(mcp) = state.mcp_office.take() {
                     mcp.close().await;
                 }
+                state.engine = None;
+                state.store = None;
                 break;
             }
         }
     }
+    drop(inventory_probes);
+    drop(state);
+    cmd_rx.close();
 }
 
 fn init_store_and_providers(

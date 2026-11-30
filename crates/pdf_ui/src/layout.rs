@@ -265,7 +265,6 @@ impl ImageCache {
         }
     }
 
-    #[cfg(test)]
     pub fn clear(&mut self) {
         self.evicted.extend(self.entries.drain(..).map(|e| e.image));
         self.total = 0;

@@ -602,11 +602,163 @@ fn run_macos_frame_bench() {
                 "[120fps-bench] idle_displaylink_600ms             idle_render_wakeups={idle_wakeups} (expected 0)"
             );
 
+            // ── Scenario 6: MetalAtlas Zero-Leak, MRU Background Tab Cap & Dock Teardown Gate ──
+            let read_ioaccel_mb = || -> Option<f64> {
+                let pid_str = std::process::id().to_string();
+                let out = std::process::Command::new("/usr/bin/vmmap")
+                    .args(["-summary", &pid_str])
+                    .output()
+                    .ok()?;
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    if line.trim_start().starts_with("IOAccelerator (graphics)") {
+                        // Columns: IOAccelerator (graphics) <VSIZE> <RESIDENT> <DIRTY> ...
+                        let token = line.split_whitespace().nth(3)?;
+                        if let Some(num) = token.strip_suffix('G') {
+                            return num.parse::<f64>().ok().map(|g| g * 1024.0);
+                        }
+                        if let Some(num) = token.strip_suffix('M') {
+                            return num.parse::<f64>().ok();
+                        }
+                        if let Some(num) = token.strip_suffix('K') {
+                            return num.parse::<f64>().ok().map(|k| k / 1024.0);
+                        }
+                    }
+                }
+                Some(0.0)
+            };
+
+            let mut atlas_leak_err: Option<String> = None;
+            let _ = window.update(cx, |_, win, cx| {
+                // Ensure active tab has a live non-empty URL so `webview_slot` mounts & uploads `img(backing)` to Metal!
+                wb_ent.update(cx, |wb, cx| {
+                    wb.select_browser_subtab(0, win, cx);
+                    if let Some(t) = wb.browser.active_tab_mut() {
+                        if t.url.is_empty() {
+                            t.url = "https://example.com".into();
+                        }
+                        t.page_load_failed = false;
+                    }
+                    cx.notify();
+                });
+                win.refresh();
+                win.draw(cx).clear(cx);
+
+                let baseline_gpu_mb = read_ioaccel_mb().unwrap_or(0.0);
+
+                // 6A. 30 consecutive Retina-sized (`1600x1000` = 6.4 MB each = 192 MB total) backing replacements:
+                // Without `window.drop_image`, `IOAccelerator (graphics)` jumps by +192 MB.
+                // With deterministic `retired_images` eviction, net GPU delta stays near 1 single texture (~6.4 MB)!
+                let mut history: Vec<std::sync::Arc<RenderImage>> = Vec::with_capacity(30);
+                for i in 0..30u8 {
+                    let frame_buf = image::RgbaImage::from_pixel(
+                        1600,
+                        1000,
+                        image::Rgba([i.wrapping_mul(7), 64, 180, 255]),
+                    );
+                    let render_img =
+                        std::sync::Arc::new(RenderImage::new([image::Frame::new(frame_buf)]));
+                    wb_ent.update(cx, |wb, cx| {
+                        wb.replace_active_browser_backing(render_img.clone(), (1600, 1000), win);
+                        cx.notify();
+                    });
+                    win.refresh();
+                    win.draw(cx).clear(cx);
+                    history.push(render_img);
+                }
+
+                for (idx, old_img) in history.iter().take(29).enumerate() {
+                    let sc = std::sync::Arc::strong_count(old_img);
+                    if sc != 1 {
+                        atlas_leak_err = Some(format!(
+                            "Superseded backing #{idx} still retained (strong_count={sc}, expected 1)!"
+                        ));
+                        return;
+                    }
+                }
+                let after_blitz_gpu_mb = read_ioaccel_mb().unwrap_or(0.0);
+                let gpu_delta_mb = after_blitz_gpu_mb - baseline_gpu_mb;
+                if gpu_delta_mb > 48.0 {
+                    atlas_leak_err = Some(format!(
+                        "MetalAtlas GPU LEAK: 30x 6.4MB backing updates grew IOAccelerator by +{gpu_delta_mb:.1}MB (baseline={baseline_gpu_mb:.1}MB, after={after_blitz_gpu_mb:.1}MB; expected <= 48MB, unpatched would be +192MB)!"
+                    ));
+                    return;
+                }
+                drop(history);
+
+                // 6B. Populate backings across 5 tabs -> MRU cap (`<= 3`) MUST evict oldest background tabs!
+                let tab_count = wb_ent.read(cx).browser.tabs.len();
+                let mut per_tab_imgs: Vec<std::sync::Arc<RenderImage>> = Vec::new();
+                for idx in 0..tab_count {
+                    let buf = image::RgbaImage::from_pixel(
+                        1024,
+                        640,
+                        image::Rgba([(idx as u8) * 37, 120, 90, 255]),
+                    );
+                    let rimg = std::sync::Arc::new(RenderImage::new([image::Frame::new(buf)]));
+                    wb_ent.update(cx, |wb, cx| {
+                        wb.select_browser_subtab(idx, win, cx);
+                        if let Some(t) = wb.browser.active_tab_mut()
+                            && t.url.is_empty()
+                        {
+                            t.url = format!("https://example.com/{idx}");
+                        }
+                        wb.replace_active_browser_backing(rimg.clone(), (1024, 640), win);
+                        cx.notify();
+                    });
+                    win.refresh();
+                    win.draw(cx).clear(cx);
+                    per_tab_imgs.push(rimg);
+                }
+                let resident_tabs = wb_ent
+                    .read(cx)
+                    .browser
+                    .tabs
+                    .iter()
+                    .filter(|t| t.backing_image.is_some())
+                    .count();
+                if resident_tabs > 3 {
+                    atlas_leak_err = Some(format!(
+                        "Background tab backing cap exceeded: {resident_tabs} tabs held backing_image (expected <= 3)"
+                    ));
+                    return;
+                }
+                if tab_count >= 5 && std::sync::Arc::strong_count(&per_tab_imgs[0]) != 1 {
+                    atlas_leak_err = Some(
+                        "Oldest background tab (#0) backing_image was not evicted!".into(),
+                    );
+                    return;
+                }
+
+                // 6C. Dock close teardown MUST evict 100% of remaining browser backing textures from MetalAtlas!
+                wb_ent.update(cx, |wb, cx| {
+                    wb.teardown_browser_on_dock_close();
+                    cx.notify();
+                });
+                win.refresh();
+                win.draw(cx).clear(cx);
+                for (idx, img_ref) in per_tab_imgs.iter().enumerate() {
+                    if std::sync::Arc::strong_count(img_ref) != 1 {
+                        atlas_leak_err = Some(format!(
+                            "teardown_browser_on_dock_close retained tab #{idx} backing_image!"
+                        ));
+                        return;
+                    }
+                }
+                let after_teardown_gpu_mb = read_ioaccel_mb().unwrap_or(0.0);
+                println!(
+                    "[120fps-bench] metal_atlas_zero_leak_gate         cycled=30x6.4MB(192MB) baseline_gpu={baseline_gpu_mb:.1}MB peak_delta={gpu_delta_mb:+.1}MB after_teardown={after_teardown_gpu_mb:.1}MB (ok)"
+                );
+            });
+
             let outcome: Result<(), String> = (|| {
                 if !discovered_html_ok {
                     return Err("Start Page scroll scenario did not complete".into());
                 }
                 if let Some(err) = pitfall3_err {
+                    return Err(err);
+                }
+                if let Some(err) = atlas_leak_err {
                     return Err(err);
                 }
                 let r1 = stats_open_ttl.summary_and_verify();

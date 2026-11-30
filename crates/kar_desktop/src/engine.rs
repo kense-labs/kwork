@@ -629,7 +629,7 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(ws.join("proof.txt"))
-                .with_context(|| term.snapshot(false).plain_tail)?,
+                .with_context(|| term.snapshot(false).plain_tail.clone())?,
             "one\n"
         );
         let sibling = temp.path().join("sibling");

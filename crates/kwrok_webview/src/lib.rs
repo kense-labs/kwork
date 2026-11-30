@@ -160,6 +160,7 @@ pub enum WebViewEvent {
     Navigated(String),
     TitleChanged(String),
     LoadStarted(String),
+    LoadProgress(f32),
     LoadFinished(String),
     LoadFailed {
         url: String,
@@ -651,12 +652,17 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
 
   let fsEl = null;
   let fsNativeVideo = false;
+  let fsDisconnectObserver = null;
   let savedScrollX = 0;
   let savedScrollY = 0;
   let styleEl = null;
   let clonedRulesEl = null;
+  let shadowStyleRoots = new Set();
   let rawFsPill = null;
   let rawFsHideTimer = 0;
+  let hoverVidPill = null;
+  let hoverVidTarget = null;
+  let hoverVidHideTimer = 0;
 
   const FS_BASE_CSS = `
     html[data-kwrok-fs-active="true"],
@@ -668,6 +674,10 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
       padding: 0 !important;
       background: #000 !important;
     }
+    html[data-kwrok-fs-active="true"][data-kwrok-fs-isolate="true"] body > :not([data-kwrok-fs-ancestor="true"]):not([data-kwrok-fullscreen="true"]):not(#__kwrok_fs_exit_pill__):not(script):not(style):not(link) {
+      visibility: hidden !important;
+      pointer-events: none !important;
+    }
     [data-kwrok-fs-ancestor="true"] {
       transform: none !important;
       filter: none !important;
@@ -677,24 +687,29 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
       contain: none !important;
       clip-path: none !important;
       mask: none !important;
+      -webkit-mask: none !important;
       will-change: auto !important;
       opacity: 1 !important;
       z-index: 2147483646 !important;
       overflow: visible !important;
     }
-    [data-kwrok-fullscreen="true"] {
+    [data-kwrok-fs-ancestor="true"] > :not([data-kwrok-fs-ancestor="true"]):not([data-kwrok-fullscreen="true"]):not(#__kwrok_fs_exit_pill__):not(script):not(style):not(link) {
+      visibility: hidden !important;
+      pointer-events: none !important;
+    }
+    [data-kwrok-fullscreen="true"]:not(html) {
       position: fixed !important;
       inset: 0 !important;
       top: 0 !important;
       left: 0 !important;
       right: 0 !important;
       bottom: 0 !important;
-      width: 100vw !important;
-      height: 100vh !important;
-      max-width: 100vw !important;
-      max-height: 100vh !important;
-      min-width: 100vw !important;
-      min-height: 100vh !important;
+      width: 100% !important;
+      height: 100% !important;
+      max-width: none !important;
+      max-height: none !important;
+      min-width: 0 !important;
+      min-height: 0 !important;
       margin: 0 !important;
       padding: 0 !important;
       border: none !important;
@@ -702,13 +717,22 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
       transform: none !important;
       z-index: 2147483647 !important;
       box-sizing: border-box !important;
+      visibility: visible !important;
+      pointer-events: auto !important;
     }
     :where([data-kwrok-fullscreen="true"]) {
       background: #000;
     }
+    :where([data-kwrok-fullscreen="true"]) video {
+      max-width: 100%;
+      max-height: 100%;
+    }
     video[data-kwrok-fullscreen="true"] {
       background: #000 !important;
       object-fit: contain !important;
+    }
+    iframe[data-kwrok-fullscreen="true"] {
+      background: #000 !important;
     }
   `;
 
@@ -733,6 +757,17 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
         }
       }
     }
+  };
+
+  const ensureShadowStyleMounted = (sr) => {
+    if (!sr || typeof sr.appendChild !== 'function') return;
+    if (!sr.getElementById || !sr.getElementById('__kwrok_fs_style__')) {
+      const s = document.createElement('style');
+      s.id = '__kwrok_fs_style__';
+      s.textContent = FS_BASE_CSS;
+      sr.appendChild(s);
+    }
+    shadowStyleRoots.add(sr);
   };
 
   const ensureStyleMounted = () => {
@@ -765,16 +800,30 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     }
   };
 
+  const clearMarkersInRoot = (root) => {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    const marked = root.querySelectorAll('[data-kwrok-fullscreen], [data-kwrok-fs-ancestor]');
+    for (let i = 0; i < marked.length; i++) {
+      marked[i].removeAttribute('data-kwrok-fullscreen');
+      marked[i].removeAttribute('data-kwrok-fs-ancestor');
+    }
+  };
+
   const clearDomMarkers = () => {
+    if (fsDisconnectObserver) {
+      try { fsDisconnectObserver.disconnect(); } catch (_) {}
+      fsDisconnectObserver = null;
+    }
     try {
       if (document.documentElement) {
         document.documentElement.removeAttribute('data-kwrok-fs-active');
+        document.documentElement.removeAttribute('data-kwrok-fs-isolate');
       }
-      const marked = document.querySelectorAll('[data-kwrok-fullscreen], [data-kwrok-fs-ancestor]');
-      for (let i = 0; i < marked.length; i++) {
-        marked[i].removeAttribute('data-kwrok-fullscreen');
-        marked[i].removeAttribute('data-kwrok-fs-ancestor');
+      clearMarkersInRoot(document);
+      for (const sr of shadowStyleRoots) {
+        clearMarkersInRoot(sr);
       }
+      shadowStyleRoots.clear();
     } catch (_) {}
     if (rawFsPill && rawFsPill.parentNode) {
       rawFsPill.parentNode.removeChild(rawFsPill);
@@ -784,12 +833,18 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
       clearTimeout(rawFsHideTimer);
       rawFsHideTimer = 0;
     }
+    if (hoverVidPill && hoverVidPill.parentNode) {
+      hoverVidPill.parentNode.removeChild(hoverVidPill);
+    }
+    hoverVidPill = null;
+    hoverVidTarget = null;
   };
 
   const showRawVideoExitPill = () => {
     if (!fsEl || fsEl.tagName !== 'VIDEO' || !isTopFrame) return;
     if (!rawFsPill) {
       rawFsPill = document.createElement('button');
+      rawFsPill.id = '__kwrok_fs_exit_pill__';
       rawFsPill.type = 'button';
       rawFsPill.textContent = '退出全屏 · Esc';
       rawFsPill.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2147483647;padding:6px 12px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);background:rgba(15,23,42,0.78);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#f8fafc;font:600 12px/1.3 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;cursor:pointer;transition:opacity 180ms ease;opacity:1;box-shadow:0 6px 20px rgba(0,0,0,0.38);';
@@ -807,6 +862,34 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     }, 2200);
   };
 
+  const showRawVideoEnterPill = (vid) => {
+    if (fsEl || !vid || vid.tagName !== 'VIDEO' || !vid.controls) return;
+    const rect = vid.getBoundingClientRect();
+    if (rect.width < 180 || rect.height < 110) return;
+    hoverVidTarget = vid;
+    if (!hoverVidPill || !hoverVidPill.isConnected) {
+      hoverVidPill = document.createElement('button');
+      hoverVidPill.id = '__kwrok_raw_vid_fs_btn__';
+      hoverVidPill.type = 'button';
+      hoverVidPill.textContent = '窗口全屏';
+      hoverVidPill.style.cssText = 'position:fixed;z-index:2147483645;padding:4px 10px;border-radius:999px;border:1px solid rgba(255,255,255,0.22);background:rgba(15,23,42,0.76);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#f8fafc;font:600 11px/1.3 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;cursor:pointer;transition:opacity 150ms ease;box-shadow:0 4px 14px rgba(0,0,0,0.32);';
+      hoverVidPill.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const t = hoverVidTarget;
+        if (t && t.isConnected) enterInWindowFullscreen(t, true);
+      });
+      (document.body || document.documentElement).appendChild(hoverVidPill);
+    }
+    hoverVidPill.style.top = Math.max(8, Math.round(rect.top + 10)) + 'px';
+    hoverVidPill.style.left = Math.max(8, Math.round(rect.right - 78)) + 'px';
+    hoverVidPill.style.opacity = '1';
+    if (hoverVidHideTimer) clearTimeout(hoverVidHideTimer);
+    hoverVidHideTimer = setTimeout(() => {
+      if (hoverVidPill) hoverVidPill.style.opacity = '0';
+    }, 1800);
+  };
+
   const emitFsEvents = (target, entering, nativeVideo) => {
     const evTarget = (target && target.isConnected) ? target : document;
     try {
@@ -821,8 +904,8 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     };
     pumpResize();
     requestAnimationFrame(pumpResize);
-    setTimeout(pumpResize, 48);
-    setTimeout(pumpResize, 140);
+    setTimeout(pumpResize, 36);
+    setTimeout(pumpResize, 120);
   };
 
   const enterInWindowFullscreen = (el, nativeVideo) => {
@@ -836,14 +919,42 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     ensureStyleMounted();
     fsEl = el;
     fsNativeVideo = !!nativeVideo;
+    const isRootFullscreen = (el === document.documentElement || el === document.body);
     if (document.documentElement) {
       document.documentElement.setAttribute('data-kwrok-fs-active', 'true');
+      if (!isRootFullscreen) {
+        document.documentElement.setAttribute('data-kwrok-fs-isolate', 'true');
+      }
     }
     el.setAttribute('data-kwrok-fullscreen', 'true');
-    let cur = el.parentElement;
-    while (cur && cur !== document.documentElement && cur !== document.body) {
-      cur.setAttribute('data-kwrok-fs-ancestor', 'true');
-      cur = cur.parentElement;
+    if (typeof el.getRootNode === 'function') {
+      const rootNode = el.getRootNode();
+      if (typeof ShadowRoot !== 'undefined' && rootNode instanceof ShadowRoot) {
+        ensureShadowStyleMounted(rootNode);
+      }
+    }
+    if (!isRootFullscreen) {
+      let cur = el.parentElement || (el.parentNode && el.parentNode.host) || null;
+      while (cur && cur !== document.documentElement && cur !== document.body) {
+        cur.setAttribute('data-kwrok-fs-ancestor', 'true');
+        if (typeof cur.getRootNode === 'function') {
+          const rn = cur.getRootNode();
+          if (typeof ShadowRoot !== 'undefined' && rn instanceof ShadowRoot) {
+            ensureShadowStyleMounted(rn);
+          }
+        }
+        cur = cur.parentElement || (cur.parentNode && cur.parentNode.host) || null;
+      }
+    }
+    if (typeof MutationObserver === 'function' && document.documentElement) {
+      fsDisconnectObserver = new MutationObserver(() => {
+        if (fsEl && !fsEl.isConnected) {
+          exitInWindowFullscreen(true);
+        }
+      });
+      try {
+        fsDisconnectObserver.observe(document.documentElement, { childList: true, subtree: true });
+      } catch (_) {}
     }
     if (!isTopFrame) {
       try { window.parent.postMessage({ __kwrokIframeFs: true, active: true }, '*'); } catch (_) {}
@@ -856,8 +967,23 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     return Promise.resolve();
   };
 
+  const broadcastChildExit = (targetEl) => {
+    try {
+      if (targetEl && targetEl.tagName === 'IFRAME' && targetEl.contentWindow) {
+        targetEl.contentWindow.postMessage({ __kwrokHostExitFs: true }, '*');
+      }
+      const frames = document.querySelectorAll('iframe');
+      for (let i = 0; i < frames.length; i++) {
+        if (frames[i].contentWindow) {
+          frames[i].contentWindow.postMessage({ __kwrokHostExitFs: true }, '*');
+        }
+      }
+    } catch (_) {}
+  };
+
   const exitInWindowFullscreen = (notifyHost) => {
     if (!fsEl) {
+      broadcastChildExit(null);
       if (notifyHost) notifyHostFullscreen(false);
       return Promise.resolve();
     }
@@ -866,6 +992,7 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     fsEl = null;
     fsNativeVideo = false;
     clearDomMarkers();
+    broadcastChildExit(prev);
     if (!isTopFrame) {
       try { window.parent.postMessage({ __kwrokIframeFs: true, active: false }, '*'); } catch (_) {}
     }
@@ -879,10 +1006,15 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
 
   window.__kwrokExitFullscreen = () => exitInWindowFullscreen(false);
 
-  // Propagate child `<iframe>` fullscreen requests cleanly up to the top document!
+  // Propagate child `<iframe>` fullscreen up AND host exit commands down cleanly!
   window.addEventListener('message', (ev) => {
     const d = ev && ev.data;
-    if (!d || typeof d !== 'object' || d.__kwrokIframeFs !== true) return;
+    if (!d || typeof d !== 'object') return;
+    if (d.__kwrokHostExitFs === true) {
+      exitInWindowFullscreen(false);
+      return;
+    }
+    if (d.__kwrokIframeFs !== true) return;
     const frames = document.querySelectorAll('iframe');
     for (let i = 0; i < frames.length; i++) {
       if (frames[i].contentWindow === ev.source) {
@@ -896,8 +1028,22 @@ pub const IN_WINDOW_FULLSCREEN_JS: &str = r#"
     }
   });
 
-  window.addEventListener('mousemove', () => {
-    if (fsEl && fsEl.tagName === 'VIDEO') showRawVideoExitPill();
+  window.addEventListener('scroll', () => {
+    if (hoverVidPill && hoverVidPill.parentNode) {
+      hoverVidPill.parentNode.removeChild(hoverVidPill);
+      hoverVidPill = null;
+      hoverVidTarget = null;
+    }
+  }, { passive: true, capture: true });
+
+  window.addEventListener('mousemove', (ev) => {
+    if (fsEl && fsEl.tagName === 'VIDEO') {
+      showRawVideoExitPill();
+      return;
+    }
+    if (!fsEl && ev.target && ev.target.tagName === 'VIDEO' && ev.target.controls) {
+      showRawVideoEnterPill(ev.target);
+    }
   }, { passive: true });
 
   // Double-clicking a native `<video controls>` toggles in-window fullscreen!
@@ -1272,8 +1418,14 @@ pub const BRIDGE_INIT_JS: &str = r#"
     }
   };
 
-  // Forward workbench & browser Command/Ctrl shortcuts when WKWebView holds firstResponder,
+  // Forward Safari & workbench Command/Ctrl shortcuts when WKWebView holds firstResponder,
   // while leaving native editing chords (Cmd+C/V/X/A/Z) 100% untouched for WebKit.
+  const isEditableTarget = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    return !!el.isContentEditable;
+  };
   window.addEventListener('keydown', (ev) => {
     const cmd = ev.metaKey || (!navigator.platform.includes('Mac') && ev.ctrlKey);
     if (!cmd || ev.isComposing) return;
@@ -1281,13 +1433,19 @@ pub const BRIDGE_INIT_JS: &str = r#"
     const k = rawKey.toLowerCase();
     const shift = !!ev.shiftKey;
     const alt = !!ev.altKey;
+    const editable = isEditableTarget(ev.target) || isEditableTarget(document.activeElement);
+    const isDigit = !shift && !alt && k.length === 1 && k >= '1' && k <= '9';
+    const isArrowNav = !shift && !alt && !editable && (k === 'arrowleft' || k === 'arrowright');
     const intercept =
-      (!alt && ['l', 'r', '[', ']', '=', '+', '-', '_', '0', 'f', 't', 'w', 'j', '.', 'k'].includes(k))
-      || (!alt && shift && k === 'b');
+      isDigit
+      || isArrowNav
+      || (!alt && ['l', 'r', '[', ']', '=', '+', '-', '_', '0', 'f', 'g', 't', 'w', 'j', '.', 'k'].includes(k))
+      || (!alt && shift && ['b', '{', '}'].includes(k));
     if (!intercept) return;
     ev.preventDefault();
     ev.stopPropagation();
-    post({ kind: 'shortcut', key: k === '_' ? '-' : k, shift, alt });
+    const normalized = k === '_' ? '-' : (k === '{' ? '[' : (k === '}' ? ']' : k));
+    post({ kind: 'shortcut', key: normalized, shift, alt });
   }, true);
 
   // Cross-platform Ctrl/Cmd + mouse wheel & WebView2 pinch-wheel zoom fallback
@@ -1305,12 +1463,15 @@ pub const BRIDGE_INIT_JS: &str = r#"
     }, { capture: true, passive: false });
   }
 
-  // 2. Coalesced Page State, Idle Content-Width Probe, SPA Router & BFCache (`pageshow`) Observer
+  // 2. Coalesced Page State, Idle Content-Width Probe (Device Emulation Only!), SPA Router & BFCache Observer
   let stateScheduled = false;
   let overflowTimer = 0;
   let overflowDueAt = 0;
+  let overflowProbeEnabled = /iPhone|iPad|Mobile\//.test(navigator.userAgent || '');
   let cachedContentWidth = 0;
   let cachedOverflowWidth = 0;
+  let cachedFaviconUrl = '';
+  let cachedFaviconHref = '';
   let pageUnloading = false;
   window.addEventListener('beforeunload', () => { pageUnloading = true; });
   window.addEventListener('pagehide', () => { pageUnloading = true; });
@@ -1361,6 +1522,10 @@ pub const BRIDGE_INIT_JS: &str = r#"
   };
 
   const extractFaviconUrl = () => {
+    const curHref = safeWellFormed(location.href || '');
+    if (cachedFaviconHref === curHref && cachedFaviconUrl) {
+      return cachedFaviconUrl;
+    }
     try {
       const links = document.querySelectorAll(
         'link[rel~="icon"], link[rel="shortcut icon"], link[rel="apple-touch-icon"], link[rel="apple-touch-icon-precomposed"]'
@@ -1393,7 +1558,12 @@ pub const BRIDGE_INIT_JS: &str = r#"
           } catch (_) {}
         }
       }
-      return bestHref ? clampStr(safeWellFormed(bestHref), 800) : '';
+      const out = bestHref ? clampStr(safeWellFormed(bestHref), 800) : '';
+      if (out) {
+        cachedFaviconHref = curHref;
+        cachedFaviconUrl = out;
+      }
+      return out;
     } catch (_) {
       return '';
     }
@@ -1427,9 +1597,11 @@ pub const BRIDGE_INIT_JS: &str = r#"
     setTimeout(reportStateNow, 32);
   };
 
-  // Deferred layout-safe overflow measurement (runs only after load/resize settles;
-  // never lets a slower resize debounce push back an already-scheduled faster probe!)
+  // Deferred layout-safe overflow measurement: ONLY runs when fixed-device emulation
+  // (`Mobile`/`Tablet`/`Desktop1440`) is active, avoiding 100% of forced layout reflows
+  // during resize, scrolling, and fullscreen video playback in default `Fluid 1:1` mode!
   const scheduleOverflowProbe = (delayMs) => {
+    if (!overflowProbeEnabled) return;
     const d = delayMs || 56;
     const due = Date.now() + d;
     if (overflowTimer && overflowDueAt <= due) return;
@@ -1438,14 +1610,27 @@ pub const BRIDGE_INIT_JS: &str = r#"
     overflowTimer = setTimeout(() => {
       overflowTimer = 0;
       overflowDueAt = 0;
-      if (pageUnloading) return;
+      if (pageUnloading || !overflowProbeEnabled) return;
       const m = measureDesktopOverflowWidth();
       cachedContentWidth = m.contentW;
       cachedOverflowWidth = m.overflowW;
       postStatePayload(cachedContentWidth, cachedOverflowWidth);
     }, d);
   };
-  window.__kwrokReportState = () => scheduleOverflowProbe(24);
+  const setOverflowProbeEnabled = (enabled) => {
+    overflowProbeEnabled = !!enabled;
+    if (overflowProbeEnabled) {
+      scheduleOverflowProbe(24);
+    } else if (overflowTimer) {
+      clearTimeout(overflowTimer);
+      overflowTimer = 0;
+      overflowDueAt = 0;
+    }
+  };
+  const reportStateOrProbe = () => {
+    if (overflowProbeEnabled) scheduleOverflowProbe(24);
+    else reportStateNow();
+  };
 
   ['pushState', 'replaceState'].forEach((fn) => {
     const orig = history[fn];
@@ -2472,7 +2657,8 @@ pub const BRIDGE_INIT_JS: &str = r#"
     ['__kwrokSetInspectMode', setInspectMode],
     ['__kwrokSetHostZoom', setHostZoom],
     ['__kwrokSyncPins', syncPins],
-    ['__kwrokReportState', reportStateNow],
+    ['__kwrokSetOverflowProbeEnabled', setOverflowProbeEnabled],
+    ['__kwrokReportState', reportStateOrProbe],
     ['__kwrokFind', findInPage],
     ['__kwrokClearFind', clearFindHighlights],
     ['__kwrokSnapshotDom', snapshotDom],
@@ -2519,13 +2705,19 @@ mod native {
         #[cfg(target_os = "macos")]
         _ipc_proxy: objc2::rc::Retained<macos_delegates::KwrokScriptMessageHandler>,
         #[cfg(target_os = "macos")]
+        progress_observer: objc2::rc::Retained<macos_delegates::KwrokProgressObserver>,
+        #[cfg(target_os = "macos")]
         edge_passthrough: objc2::rc::Retained<macos_delegates::KwrokEdgePassthroughView>,
         #[cfg(target_os = "macos")]
         zoom_monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
         #[cfg(target_os = "macos")]
         is_in_fullscreen: std::rc::Rc<std::cell::Cell<bool>>,
         #[cfg(target_os = "macos")]
+        base_fit_scale: std::rc::Rc<std::cell::Cell<f64>>,
+        #[cfg(target_os = "macos")]
         last_backing_scale: std::cell::Cell<f64>,
+        #[cfg(target_os = "macos")]
+        in_flight_fast_backing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     pub(crate) fn sanitize_url_for_load(raw: &str) -> Result<String, String> {
@@ -2582,6 +2774,8 @@ mod native {
             let cb_nav = init.on_event.clone();
             let cb_ui = init.on_event.clone();
             #[cfg(target_os = "macos")]
+            let cb_progress = init.on_event.clone();
+            #[cfg(target_os = "macos")]
             let cb_zoom = init.on_event.clone();
             let cb_title = init.on_event.clone();
             let cb_load = init.on_event.clone();
@@ -2597,7 +2791,8 @@ mod native {
                 .with_bounds(rect)
                 .with_visible(init.visible)
                 .with_user_agent(initial_ua)
-                .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
+                .with_autoplay(true)
+                .with_background_throttling(BackgroundThrottlingPolicy::Throttle)
                 .with_devtools(true)
                 .with_hotkeys_zoom(false)
                 .with_clipboard(true)
@@ -2678,14 +2873,20 @@ mod native {
             #[cfg(target_os = "macos")]
             let ipc_proxy = macos_delegates::install_ipc_handler(mtm, &inner, cb_ipc);
             #[cfg(target_os = "macos")]
+            let progress_observer =
+                macos_delegates::install_progress_observer(mtm, &inner, cb_progress);
+            #[cfg(target_os = "macos")]
             let edge_passthrough =
                 macos_delegates::install_edge_passthrough(mtm, &inner, init.bounds, init.visible);
             #[cfg(target_os = "macos")]
             let is_in_fullscreen = std::rc::Rc::new(std::cell::Cell::new(false));
             #[cfg(target_os = "macos")]
+            let base_fit_scale = std::rc::Rc::new(std::cell::Cell::new(1.0));
+            #[cfg(target_os = "macos")]
             let zoom_monitor = macos_delegates::install_zoom_gesture_monitor(
                 &inner,
                 is_in_fullscreen.clone(),
+                base_fit_scale.clone(),
                 cb_zoom,
             );
             #[cfg(target_os = "macos")]
@@ -2702,13 +2903,21 @@ mod native {
                 #[cfg(target_os = "macos")]
                 _ipc_proxy: ipc_proxy,
                 #[cfg(target_os = "macos")]
+                progress_observer,
+                #[cfg(target_os = "macos")]
                 edge_passthrough,
                 #[cfg(target_os = "macos")]
                 zoom_monitor,
                 #[cfg(target_os = "macos")]
                 is_in_fullscreen,
                 #[cfg(target_os = "macos")]
+                base_fit_scale,
+                #[cfg(target_os = "macos")]
                 last_backing_scale: std::cell::Cell::new(initial_scale),
+                #[cfg(target_os = "macos")]
+                in_flight_fast_backing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                    false,
+                )),
             };
 
             if let Some(html) = pending_initial_html {
@@ -2903,6 +3112,7 @@ mod native {
             #[cfg(target_os = "macos")]
             {
                 self.is_in_fullscreen.set(in_fullscreen);
+                self.base_fit_scale.set(fit_scale.clamp(0.15, 3.5));
                 macos_delegates::sync_bounds_and_visibility(
                     &self.inner,
                     &self.edge_passthrough,
@@ -2927,9 +3137,42 @@ mod native {
             }
         }
 
+        /// Immediately expand/release WKWebView fullscreen geometry synchronously on the main thread
+        /// (< 0.05ms) the moment `VideoFullscreen` IPC arrives, without waiting for the next VSync.
+        pub fn set_fullscreen_immediate(&self, active: bool) {
+            #[cfg(target_os = "macos")]
+            {
+                self.is_in_fullscreen.set(active);
+                macos_delegates::apply_fullscreen_immediate(
+                    &self.inner,
+                    &self.edge_passthrough,
+                    active,
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = active;
+            }
+        }
+
+        pub fn set_overflow_probe_enabled(&self, enabled: bool) {
+            let js = format!(
+                "if (window.__kwrokSetOverflowProbeEnabled) {{ window.__kwrokSetOverflowProbeEnabled({}); }}",
+                if enabled { "true" } else { "false" }
+            );
+            let _ = self.eval_fire_and_forget(&js);
+        }
+
         pub fn exit_fullscreen(&self) {
             #[cfg(target_os = "macos")]
-            self.is_in_fullscreen.set(false);
+            {
+                self.is_in_fullscreen.set(false);
+                macos_delegates::apply_fullscreen_immediate(
+                    &self.inner,
+                    &self.edge_passthrough,
+                    false,
+                );
+            }
             let _ = self.eval_fire_and_forget(
                 "if (window.__kwrokExitFullscreen) { window.__kwrokExitFullscreen(); }",
             );
@@ -3118,16 +3361,32 @@ mod native {
             }
         }
 
-        /// Zero-compression `<1ms` BGRA8 compositor snapshot for 120fps GPUI backing (`afterScreenUpdates = false`).
+        /// Zero-compression `<0.1ms` main-thread BGRA8 compositor snapshot for 120fps GPUI backing
+        /// (`afterScreenUpdates = false`), coalescing overlapping fast-backing captures per WebView.
         pub fn capture_snapshot_png_fast_backing<F>(&self, callback: F)
         where
             F: FnOnce(Result<CapturedSnapshot, String>) + Send + 'static,
         {
             #[cfg(target_os = "macos")]
             {
+                use std::sync::atomic::Ordering;
                 use wry::WebViewExtMacOS;
-                let logical_w = self.inner.webview().bounds().size.width.clamp(120.0, 1440.0);
-                capture_macos_wkwebview_png(&self.inner, Some(logical_w), false, true, callback);
+
+                if self.in_flight_fast_backing.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                struct InFlightReset(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                impl Drop for InFlightReset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let guard = InFlightReset(self.in_flight_fast_backing.clone());
+                let logical_w = self.inner.webview().bounds().size.width.clamp(120.0, 960.0);
+                capture_macos_wkwebview_png(&self.inner, Some(logical_w), false, true, move |res| {
+                    drop(guard);
+                    callback(res);
+                });
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -3145,6 +3404,7 @@ mod native {
                 macos_delegates::teardown_before_drop(
                     &self.inner,
                     &self.edge_passthrough,
+                    &self.progress_observer,
                     self.zoom_monitor.take(),
                 );
             }
@@ -3240,6 +3500,49 @@ mod native {
             }
         );
 
+        pub struct KwrokProgressObserverIvars {
+            on_event: WebViewEventCallback,
+            last_progress: Cell<f64>,
+            registered: Cell<bool>,
+        }
+
+        define_class!(
+            #[unsafe(super(NSObject))]
+            #[thread_kind = MainThreadOnly]
+            #[ivars = KwrokProgressObserverIvars]
+            pub struct KwrokProgressObserver;
+
+            impl KwrokProgressObserver {
+                #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+                fn observe_value(
+                    &self,
+                    key_path: Option<&NSString>,
+                    object: Option<&AnyObject>,
+                    _change: Option<&AnyObject>,
+                    _context: *mut std::ffi::c_void,
+                ) {
+                    let Some(kp) = key_path else {
+                        return;
+                    };
+                    if kp.to_string() != "estimatedProgress" {
+                        return;
+                    }
+                    let Some(obj) = object else {
+                        return;
+                    };
+                    let Some(wk) = obj.downcast_ref::<WKWebView>() else {
+                        return;
+                    };
+                    let p = unsafe { wk.estimatedProgress() }.clamp(0.0, 1.0);
+                    let prev = self.ivars().last_progress.get();
+                    if (p - prev).abs() >= 0.02 || p >= 0.999 || (p <= 0.001 && prev > 0.001) {
+                        self.ivars().last_progress.set(p);
+                        (self.ivars().on_event)(WebViewEvent::LoadProgress(p as f32));
+                    }
+                }
+            }
+        );
+
         pub struct KwrokDownloadDelegateIvars {
             on_event: WebViewEventCallback,
             active_paths: RefCell<HashMap<usize, PathBuf>>,
@@ -3250,6 +3553,7 @@ mod native {
             download_delegate: Retained<KwrokDownloadDelegate>,
             on_event: WebViewEventCallback,
             last_ats_upgraded_url: RefCell<Option<String>>,
+            last_crash_reload: Cell<Option<Instant>>,
         }
 
         pub struct KwrokUIDelegateIvars {
@@ -3719,6 +4023,21 @@ mod native {
                             .map(|s| s.to_string())
                             .unwrap_or_default()
                     };
+                    // Safari-grade auto-recovery: silently reload once if WebContent crashes;
+                    // only show an error card if it crashes again within 10 seconds!
+                    let now = Instant::now();
+                    let recently_reloaded = self
+                        .ivars()
+                        .last_crash_reload
+                        .get()
+                        .is_some_and(|t| now.saturating_duration_since(t).as_secs() < 10);
+                    if !recently_reloaded && !url.is_empty() && !url.starts_with("about:blank") {
+                        self.ivars().last_crash_reload.set(Some(now));
+                        unsafe {
+                            let _ = webview.reload();
+                        }
+                        return;
+                    }
                     (self.ivars().on_event)(WebViewEvent::LoadFailed {
                         url,
                         code: -1,
@@ -3983,6 +4302,7 @@ mod native {
         pub fn install_zoom_gesture_monitor(
             webview: &WebView,
             is_in_fullscreen: std::rc::Rc<Cell<bool>>,
+            base_fit_scale: std::rc::Rc<Cell<f64>>,
             on_event: WebViewEventCallback,
         ) -> Option<Retained<AnyObject>> {
             let wk = webview.webview();
@@ -4019,6 +4339,48 @@ mod native {
                     return ev_ptr;
                 }
 
+                let fit = base_fit_scale.get().clamp(0.15, 3.5);
+                let apply_gesture_factor = |factor: f64| -> Option<f64> {
+                    if !factor.is_finite() || factor <= 0.0 {
+                        return None;
+                    }
+                    let cur_pz = unsafe { wk.pageZoom() };
+                    let cur_mag = unsafe { wk.magnification() };
+                    let cur_user = ((cur_pz * cur_mag) / fit).clamp(0.4, 2.5);
+                    if factor < 1.0 {
+                        // Mouse & trackpad NEVER shrink below 100% (`1.0`)!
+                        if cur_mag <= 1.001 {
+                            return None;
+                        }
+                        let next_mag = (cur_mag * factor).clamp(1.0, 2.5);
+                        unsafe {
+                            wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
+                        }
+                        Some(next_mag)
+                    } else {
+                        // Zooming in: if user had previously shrunk via `⌘-`, climb `pageZoom` smoothly
+                        // back up to `1.0` first before handing off seamlessly to 120fps GPU `magnification`!
+                        let next_user = (cur_user * factor).clamp(cur_user, 2.5);
+                        if next_user < 0.999 {
+                            unsafe {
+                                wk.setPageZoom((fit * next_user).clamp(0.15, 3.5));
+                                if cur_mag > 1.001 {
+                                    wk.setMagnification(1.0);
+                                }
+                            }
+                        } else {
+                            let next_mag = next_user.clamp(1.0, 2.5);
+                            unsafe {
+                                if (cur_pz - fit).abs() > 0.002 {
+                                    wk.setPageZoom(fit);
+                                }
+                                wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
+                            }
+                        }
+                        Some(next_user)
+                    }
+                };
+
                 let now = Instant::now();
                 match ev.r#type() {
                     NSEventType::Magnify => {
@@ -4026,38 +4388,41 @@ mod native {
                         let phase = ev.phase();
                         let ended = phase.contains(NSEventPhase::Ended)
                             || phase.contains(NSEventPhase::Cancelled);
-                        let cur_mag = unsafe { wk.magnification() };
-
-                        // Mouse & trackpad only magnify/return in [1.0, 2.5] and NEVER shrink below 100% (1:1)!
-                        if cur_mag > 1.001 || mag_delta > 0.0 {
-                            let next_mag = if mag_delta.is_finite() {
-                                (cur_mag * (1.0 + mag_delta).clamp(0.70, 1.40)).clamp(1.0, 2.5)
-                            } else {
-                                cur_mag.clamp(1.0, 2.5)
-                            };
-                            unsafe {
-                                wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
+                        if mag_delta.is_finite() && mag_delta.abs() > 0.0001 {
+                            let factor = (1.0 + mag_delta).clamp(0.70, 1.40);
+                            if let Some(next_user) = apply_gesture_factor(factor) {
+                                let should_sync = ended
+                                    || (next_user - 1.0).abs() < 0.002
+                                    || last_ui_sync.get().is_none_or(|t| {
+                                        now.saturating_duration_since(t).as_millis() >= 140
+                                    });
+                                if should_sync {
+                                    last_ui_sync.set(Some(now));
+                                    on_event(WebViewEvent::MagnificationSynced(next_user));
+                                }
                             }
-                            let should_sync = ended
-                                || (next_mag - 1.0).abs() < 0.002
-                                || last_ui_sync.get().is_none_or(|t| {
-                                    now.saturating_duration_since(t).as_millis() >= 150
-                                });
-                            if should_sync {
-                                last_ui_sync.set(Some(now));
-                                on_event(WebViewEvent::MagnificationSynced(next_mag));
-                            }
+                        } else if ended {
+                            let cur_pz = unsafe { wk.pageZoom() };
+                            let cur_mag = unsafe { wk.magnification() };
+                            let cur_user = ((cur_pz * cur_mag) / fit).clamp(0.4, 2.5);
+                            last_ui_sync.set(Some(now));
+                            on_event(WebViewEvent::MagnificationSynced(cur_user));
                         }
                         std::ptr::null_mut()
                     }
                     NSEventType::SmartMagnify => {
+                        let cur_pz = unsafe { wk.pageZoom() };
                         let cur_mag = unsafe { wk.magnification() };
-                        let next_mag = if (cur_mag - 1.0).abs() < 0.08 {
+                        let cur_user = ((cur_pz * cur_mag) / fit).clamp(0.4, 2.5);
+                        let next_mag = if (cur_user - 1.0).abs() < 0.08 {
                             1.6
                         } else {
                             1.0
                         };
                         unsafe {
+                            if (cur_pz - fit).abs() > 0.002 {
+                                wk.setPageZoom(fit);
+                            }
                             wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
                         }
                         last_ui_sync.set(Some(now));
@@ -4098,19 +4463,13 @@ mod native {
                                     * (physical_up.abs().clamp(0.7, 2.5) * 0.09))
                                     .clamp(0.80, 1.25)
                             };
-                            let cur_mag = unsafe { wk.magnification() };
-                            // Mouse & trackpad only magnify/return in [1.0, 2.5] and NEVER shrink below 100% (1:1)!
-                            if cur_mag > 1.001 || scale > 1.0 {
-                                let next_mag = (cur_mag * scale).clamp(1.0, 2.5);
-                                unsafe {
-                                    wk.setMagnification_centeredAtPoint(next_mag, loc_in_wk);
-                                }
+                            if let Some(next_user) = apply_gesture_factor(scale) {
                                 let should_sync = last_ui_sync.get().is_none_or(|t| {
                                     now.saturating_duration_since(t).as_millis() >= 140
                                 });
-                                if should_sync || (next_mag - 1.0).abs() < 0.002 {
+                                if should_sync || (next_user - 1.0).abs() < 0.002 {
                                     last_ui_sync.set(Some(now));
-                                    on_event(WebViewEvent::MagnificationSynced(next_mag));
+                                    on_event(WebViewEvent::MagnificationSynced(next_user));
                                 }
                             }
                         }
@@ -4128,6 +4487,68 @@ mod native {
             }
         }
 
+        pub fn install_progress_observer(
+            mtm: MainThreadMarker,
+            webview: &WebView,
+            on_event: WebViewEventCallback,
+        ) -> Retained<KwrokProgressObserver> {
+            let wk = webview.webview();
+            let alloc = mtm
+                .alloc::<KwrokProgressObserver>()
+                .set_ivars(KwrokProgressObserverIvars {
+                    on_event,
+                    last_progress: Cell::new(0.0),
+                    registered: Cell::new(false),
+                });
+            let observer: Retained<KwrokProgressObserver> =
+                unsafe { msg_send![super(alloc), init] };
+            unsafe {
+                let _: () = msg_send![
+                    &*wk,
+                    addObserver: &*observer,
+                    forKeyPath: ns_string!("estimatedProgress"),
+                    options: 0usize,
+                    context: std::ptr::null_mut::<std::ffi::c_void>()
+                ];
+            }
+            observer.ivars().registered.set(true);
+            observer
+        }
+
+        pub fn apply_fullscreen_immediate(
+            webview: &WebView,
+            edge: &KwrokEdgePassthroughView,
+            active: bool,
+        ) {
+            if MainThreadMarker::new().is_none() {
+                return;
+            }
+            let wk = webview.webview();
+            let desired_mask = if active {
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable
+            } else {
+                NSAutoresizingMaskOptions::ViewNotSizable
+            };
+            if wk.autoresizingMask() != desired_mask {
+                wk.setAutoresizingMask(desired_mask);
+            }
+            if active {
+                unsafe {
+                    if wk.magnification() > 1.002 {
+                        wk.setMagnification(1.0);
+                    }
+                    if (wk.pageZoom() - 1.0).abs() > 0.002 {
+                        wk.setPageZoom(1.0);
+                    }
+                }
+                if let Some(parent) = unsafe { wk.superview() } {
+                    wk.setFrame(parent.bounds());
+                }
+                edge.setHidden(true);
+            }
+        }
+
         pub fn install_navigation_proxy(
             mtm: MainThreadMarker,
             webview: &WebView,
@@ -4138,8 +4559,9 @@ mod native {
             // 100% deterministic pixel-exact positioning across live window stretching & zoom.
             wk.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
             unsafe {
-                // Enable Safari-grade 120fps CoreAnimation GPU compositor magnification & 2D panning!
+                // Enable Safari-grade 120fps CoreAnimation GPU compositor magnification, panning & link previews!
                 wk.setAllowsMagnification(true);
+                wk.setAllowsLinkPreview(true);
                 // Keep `about:blank` transparent while initial provisional navigation connects so
                 // Dark Mode never flashes blinding `#FFFFFF` white; `did_commit` enables `drawsBackground`
                 // as soon as real document bytes arrive.
@@ -4151,6 +4573,7 @@ mod native {
                 let prefs = wk.configuration().preferences();
                 let yes = NSNumber::numberWithBool(true);
                 prefs.setValue_forKey(Some(&yes), ns_string!("allowFileAccessFromFileURLs"));
+                prefs.setJavaScriptCanOpenWindowsAutomatically(true);
                 // Disable WebKit's OS-Space `WKFullScreenWindowController` (`wry` sets it to true)
                 // so video fullscreen stays 100% inside Kwork's window (`IN_WINDOW_FULLSCREEN_JS`)!
                 prefs.setElementFullscreenEnabled(false);
@@ -4172,6 +4595,7 @@ mod native {
                     download_delegate,
                     on_event,
                     last_ats_upgraded_url: RefCell::new(None),
+                    last_crash_reload: Cell::new(None),
                 });
             let proxy: Retained<KwrokNavDelegateProxy> = unsafe { msg_send![super(alloc), init] };
             unsafe {
@@ -4662,6 +5086,7 @@ mod native {
         pub fn teardown_before_drop(
             webview: &WebView,
             edge: &KwrokEdgePassthroughView,
+            progress_observer: &KwrokProgressObserver,
             zoom_monitor: Option<Retained<AnyObject>>,
         ) {
             if let Some(monitor) = zoom_monitor {
@@ -4675,6 +5100,15 @@ mod native {
             edge.setHidden(true);
             edge.removeFromSuperview();
             let wk = webview.webview();
+            if progress_observer.ivars().registered.replace(false) {
+                let _: () = unsafe {
+                    msg_send![
+                        &*wk,
+                        removeObserver: progress_observer,
+                        forKeyPath: ns_string!("estimatedProgress")
+                    ]
+                };
+            }
             wk.setHidden(true);
             unsafe {
                 wk.stopLoading();
@@ -4746,6 +5180,7 @@ mod native {
                     download_delegate,
                     on_event: noop_cb.clone(),
                     last_ats_upgraded_url: RefCell::new(None),
+                    last_crash_reload: Cell::new(None),
                 });
             let nav_proxy: Retained<KwrokNavDelegateProxy> =
                 unsafe { msg_send![super(nav_alloc), init] };
@@ -4926,6 +5361,132 @@ mod native {
     }
 
     #[cfg(target_os = "macos")]
+    type SnapshotCallback = Box<dyn FnOnce(Result<CapturedSnapshot, String>) + Send + 'static>;
+
+    #[cfg(target_os = "macos")]
+    struct SnapshotDecodeJob {
+        cg_image: objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage>,
+        raw_bgra_only: bool,
+        done: SnapshotCallback,
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn extract_cgimage_to_snapshot(
+        cg_img: &objc2_core_graphics::CGImage,
+        raw_bgra_only: bool,
+    ) -> Result<CapturedSnapshot, String> {
+        use image::{ColorType, ImageEncoder as _, codecs::png::PngEncoder};
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGColorSpace, CGColorSpaceModel, CGContext, CGImage,
+            CGImageAlphaInfo, CGImageByteOrderInfo,
+        };
+
+        objc2::rc::autoreleasepool(|_| {
+            let w_px = CGImage::width(Some(cg_img)).max(1);
+            let h_px = CGImage::height(Some(cg_img)).max(1);
+            let width = w_px as u32;
+            let height = h_px as u32;
+            let stride = w_px
+                .checked_mul(4)
+                .ok_or_else(|| "Snapshot width overflow".to_owned())?;
+            let total_bytes = stride
+                .checked_mul(h_px)
+                .ok_or_else(|| "Snapshot buffer size overflow".to_owned())?;
+
+            let color_space = CGImage::color_space(Some(cg_img))
+                .filter(|cs| CGColorSpace::model(Some(cs)) == CGColorSpaceModel::RGB)
+                .or_else(CGColorSpace::new_device_rgb)
+                .ok_or_else(|| "Failed to create RGB CGColorSpace".to_owned())?;
+
+            let mut bgra = vec![0u8; total_bytes];
+            let bitmap_info =
+                CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+            let ctx = unsafe {
+                CGBitmapContextCreate(
+                    bgra.as_mut_ptr().cast(),
+                    w_px,
+                    h_px,
+                    8,
+                    stride,
+                    Some(&color_space),
+                    bitmap_info,
+                )
+            }
+            .ok_or_else(|| "Failed to create BGRA8 CGBitmapContext".to_owned())?;
+
+            let draw_rect = CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(w_px as f64, h_px as f64),
+            );
+            CGContext::draw_image(Some(&ctx), draw_rect, Some(cg_img));
+            drop(ctx);
+
+            if raw_bgra_only {
+                return Ok(CapturedSnapshot {
+                    png_bytes: Vec::new(),
+                    bgra_bytes: Some(bgra),
+                    width,
+                    height,
+                });
+            }
+
+            let mut rgba = bgra.clone();
+            for px in rgba.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            let mut png_bytes = Vec::with_capacity((total_bytes / 6).max(4096));
+            PngEncoder::new(&mut png_bytes)
+                .write_image(&rgba, width, height, ColorType::Rgba8.into())
+                .map_err(|err| format!("Failed to encode WKWebView snapshot as PNG: {err}"))?;
+            drop(rgba);
+
+            Ok(CapturedSnapshot {
+                png_bytes,
+                bgra_bytes: Some(bgra),
+                width,
+                height,
+            })
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn dispatch_snapshot_decode(job: SnapshotDecodeJob) {
+        use std::sync::{OnceLock, mpsc};
+
+        static WORKER: OnceLock<mpsc::SyncSender<SnapshotDecodeJob>> = OnceLock::new();
+        let tx = WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<SnapshotDecodeJob>(8);
+            let _ = std::thread::Builder::new()
+                .name("kwrok-webview-snapshot".into())
+                .spawn(move || {
+                    for task in rx {
+                        let res = extract_cgimage_to_snapshot(&task.cg_image, task.raw_bgra_only);
+                        drop(task.cg_image);
+                        (task.done)(res);
+                    }
+                });
+            tx
+        });
+
+        if let Err(mpsc::TrySendError::Full(task) | mpsc::TrySendError::Disconnected(task)) =
+            tx.try_send(job)
+        {
+            if task.raw_bgra_only {
+                (task.done)(Err("Fast backing snapshot queue busy".into()));
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("kwrok-webview-snapshot-overflow".into())
+                    .spawn(move || {
+                        let res = extract_cgimage_to_snapshot(&task.cg_image, task.raw_bgra_only);
+                        drop(task.cg_image);
+                        (task.done)(res);
+                    });
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn capture_macos_wkwebview_png<F>(
         webview: &WebView,
         max_width_pts: Option<f64>,
@@ -4936,8 +5497,8 @@ mod native {
         F: FnOnce(Result<CapturedSnapshot, String>) + Send + 'static,
     {
         use block2::RcBlock;
-        use objc2_app_kit::{NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSImage};
-        use objc2_foundation::{MainThreadMarker, NSDictionary, NSError, NSNumber};
+        use objc2_app_kit::NSImage;
+        use objc2_foundation::{MainThreadMarker, NSError, NSNumber};
         use objc2_web_kit::WKSnapshotConfiguration;
         use wry::WebViewExtMacOS;
 
@@ -4953,115 +5514,34 @@ mod native {
         });
         let slot = std::sync::Mutex::new(Some(callback));
         let block = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
-            let Some(done) = slot.lock().ok().and_then(|mut g| g.take()) else {
-                return;
-            };
-            if !error.is_null() {
-                let desc_opt: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
-                    unsafe { objc2::msg_send![error, localizedDescription] };
-                let msg = desc_opt.map_or_else(|| "snapshot error".into(), |s| s.to_string());
-                done(Err(format!("WKWebView snapshot failed: {msg}")));
-                return;
-            }
-            if image.is_null() {
-                done(Err("WKWebView returned an empty snapshot image".into()));
-                return;
-            }
-            let encoded = unsafe {
-                let ns_image = &*image;
-                let Some(tiff) = ns_image.TIFFRepresentation() else {
-                    done(Err("Failed to read NSImage TIFF representation".into()));
+            objc2::rc::autoreleasepool(|_| {
+                let Some(done) = slot.lock().ok().and_then(|mut g| g.take()) else {
                     return;
                 };
-                let Some(rep) = NSBitmapImageRep::imageRepWithData(&tiff) else {
-                    done(Err("Failed to decode NSBitmapImageRep".into()));
+                if !error.is_null() {
+                    let desc_opt: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
+                        unsafe { objc2::msg_send![error, localizedDescription] };
+                    let msg = desc_opt.map_or_else(|| "snapshot error".into(), |s| s.to_string());
+                    done(Err(format!("WKWebView snapshot failed: {msg}")));
                     return;
-                };
-                let w_px = rep.pixelsWide().max(1) as usize;
-                let h_px = rep.pixelsHigh().max(1) as usize;
-                let width = w_px as u32;
-                let height = h_px as u32;
-
-                if raw_bgra_only {
-                    let bpp = rep.bitsPerPixel() as usize;
-                    let spp = rep.samplesPerPixel() as usize;
-                    let stride = rep.bytesPerRow() as usize;
-                    let ptr = rep.bitmapData();
-                    if !rep.isPlanar()
-                        && !ptr.is_null()
-                        && (bpp == 32 || bpp == 24)
-                        && stride >= w_px * (bpp / 8)
-                    {
-                        let fmt = rep.bitmapFormat();
-                        let alpha_first = fmt.contains(NSBitmapFormat::AlphaFirst);
-                        let little_32 = fmt.contains(NSBitmapFormat::ThirtyTwoBitLittleEndian);
-                        let mut bgra = vec![0u8; w_px * h_px * 4];
-                        let total_src = stride.saturating_mul(h_px);
-                        let src_all = std::slice::from_raw_parts(ptr, total_src);
-                        for y in 0..h_px {
-                            let Some(row) = src_all.get(y * stride..) else {
-                                break;
-                            };
-                            let Some(dst_row) = bgra.get_mut(y * w_px * 4..(y + 1) * w_px * 4)
-                            else {
-                                break;
-                            };
-                            if bpp == 32 && spp >= 4 {
-                                let Some(src_pixels) = row.get(..w_px * 4) else {
-                                    break;
-                                };
-                                if little_32 && alpha_first {
-                                    // Native BGRA in memory
-                                    dst_row.copy_from_slice(src_pixels);
-                                } else if alpha_first {
-                                    // ARGB -> BGRA
-                                    for (sp, dp) in
-                                        src_pixels.chunks_exact(4).zip(dst_row.chunks_exact_mut(4))
-                                    {
-                                        dp.copy_from_slice(&[sp[3], sp[2], sp[1], sp[0]]);
-                                    }
-                                } else {
-                                    // Standard RGBA -> BGRA
-                                    for (sp, dp) in
-                                        src_pixels.chunks_exact(4).zip(dst_row.chunks_exact_mut(4))
-                                    {
-                                        dp.copy_from_slice(&[sp[2], sp[1], sp[0], sp[3]]);
-                                    }
-                                }
-                            } else if let Some(src_pixels) = row.get(..w_px * 3) {
-                                // 24-bit RGB -> BGRA
-                                for (sp, dp) in
-                                    src_pixels.chunks_exact(3).zip(dst_row.chunks_exact_mut(4))
-                                {
-                                    dp.copy_from_slice(&[sp[2], sp[1], sp[0], 255]);
-                                }
-                            }
-                        }
-                        done(Ok(CapturedSnapshot {
-                            png_bytes: Vec::new(),
-                            bgra_bytes: Some(bgra),
-                            width,
-                            height,
-                        }));
-                        return;
-                    }
                 }
-
-                let props = NSDictionary::new();
-                let Some(png_data) = rep
-                    .representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
-                else {
-                    done(Err("Failed to encode WKWebView snapshot as PNG".into()));
+                if image.is_null() {
+                    done(Err("WKWebView returned an empty snapshot image".into()));
+                    return;
+                }
+                let cg_opt = unsafe {
+                    (&*image).CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None)
+                };
+                let Some(cg_image) = cg_opt else {
+                    done(Err("Failed to extract CGImage from WKWebView snapshot".into()));
                     return;
                 };
-                CapturedSnapshot {
-                    png_bytes: png_data.to_vec(),
-                    bgra_bytes: None,
-                    width,
-                    height,
-                }
-            };
-            done(Ok(encoded));
+                dispatch_snapshot_decode(SnapshotDecodeJob {
+                    cg_image: cg_image.into(),
+                    raw_bgra_only,
+                    done: Box::new(done),
+                });
+            });
         });
 
         unsafe {
@@ -5171,6 +5651,8 @@ mod native {
             _in_fullscreen: bool,
         ) {
         }
+        pub fn set_fullscreen_immediate(&self, _active: bool) {}
+        pub fn set_overflow_probe_enabled(&self, _enabled: bool) {}
         pub fn exit_fullscreen(&self) {}
         pub fn effective_zoom(&self) -> f64 {
             1.0
@@ -5427,5 +5909,54 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(picked, BrowserIpcEvent::ElementPicked { .. }));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cgimage_snapshot_extraction_preserves_upright_bgra_and_png_pixels() {
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
+            CGImageByteOrderInfo,
+        };
+
+        // 2x2 RGBA top-to-bottom: (0,0)=Red, (1,0)=Green, (0,1)=Blue, (1,1)=White
+        let mut src_rgba: [u8; 16] = [
+            255, 0, 0, 255, // top-left: Red
+            0, 255, 0, 255, // top-right: Green
+            0, 0, 255, 255, // bottom-left: Blue
+            255, 255, 255, 255, // bottom-right: White
+        ];
+        let cs = CGColorSpace::new_device_rgb().unwrap();
+        let src_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+        let src_ctx = unsafe {
+            CGBitmapContextCreate(
+                src_rgba.as_mut_ptr().cast(),
+                2,
+                2,
+                8,
+                8,
+                Some(&cs),
+                src_info,
+            )
+        }
+        .unwrap();
+        let cg_img = CGBitmapContextCreateImage(Some(&src_ctx)).unwrap();
+
+        let fast = super::native::extract_cgimage_to_snapshot(&cg_img, true).unwrap();
+        assert_eq!((fast.width, fast.height), (2, 2));
+        assert!(fast.png_bytes.is_empty());
+        let expected_bgra: &[u8] = &[
+            0, 0, 255, 255, // top-left: Red in BGRA
+            0, 255, 0, 255, // top-right: Green in BGRA
+            255, 0, 0, 255, // bottom-left: Blue in BGRA
+            255, 255, 255, 255, // bottom-right: White in BGRA
+        ];
+        assert_eq!(fast.bgra_bytes.as_deref(), Some(expected_bgra));
+
+        let full = super::native::extract_cgimage_to_snapshot(&cg_img, false).unwrap();
+        assert_eq!(full.bgra_bytes.as_deref(), Some(expected_bgra));
+        let decoded_png = image::load_from_memory(&full.png_bytes).unwrap().to_rgba8();
+        assert_eq!(decoded_png.dimensions(), (2, 2));
+        assert_eq!(decoded_png.as_raw().as_slice(), &src_rgba);
     }
 }

@@ -556,6 +556,7 @@ pub struct DocsView {
     engine: Rc<RefCell<Engine>>,
     bridge: Rc<RefCell<FontBridge>>,
     zoom: f32,
+    gesture_zoom: Option<f32>,
     user_zoomed: bool,
     /// Scroll offset in document space.
     scroll: Point<f32>,
@@ -691,6 +692,7 @@ impl DocsView {
             engine,
             bridge,
             zoom: 1.0,
+            gesture_zoom: None,
             user_zoomed: false,
             scroll: point(0., 0.),
             viewport: Rc::default(),
@@ -1271,7 +1273,28 @@ impl DocsView {
         self.set_zoom(cur * factor, cx);
     }
 
+    pub fn release_gpu_resources(&mut self, window: &mut Window, cx: &mut App) {
+        for (_, img) in self.turned_images.drain() {
+            window.drop_image(img).ok();
+        }
+        self.turned_texts.clear();
+        for img in turned_text::take_evicted() {
+            window.drop_image(img).ok();
+        }
+        for (_, img) in self.images.drain() {
+            if let Some(rendered) = img.clone().get_render_image(window, cx) {
+                window.drop_image(rendered).ok();
+            }
+            img.remove_asset(cx);
+        }
+    }
+
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.gesture_zoom = None;
+        self.set_zoom_inner(zoom, cx);
+    }
+
+    fn set_zoom_inner(&mut self, zoom: f32, cx: &mut Context<Self>) {
         let zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         // Keep the middle of the view where it is.
         let g = self.geometry();
@@ -1898,7 +1921,13 @@ impl DocsView {
     fn on_pinch(&mut self, ev: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if ev.delta.is_finite() && ev.delta.abs() > 0.0005 {
             let factor = (1.0 + ev.delta).clamp(0.75, 1.35);
-            self.zoom_by(factor, cx);
+            let cur = self.zoom();
+            let raw = (self.gesture_zoom.unwrap_or(cur) * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+            self.gesture_zoom = Some(raw);
+            let quantized = ((raw * 100.0).round() / 100.0).clamp(ZOOM_MIN, ZOOM_MAX);
+            if (quantized - cur).abs() >= 0.005 {
+                self.set_zoom_inner(quantized, cx);
+            }
         }
     }
 

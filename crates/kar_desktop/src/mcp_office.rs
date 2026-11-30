@@ -1737,12 +1737,9 @@ impl KarWorkbench {
                 let snap_tx = self.browser.snapshot_tx.clone();
                 let call_clone = call.clone();
                 wv.capture_snapshot_png(move |res| match res {
-                    Ok(captured) => {
-                        let _ = snap_tx.try_send((
-                            tab_id,
-                            SnapshotPurpose::CacheOnly,
-                            Ok(captured.clone()),
-                        ));
+                    Ok(mut captured) => {
+                        let width = captured.width;
+                        let height = captured.height;
                         let dir = std::env::temp_dir().join("kwrok-browser-captures");
                         let _ = std::fs::create_dir_all(&dir);
                         let saved_path = dir.join(format!(
@@ -1755,12 +1752,22 @@ impl KarWorkbench {
                             .map(|()| saved_path.display().to_string());
                         let b64 = base64::engine::general_purpose::STANDARD
                             .encode(&captured.png_bytes);
+                        if captured.bgra_bytes.is_some() {
+                            // `bgra_bytes` already holds the decoded frame for `RenderImage`;
+                            // drop `png_bytes` before forwarding so we retain zero duplicate bytes.
+                            captured.png_bytes = Vec::new();
+                        }
+                        let _ = snap_tx.try_send((
+                            tab_id,
+                            SnapshotPurpose::CacheOnly,
+                            Ok(captured),
+                        ));
                         let text = serde_json::to_string_pretty(&json!({
                             "status": "captured",
                             "tab_id": tab_id,
                             "url": url,
-                            "width": captured.width,
-                            "height": captured.height,
+                            "width": width,
+                            "height": height,
                             "saved_path": saved_str,
                         }))
                         .unwrap_or_default();

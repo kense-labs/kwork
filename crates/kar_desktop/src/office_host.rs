@@ -172,6 +172,25 @@ impl OfficeTab {
         }
     }
 
+    /// Release all GPU `MetalAtlas` textures held by this Office document tab before removal.
+    pub fn release_gpu_resources(&self, window: &mut Window, cx: &mut App) {
+        match &self.view {
+            OfficeEditorView::Word(e) => {
+                e.update(cx, |v, cx| v.release_gpu_resources(window, cx));
+            }
+            OfficeEditorView::Excel(e) => {
+                e.update(cx, |v, _| v.release_gpu_resources(window));
+            }
+            OfficeEditorView::Ppt(e) => {
+                e.update(cx, |v, _| v.release_gpu_resources(window));
+            }
+            OfficeEditorView::Markdown(_) => {}
+            OfficeEditorView::Pdf(e) => {
+                e.update(cx, |v, _| v.release_gpu_resources(window));
+            }
+        }
+    }
+
     pub fn doc_name(&self, cx: &App) -> String {
         let raw = match &self.view {
             OfficeEditorView::Word(e) => e.read(cx).doc_name(cx),

@@ -380,6 +380,7 @@ pub struct SlidesView {
     presenting: Option<usize>,
     /// Canvas zoom relative to fit (1.0 = the slide fits the pane).
     zoom: f32,
+    gesture_zoom: Option<f32>,
     /// Canvas scroll in screen px, used only while zoomed past the pane.
     scroll: Point<f32>,
     /// Pointer shape for what the mouse is over (handle, shape, text).
@@ -491,6 +492,7 @@ impl SlidesView {
             strip_focused: false,
             presenting: None,
             zoom: 1.0,
+            gesture_zoom: None,
             scroll: point(0., 0.),
             hover_cursor: CursorStyle::Arrow,
             focus: cx.focus_handle(),
@@ -526,7 +528,16 @@ impl SlidesView {
 
     /// Zoom to `zoom` × fit, keeping the slide point under `at` (the
     /// pointer; the pane's centre when `None`) where it is.
+    pub fn release_gpu_resources(&mut self, window: &mut Window) {
+        self.painter.release_all(window);
+    }
+
     fn set_zoom(&mut self, zoom: f32, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        self.gesture_zoom = None;
+        self.set_zoom_inner(zoom, at, cx);
+    }
+
+    fn set_zoom_inner(&mut self, zoom: f32, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
         let zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         if (zoom - self.zoom).abs() < 1e-4 {
             return;
@@ -598,7 +609,12 @@ impl SlidesView {
     fn on_pinch(&mut self, ev: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
         if ev.delta.is_finite() && ev.delta.abs() > 0.0005 {
             let factor = (1.0 + ev.delta).clamp(0.75, 1.35);
-            self.set_zoom(self.zoom * factor, Some(ev.position), cx);
+            let raw = (self.gesture_zoom.unwrap_or(self.zoom) * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+            self.gesture_zoom = Some(raw);
+            let quantized = ((raw * 100.0).round() / 100.0).clamp(ZOOM_MIN, ZOOM_MAX);
+            if (quantized - self.zoom).abs() >= 0.005 {
+                self.set_zoom_inner(quantized, Some(ev.position), cx);
+            }
         }
     }
 

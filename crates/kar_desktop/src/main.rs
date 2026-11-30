@@ -972,6 +972,7 @@ fn main() {
                             && let Some(tab) = wb.browser.active_tab_mut()
                         {
                             tab.loading = true;
+                            tab.load_progress = 0.62;
                             cx.notify();
                         }
                     });
