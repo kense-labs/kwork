@@ -563,12 +563,58 @@ async fn dispatch_local(
                 project_id = pid;
             }
         }
+    } else if effective_workspace != engine.root() && effective_workspace.is_dir() {
+        let proj_name = effective_workspace
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace");
+        if let Ok(reg) = engine
+            .request(
+                Method::POST,
+                "/projects",
+                Some(json!({
+                    "root": effective_workspace.to_string_lossy(),
+                    "name": proj_name,
+                })),
+            )
+            .await
+            && let Some(pid) = reg["id"].as_str().and_then(|s| s.parse::<Uuid>().ok())
+        {
+            project_id = pid;
+        }
     }
 
-    let chat_id = if let Some(existing) = plan.existing_chat_id {
-        if let Ok(p) = crate::kar_bridge::sidebar::project(engine, existing).await {
-            project_id = p;
+    // Reuse existing chat ONLY when it still uses the same runtime (e.g. revision loop);
+    // Squad handoffs to a different agent spawn a dedicated chat on the target runtime.
+    let reusable_chat = if let Some(existing) = plan.existing_chat_id {
+        let resolved_project = crate::kar_bridge::sidebar::project(engine, existing)
+            .await
+            .unwrap_or(project_id);
+        let matches_runtime = engine
+            .request(
+                Method::GET,
+                &format!("/projects/{resolved_project}/chats/{existing}/snapshot"),
+                None,
+            )
+            .await
+            .ok()
+            .and_then(|snap| {
+                snap.pointer("/history/chat/runtime")
+                    .and_then(Value::as_str)
+                    .map(|rt| rt == runtime || (crate::aster::is_aster(rt) && crate::aster::is_aster(&plan.runtime_id)))
+            })
+            .unwrap_or(true);
+        if matches_runtime {
+            project_id = resolved_project;
+            Some(existing)
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    let chat_id = if let Some(existing) = reusable_chat {
         existing
     } else {
         let created = engine
@@ -578,6 +624,7 @@ async fn dispatch_local(
                 Some(json!({
                     "runtime": runtime,
                     "model": plan.model,
+                    "approvals": "allow",
                 })),
             )
             .await
@@ -654,6 +701,7 @@ async fn dispatch_remote_http(
             .json(&json!({
                 "runtime": plan.runtime_id,
                 "model": plan.model,
+                "approvals": "allow",
             }))
             .send()
             .await?;
@@ -717,30 +765,31 @@ fn extract_snapshot_tokens(snap_val: &Value) -> u64 {
 fn extract_turn_outcome(turn_val: &Value) -> (bool, String, u64) {
     if let Ok(turn) = serde_json::from_value::<ChatTurn>(turn_val.clone()) {
         let succeeded = matches!(turn.status, TurnStatus::Completed);
-        let summary = turn
-            .items
-            .iter()
-            .rev()
-            .find_map(|row| match &row.item {
-                Item::Message {
-                    role: Role::Assistant,
-                    text,
-                    ..
-                } if !text.trim().is_empty() => Some(truncate_chars(text.trim(), 600)),
-                _ => None,
-            })
-            .unwrap_or_else(|| {
-                if succeeded {
-                    "智能体已完成任务，请打开关联对话查看完整改动与 Diff。".into()
-                } else {
-                    format!("执行结束状态：{:?}", turn.status)
-                }
-            });
+        let assistant_text = turn.items.iter().rev().find_map(|row| match &row.item {
+            Item::Message {
+                role: Role::Assistant,
+                text,
+                ..
+            } if !text.trim().is_empty() => Some(truncate_chars(text.trim(), 600)),
+            _ => None,
+        });
+        let req_err = turn.items.iter().rev().find_map(|row| match &row.item {
+            Item::RequestError { error } => Some(truncate_chars(&format!("{error:?}"), 300)),
+            _ => None,
+        });
+        let summary = if succeeded {
+            assistant_text.unwrap_or_else(|| "执行完成，可打开关联对话查看详细结果。".into())
+        } else {
+            req_err
+                .or(assistant_text)
+                .unwrap_or_else(|| format!("执行未完成（{:?}）", turn.status))
+        };
         return (succeeded, summary, 0);
     }
     let ok = turn_val["status"].as_str() == Some("completed");
-    let text = turn_val["text"]
+    let text = turn_val["error"]
         .as_str()
+        .or_else(|| turn_val["text"].as_str())
         .map(|s| truncate_chars(s, 600))
         .unwrap_or_else(|| "执行已结束".into());
     (ok, text, 0)
@@ -901,5 +950,346 @@ mod tests {
                 "channel {kind:?} missing message body"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn live_engine_workspace_registration_approval_allow_and_queue_steer_e2e() {
+        let root = std::env::temp_dir().join(format!("kwork-space-engine-e2e-{}", Uuid::new_v4()));
+        let store_dir = root.join("store");
+        let default_ws = root.join("default-ws");
+        let sub_ws = default_ws.join("sub-project");
+        let outside_ws = root.join("outside-ws");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::create_dir_all(&sub_ws).unwrap();
+        std::fs::create_dir_all(&outside_ws).unwrap();
+
+        let store = kar::chat::ChatStore::open(&store_dir).unwrap();
+        let engine = Engine::open(store, &default_ws).unwrap();
+
+        // 0. Adversarial check: path outside authorized workspace root is properly rejected (403)
+        let denied = engine
+            .request(
+                Method::POST,
+                "/projects",
+                Some(json!({
+                    "root": outside_ws.to_string_lossy(),
+                    "name": "Unauthorized",
+                })),
+            )
+            .await;
+        assert!(denied.is_err(), "Kar must reject registering paths outside authorized workspace");
+
+        // 1. Authorized sub-workspace inside engine.root() registers cleanly via POST /projects
+        let proj = engine
+            .request(
+                Method::POST,
+                "/projects",
+                Some(json!({
+                    "root": sub_ws.to_string_lossy(),
+                    "name": "KW-99",
+                })),
+            )
+            .await
+            .expect("POST /projects for authorized sub-workspace");
+        let project_id = proj["id"].as_str().expect("project id");
+        assert!(!project_id.is_empty());
+
+        // 2. Create a chat with approvals: "allow" (matching our critical approval fix)
+        let created = engine
+            .request(
+                Method::POST,
+                &format!("/projects/{project_id}/chats"),
+                Some(json!({
+                    "runtime": "codex",
+                    "approvals": "allow",
+                })),
+            )
+            .await
+            .expect("POST /projects/{p}/chats with approvals=allow");
+        let chat_id = created["id"]
+            .as_str()
+            .or_else(|| created.pointer("/info/id").and_then(Value::as_str))
+            .expect("chat id")
+            .parse::<Uuid>()
+            .expect("valid uuid");
+
+        // 3. Snapshot returns chat metadata and runtime so Squad handoff can verify runtime match
+        let snap = engine
+            .request(
+                Method::GET,
+                &format!("/projects/{project_id}/chats/{chat_id}/snapshot"),
+                None,
+            )
+            .await
+            .expect("GET chat snapshot");
+        assert_eq!(
+            snap.pointer("/history/chat/runtime").and_then(Value::as_str),
+            Some("codex")
+        );
+
+        // 4. Queue steering route accepts live human comment steering cleanly (matching steer_space_issue)
+        let queued = engine
+            .request(
+                Method::POST,
+                &format!("/projects/{project_id}/chats/{chat_id}/queue"),
+                Some(json!({
+                    "id": Uuid::new_v4(),
+                    "text": "[来自协作人员的实时补充] 开头请结论先行",
+                })),
+            )
+            .await
+            .expect("POST /projects/{p}/chats/{c}/queue");
+        assert!(queued.is_object());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn full_axum_remote_link_pairing_space_actions_rbac_and_webhooks_e2e() {
+        use std::sync::{Arc, Mutex};
+        use crate::{
+            agent_space::{
+                AgentSpaceState, ChannelConnector, IssueAssignee, RemoteSpaceAction, SpaceMode,
+            },
+            remote_link::{RemoteLinkCore, now_epoch_ms, remote_link_router},
+        };
+
+        let (space_tx, space_rx) = async_channel::unbounded();
+        let mut core = RemoteLinkCore::new("TestHost", None);
+        core.set_space_action_tx(space_tx);
+
+        // Configure SharedTeam mode + an inbound Feishu channel with secret
+        let mut space = AgentSpaceState::default();
+        space.mode = SpaceMode::SharedTeam;
+        let channel_id = Uuid::new_v4();
+        space.channels.push(ChannelConnector {
+            id: channel_id,
+            kind: ChannelKind::Feishu,
+            name: "研发群".into(),
+            enabled: true,
+            outbound_webhook_url: "https://open.feishu.cn/open-apis/bot/v2/hook/secret-url".into(),
+            inbound_secret: "top-secret-token".into(),
+            default_assignee: IssueAssignee::Unassigned,
+            auto_dispatch_inbound: true,
+            notify_on_review: true,
+            notify_on_blocked: true,
+            notify_on_done: true,
+            deliveries_in: 0,
+            deliveries_out: 0,
+            last_event_ms: None,
+        });
+        core.update_space_snapshot(space);
+
+        let viewer_ticket = core.issue_pairing_ticket(now_epoch_ms());
+        let shared = Arc::new(Mutex::new(core));
+        let app = remote_link_router(shared.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Companion HTML page serves 200 OK with clean, de-AI-ified Kwork copy
+        let html = client
+            .get(format!("{base}/remote"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(html.contains("待确认"));
+        assert!(html.contains("分配任务"));
+        assert!(!html.contains('✨'), "remote companion must not contain sparkle emoji");
+        assert!(!html.contains("拍板"), "remote companion must use calm editorial copy");
+
+        // 2. Unauthenticated GET /v1/space rejected with 401
+        let unauth = client.get(format!("{base}/v1/space")).send().await.unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 3. Invalid pairing code rejected
+        let bad_pair = client
+            .post(format!("{base}/v1/pair"))
+            .json(&json!({
+                "code": "999999",
+                "device_name": "Attacker",
+                "requested_role": "controller",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(!bad_pair.status().is_success());
+
+        // 4. Valid pairing as viewer -> GET /v1/space redacts channel secrets!
+        let viewer_pair: Value = client
+            .post(format!("{base}/v1/pair"))
+            .json(&json!({
+                "code": viewer_ticket.code,
+                "device_name": "ObserverPhone",
+                "requested_role": "viewer",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let viewer_token = viewer_pair["token"].as_str().unwrap().to_owned();
+
+        let viewer_space: Value = client
+            .get(format!("{base}/v1/space"))
+            .bearer_auth(&viewer_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            viewer_space["space"]["channels"][0]["inbound_secret"].as_str(),
+            Some(""),
+            "viewer must never see channel inbound_secret"
+        );
+        assert_eq!(
+            viewer_space["space"]["channels"][0]["outbound_webhook_url"].as_str(),
+            Some(""),
+            "viewer must never see channel outbound_webhook_url"
+        );
+
+        // 5. Viewer attempting to create an issue is forbidden (403)
+        let viewer_act = client
+            .post(format!("{base}/v1/space/action"))
+            .bearer_auth(&viewer_token)
+            .json(&json!({
+                "action": "create_issue",
+                "title": "越权创建测试",
+                "description": "",
+                "priority": "medium",
+                "assignee": { "kind": "unassigned" },
+                "worktree_isolation": false,
+                "auto_dispatch": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(viewer_act.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 6. Pair a controller -> create issue with smart routing succeeds & reaches host queue
+        let ctrl_ticket = shared.lock().unwrap().issue_pairing_ticket(now_epoch_ms());
+        let ctrl_pair: Value = client
+            .post(format!("{base}/v1/pair"))
+            .json(&json!({
+                "code": ctrl_ticket.code,
+                "device_name": "TeammateMac",
+                "requested_role": "controller",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ctrl_token = ctrl_pair["token"].as_str().unwrap().to_owned();
+
+        // Whitespace title rejected with 409 Conflict
+        let empty_act = client
+            .post(format!("{base}/v1/space/action"))
+            .bearer_auth(&ctrl_token)
+            .json(&json!({
+                "action": "create_issue",
+                "title": "   ",
+                "description": "",
+                "priority": "medium",
+                "assignee": { "kind": "unassigned" },
+                "worktree_isolation": false,
+                "auto_dispatch": false,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_act.status(), reqwest::StatusCode::CONFLICT);
+
+        // Valid issue creation routes automatically and forwards to host channel
+        let ok_act = client
+            .post(format!("{base}/v1/space/action"))
+            .bearer_auth(&ctrl_token)
+            .json(&json!({
+                "action": "create_issue",
+                "title": "整理本周项目周报并生成 PPT 大纲",
+                "description": "面向周一管理会",
+                "priority": "high",
+                "assignee": { "kind": "unassigned" },
+                "worktree_isolation": false,
+                "auto_dispatch": true,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_act.status(), reqwest::StatusCode::OK);
+        let cmd1 = space_rx.try_recv().expect("host receives remote space action");
+        assert!(matches!(cmd1.action, RemoteSpaceAction::CreateIssue { .. }));
+        assert_eq!(shared.lock().unwrap().space_snapshot.issues.len(), 1);
+
+        // 7. Webhook E2E: wrong secret -> 401; Feishu challenge -> 200; valid message -> creates task
+        let bad_hook = client
+            .post(format!("{base}/v1/channels/{channel_id}/webhook"))
+            .header("x-kwork-secret", "wrong-secret")
+            .json(&json!({"type": "url_verification", "challenge": "xyz"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_hook.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let challenge_resp: Value = client
+            .post(format!("{base}/v1/channels/{channel_id}/webhook"))
+            .json(&json!({
+                "token": "top-secret-token",
+                "type": "url_verification",
+                "challenge": "feishu-ok-42",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(challenge_resp["challenge"].as_str(), Some("feishu-ok-42"));
+
+        let hook_task = client
+            .post(format!("{base}/v1/channels/{channel_id}/webhook"))
+            .header("x-kwork-secret", "top-secret-token")
+            .json(&json!({
+                "event": {
+                    "sender": { "sender_id": { "open_id": "ou_pm" } },
+                    "message": { "content": "{\"text\":\"紧急：排查支付接口超时问题\"}" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hook_task.status(), reqwest::StatusCode::OK);
+        let cmd2 = space_rx.try_recv().expect("host receives webhook task command");
+        assert_eq!(cmd2.channel_id, Some(channel_id));
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.space_snapshot.issues.len(), 2);
+            assert_eq!(guard.space_snapshot.channels[0].deliveries_in, 1);
+        }
+
+        server.abort();
     }
 }

@@ -381,62 +381,61 @@ impl FocusLane {
 
     pub fn label(self, zh: bool) -> &'static str {
         match (self, zh) {
-            (Self::NeedsYou, true) => "待我拍板",
-            (Self::NeedsYou, false) => "Needs You",
-            (Self::Active, true) => "正在推进",
-            (Self::Active, false) => "In Progress",
-            (Self::UpNext, true) => "计划中",
-            (Self::UpNext, false) => "Up Next",
-            (Self::Delivered, true) => "已交付",
-            (Self::Delivered, false) => "Delivered",
+            (Self::NeedsYou, true) => "待确认",
+            (Self::NeedsYou, false) => "Needs review",
+            (Self::Active, true) => "进行中",
+            (Self::Active, false) => "In progress",
+            (Self::UpNext, true) => "待开始",
+            (Self::UpNext, false) => "To do",
+            (Self::Delivered, true) => "已完成",
+            (Self::Delivered, false) => "Done",
         }
     }
 
     pub fn subtitle(self, zh: bool) -> &'static str {
         match (self, zh) {
-            (Self::NeedsYou, true) => "成果已好或需补充信息",
-            (Self::NeedsYou, false) => "Ready for your decision",
-            (Self::Active, true) => "团队正在处理或接力",
-            (Self::Active, false) => "Team is working on these",
-            (Self::UpNext, true) => "随时可点击开始推进",
-            (Self::UpNext, false) => "Ready to start anytime",
-            (Self::Delivered, true) => "已验收，可存为团队经验",
-            (Self::Delivered, false) => "Approved & ready to save",
+            (Self::NeedsYou, true) => "等待确认或补充信息",
+            (Self::NeedsYou, false) => "Waiting for review or input",
+            (Self::Active, true) => "正在执行或排队中",
+            (Self::Active, false) => "Running or queued",
+            (Self::UpNext, true) => "尚未开始的任务",
+            (Self::UpNext, false) => "Not started yet",
+            (Self::Delivered, true) => "已确认完成",
+            (Self::Delivered, false) => "Completed and reviewed",
         }
     }
 
     pub fn empty_hint(self, zh: bool) -> &'static str {
         match (self, zh) {
-            (Self::NeedsYou, true) => "暂无需要你拍板的事项",
+            (Self::NeedsYou, true) => "暂无待确认事项",
             (Self::NeedsYou, false) => "Nothing waiting on you",
-            (Self::Active, true) => "交代一件事，团队会立刻开工",
-            (Self::Active, false) => "Assign a task to get started",
-            (Self::UpNext, true) => "还没有排期的待办",
-            (Self::UpNext, false) => "No upcoming items yet",
-            (Self::Delivered, true) => "完成的成果会沉淀在这里",
-            (Self::Delivered, false) => "Completed work lands here",
+            (Self::Active, true) => "暂无进行中任务",
+            (Self::Active, false) => "Nothing running",
+            (Self::UpNext, true) => "暂无待办",
+            (Self::UpNext, false) => "No upcoming tasks",
+            (Self::Delivered, true) => "暂无已完成任务",
+            (Self::Delivered, false) => "No completed tasks",
         }
     }
 }
 
-/// Plain-language team persona (role title + helpful tagline) for AI assistants so non-technical
-/// teammates immediately know who is good at what without decoding CLI runtime IDs.
+/// Concise, plain-language role title and specialty summary for each AI assistant.
 pub fn friendly_agent_persona(runtime_id: &str, zh: bool) -> (&'static str, &'static str) {
     match (runtime_id, zh) {
-        ("aster", true) => ("全能协作助理", "文档起草、计划拆解、文件整理与日常执行"),
-        ("aster", false) => ("General Copilot", "Drafting docs, organizing files & multi-step tasks"),
-        ("claude", true) => ("深度审校专家", "长文润色、逻辑把关、合同复核与细致审查"),
-        ("claude", false) => ("Review & Writing Lead", "Polished writing, critical review & careful synthesis"),
-        ("codex", true) => ("高效执行专家", "表格处理、脚本自动化、数据分析与代码实现"),
-        ("codex", false) => ("Execution Specialist", "Structured data, automation & rapid delivery"),
-        ("cursor", true) => ("产品与页面搭档", "界面打磨、原型迭代与跨文件协作"),
-        ("cursor", false) => ("Product & UI Partner", "Interface polish, prototyping & project edits"),
-        ("kimi", true) => ("长资料调研专家", "超长文档阅读、竞品对比与要点提炼"),
-        ("kimi", false) => ("Research Analyst", "Long-document reading, synthesis & market briefs"),
-        ("qwen", true) => ("中文方案与运营助手", "中文文案、活动方案、汇报材料与业务梳理"),
-        ("qwen", false) => ("Strategy & Content", "Campaign plans, briefs & business writing"),
-        (_, true) => ("智能协作伙伴", "协助团队拆解任务、整理交付并持续复盘"),
-        (_, false) => ("AI Teammate", "Helps break down goals, deliver drafts & improve"),
+        ("aster", true) => ("通用助手", "文档起草、任务拆解与工作区文件处理"),
+        ("aster", false) => ("General assistant", "Drafting, planning & workspace tasks"),
+        ("claude", true) => ("审校与写作", "长文润色、逻辑复核与细致审查"),
+        ("claude", false) => ("Review & writing", "Writing, synthesis & careful review"),
+        ("codex", true) => ("工程与数据", "表格处理、脚本自动化与代码实现"),
+        ("codex", false) => ("Code & data", "Structured data, scripts & implementation"),
+        ("cursor", true) => ("产品与界面", "界面调整、原型迭代与多文件修改"),
+        ("cursor", false) => ("Product & UI", "Interface edits & multi-file collaboration"),
+        ("kimi", true) => ("长文档分析", "长文阅读、资料对比与要点提炼"),
+        ("kimi", false) => ("Long-doc analyst", "Long-document reading & comparison"),
+        ("qwen", true) => ("中文方案助手", "中文文案、方案起草与业务整理"),
+        ("qwen", false) => ("Content & strategy", "Proposals, copy & business briefs"),
+        (_, true) => ("协作助手", "协助完成文档、调研与研发任务"),
+        (_, false) => ("Assistant", "Helps with documents, research & code"),
     }
 }
 
@@ -503,18 +502,18 @@ pub fn starter_team_playbooks(zh: bool) -> Vec<(&'static str, &'static str, &'st
         vec![
             (
                 "汇报结论先行规范",
-                "撰写周报、方案、汇报 PPT 或总结材料时自动遵循",
-                "## 团队约定：结论先行\n- 开头先用 3 条要点给出核心结论与关键数据，不要长篇铺垫。\n- 对比项优先使用清晰表格呈现（现状 / 方案 / 预期收益 / 负责人）。\n- 结尾明确列出「需要你拍板的事项」和「下一步时间点」。",
+                "撰写周报、方案、汇报材料或总结时自动遵循",
+                "## 团队规范：结论先行\n- 开头先用 3 条要点给出核心结论与关键数据，减少铺垫。\n- 对比项优先使用表格呈现（现状 / 方案 / 预期收益 / 负责人）。\n- 结尾明确列出待决策事项与下一步时间点。",
             ),
             (
                 "会议纪要与行动项模板",
                 "整理会议录音、讨论纪要或项目同步时自动遵循",
-                "## 团队约定：会议纪要标准\n- 按「核心决议 → 行动项清单（事项 / 负责人 / 截止时间）→ 待确认风险」三段输出。\n- 剔除寒暄与重复口水话，每条行动项必须具体可执行。\n- 未达成一致的分歧点单独标红提醒。",
+                "## 团队规范：会议纪要\n- 按「核心决议 → 行动项清单（事项 / 负责人 / 截止时间）→ 待确认风险」三段输出。\n- 剔除寒暄与重复表述，每条行动项明确负责人与时间。\n- 未达成一致的分歧点单独列出。",
             ),
             (
                 "交付前自查清单",
-                "任何文档、方案或代码在提交人工拍板前自动自检",
-                "## 团队约定：交付前自查\n- 检查数据口径、日期、人名与链接是否准确无误。\n- 说明本次改动/产出的核心变化、已验证项以及仍需人工确认的风险点。\n- 若存在多种可行方案，给出推荐选项及一句理由，降低决策成本。",
+                "任何文档、方案或代码在提交人工确认前自动自检",
+                "## 团队规范：交付前自查\n- 检查数据口径、日期、人名与链接是否准确。\n- 说明本次产出的主要变更、已验证项及仍需确认的风险点。\n- 若存在多种方案，给出推荐选项及简短理由。",
             ),
         ]
     } else {
@@ -1106,20 +1105,20 @@ impl AgentSpaceState {
         let templates = vec![
             AgentSquad {
                 id: Uuid::new_v4(),
-                name: "文档与汇报团队".into(),
-                description: "适合周报、方案、PPT 大纲、会议纪要与对外文案：先由全能助理起草整理，再自动交给审校专家把关逻辑与表达，最后等你拍板。".into(),
+                name: "文档与汇报".into(),
+                description: "起草周报、方案、汇报大纲与纪要，经审校润色后提交确认。".into(),
                 leader_agent_id: primary.clone(),
                 stages: vec![
                     SquadStage {
-                        name: "起草整理".into(),
+                        name: "起草".into(),
                         agent_id: primary.clone(),
-                        instruction: "理解业务目标与受众，产出结构清晰、结论先行的初稿文档或汇报大纲。".into(),
+                        instruction: "结合目标与受众产出结构清晰、结论先行的初稿文档或汇报大纲。".into(),
                         require_review_gate: false,
                     },
                     SquadStage {
-                        name: "审校润色".into(),
+                        name: "审校".into(),
                         agent_id: reviewer.clone(),
-                        instruction: "站在决策者视角检查逻辑漏洞、数据一致性与表达精炼度，打磨最终版并给出关键决策摘要。".into(),
+                        instruction: "检查逻辑漏洞、数据一致性与表达精炼度，打磨成稿并附要点摘要。".into(),
                         require_review_gate: true,
                     },
                 ],
@@ -1130,20 +1129,20 @@ impl AgentSpaceState {
             },
             AgentSquad {
                 id: Uuid::new_v4(),
-                name: "调研与分析团队".into(),
-                description: "适合竞品调研、行业分析、数据表格梳理与风险排查：先深度收集整理资料，再提炼对比表格与可执行建议，最后交你确认。".into(),
+                name: "调研与分析".into(),
+                description: "收集整理背景资料与竞品信息，提炼对比表格和可行建议后提交确认。".into(),
                 leader_agent_id: primary.clone(),
                 stages: vec![
                     SquadStage {
-                        name: "资料深挖".into(),
+                        name: "收集整理".into(),
                         agent_id: primary.clone(),
-                        instruction: "全面梳理相关文档、数据或公开信息，列出客观事实与关键差异点。".into(),
+                        instruction: "梳理相关文档、数据或公开信息，列出客观事实与关键差异。".into(),
                         require_review_gate: false,
                     },
                     SquadStage {
                         name: "提炼结论".into(),
                         agent_id: reviewer.clone(),
-                        instruction: "将原始资料提炼成清晰对比表格、核心结论与 2-3 条可落地的下一步建议。".into(),
+                        instruction: "整理成清晰对比表格、核心结论与可落地的下一步建议。".into(),
                         require_review_gate: true,
                     },
                 ],
@@ -1154,20 +1153,20 @@ impl AgentSpaceState {
             },
             AgentSquad {
                 id: Uuid::new_v4(),
-                name: "研发交付团队".into(),
-                description: "适合功能开发、缺陷修复与重构：编码实现并跑通测试后，自动交接给审查专家复核边界条件与风险，最终等你拍板。".into(),
+                name: "研发交付".into(),
+                description: "实现改动并跑通验证测试，交叉审查边界条件与风险后提交确认。".into(),
                 leader_agent_id: primary.clone(),
                 stages: vec![
                     SquadStage {
-                        name: "编码验证".into(),
+                        name: "实现与测试".into(),
                         agent_id: primary.clone(),
-                        instruction: "理解需求，修改代码并运行相关测试，输出清晰变更摘要。".into(),
+                        instruction: "理解需求，修改代码并运行相关测试，输出清晰的变更摘要。".into(),
                         require_review_gate: false,
                     },
                     SquadStage {
-                        name: "交叉审查".into(),
+                        name: "代码审查".into(),
                         agent_id: reviewer,
-                        instruction: "检查上一阶段改动、边界条件、回归风险与代码风格，补充必要修复并总结评审结论。".into(),
+                        instruction: "检查改动、边界条件与回归风险，补充必要修复并总结评审结论。".into(),
                         require_review_gate: true,
                     },
                 ],
@@ -1180,10 +1179,12 @@ impl AgentSpaceState {
 
         let mut added = 0usize;
         for tpl in templates {
-            let exists = self
-                .squads
-                .iter()
-                .any(|s| s.name == tpl.name || (tpl.name == "研发交付团队" && s.name.contains("研发交付")));
+            let exists = self.squads.iter().any(|s| {
+                s.name == tpl.name
+                    || (tpl.name == "文档与汇报" && s.name.contains("文档与汇报"))
+                    || (tpl.name == "调研与分析" && s.name.contains("调研与分析"))
+                    || (tpl.name == "研发交付" && s.name.contains("研发交付"))
+            });
             if !exists {
                 self.squads.push(tpl);
                 added += 1;
@@ -1600,6 +1601,161 @@ impl AgentSpaceState {
         Ok(())
     }
 
+    fn dependency_reachable(&self, from: Uuid, target: Uuid) -> bool {
+        let mut stack = vec![from];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == target {
+                return true;
+            }
+            if !seen.insert(cur) {
+                continue;
+            }
+            if let Some(issue) = self.issues.iter().find(|i| i.id == cur) {
+                for &dep in &issue.blocked_by {
+                    stack.push(dep);
+                }
+            }
+        }
+        false
+    }
+
+    pub fn update_issue_details(
+        &mut self,
+        issue_id: Uuid,
+        title: String,
+        description: String,
+        actor: &str,
+    ) -> Result<()> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            bail!("任务标题不能为空");
+        }
+        let clean_desc = description.trim();
+        let now = now_epoch_ms();
+        let issue = self
+            .issues
+            .iter_mut()
+            .find(|i| i.id == issue_id)
+            .context("未找到对应任务")?;
+        if issue.title == clean_title && issue.description == clean_desc {
+            return Ok(());
+        }
+        issue.title = clean_title.to_owned();
+        issue.description = clean_desc.to_owned();
+        issue.updated_ms = now;
+        issue.activity.push(IssueActivity {
+            id: Uuid::new_v4(),
+            actor: actor.to_owned(),
+            summary: "更新了任务标题或说明".into(),
+            created_ms: now,
+        });
+        Ok(())
+    }
+
+    /// Delete an issue cleanly, stripping dangling `blocked_by` references and waking any unblocked tasks.
+    pub fn delete_issue(&mut self, issue_id: Uuid, actor: &str) -> Vec<Uuid> {
+        let before = self.issues.len();
+        self.issues.retain(|i| i.id != issue_id);
+        if self.issues.len() == before {
+            return Vec::new();
+        }
+        let done_ids: BTreeSet<Uuid> = self
+            .issues
+            .iter()
+            .filter(|i| i.column == IssueColumn::Done)
+            .map(|i| i.id)
+            .collect();
+        let now = now_epoch_ms();
+        let mut woken = Vec::new();
+        for other in &mut self.issues {
+            let had_dep = other.blocked_by.contains(&issue_id);
+            other.blocked_by.retain(|d| *d != issue_id);
+            if had_dep
+                && other.column == IssueColumn::Blocked
+                && other.blocked_by.iter().all(|d| done_ids.contains(d))
+            {
+                let has_agent = matches!(
+                    other.assignee,
+                    IssueAssignee::Agent { .. } | IssueAssignee::Squad { .. }
+                );
+                other.column = if has_agent {
+                    IssueColumn::Queued
+                } else {
+                    IssueColumn::Backlog
+                };
+                other.updated_ms = now;
+                other.activity.push(IssueActivity {
+                    id: Uuid::new_v4(),
+                    actor: actor.to_owned(),
+                    summary: "前置依赖已移除，任务解除阻塞".into(),
+                    created_ms: now,
+                });
+                woken.push(other.id);
+            }
+        }
+        self.reconcile_active_counts();
+        woken
+    }
+
+    /// Move a task cleanly into one of the 4 Focus lanes (handles both Human and AI/Squad tasks).
+    /// Returns `(woken_dependents, should_dispatch_self)`.
+    pub fn move_to_focus_lane(
+        &mut self,
+        issue_id: Uuid,
+        lane: FocusLane,
+        actor: &str,
+        role: SpaceRole,
+    ) -> Result<(Vec<Uuid>, bool)> {
+        if self.mode == SpaceMode::SharedTeam && !role.can_mutate_issues() {
+            bail!("当前角色无权变更任务状态");
+        }
+        let Some(snapshot) = self.issues.iter().find(|i| i.id == issue_id).cloned() else {
+            bail!("未找到对应任务");
+        };
+        if snapshot.column.focus_lane() == lane {
+            return Ok((Vec::new(), false));
+        }
+        match lane {
+            FocusLane::Delivered => {
+                let woken = self.approve_review(issue_id, actor, role)?;
+                Ok((woken, false))
+            }
+            FocusLane::NeedsYou => {
+                let woken = self.move_issue(issue_id, IssueColumn::InReview, actor)?;
+                if let Some(it) = self.issues.iter_mut().find(|i| i.id == issue_id)
+                    && !matches!(it.review_state, ReviewGateState::PendingReview { .. })
+                {
+                    it.review_state = ReviewGateState::PendingReview {
+                        summary: it
+                            .last_output_summary
+                            .clone()
+                            .unwrap_or_else(|| it.title.clone()),
+                        requested_ms: now_epoch_ms(),
+                    };
+                }
+                Ok((woken, false))
+            }
+            FocusLane::UpNext => {
+                let woken = self.move_issue(issue_id, IssueColumn::Backlog, actor)?;
+                Ok((woken, false))
+            }
+            FocusLane::Active => {
+                let is_ai = matches!(
+                    snapshot.assignee,
+                    IssueAssignee::Agent { .. } | IssueAssignee::Squad { .. }
+                );
+                if is_ai {
+                    let woken = self.move_issue(issue_id, IssueColumn::Queued, actor)?;
+                    Ok((woken, true))
+                } else {
+                    let woken = self.move_issue(issue_id, IssueColumn::InProgress, actor)?;
+                    Ok((woken, false))
+                }
+            }
+        }
+    }
+
     pub fn toggle_dependency(&mut self, issue_id: Uuid, blocker_id: Uuid, actor: &str) -> Result<()> {
         if issue_id == blocker_id {
             bail!("任务不能依赖自己");
@@ -1610,6 +1766,16 @@ impl AgentSpaceState {
             .find(|i| i.id == blocker_id)
             .map(|i| (i.key.clone(), i.column == IssueColumn::Done))
             .context("前置依赖任务不存在")?;
+        let already_present = self
+            .issues
+            .iter()
+            .find(|i| i.id == issue_id)
+            .context("未找到对应任务")?
+            .blocked_by
+            .contains(&blocker_id);
+        if !already_present && self.dependency_reachable(blocker_id, issue_id) {
+            bail!("不能添加循环依赖（{} 已间接依赖当前任务）", blocker_key.0);
+        }
         let now = now_epoch_ms();
         let issue = self
             .issues
@@ -1624,6 +1790,9 @@ impl AgentSpaceState {
                 summary: format!("移除前置依赖 {}", blocker_key.0),
                 created_ms: now,
             });
+            if issue.column == IssueColumn::Blocked && issue.blocked_by.is_empty() {
+                issue.column = IssueColumn::Backlog;
+            }
         } else {
             issue.blocked_by.push(blocker_id);
             if !blocker_key.1 && matches!(issue.column, IssueColumn::Backlog | IssueColumn::Queued) {
@@ -1640,10 +1809,10 @@ impl AgentSpaceState {
         Ok(())
     }
 
-    /// Review Gate approval: marks issue Done and automatically unblocks & queues downstream issues!
+    /// Approve review: marks issue Done and automatically unblocks & queues downstream issues.
     pub fn approve_review(&mut self, issue_id: Uuid, actor: &str, role: SpaceRole) -> Result<Vec<Uuid>> {
         if self.mode == SpaceMode::SharedTeam && !role.can_approve_review() {
-            bail!("当前角色无权通过评审门禁");
+            bail!("当前角色无权确认完成");
         }
         let now = now_epoch_ms();
         let issue = self
@@ -1660,7 +1829,7 @@ impl AgentSpaceState {
         issue.activity.push(IssueActivity {
             id: Uuid::new_v4(),
             actor: actor.to_owned(),
-            summary: "通过 Review Gate 评审，任务已完成".into(),
+            summary: "已确认通过，标记完成".into(),
             created_ms: now,
         });
         self.reconcile_active_counts();
@@ -2008,11 +2177,11 @@ impl AgentSpaceState {
                 issue.activity.push(IssueActivity {
                     id: Uuid::new_v4(),
                     actor: runtime_display_name(agent_id),
-                    summary: "成果已做好，等待你拍板确认".into(),
+                    summary: "成果已提交，等待人工确认".into(),
                     created_ms: now,
                 });
                 notify_message = Some(format!(
-                    "[待拍板] {} · {} 已由 {} 做好，等你确认。\n摘要：{}",
+                    "[待确认] {} · {} 已由 {} 提交，等待确认。\n摘要：{}",
                     issue.key,
                     issue.title,
                     friendly_agent_persona(agent_id, true).0,
@@ -2423,15 +2592,15 @@ impl AgentSpaceState {
                     kind: OptimizationSuggestionKind::FromRevision,
                     headline: if zh {
                         format!(
-                            "从「{}」的 {} 次修改中提炼团队规范",
+                            "来自「{}」的修改记录（{} 次）",
                             truncate_chars(&issue.title, 26),
                             issue.revision_count
                         )
                     } else {
                         format!(
-                            "Turn {} revision(s) on \"{}\" into a team rule",
-                            issue.revision_count,
-                            truncate_chars(&issue.title, 26)
+                            "Revision notes from \"{}\" ({})",
+                            truncate_chars(&issue.title, 26),
+                            issue.revision_count
                         )
                     },
                     lesson_preview: truncate_chars(&latest_feedback, 110),
@@ -2457,10 +2626,10 @@ impl AgentSpaceState {
                     issue_title: issue.title.clone(),
                     kind: OptimizationSuggestionKind::FromGreatDelivery,
                     headline: if zh {
-                        format!("把「{}」的优质做法存为团队经验", truncate_chars(&issue.title, 26))
+                        format!("来自「{}」的已完成做法", truncate_chars(&issue.title, 26))
                     } else {
                         format!(
-                            "Save \"{}\" as a reusable team playbook",
+                            "Completed approach from \"{}\"",
                             truncate_chars(&issue.title, 26)
                         )
                     },
@@ -2518,7 +2687,7 @@ impl AgentSpaceState {
             }
             .into(),
             if zh {
-                "面向管理层周会，突出关键交付、当前风险与需要拍板的资源事项。"
+                "面向管理层周会，突出关键交付、当前风险与需确认的资源事项。"
             } else {
                 "For leadership sync: highlight key outcomes, blockers, and decisions needed."
             }
@@ -2538,7 +2707,7 @@ impl AgentSpaceState {
             it.column = IssueColumn::InReview;
             it.current_stage_idx = 1;
             let summary = if zh {
-                "已完成 6 页大纲并经审校润色：\n1. 核心结论：本周 3 项核心里程碑均按期交付，客户满意度升至 94%；\n2. 需拍板项：下周渠道投放预算分配方案（附 A/B 对比表）。"
+                "已完成 6 页大纲并经审校润色：\n1. 核心结论：本周 3 项核心里程碑均按期交付，客户满意度升至 94%；\n2. 待确认项：下周渠道投放预算分配方案（附 A/B 对比表）。"
             } else {
                 "6-slide deck drafted & reviewed:\n1. Highlights: All 3 weekly milestones delivered on schedule (94% CSAT).\n2. Decision needed: Next week's channel budget split (Option A vs B table included)."
             };
@@ -2640,11 +2809,22 @@ impl AgentSpaceState {
     }
 
     pub fn clear_demo_issues(&mut self) -> usize {
-        let before = self.issues.len();
-        self.issues
-            .retain(|i| !i.labels.iter().any(|l| l == "示例" || l == "Demo"));
+        let demo_ids: Vec<Uuid> = self
+            .issues
+            .iter()
+            .filter(|i| i.labels.iter().any(|l| l == "示例" || l == "Demo"))
+            .map(|i| i.id)
+            .collect();
+        let removed = demo_ids.len();
+        if removed == 0 {
+            return 0;
+        }
+        self.issues.retain(|i| !demo_ids.contains(&i.id));
+        for other in &mut self.issues {
+            other.blocked_by.retain(|d| !demo_ids.contains(d));
+        }
         self.reconcile_active_counts();
-        before.saturating_sub(self.issues.len())
+        removed
     }
 }
 
@@ -2669,34 +2849,34 @@ pub fn draft_playbook_from_revision(issue: &SpaceIssue, zh: bool) -> (String, St
         .collect();
 
     let title = if zh {
-        format!("避坑指南 · {}", truncate_chars(&issue.title, 18))
+        format!("规范 · {}", truncate_chars(&issue.title, 18))
     } else {
-        format!("Quality rule - {}", truncate_chars(&issue.title, 24))
+        format!("Standard - {}", truncate_chars(&issue.title, 24))
     };
     let when = if zh {
-        format!("处理类似「{}」的任务时自动遵守", truncate_chars(&issue.title, 28))
+        format!("处理与「{}」同类任务时参考", truncate_chars(&issue.title, 28))
     } else {
-        format!("Apply automatically to tasks similar to {}", issue.title)
+        format!("Apply to tasks similar to {}", issue.title)
     };
     let mut body = String::new();
     if zh {
-        body.push_str("## 团队沉淀的改进要点\n");
+        body.push_str("## 修订要点\n");
         if notes.is_empty() {
-            body.push_str(&format!("- 交付「{}」前务必二次核对关键细节与排版。\n", issue.title));
+            body.push_str(&format!("- 交付「{}」前复核关键数据与结构。\n", issue.title));
         } else {
             for note in &notes {
-                body.push_str(&format!("- 必须满足：{note}\n"));
+                body.push_str(&format!("- {note}\n"));
             }
         }
         if let Some(ref out) = issue.last_output_summary {
-            body.push_str("\n## 最终验收通过的参考结果\n");
+            body.push_str("\n## 最终通过版本摘要\n");
             body.push_str(&truncate_chars(out, 600));
             body.push('\n');
         }
     } else {
-        body.push_str("## Team Lessons Learned\n");
+        body.push_str("## Revision Checklist\n");
         for note in &notes {
-            body.push_str(&format!("- Always enforce: {note}\n"));
+            body.push_str(&format!("- {note}\n"));
         }
     }
     (title, when, body)
@@ -3521,5 +3701,378 @@ mod tests {
         // Clean wipe
         assert_eq!(state.clear_demo_issues(), 3);
         assert!(!state.has_demo_issues());
+    }
+
+    #[test]
+    fn adversarial_empty_whitespace_and_huge_unicode_payloads_are_safe() {
+        let mut state = test_state();
+        let ws = std::env::temp_dir();
+
+        // Whitespace-only remote issue creation rejected cleanly
+        assert!(
+            state
+                .apply_remote_action(
+                    RemoteSpaceAction::CreateIssue {
+                        title: "   \t\n  ".into(),
+                        description: "".into(),
+                        priority: IssuePriority::Medium,
+                        assignee: IssueAssignee::Unassigned,
+                        worktree_isolation: false,
+                        auto_dispatch: false,
+                        labels: vec![],
+                        source_channel: None,
+                    },
+                    "Leon",
+                    SpaceRole::Owner,
+                    &ws,
+                )
+                .is_err()
+        );
+
+        // Huge 15,000-char multibyte Unicode + HTML payload handled without char-boundary panic
+        let huge = format!("测试任务 <script>alert(1)</script> {}", "协作内容🚀".repeat(3000));
+        let issue = state.create_issue(
+            huge.clone(),
+            huge.clone(),
+            IssuePriority::High,
+            IssueAssignee::Agent { agent_id: "codex".into() },
+            MachineTarget::Local,
+            false,
+            vec![],
+            vec![],
+            "Leon",
+            None,
+            None,
+            false,
+        );
+        assert!(truncate_chars(&huge, 120).chars().count() <= 121);
+        assert!(state.add_comment(issue.id, "Leon", false, "   ".into()).is_err());
+        assert!(state.add_sub_issue(issue.id, "\n\t ".into()).is_err());
+        assert!(state.update_issue_details(issue.id, "   ".into(), "desc".into(), "Leon").is_err());
+
+        // Valid inline update records activity
+        state
+            .update_issue_details(issue.id, "清晰的新标题".into(), "补充说明".into(), "Leon")
+            .unwrap();
+        let updated = state.issues.iter().find(|i| i.id == issue.id).unwrap();
+        assert_eq!(updated.title, "清晰的新标题");
+        assert_eq!(updated.description, "补充说明");
+        assert!(updated.activity.iter().any(|a| a.summary.contains("更新了任务标题")));
+    }
+
+    #[test]
+    fn adversarial_cyclic_dependency_rejected_and_delete_unblocks_downstream() {
+        let mut state = test_state();
+        let a = state.create_issue(
+            "Task A".into(),
+            "".into(),
+            IssuePriority::Medium,
+            IssueAssignee::Agent { agent_id: "codex".into() },
+            MachineTarget::Local,
+            false,
+            vec![],
+            vec![],
+            "Leon",
+            None,
+            None,
+            false,
+        );
+        let b = state.create_issue(
+            "Task B".into(),
+            "".into(),
+            IssuePriority::Medium,
+            IssueAssignee::Agent { agent_id: "codex".into() },
+            MachineTarget::Local,
+            false,
+            vec![a.id],
+            vec![],
+            "Leon",
+            None,
+            None,
+            false,
+        );
+        let c = state.create_issue(
+            "Task C".into(),
+            "".into(),
+            IssuePriority::Medium,
+            IssueAssignee::Agent { agent_id: "codex".into() },
+            MachineTarget::Local,
+            false,
+            vec![b.id],
+            vec![],
+            "Leon",
+            None,
+            None,
+            false,
+        );
+
+        // Self-dependency rejected
+        assert!(state.toggle_dependency(a.id, a.id, "Leon").is_err());
+        // Direct & transitive cycles (A blocked by C while C -> B -> A) rejected cleanly
+        assert!(state.toggle_dependency(a.id, b.id, "Leon").is_err());
+        assert!(state.toggle_dependency(a.id, c.id, "Leon").is_err());
+        assert!(state.issues.iter().find(|i| i.id == b.id).unwrap().column == IssueColumn::Blocked);
+
+        // Deleting blocker A cleans dangling blocked_by on B and wakes B to Queued
+        let woken = state.delete_issue(a.id, "Leon");
+        assert_eq!(woken, vec![b.id]);
+        let b_after = state.issues.iter().find(|i| i.id == b.id).unwrap();
+        assert!(b_after.blocked_by.is_empty());
+        assert_eq!(b_after.column, IssueColumn::Queued);
+
+        // Manually toggling off C's last blocker (B) restores C from Blocked -> Backlog
+        state.toggle_dependency(c.id, b.id, "Leon").unwrap();
+        let c_after = state.issues.iter().find(|i| i.id == c.id).unwrap();
+        assert!(c_after.blocked_by.is_empty());
+        assert_eq!(c_after.column, IssueColumn::Backlog);
+    }
+
+    #[test]
+    fn focus_lane_movement_handles_human_vs_ai_tasks_cleanly() {
+        let mut state = test_state();
+        state.mode = SpaceMode::SharedTeam;
+        let owner_id = state.members[0].id;
+
+        // 1. Human-assigned task moves cleanly without requesting AI dispatch
+        let human_task = state.create_issue(
+            "确认季度预算审批".into(),
+            "".into(),
+            IssuePriority::High,
+            IssueAssignee::Human { member_id: owner_id },
+            MachineTarget::Local,
+            false,
+            vec![],
+            vec![],
+            "Leon",
+            None,
+            None,
+            false,
+        );
+        // Viewer blocked from moving in SharedTeam mode
+        assert!(
+            state
+                .move_to_focus_lane(human_task.id, FocusLane::Active, "Viewer", SpaceRole::Viewer)
+                .is_err()
+        );
+        let (woken, should_dispatch) = state
+            .move_to_focus_lane(human_task.id, FocusLane::Active, "Leon", SpaceRole::Owner)
+            .unwrap();
+        assert!(woken.is_empty());
+        assert!(!should_dispatch);
+        assert_eq!(
+            state.issues.iter().find(|i| i.id == human_task.id).unwrap().column,
+            IssueColumn::InProgress
+        );
+        state
+            .move_to_focus_lane(human_task.id, FocusLane::Delivered, "Leon", SpaceRole::Owner)
+            .unwrap();
+        assert_eq!(
+            state.issues.iter().find(|i| i.id == human_task.id).unwrap().column,
+            IssueColumn::Done
+        );
+
+        // 2. AI task moving to Active requests dispatch; moving to NeedsYou sets PendingReview;
+        //    moving to Delivered wakes downstream dependent!
+        let ai_task = state.create_issue(
+            "整理客户访谈摘要".into(),
+            "".into(),
+            IssuePriority::Medium,
+            IssueAssignee::Agent { agent_id: "codex".into() },
+            MachineTarget::Local,
+            false,
+            vec![],
+            vec![],
+            "Leon",
+            None,
+            None,
+            false,
+        );
+        let downstream = state.create_issue(
+            "输出产品改进建议".into(),
+            "".into(),
+            IssuePriority::Medium,
+            IssueAssignee::Agent { agent_id: "claude".into() },
+            MachineTarget::Local,
+            false,
+            vec![ai_task.id],
+            vec![],
+            "Leon",
+            None,
+            None,
+            false,
+        );
+        let (_, dispatch_flag) = state
+            .move_to_focus_lane(ai_task.id, FocusLane::Active, "Leon", SpaceRole::Owner)
+            .unwrap();
+        assert!(dispatch_flag);
+        assert_eq!(
+            state.issues.iter().find(|i| i.id == ai_task.id).unwrap().column,
+            IssueColumn::Queued
+        );
+
+        state
+            .move_to_focus_lane(ai_task.id, FocusLane::NeedsYou, "Leon", SpaceRole::Owner)
+            .unwrap();
+        assert!(matches!(
+            state.issues.iter().find(|i| i.id == ai_task.id).unwrap().review_state,
+            ReviewGateState::PendingReview { .. }
+        ));
+
+        let (woken2, _) = state
+            .move_to_focus_lane(ai_task.id, FocusLane::Delivered, "Leon", SpaceRole::Owner)
+            .unwrap();
+        assert_eq!(woken2, vec![downstream.id]);
+    }
+
+    #[test]
+    fn adversarial_rbac_matrix_blocks_all_unauthorized_remote_actions() {
+        let mut state = test_state();
+        state.mode = SpaceMode::SharedTeam;
+        state.agents[0].access_scope = AgentAccessScope::OwnerOnly;
+        state.agents[1].access_scope = AgentAccessScope::AdminsOnly;
+
+        let issue = state.create_issue(
+            "受控任务".into(),
+            "".into(),
+            IssuePriority::High,
+            IssueAssignee::Agent { agent_id: "codex".into() },
+            MachineTarget::Local,
+            false,
+            vec![],
+            vec![],
+            "Leon",
+            None,
+            None,
+            false,
+        );
+        state.add_sub_issue(issue.id, "核对清单".into()).unwrap();
+        let sub_id = state.issues[0].sub_issues[0].id;
+        let ws = std::env::temp_dir();
+
+        // Viewer & Guest blocked from every mutating remote action
+        for forbidden_role in [SpaceRole::Viewer, SpaceRole::Guest] {
+            for act in [
+                RemoteSpaceAction::CreateIssue {
+                    title: "非法创建".into(),
+                    description: "".into(),
+                    priority: IssuePriority::Low,
+                    assignee: IssueAssignee::Unassigned,
+                    worktree_isolation: false,
+                    auto_dispatch: false,
+                    labels: vec![],
+                    source_channel: None,
+                },
+                RemoteSpaceAction::MoveIssue {
+                    issue_id: issue.id,
+                    column: IssueColumn::Done,
+                },
+                RemoteSpaceAction::AssignIssue {
+                    issue_id: issue.id,
+                    assignee: IssueAssignee::Unassigned,
+                },
+                RemoteSpaceAction::DispatchIssue { issue_id: issue.id },
+                RemoteSpaceAction::ApproveReview { issue_id: issue.id },
+                RemoteSpaceAction::RequestChanges {
+                    issue_id: issue.id,
+                    feedback: "退回".into(),
+                },
+                RemoteSpaceAction::ToggleSubIssue {
+                    issue_id: issue.id,
+                    sub_issue_id: sub_id,
+                },
+            ] {
+                assert!(
+                    state.apply_remote_action(act, "External", forbidden_role, &ws).is_err(),
+                    "role {forbidden_role:?} should not mutate issues"
+                );
+            }
+        }
+        // Viewer cannot even comment; Guest CAN comment
+        assert!(
+            state
+                .apply_remote_action(
+                    RemoteSpaceAction::AddComment {
+                        issue_id: issue.id,
+                        body: "只读评论尝试".into(),
+                        steer_if_running: false,
+                    },
+                    "Viewer",
+                    SpaceRole::Viewer,
+                    &ws,
+                )
+                .is_err()
+        );
+        assert!(
+            state
+                .apply_remote_action(
+                    RemoteSpaceAction::AddComment {
+                        issue_id: issue.id,
+                        body: "访客留言".into(),
+                        steer_if_running: false,
+                    },
+                    "Guest",
+                    SpaceRole::Guest,
+                    &ws,
+                )
+                .is_ok()
+        );
+        // Member blocked from AdminsOnly & OwnerOnly; Admin blocked from OwnerOnly
+        assert!(!state.can_role_dispatch_agent(SpaceRole::Member, "claude"));
+        assert!(!state.can_role_dispatch_agent(SpaceRole::Member, "codex"));
+        assert!(state.can_role_dispatch_agent(SpaceRole::Admin, "claude"));
+        assert!(!state.can_role_dispatch_agent(SpaceRole::Admin, "codex"));
+        assert!(state.can_role_dispatch_agent(SpaceRole::Owner, "codex"));
+    }
+
+    #[test]
+    fn legacy_and_corrupt_persistence_json_recovers_safely() {
+        let tmp_bad = std::env::temp_dir().join(format!("kwork-corrupt-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_bad).unwrap();
+        fs::write(tmp_bad.join("agent-space.json"), b"{ not valid json !!!").unwrap();
+        let recovered = AgentSpaceState::load_or_default(&tmp_bad);
+        assert!(!recovered.squads.is_empty());
+        assert!(!recovered.members.is_empty());
+
+        // Legacy minimal v1 JSON missing new fields (playbook_notes, revision_count, etc.)
+        let tmp_legacy = std::env::temp_dir().join(format!("kwork-legacy-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_legacy).unwrap();
+        let legacy_json = json!({
+            "schema_version": 1,
+            "mode": "solo",
+            "space_name": "Legacy Space",
+            "next_issue_number": 2,
+            "members": [],
+            "agents": [],
+            "squads": [],
+            "issues": [{
+                "id": Uuid::new_v4(),
+                "key": "KW-1",
+                "title": "旧版遗留任务",
+                "description": "",
+                "column": "backlog",
+                "priority": "medium",
+                "assignee": { "kind": "unassigned" },
+                "target_machine": { "kind": "local" },
+                "worktree_isolation": false,
+                "current_stage_idx": 0,
+                "review_state": { "state": "none" },
+                "created_by": "Leon",
+                "created_ms": 1,
+                "updated_ms": 1
+            }],
+            "channels": []
+        });
+        fs::write(
+            tmp_legacy.join("agent-space.json"),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let migrated = AgentSpaceState::load_or_default(&tmp_legacy);
+        assert_eq!(migrated.issues.len(), 1);
+        assert_eq!(migrated.issues[0].revision_count, 0);
+        assert!(migrated.playbook_notes.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp_bad);
+        let _ = fs::remove_dir_all(&tmp_legacy);
     }
 }

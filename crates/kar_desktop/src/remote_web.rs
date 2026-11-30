@@ -29,25 +29,25 @@ const REMOTE_COMPANION_HTML: &str = r##"<!doctype html>
 <title>Kwork · 智能体空间</title>
 <style>
 :root{
-  --bg:#f4f4f6;--surface:rgba(255,255,255,.84);--card:rgba(255,255,255,.94);--soft:rgba(24,24,27,.05);
-  --line:rgba(24,24,27,.09);--line-strong:rgba(24,24,27,.16);
+  --bg:#f6f6f7;--surface:rgba(255,255,255,.9);--card:#ffffff;--soft:rgba(24,24,27,.05);
+  --line:rgba(24,24,27,.09);--line-strong:rgba(24,24,27,.18);
   --ink:#18181b;--text:#3f3f46;--muted:#71717a;--primary:#18181b;--on-primary:#ffffff;
-  --accent:#0070d6;--accent-bg:rgba(0,112,214,.10);
-  --green:#1e8a4f;--green-bg:rgba(30,138,79,.12);
-  --amber:#b25e00;--amber-bg:rgba(232,176,0,.15);--amber-line:rgba(232,176,0,.38);
-  --red:#c4320a;--red-bg:rgba(240,68,56,.11);
-  --shadow:0 6px 24px -8px rgba(24,24,27,.10), 0 1px 3px rgba(24,24,27,.05);
+  --accent:#0070d6;--accent-bg:rgba(0,112,214,.09);
+  --green:#1e8a4f;--green-bg:rgba(30,138,79,.11);
+  --amber:#b25e00;--amber-bg:rgba(232,176,0,.13);--amber-line:rgba(232,176,0,.32);
+  --red:#c4320a;--red-bg:rgba(240,68,56,.10);
+  --shadow:0 1px 2px rgba(24,24,27,.04);
 }
 @media (prefers-color-scheme:dark){
   :root{
-    --bg:#0b0b0d;--surface:rgba(20,20,24,.82);--card:rgba(27,27,31,.92);--soft:rgba(255,255,255,.07);
-    --line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.16);
+    --bg:#121214;--surface:rgba(22,22,25,.9);--card:#1b1b1f;--soft:rgba(255,255,255,.07);
+    --line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.18);
     --ink:#f4f4f5;--text:#d4d4d8;--muted:#a1a1aa;--primary:#f4f4f5;--on-primary:#111113;
-    --accent:#4fb0fe;--accent-bg:rgba(79,176,254,.16);
-    --green:#7dcf9f;--green-bg:rgba(125,207,159,.15);
-    --amber:#ffb35c;--amber-bg:rgba(230,194,77,.16);--amber-line:rgba(230,194,77,.35);
-    --red:#ff8a7a;--red-bg:rgba(255,107,95,.15);
-    --shadow:0 10px 28px -8px rgba(0,0,0,.45);
+    --accent:#4fb0fe;--accent-bg:rgba(79,176,254,.15);
+    --green:#7dcf9f;--green-bg:rgba(125,207,159,.14);
+    --amber:#ffb35c;--amber-bg:rgba(230,194,77,.15);--amber-line:rgba(230,194,77,.32);
+    --red:#ff8a7a;--red-bg:rgba(255,107,95,.14);
+    --shadow:0 1px 2px rgba(0,0,0,.25);
   }
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -121,32 +121,32 @@ details summary::-webkit-details-marker{display:none}
   </header>
 
   <nav id="navTabs" class="tabs hidden">
-    <button class="tab active" data-tab="space" onclick="switchTab('space')">协作台</button>
-    <button class="tab" data-tab="chat" onclick="switchTab('chat')">实时对话</button>
-    <button class="tab" data-tab="pool" onclick="switchTab('pool')">团队与经验</button>
+    <button class="tab active" data-tab="space" onclick="switchTab('space')">任务</button>
+    <button class="tab" data-tab="chat" onclick="switchTab('chat')">对话</button>
+    <button class="tab" data-tab="pool" onclick="switchTab('pool')">团队与规范</button>
   </nav>
 
   <main>
     <!-- Pairing Screen -->
     <section id="pairView" class="card" style="max-width:440px;margin:32px auto;width:100%">
-      <div class="card-title">加入团队智能体空间</div>
-      <div class="muted">输入电脑端 Kwork 显示的 6 位邀请码即可加入，无需安装软件就能交代任务、看进度、帮拍板。</div>
+      <div class="card-title">加入智能体空间</div>
+      <div class="muted">输入桌面端 Kwork 显示的 6 位邀请码即可加入，查看进度、分配任务并确认交付。</div>
       <div class="field">
         <label>6 位邀请码</label>
         <input id="pairCode" class="code-input" type="text" inputmode="numeric" maxlength="7" placeholder="000 000">
       </div>
       <div class="field">
-        <label>你的称呼 / 设备</label>
+        <label>名称 / 设备</label>
         <input id="pairDevice" type="text" placeholder="例如：林知行 · iPhone">
       </div>
       <div class="field">
-        <label>协作方式</label>
+        <label>权限</label>
         <select id="pairRole">
-          <option value="controller">参与协作（交代任务 / 帮拍板 / 讨论）</option>
-          <option value="viewer">只看进度（仅查看不修改）</option>
+          <option value="controller">协作（可创建任务、审核与讨论）</option>
+          <option value="viewer">只读（仅查看进度）</option>
         </select>
       </div>
-      <button id="pairBtn" class="btn primary" onclick="doPair()">立即加入</button>
+      <button id="pairBtn" class="btn primary" onclick="doPair()">加入空间</button>
       <div id="pairErr" class="muted" style="color:var(--red)"></div>
     </section>
 
@@ -154,32 +154,32 @@ details summary::-webkit-details-marker{display:none}
     <section id="tab-space" class="hidden" style="display:flex;flex-direction:column;gap:14px">
       <div class="card hero-composer">
         <div class="hero-input-row">
-          <input id="newTitle" class="hero-input" type="text" placeholder="说一句想让团队完成的事，例如：整理本周进展做成汇报…" onkeydown="if(event.key==='Enter')createRemoteIssue()">
-          <button class="btn primary sm" onclick="createRemoteIssue()">交给团队 ↗</button>
+          <input id="newTitle" class="hero-input" type="text" placeholder="输入任务内容，按回车分配…" onkeydown="if(event.key==='Enter')createRemoteIssue()">
+          <button class="btn primary sm" onclick="createRemoteIssue()">分配任务</button>
         </div>
         <div class="row between">
-          <span class="pill accent">✨ 自动安排最合适的团队</span>
+          <span class="pill">自动分配</span>
           <span id="rolePill" class="muted"></span>
         </div>
         <details>
-          <summary>更多要求（选填）▾</summary>
+          <summary>更多选项</summary>
           <div style="display:flex;flex-direction:column;gap:10px;margin-top:10px">
-            <textarea id="newDesc" placeholder="补充背景、格式要求或受众（可选）"></textarea>
+            <textarea id="newDesc" placeholder="补充背景、格式或验收要求（可选）"></textarea>
             <div class="row">
               <select id="newAssignee" style="flex:1;min-width:150px"></select>
               <select id="newPriority" style="width:110px">
                 <option value="medium">普通</option>
                 <option value="high">高优</option>
                 <option value="urgent">紧急</option>
-                <option value="low">不急</option>
+                <option value="low">低优</option>
               </select>
             </div>
             <div class="row between">
               <label class="row muted" style="gap:5px;cursor:pointer">
-                <input id="newAutoDispatch" type="checkbox" checked> 交代后立即开工
+                <input id="newAutoDispatch" type="checkbox" checked> 创建后立即开始
               </label>
               <label class="row muted" style="gap:5px;cursor:pointer">
-                <input id="newWorktree" type="checkbox"> 独立分支副本（研发用）
+                <input id="newWorktree" type="checkbox"> 使用独立 Worktree
               </label>
             </div>
           </div>
@@ -196,18 +196,18 @@ details summary::-webkit-details-marker{display:none}
       <div id="chatMessages" style="display:flex;flex-direction:column;gap:10px"></div>
     </section>
 
-    <!-- Teams & Playbooks Tab -->
+    <!-- Teams & Standards Tab -->
     <section id="tab-pool" class="hidden" style="display:flex;flex-direction:column;gap:14px">
       <div class="card">
-        <div class="card-title">多角色协作团队</div>
+        <div class="card-title">协作流程</div>
         <div id="squadsGrid" class="grid"></div>
       </div>
       <div class="card">
-        <div class="card-title">已沉淀的团队经验</div>
+        <div class="card-title">团队规范</div>
         <div id="playbooksGrid" class="grid"></div>
       </div>
       <div class="card">
-        <div class="card-title">AI 协作助理</div>
+        <div class="card-title">AI 助手</div>
         <div id="agentsGrid" class="grid"></div>
       </div>
     </section>
@@ -215,10 +215,10 @@ details summary::-webkit-details-marker{display:none}
 
   <div id="chatComposer" class="composer hidden">
     <div class="composer-inner">
-      <textarea id="promptInput" rows="1" placeholder="说一句指示，或在推进过程中直接补充…"></textarea>
+      <textarea id="promptInput" rows="1" placeholder="输入消息或补充指令…"></textarea>
       <button class="btn sm" onclick="sendChatAction('steer')">补充</button>
       <button class="btn primary sm" onclick="sendChatAction('send')">发送</button>
-      <button class="btn danger sm" onclick="sendChatAction('abort')">暂停</button>
+      <button class="btn danger sm" onclick="sendChatAction('abort')">停止</button>
     </div>
   </div>
 </div>
@@ -234,12 +234,12 @@ let laneFilter = 'all';
 let pollTimer = null;
 
 const PERSONA = {
-  aster: '全能协作助理',
-  claude: '深度审校专家',
-  codex: '高效执行专家',
-  cursor: '产品与页面搭档',
-  kimi: '长资料调研专家',
-  qwen: '中文方案助手'
+  aster: '通用助手',
+  claude: '审校与写作',
+  codex: '工程与数据',
+  cursor: '产品与界面',
+  kimi: '长文档分析',
+  qwen: '中文方案'
 };
 function friendlyAgent(id, fallback){ return PERSONA[id] || fallback || id; }
 
@@ -251,10 +251,10 @@ function focusLaneOf(col){
 }
 const LANE_META = {
   all: { label: '全部', pill: '' },
-  needs_you: { label: '待我拍板', pill: 'amber' },
-  active: { label: '正在推进', pill: 'accent' },
-  up_next: { label: '计划中', pill: '' },
-  delivered: { label: '已交付', pill: 'green' }
+  needs_you: { label: '待确认', pill: 'amber' },
+  active: { label: '进行中', pill: 'accent' },
+  up_next: { label: '待开始', pill: '' },
+  delivered: { label: '已完成', pill: 'green' }
 };
 
 function toast(msg, warn){
@@ -378,12 +378,12 @@ function renderSpace(){
 
   const sel = document.getElementById('newAssignee');
   const prev = sel.value;
-  let opts = '<option value="auto">✨ 智能自动匹配（推荐）</option>';
+  let opts = '<option value="auto">自动分配</option>';
   (sp.squads||[]).forEach(sq => {
-    opts += `<option value="squad:${esc(sq.id)}">团队 · ${esc(sq.name)}</option>`;
+    opts += `<option value="squad:${esc(sq.id)}">流程 · ${esc(sq.name)}</option>`;
   });
   (sp.agents||[]).forEach(a => {
-    opts += `<option value="agent:${esc(a.id)}">助理 · ${esc(friendlyAgent(a.id, a.display_name))}</option>`;
+    opts += `<option value="agent:${esc(a.id)}">助手 · ${esc(friendlyAgent(a.id, a.display_name))}</option>`;
   });
   sel.innerHTML = opts;
   if (prev) sel.value = prev;
@@ -400,7 +400,7 @@ function renderSpace(){
   const visible = issues.filter(i => laneFilter === 'all' || focusLaneOf(i.column) === laneFilter);
   const list = document.getElementById('issuesList');
   if (!visible.length) {
-    list.innerHTML = '<div class="card muted">这里暂时空空的。在上方说一句想办的事，团队会立刻开工。</div>';
+    list.innerHTML = '<div class="card muted">当前没有任务。在上方输入任务内容即可开始。</div>';
     return;
   }
   const canEdit = auth && auth.role === 'controller';
@@ -410,11 +410,11 @@ function renderSpace(){
     const asg = formatAssignee(sp, i.assignee);
     const review = i.column === 'in_review' && canEdit ? `
       <div class="row" style="margin-top:2px">
-        <button class="btn green sm" onclick="spaceAct({action:'approve_review',issue_id:'${i.id}'})">✓ 认可通过</button>
-        <button class="btn sm" onclick="askChanges('${i.id}')">提修改意见</button>
+        <button class="btn green sm" onclick="spaceAct({action:'approve_review',issue_id:'${i.id}'})">通过</button>
+        <button class="btn sm" onclick="askChanges('${i.id}')">退回修改</button>
       </div>` : '';
     const startBtn = (i.column === 'backlog' || i.column === 'blocked') && canEdit ?
-      `<button class="btn primary sm" onclick="spaceAct({action:'dispatch_issue',issue_id:'${i.id}'})">开始推进</button>` : '';
+      `<button class="btn primary sm" onclick="spaceAct({action:'dispatch_issue',issue_id:'${i.id}'})">开始</button>` : '';
     return `<div class="issue-card ${lane==='needs_you'?'needs-you':''}">
       <div class="row between">
         <span class="pill ${meta.pill}">${esc(meta.label)}</span>
@@ -428,21 +428,21 @@ function renderSpace(){
   }).join('');
 }
 function formatAssignee(sp, a){
-  if (!a || a.kind === 'unassigned') return '待安排';
+  if (!a || a.kind === 'unassigned') return '待分配';
   if (a.kind === 'agent') {
     const f = (sp.agents||[]).find(x => x.id === a.agent_id);
     return friendlyAgent(a.agent_id, f ? f.display_name : a.agent_id);
   }
   if (a.kind === 'squad') {
     const f = (sp.squads||[]).find(x => x.id === a.squad_id);
-    return f ? f.name : '协作团队';
+    return f ? f.name : '协作流程';
   }
   const m = (sp.members||[]).find(x => x.id === a.member_id);
-  return m ? m.name : '同事';
+  return m ? m.name : '成员';
 }
 async function createRemoteIssue(){
   const title = document.getElementById('newTitle').value.trim();
-  if (!title) { toast('请先说一句想让团队完成的事', true); return; }
+  if (!title) { toast('请输入任务内容', true); return; }
   const description = document.getElementById('newDesc').value.trim();
   const priority = document.getElementById('newPriority').value;
   const worktree_isolation = document.getElementById('newWorktree').checked;
@@ -454,20 +454,20 @@ async function createRemoteIssue(){
   await spaceAct({
     action: 'create_issue',
     title, description, priority, assignee, worktree_isolation, auto_dispatch,
-    source_channel: '手机端协同'
+    source_channel: '移动端协同'
   });
   document.getElementById('newTitle').value = '';
   document.getElementById('newDesc').value = '';
 }
 async function askChanges(id){
-  const note = prompt('告诉团队哪里需要修改（例如：开头先给结论、补一张对比表）：');
+  const note = prompt('请输入修改说明（例如：开头补充结论、增加数据对比）：');
   if (!note || !note.trim()) return;
   await spaceAct({ action:'request_changes', issue_id: id, feedback: note.trim() });
 }
 async function spaceAct(payload){
   try {
     const r = await api('/v1/space/action', { method:'POST', body: JSON.stringify(payload) });
-    toast(r.message || '已同步到团队空间');
+    toast(r.message || '已同步');
     await refreshAll();
   } catch(e) { toast(e.message, true); }
 }
@@ -475,7 +475,7 @@ function renderChat(){
   const box = document.getElementById('chatMessages');
   const permBox = document.getElementById('permBox');
   if (!chatData) {
-    box.innerHTML = '<div class="card muted">当前没有打开的实时对话。你可以在「协作台」直接交代新事项。</div>';
+    box.innerHTML = '<div class="card muted">当前没有打开的会话，可在「任务」中创建新任务。</div>';
     permBox.classList.add('hidden');
     return;
   }
@@ -483,11 +483,11 @@ function renderChat(){
   if (perms.length && auth.role === 'controller') {
     permBox.classList.remove('hidden');
     permBox.innerHTML = perms.map(p => `<div class="card perm-card">
-      <div class="card-title"><span>需要你确认授权</span><span class="pill amber">${esc(p.method||'确认')}</span></div>
-      <div class="muted">${esc(p.summary||'助理请求执行下一步操作')}</div>
+      <div class="card-title"><span>需要授权确认</span><span class="pill amber">${esc(p.method||'确认')}</span></div>
+      <div class="muted">${esc(p.summary||'助手请求执行下一步操作')}</div>
       <div class="row">
-        <button class="btn green sm" onclick="decidePerm('${esc(p.id)}', true)">同意继续</button>
-        <button class="btn danger sm" onclick="decidePerm('${esc(p.id)}', false)">先拒绝</button>
+        <button class="btn green sm" onclick="decidePerm('${esc(p.id)}', true)">允许</button>
+        <button class="btn danger sm" onclick="decidePerm('${esc(p.id)}', false)">拒绝</button>
       </div>
     </div>`).join('');
   } else {
@@ -495,11 +495,11 @@ function renderChat(){
   }
   const msgs = chatData.messages || [];
   if (!msgs.length) {
-    box.innerHTML = '<div class="card muted">暂无对话记录，在下方输入即可与团队同步沟通。</div>';
+    box.innerHTML = '<div class="card muted">暂无对话记录。</div>';
     return;
   }
   box.innerHTML = msgs.map(m => `<div class="msg ${m.role==='user'?'user':''}">
-    <div class="msg-head"><span>${m.role==='user'?'我':'AI 助理'}</span><span>${esc(m.status||'')}</span></div>
+    <div class="msg-head"><span>${m.role==='user'?'我':'AI 助手'}</span><span>${esc(m.status||'')}</span></div>
     <div>${esc(m.text)}</div>
   </div>`).join('');
 }
@@ -521,7 +521,7 @@ async function sendChatAction(kind){
       toast(res.outcome.reason || '操作未通过', true);
     } else {
       if (kind !== 'abort') input.value = '';
-      toast(kind === 'abort' ? '已暂停当前执行' : '已送达团队空间');
+      toast(kind === 'abort' ? '已停止当前执行' : '已发送');
       setTimeout(refreshAll, 500);
     }
   } catch(e) { toast(e.message, true); }
@@ -532,7 +532,7 @@ async function decidePerm(pending_id, allow){
       method: 'POST',
       body: JSON.stringify({ request_id: uuid(), action: { kind:'decide_permission', pending_id, allow } })
     });
-    toast(allow ? '已同意继续' : '已拒绝该操作');
+    toast(allow ? '已允许' : '已拒绝');
     setTimeout(refreshAll, 400);
   } catch(e) { toast(e.message, true); }
 }
@@ -543,25 +543,25 @@ function renderPool(){
     <strong>${esc(sq.name)}</strong>
     <div class="muted">${esc(sq.description)}</div>
     <div class="row">${(sq.stages||[]).map((st,idx) => `<span class="pill">${idx+1}. ${esc(st.name)}</span>`).join('')}
-      <span class="pill amber">你来拍板</span>
+      <span class="pill amber">人工确认</span>
     </div>
-  </div>`).join('') || '<div class="muted">暂无协作团队</div>';
+  </div>`).join('') || '<div class="muted">暂无协作流程</div>';
 
   document.getElementById('playbooksGrid').innerHTML = (sp.playbook_notes||[]).map(pb => `<div class="issue-card">
     <div class="row between">
       <strong>${esc(pb.title)}</strong>
-      <span class="pill ${pb.apply_to_all?'green':''}">${pb.apply_to_all?'全员生效':'按需使用'}</span>
+      <span class="pill ${pb.apply_to_all?'green':''}">${pb.apply_to_all?'自动生效':'手动绑定'}</span>
     </div>
     <div class="muted">${esc(pb.when_to_use || pb.summary || '')}</div>
-  </div>`).join('') || '<div class="muted">还没有沉淀的团队经验，验收通过后可一键存为全员规范。</div>';
+  </div>`).join('') || '<div class="muted">暂无团队规范。任务确认通过后可存为规范。</div>';
 
   document.getElementById('agentsGrid').innerHTML = (sp.agents||[]).map(a => `<div class="issue-card">
     <div class="row between">
       <strong>${esc(friendlyAgent(a.id, a.display_name))}</strong>
-      <span class="pill ${a.status==='busy'?'accent':(a.status==='idle'?'green':'')}">${a.status==='busy'?'推进中':(a.status==='idle'?'待命中':'未就绪')}</span>
+      <span class="pill ${a.status==='busy'?'accent':(a.status==='idle'?'green':'')}">${a.status==='busy'?'运行中':(a.status==='idle'?'空闲':'离线')}</span>
     </div>
-    <div class="muted">${esc(a.display_name)} · 同时处理 ${a.active_runs}/${a.max_concurrent}</div>
-  </div>`).join('') || '<div class="muted">暂无在线助理</div>';
+    <div class="muted">${esc(a.display_name)} · 并发 ${a.active_runs}/${a.max_concurrent}</div>
+  </div>`).join('') || '<div class="muted">暂无在线助手</div>';
 }
 init();
 </script>

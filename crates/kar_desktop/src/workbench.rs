@@ -4599,6 +4599,15 @@ impl KarWorkbench {
                         .and_then(|i| i.linked_chat_id.map(|cid| (cid, body.clone()))),
                     _ => None,
                 };
+                let approved_done_msg = match &cmd.action {
+                    crate::agent_space::RemoteSpaceAction::ApproveReview { issue_id } => self
+                        .agent_space
+                        .issues
+                        .iter()
+                        .find(|i| i.id == *issue_id)
+                        .map(|i| format!("[已完成] {} · {} 已由 {} 确认通过。", i.key, i.title, cmd.actor)),
+                    _ => None,
+                };
                 match self
                     .agent_space
                     .apply_remote_action(cmd.action, &cmd.actor, cmd.role, &ws)
@@ -4606,6 +4615,9 @@ impl KarWorkbench {
                     Ok((msg, maybe_dispatch)) => {
                         self.persist_and_sync_agent_space();
                         self.notify_toast(format!("{} · {msg}", cmd.actor), cx);
+                        if let Some(done_text) = approved_done_msg {
+                            self.notify_enabled_channels(done_text, false, false, true);
+                        }
                         if let Some((chat_id, text)) = steer_payload {
                             self.bridge.send(KarCommand::SteerSpaceIssue { chat_id, text });
                         }
