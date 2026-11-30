@@ -29,6 +29,170 @@ pub(crate) fn is_aster(id: &str) -> bool {
     id == ID || id.starts_with(PREFIX)
 }
 
+/// Returns `true` when `raw_text` is a read-only `/goal status` inquiry that still succeeds
+/// even after an Aster ACP durable goal reaches terminal state.
+pub(crate) fn is_goal_status_query(raw_text: &str) -> bool {
+    raw_text.trim().eq_ignore_ascii_case("/goal status")
+}
+
+/// Slice of turns owned by the chat's *current* native session (strictly after any completed
+/// cross-session handoff or portable-context fork boundary).
+fn current_native_session_turns(history: &kar::chat::ChatHistory) -> &[kar::chat::ChatTurn] {
+    let mut start = history
+        .handoffs
+        .iter()
+        .filter(|h| h.status == kar::chat::HandoffStatus::Ready)
+        .map(|h| h.through_turn)
+        .max()
+        .unwrap_or(0)
+        .min(history.turns.len());
+    if let Some(origin) = &history.chat.forked_from
+        && origin.mode == kar::chat::ForkMode::PortableContext
+        && let Some(pos) = history.turns.iter().position(|t| t.id == origin.turn)
+    {
+        start = start.max((pos + 1).min(history.turns.len()));
+    }
+    &history.turns[start..]
+}
+
+fn turn_user_text(turn: &kar::chat::ChatTurn) -> Option<&str> {
+    turn.items.iter().find_map(|row| {
+        if let kar::chat::Item::Message {
+            role: kar::chat::Role::User,
+            text,
+            ..
+        } = &row.item
+        {
+            Some(text.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+fn turn_is_goal_execution(turn: &kar::chat::ChatTurn) -> bool {
+    let Some(prompt) = turn_user_text(turn).map(str::trim) else {
+        return false;
+    };
+    if !(prompt.starts_with("/goal")
+        && prompt
+            .as_bytes()
+            .get(5)
+            .is_some_and(|b| b.is_ascii_whitespace()))
+    {
+        return false;
+    }
+    let arg = prompt[5..].trim();
+    !arg.is_empty()
+        && !arg.eq_ignore_ascii_case("status")
+        && !arg.eq_ignore_ascii_case("pause")
+        && !arg.eq_ignore_ascii_case("clear")
+        && !arg.eq_ignore_ascii_case("help")
+}
+
+fn turn_emitted_terminal_goal_marker(turn: &kar::chat::ChatTurn) -> bool {
+    turn.items.iter().any(|row| {
+        if let kar::chat::Item::Message {
+            role: kar::chat::Role::Assistant,
+            text,
+            ..
+        } = &row.item
+        {
+            let trimmed = text.trim();
+            trimmed.starts_with("目标已完成")
+                || trimmed.ends_with("目标已完成")
+                || trimmed.contains("\n目标已完成")
+                || trimmed.starts_with("目标已取消")
+                || trimmed.ends_with("目标已取消")
+                || trimmed.contains("\n目标已取消")
+                || trimmed.contains("可新建会话开始其他任务")
+                || trimmed.starts_with("Goal completed")
+                || trimmed.ends_with("Goal completed")
+                || trimmed.ends_with("Goal complete.")
+                || trimmed.contains("\nGoal completed")
+                || trimmed.starts_with("Goal cancelled")
+                || trimmed.ends_with("Goal cancelled")
+                || trimmed.ends_with("Goal cancelled.")
+                || trimmed.contains("\nGoal cancelled")
+        } else {
+            false
+        }
+    })
+}
+
+/// Returns `true` when an error message represents the JSON-RPC `-32602 Invalid params` /
+/// `goal.conflict: goal is terminal` refusal emitted by `aster-acp` 9.3.4 once a session's
+/// durable `/goal` finishes.
+pub(crate) fn is_terminal_goal_error(message: &str) -> bool {
+    let trimmed = message.trim();
+    trimmed.eq_ignore_ascii_case("Invalid params")
+        || trimmed.contains("Invalid params")
+        || trimmed.contains("goal is terminal")
+        || trimmed.contains("goal.conflict")
+}
+
+/// Returns `true` when `turn` failed with the JSON-RPC `-32602 Invalid params` / `goal is terminal`
+/// refusal emitted by `aster-acp` 9.3.4 once a session's durable goal finishes.
+pub(crate) fn turn_has_invalid_params_failure(turn: &kar::chat::ChatTurn) -> bool {
+    turn.status == kar::chat::TurnStatus::Failed
+        && turn
+            .failure
+            .as_ref()
+            .is_some_and(|f| is_terminal_goal_error(&f.reason))
+}
+
+/// Returns `true` when an Aster ACP chat's current native session is locked by a completed /
+/// terminal durable `/goal` (`goal.conflict: goal is terminal`), so follow-up prompts should
+/// transparently continue on a fresh unlocked Aster native session with portable context.
+pub(crate) fn chat_has_terminal_goal(history: &kar::chat::ChatHistory) -> bool {
+    if !is_aster(&history.chat.runtime) {
+        return false;
+    }
+    let current = current_native_session_turns(history);
+    let mut saw_goal_turn = false;
+    for turn in current {
+        if turn_is_goal_execution(turn) {
+            saw_goal_turn = true;
+            if turn.status == kar::chat::TurnStatus::Completed
+                && turn_emitted_terminal_goal_marker(turn)
+            {
+                return true;
+            }
+        } else if saw_goal_turn
+            && ((turn.status == kar::chat::TurnStatus::Completed
+                && turn_emitted_terminal_goal_marker(turn))
+                || turn_has_invalid_params_failure(turn))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `(keep_turn_id, head_turn_id)` when an Aster ACP chat locked by a terminal `/goal`
+/// has at least one completed turn followed by at least one trailing turn (such as a failed
+/// `Invalid params` attempt). Calling `ChatStore::rewind(..., restore_files: false)` to
+/// `keep_turn_id` drops the failed suffix, opens a brand-new unlocked Aster native session,
+/// stages Kar's official `PortableContext` summary, and preserves the exact same chat ID with
+/// zero workspace file modifications.
+pub(crate) fn terminal_goal_rewind_target(
+    history: &kar::chat::ChatHistory,
+) -> Option<(uuid::Uuid, uuid::Uuid)> {
+    if !chat_has_terminal_goal(history) {
+        return None;
+    }
+    let last_completed_idx = history
+        .turns
+        .iter()
+        .rposition(|t| t.status == kar::chat::TurnStatus::Completed)?;
+    if last_completed_idx + 1 >= history.turns.len() {
+        return None;
+    }
+    let keep_turn_id = history.turns[last_completed_idx].id;
+    let head_turn_id = history.turns.last()?.id;
+    Some((keep_turn_id, head_turn_id))
+}
+
 pub(crate) fn runtime_artifact(path: &Path) -> bool {
     [
         ".aster/index",
@@ -815,6 +979,472 @@ mod tests {
         println!(
             "Two desktop windows: legacy title migration, rename, pin, settle, archive, read-only reopen, unarchive verified through the shared Kar store."
         );
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn detects_aster_terminal_goal_and_clears_after_portable_fork() {
+        let mk_msg = |role: Role, text: &str| kar::chat::TimelineItem {
+            source: kar::observe::Agent {
+                session_id: Some("s1".into()),
+                path: Vec::new(),
+            },
+            item: Item::Message {
+                role,
+                text: text.into(),
+                provider_id: None,
+                complete: true,
+            },
+        };
+        let mk_turn = |id: Uuid, status: TurnStatus, user: &str, assistant: Option<&str>, failure: Option<&str>| {
+            let mut items = vec![mk_msg(Role::User, user)];
+            if let Some(reply) = assistant {
+                items.push(mk_msg(Role::Assistant, reply));
+            }
+            let fail = failure.map(|r| kar::TurnFailure {
+                class: kar::FailureClass::Unknown,
+                reason: r.into(),
+                status: None,
+                credential: None,
+                resets_at_ms: None,
+                rate_limit_type: None,
+            });
+            serde_json::to_value(kar::chat::ChatTurn {
+                app_context: None,
+                merged_context: None,
+                requested_output_schema: None,
+                background_note: None,
+                native_child_origin: None,
+                attachments: Vec::new(),
+                steered_attachments: std::collections::BTreeMap::new(),
+                id,
+                started_ms: 1,
+                finished_ms: Some(2),
+                status,
+                native_input_receipt: None,
+                process_cleanups: Vec::new(),
+                native_result_id: None,
+                native_result_inputs: Vec::new(),
+                failure: fail,
+                structured_output: None,
+                native_continuation: false,
+                steered_from: None,
+                child_sessions: std::collections::BTreeMap::new(),
+                items,
+                steered_inputs: std::collections::BTreeMap::new(),
+                fork_anchor: None,
+                native_turn_id: None,
+                pi_input_timestamp_ms: None,
+                pi_image_content_sha256: None,
+                input_sent: true,
+                checkpoint: None,
+            })
+            .unwrap()
+        };
+        let mk_history = |runtime: &str, turns: Vec<Value>, forked_from: Option<Value>| -> kar::chat::ChatHistory {
+            serde_json::from_value(json!({
+                "chat": {
+                    "id": Uuid::new_v4(),
+                    "workspace": "/tmp",
+                    "runtime": runtime,
+                    "protocol": "acp",
+                    "native_id": "native-1",
+                    "created_ms": 1,
+                    "program": "/bin/aster-acp",
+                    "approvals": "allow",
+                    "forked_from": forked_from
+                },
+                "turns": turns,
+                "pending_requests": [],
+                "handoffs": []
+            }))
+            .unwrap()
+        };
+
+        let goal_turn_id = Uuid::new_v4();
+        let completed_goal = mk_turn(
+            goal_turn_id,
+            TurnStatus::Completed,
+            "/goal 写一个计划",
+            Some("计划已完成\n\n目标已完成"),
+            None,
+        );
+        // Normal Aster chat without /goal is NOT locked.
+        let normal = mk_history(
+            "acp-profile:kwork-aster:rev1",
+            vec![mk_turn(Uuid::new_v4(), TurnStatus::Completed, "你好", Some("你好！"), None)],
+            None,
+        );
+        assert!(!chat_has_terminal_goal(&normal));
+        assert_eq!(terminal_goal_rewind_target(&normal), None);
+
+        // Aster chat with completed /goal as the very last turn IS locked, with no trailing
+        // turn yet (so the next send fast-fails in ~20ms and triggers in-place rewind).
+        let locked = mk_history("acp-profile:kwork-aster:rev1", vec![completed_goal.clone()], None);
+        assert!(chat_has_terminal_goal(&locked));
+        assert_eq!(terminal_goal_rewind_target(&locked), None);
+
+        // Aster chat with /goal followed by Invalid params failure IS locked and ready for
+        // immediate in-place rewind keeping `goal_turn_id` and dropping `failed_turn_id`.
+        let failed_turn_id = Uuid::new_v4();
+        let failed_after_goal = mk_history(
+            "acp-profile:kwork-aster:rev1",
+            vec![
+                mk_turn(goal_turn_id, TurnStatus::Completed, "/goal 写一个计划", Some("done"), None),
+                mk_turn(failed_turn_id, TurnStatus::Failed, "润色一下", None, Some("Invalid params")),
+            ],
+            None,
+        );
+        assert!(chat_has_terminal_goal(&failed_after_goal));
+        assert_eq!(
+            terminal_goal_rewind_target(&failed_after_goal),
+            Some((goal_turn_id, failed_turn_id))
+        );
+
+        // Non-Aster runtime (e.g. Codex) is NOT treated as Aster-locked.
+        let codex = mk_history("codex", vec![completed_goal.clone()], None);
+        assert!(!chat_has_terminal_goal(&codex));
+
+        // After a portable-context fork through `goal_turn_id`, the new Aster session is UNLOCKED.
+        let forked = mk_history(
+            "acp-profile:kwork-aster:rev1",
+            vec![completed_goal.clone()],
+            Some(json!({
+                "context_only": true,
+                "mode": "portable_context",
+                "chat": Uuid::new_v4(),
+                "turn": goal_turn_id,
+                "checkpoint_store": Uuid::new_v4(),
+                "native_source": "old-native",
+                "anchor": ""
+            })),
+        );
+        assert!(!chat_has_terminal_goal(&forked));
+
+        // If a NEW /goal completes after the fork boundary, it is detected again.
+        let second_goal = mk_turn(
+            Uuid::new_v4(),
+            TurnStatus::Completed,
+            "/goal 第二轮计划",
+            Some("目标已完成"),
+            None,
+        );
+        let forked_then_locked = mk_history(
+            "acp-profile:kwork-aster:rev1",
+            vec![completed_goal, second_goal],
+            Some(json!({
+                "context_only": true,
+                "mode": "portable_context",
+                "chat": Uuid::new_v4(),
+                "turn": goal_turn_id,
+                "checkpoint_store": Uuid::new_v4(),
+                "native_source": "old-native",
+                "anchor": ""
+            })),
+        );
+        assert!(chat_has_terminal_goal(&forked_then_locked));
+        assert!(is_goal_status_query("  /goal status  "));
+        assert!(!is_goal_status_query("/goal 写计划"));
+    }
+
+    /// End-to-end live verification against the real official `aster-acp` binary using a
+    /// deterministic loopback model server and isolated `HOME` / store:
+    /// 1. Completes a durable `/goal` (which causes `aster-acp` 9.3.4 to permanently lock the
+    ///    native session with JSON-RPC `-32602 Invalid params` / `goal.conflict: goal is terminal`).
+    /// 2. Sends an ordinary follow-up prompt through `KarBridge`.
+    /// 3. Verifies automatic in-place rewind onto a fresh unlocked Aster native session on the
+    ///    EXACT SAME `chat_id`, with portable context delivered to the model, zero leftover failed
+    ///    turns, and subsequent turns continuing normally without re-rewinding.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires installed Aster ACP"]
+    async fn real_aster_terminal_goal_auto_continues_in_place() -> Result<()> {
+        let binary = find_binary().context("install official aster-acp to run this test")?;
+        let dir = tempfile::tempdir()?;
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let seen_messages = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_messages.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?;
+        let model = move |axum::Json(body): axum::Json<Value>| {
+            let seen = seen_clone.clone();
+            async move {
+                use axum::response::IntoResponse;
+                let messages = body["messages"].to_string();
+                let is_stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+                seen.lock().unwrap().push(messages.clone());
+                let reply = if messages.contains("再精简一点") {
+                    "KWORK_SECOND_FOLLOWUP_REPLY".to_owned()
+                } else if messages.contains("请润色第一段") {
+                    "KWORK_AFTER_GOAL_REPLY".to_owned()
+                } else if messages.contains("durable, reusable memory") {
+                    json!({"items": []}).to_string()
+                } else if messages.contains("requires_planning") {
+                    json!({
+                        "intent": "plan",
+                        "requires_planning": true,
+                        "goal": {
+                            "description": "写一个极简测试计划",
+                            "success_criteria": ["输出计划要点"]
+                        },
+                        "execution_plan": {
+                            "complexity": "Simple",
+                            "stages": [{
+                                "id": "s1",
+                                "description": "给出极简测试计划",
+                                "success_criteria": "输出计划要点",
+                                "dependencies": []
+                            }]
+                        },
+                        "optimized_input": "写一个极简测试计划"
+                    })
+                    .to_string()
+                } else {
+                    let has_tool_result = body["messages"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|m| m["role"] == "tool"));
+                    let tool_names: Vec<String> = body["tools"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                        .collect();
+                    if !has_tool_result && let Some(tool) = tool_names.iter().find(|n| {
+                        n.eq_ignore_ascii_case("bash")
+                            || n.eq_ignore_ascii_case("shell")
+                            || n.eq_ignore_ascii_case("run_shell_command")
+                            || n.eq_ignore_ascii_case("execute_command")
+                    }) {
+                        let args = "{\"command\":\"cargo --version\"}";
+                        let delta = json!({"tool_calls":[{"index":0,"id":"verify_step_1","type":"function","function":{"name":tool,"arguments":args}}]});
+                        let event = json!({"choices":[{"delta":delta}]});
+                        let end = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+                        return (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            format!("data: {event}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+                        )
+                            .into_response();
+                    }
+                    "GOAL_PLAN_DONE_MARKER".to_owned()
+                };
+                if !is_stream {
+                    return axum::Json(json!({
+                        "id": "chatcmpl-mock",
+                        "object": "chat.completion",
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": reply },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {
+                            "prompt_tokens": 10,
+                            "completion_tokens": 10,
+                            "total_tokens": 20
+                        }
+                    }))
+                    .into_response();
+                }
+                let event = json!({"choices":[{"delta":{"content":reply}}]});
+                let end = json!({"choices":[{"delta":{},"finish_reason":"stop"}]});
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {event}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+                )
+                    .into_response()
+            }
+        };
+        let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(model));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let config = dir.path().join("test.acl");
+        std::fs::write(
+            &config,
+            format!(
+                "default_model = \"mock/test\"\nproviders \"mock\" {{\n base_url = \"http://{port}/v1\"\n api_key = \"loopback\"\n models \"test\" {{\n }}\n}}\n"
+            ),
+        )?;
+        let chats_dir = dir.path().join("chats");
+        let store = ChatStore::open(&chats_dir)?;
+        let engine = Engine::open(store.clone(), &workspace)?;
+        #[cfg(unix)]
+        let pinned = {
+            let args = json!([
+                format!("ASTER_CONFIG={}", config.display()),
+                format!("HOME={}", dir.path().display()),
+                binary
+            ]);
+            let result = engine
+                .request(
+                    Method::PUT,
+                    "/acp-registry/profiles/kwork-aster",
+                    Some(json!({
+                        "source": "local",
+                        "name": "kwork-aster",
+                        "command_path": "/usr/bin/env",
+                        "command_args": args
+                    })),
+                )
+                .await?;
+            result["runtime"]
+                .as_str()
+                .context("missing isolated kwork-aster profile")?
+                .to_owned()
+        };
+        #[cfg(not(unix))]
+        let pinned = register(&engine, &binary).await?;
+        ensure!(is_aster(&pinned), "profile runtime must match is_aster: {pinned}");
+
+        let mut opts = SessionOptions::new(&workspace);
+        opts.approvals = ApprovalMode::Allow;
+        opts.model = Some("mock/test".into());
+        let session = store.create(&pinned, None, opts).await?;
+        let chat_id = session.info().id;
+        let old_native_id = session.info().native_id.clone();
+
+        // Step 1: Complete a /goal turn (which locks `old_native_id` in aster-acp 9.3.4).
+        let goal_turn = session
+            .send(Uuid::new_v4(), "/goal 写一个极简测试计划")
+            .await?;
+        ensure!(
+            goal_turn.status == TurnStatus::Completed,
+            "goal turn failed: {:?}",
+            goal_turn.failure
+        );
+        // Transition the durable goal into terminal state via `/goal clear` so `aster-acp` 9.3.4
+        // locks `old_native_id` with `goal.conflict: goal is terminal` (`-32602 Invalid params`).
+        let clear_turn = session.send(Uuid::new_v4(), "/goal clear").await?;
+        ensure!(
+            clear_turn.status == TurnStatus::Completed,
+            "goal clear failed: {:?}",
+            clear_turn.failure
+        );
+        session.close().await?;
+
+        // Step 2: Open the locked chat in the real desktop KarBridge worker and send a normal
+        // follow-up prompt.
+        let bridge =
+            crate::kar_bridge::KarBridgeHandle::spawn(chats_dir.clone(), workspace.clone());
+        bridge.send(crate::kar_bridge::KarCommand::SelectLocalChat {
+            chat_id,
+            prefer_read_only: false,
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if let crate::kar_bridge::KarBridgeEvent::AccessModeChanged(
+                    crate::types::ChatAccessMode::WriteController { chat_id: got },
+                ) = bridge.rx.recv().await?
+                    && got == chat_id
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+
+        bridge.send(crate::kar_bridge::KarCommand::SendPrompt {
+            request_id: Uuid::new_v4(),
+            raw_user_text: "请润色第一段".into(),
+            payload: "请润色第一段".into(),
+            target: None,
+            attachments: Vec::new(),
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            loop {
+                match bridge.rx.recv().await? {
+                    crate::kar_bridge::KarBridgeEvent::ChatStateUpdated(snap)
+                        if snap.chat_id == Some(chat_id) =>
+                    {
+                        if snap.turns.iter().any(|t| {
+                            t.status == TurnStatus::Completed
+                                && t.items.iter().any(|row| {
+                                    matches!(
+                                        &row.item,
+                                        Item::Message {
+                                            role: Role::Assistant,
+                                            text,
+                                            ..
+                                        } if text.contains("KWORK_AFTER_GOAL_REPLY")
+                                    )
+                                })
+                        }) {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await??;
+
+        let after_first = store.history(chat_id)?;
+        ensure!(
+            after_first.chat.native_id != old_native_id,
+            "expected fresh unlocked Aster native_id after terminal /goal rollover"
+        );
+        ensure!(
+            !after_first.turns.iter().any(|t| t.status == TurnStatus::Failed),
+            "expected zero leftover failed turns, got: {:?}",
+            after_first
+                .turns
+                .iter()
+                .map(|t| (&t.status, &t.failure))
+                .collect::<Vec<_>>()
+        );
+        ensure!(
+            !chat_has_terminal_goal(&after_first),
+            "reopened session must no longer be flagged as terminal-goal locked"
+        );
+        let new_native_id = after_first.chat.native_id.clone();
+
+        // Verify portable context summary from the /goal turn reached the fresh Aster session.
+        let captured = seen_messages.lock().unwrap().clone();
+        ensure!(
+            captured
+                .iter()
+                .any(|m| m.contains("请润色第一段") && m.contains("写一个极简测试计划")),
+            "expected portable context from prior /goal turn in follow-up request, saw: {captured:?}"
+        );
+
+        // Step 3: Verify a second normal follow-up succeeds on `new_native_id` without re-rewinding.
+        bridge.send(crate::kar_bridge::KarCommand::SendPrompt {
+            request_id: Uuid::new_v4(),
+            raw_user_text: "再精简一点".into(),
+            payload: "再精简一点".into(),
+            target: None,
+            attachments: Vec::new(),
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                if let crate::kar_bridge::KarBridgeEvent::ChatStateUpdated(snap) =
+                    bridge.rx.recv().await?
+                    && snap.chat_id == Some(chat_id)
+                    && snap.turns.iter().any(|t| {
+                        t.status == TurnStatus::Completed
+                            && t.items.iter().any(|row| {
+                                matches!(
+                                    &row.item,
+                                    Item::Message {
+                                        role: Role::Assistant,
+                                        text,
+                                        ..
+                                    } if text.contains("KWORK_SECOND_FOLLOWUP_REPLY")
+                                )
+                            })
+                    })
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+
+        let after_second = store.history(chat_id)?;
+        ensure!(
+            after_second.chat.native_id == new_native_id,
+            "second follow-up should stay on the same unlocked Aster session"
+        );
+        bridge.send(crate::kar_bridge::KarCommand::Shutdown);
         server.abort();
         Ok(())
     }

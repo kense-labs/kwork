@@ -142,6 +142,8 @@ impl Hosted {
         mut attempt: PendingPromptAttempt,
         store: ChatStore,
         events: async_channel::Sender<KarBridgeEvent>,
+        commands: async_channel::Sender<KarCommand>,
+        allow_terminal_goal_recovery: bool,
     ) {
         let hosted = self.clone();
         tokio::spawn(async move {
@@ -153,19 +155,52 @@ impl Hosted {
             }.await;
             sidebar_journals::signal_turn(store.directory(), hosted.chat);
             attempt.in_flight = false;
-            match result {
+            let recover_terminal_goal = match result {
                 Ok(turn) => {
+                    let recover = allow_terminal_goal_recovery
+                        && !crate::aster::is_goal_status_query(&attempt.raw_user_text)
+                        && crate::aster::turn_has_invalid_params_failure(&turn)
+                        && store
+                            .history(hosted.chat)
+                            .ok()
+                            .is_some_and(|h| crate::aster::chat_has_terminal_goal(&h));
                     let _ = events.send(KarBridgeEvent::ChatTurnActivity {
                         chat_id: hosted.chat,
                         status: turn.status,
                         activity_ms: turn.finished_ms.unwrap_or(turn.started_ms),
                     }).await;
+                    recover
                 }
-                Err(error) => attempt.last_error = Some(error.to_string()),
-            }
+                Err(error) => {
+                    let err_str = error.to_string();
+                    let recover = allow_terminal_goal_recovery
+                        && !crate::aster::is_goal_status_query(&attempt.raw_user_text)
+                        && crate::aster::is_terminal_goal_error(&err_str)
+                        && store
+                            .history(hosted.chat)
+                            .ok()
+                            .is_some_and(|h| crate::aster::terminal_goal_rewind_target(&h).is_some());
+                    if !recover {
+                        attempt.last_error = Some(err_str);
+                    }
+                    recover
+                }
+            };
+            let recovery_cmd = recover_terminal_goal.then(|| {
+                KarCommand::ContinueAsterAfterTerminalGoal {
+                    chat_id: hosted.chat,
+                    raw_user_text: attempt.raw_user_text.clone(),
+                    payload: attempt.sent_payload.clone(),
+                    target: attempt.target.clone(),
+                    attachments: attempt.attachments.clone(),
+                }
+            });
             let _ = events
                 .send(KarBridgeEvent::PromptLifecycle { attempt })
                 .await;
+            if let Some(cmd) = recovery_cmd {
+                let _ = commands.send(cmd).await;
+            }
         });
     }
 }

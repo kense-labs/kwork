@@ -196,9 +196,20 @@ pub fn describe_failure(failure: &TurnFailure) -> FailureCopy {
         (RetryTiming::No, true) => Some("处理后再重试。"),
         (RetryTiming::No, false) => None,
     };
+    let reason = failure.reason.trim();
+    if reason.eq_ignore_ascii_case("Invalid params")
+        || reason.contains("goal is terminal")
+        || reason.contains("goal.conflict")
+    {
+        return FailureCopy {
+            title: "上一轮目标会话已结束锁定",
+            detail: "底层智能体会话在完成 /goal 目标后不再接收普通续问（Invalid params）。".into(),
+            hint: Some("点击下方「重试」或直接再次发送，Kwork 将自动携带上下文续开会话并继续执行。"),
+        };
+    }
     FailureCopy {
         title,
-        detail: failure.reason.trim().to_owned(),
+        detail: reason.to_owned(),
         hint,
     }
 }

@@ -167,6 +167,15 @@ pub enum KarCommand {
         target: Option<SelectionTarget>,
         attachments: Vec<PathBuf>,
     },
+    /// Internal one-shot recovery when an Aster ACP session is locked by a terminal `/goal`
+    /// (`goal.conflict: goal is terminal` / JSON-RPC `-32602 Invalid params`).
+    ContinueAsterAfterTerminalGoal {
+        chat_id: Uuid,
+        raw_user_text: String,
+        payload: String,
+        target: Option<SelectionTarget>,
+        attachments: Vec<PathBuf>,
+    },
     /// Send a follow-up into a running turn (`steer_with_id` if supported, otherwise `enqueue`).
     SteerOrQueuePrompt {
         request_id: Uuid,
@@ -1105,6 +1114,18 @@ impl WorkerState {
         target: Option<SelectionTarget>,
         attachments: Vec<PathBuf>,
     ) {
+        self.send_prompt_inner(request_id, raw_user_text, payload, target, attachments, true);
+    }
+
+    fn send_prompt_inner(
+        &mut self,
+        request_id: Uuid,
+        raw_user_text: String,
+        payload: String,
+        target: Option<SelectionTarget>,
+        attachments: Vec<PathBuf>,
+        allow_terminal_goal_recovery: bool,
+    ) {
         if let Some(ref tgt) = target {
             save_persisted_target(&self.store_dir, request_id, tgt.clone());
             self.emit(KarBridgeEvent::TurnTargetsLoaded(load_persisted_targets(
@@ -1114,7 +1135,13 @@ impl WorkerState {
         if let (Some(host), Some(store)) = (self.hosted_chat.clone(), self.store.clone()) {
             let attempt = PendingPromptAttempt { chat_id:Some(host.chat),request_id,raw_user_text,sent_payload:payload,target,attachments,attempts:1,in_flight:true,last_error:None };
             self.emit(KarBridgeEvent::PromptLifecycle{attempt:attempt.clone()});
-            host.send(attempt,store,self.evt_tx.clone());
+            host.send(
+                attempt,
+                store,
+                self.evt_tx.clone(),
+                self.cmd_tx.clone(),
+                allow_terminal_goal_recovery,
+            );
             return;
         }
         let Some(session) = self.active_controller.clone() else {
@@ -1138,12 +1165,13 @@ impl WorkerState {
             return;
         };
         let chat_id = session.info().id;
+        let runtime_id = session.info().runtime.clone();
         let mut attempt = PendingPromptAttempt {
             chat_id: Some(chat_id),
             request_id,
-            raw_user_text,
+            raw_user_text: raw_user_text.clone(),
             sent_payload: payload.clone(),
-            target,
+            target: target.clone(),
             attachments: attachments.clone(),
             attempts: 1,
             in_flight: true,
@@ -1154,8 +1182,13 @@ impl WorkerState {
         });
 
         let evt_tx = self.evt_tx.clone();
+        let cmd_tx = self.cmd_tx.clone();
         let store_opt = self.store.clone();
         let store_dir = self.store_dir.clone();
+        let recovery_payload = payload.clone();
+        let recovery_raw = raw_user_text;
+        let recovery_target = target;
+        let recovery_attachments = attachments.clone();
         tokio::spawn(async move {
             let send_res = if attachments.is_empty() {
                 session.send(request_id, payload).await
@@ -1173,6 +1206,14 @@ impl WorkerState {
             attempt.in_flight = false;
             match send_res {
                 Ok(turn) => {
+                    let should_recover_goal_lock = allow_terminal_goal_recovery
+                        && crate::aster::is_aster(&runtime_id)
+                        && !crate::aster::is_goal_status_query(&recovery_raw)
+                        && crate::aster::turn_has_invalid_params_failure(&turn)
+                        && store_opt
+                            .as_ref()
+                            .and_then(|s| read_chat_history_resilient(s, &store_dir, chat_id).ok())
+                            .is_some_and(|h| crate::aster::chat_has_terminal_goal(&h));
                     let _ = evt_tx.send_blocking(KarBridgeEvent::ChatTurnActivity {
                         chat_id,
                         status: turn.status,
@@ -1180,23 +1221,235 @@ impl WorkerState {
                     });
                     attempt.last_error = None;
                     let _ = evt_tx.send_blocking(KarBridgeEvent::PromptLifecycle { attempt });
+                    if should_recover_goal_lock {
+                        let _ = cmd_tx.send_blocking(
+                            KarCommand::ContinueAsterAfterTerminalGoal {
+                                chat_id,
+                                raw_user_text: recovery_raw,
+                                payload: recovery_payload,
+                                target: recovery_target,
+                                attachments: recovery_attachments,
+                            },
+                        );
+                    }
                 }
                 Err(err) => {
-                    attempt.last_error = Some(err.to_string());
-                    let _ = evt_tx.send_blocking(KarBridgeEvent::PromptLifecycle {
-                        attempt: attempt.clone(),
-                    });
-                    let _ = evt_tx.send_blocking(KarBridgeEvent::BannerNotice {
-                        title: "这条消息没有完成".into(),
-                        detail: format!("{err}。可以在消息下方点「重试」。"),
-                        is_error: true,
-                    });
+                    let err_str = err.to_string();
+                    let should_recover_goal_lock = allow_terminal_goal_recovery
+                        && crate::aster::is_aster(&runtime_id)
+                        && !crate::aster::is_goal_status_query(&recovery_raw)
+                        && crate::aster::is_terminal_goal_error(&err_str)
+                        && store_opt
+                            .as_ref()
+                            .and_then(|s| read_chat_history_resilient(s, &store_dir, chat_id).ok())
+                            .is_some_and(|h| crate::aster::terminal_goal_rewind_target(&h).is_some());
+                    if should_recover_goal_lock {
+                        attempt.last_error = None;
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::PromptLifecycle { attempt });
+                        let _ = cmd_tx.send_blocking(
+                            KarCommand::ContinueAsterAfterTerminalGoal {
+                                chat_id,
+                                raw_user_text: recovery_raw,
+                                payload: recovery_payload,
+                                target: recovery_target,
+                                attachments: recovery_attachments,
+                            },
+                        );
+                    } else {
+                        attempt.last_error = Some(err_str.clone());
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::PromptLifecycle {
+                            attempt: attempt.clone(),
+                        });
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::BannerNotice {
+                            title: "这条消息没有完成".into(),
+                            detail: format!("{err_str}。可以在消息下方点「重试」。"),
+                            is_error: true,
+                        });
+                    }
                 }
             }
             // Other windows can now project this particular journal, even if its original
             // window switched chats and stopped following it before the reply finished.
             sidebar_journals::signal_turn(&store_dir, chat_id);
         });
+    }
+
+    /// Seamlessly rotates an Aster ACP chat in-place onto a brand-new unlocked native session
+    /// via Kar's `ChatStore::rewind(..., restore_files: false)` whenever the current native
+    /// session was locked by a completed/terminal `/goal` (`goal.conflict: goal is terminal` /
+    /// JSON-RPC `-32602 Invalid params`).
+    ///
+    /// Keeps the exact same `chat_id` (zero sidebar duplication or archiving), preserves all
+    /// completed turns plus Kar's official `PortableContext` summary, never touches workspace
+    /// files, keeps Kwork's live `kantor` Office MCP attached, and immediately delivers the
+    /// user's prompt.
+    async fn continue_aster_after_terminal_goal(
+        &mut self,
+        chat_id: Uuid,
+        raw_user_text: String,
+        payload: String,
+        target: Option<SelectionTarget>,
+        attachments: Vec<PathBuf>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Ok(history) = read_chat_history_resilient(&store, &self.store_dir, chat_id) else {
+            return;
+        };
+        let Some((keep_turn_id, head_turn_id)) =
+            crate::aster::terminal_goal_rewind_target(&history)
+        else {
+            self.emit(KarBridgeEvent::BannerNotice {
+                title: "上一轮 /goal 目标已结束锁定当前会话".into(),
+                detail: "请新建一个对话继续提问。".into(),
+                is_error: true,
+            });
+            return;
+        };
+        let request = kar::chat::RewindRequest {
+            id: Uuid::new_v4(),
+            turn: keep_turn_id,
+            expected_head: Some(head_turn_id),
+            policy: kar::chat::ForkPolicy::PreferNative,
+            restore_files: false,
+        };
+
+        if let Some(host) = self.hosted_chat.clone().filter(|h| h.chat == chat_id) {
+            match host.post("rewinds", serde_json::json!(request)).await {
+                Ok(_) => {
+                    if let Err(err) = host.bind(self).await {
+                        log::warn!("aster terminal-goal hosted rebind failed: {err}");
+                        self.emit(KarBridgeEvent::BannerNotice {
+                            title: "自动续开会话未完成".into(),
+                            detail: format!("{err}。请新建一个对话继续提问。"),
+                            is_error: true,
+                        });
+                        return;
+                    }
+                    self.emit(KarBridgeEvent::ToastMessage {
+                        text: "上一轮 /goal 目标已结束，已自动携上下文续开会话".into(),
+                        warning: false,
+                    });
+                    self.send_prompt_inner(
+                        Uuid::new_v4(),
+                        raw_user_text,
+                        payload,
+                        target,
+                        attachments,
+                        false,
+                    );
+                }
+                Err(err) => {
+                    log::warn!("aster terminal-goal hosted rewind failed: {err}");
+                    self.emit(KarBridgeEvent::BannerNotice {
+                        title: "上一轮 /goal 目标已结束，自动续开会话未成功".into(),
+                        detail: format!("{err}。请新建一个对话继续提问。"),
+                        is_error: true,
+                    });
+                }
+            }
+            return;
+        }
+
+        let rt_id = history.chat.runtime.clone();
+        let mcp_entry = self.office_mcp_entry_for(&rt_id);
+        let sugg_source = self.prompt_suggestions.source(chat_id);
+        let mode_key = format!("aster-mode-{chat_id}");
+        let saved_mode = crate::aster::is_aster(&rt_id)
+            .then(|| crate::client_store::desktop_preference(&self.store_dir, &mode_key))
+            .flatten()
+            .filter(|v| matches!(v.as_str(), "plan" | "default"));
+        let saved_approval = saved_chat_approval_override(&self.store_dir, chat_id);
+        let configure_resume = |opts: &mut SessionOptions| {
+            if let Some(app_mode) = saved_approval {
+                opts.approvals = app_mode;
+            }
+            if let Some(ref mode) = saved_mode {
+                opts.settings.acp_mode = Some(mode.clone());
+            }
+            configure_runtime_path(&rt_id, opts);
+            opts.prompt_suggestions = Some(sugg_source.clone());
+            if let Some((ref name, ref srv)) = mcp_entry {
+                opts.mcp_servers.insert(name.clone(), srv.clone());
+            }
+        };
+
+        self.in_demo = false;
+        self.stop_feed();
+        self.hosted_chat = None;
+        self.close_controller(false).await;
+
+        if let Err(err) = store.rewind(chat_id, request).await {
+            log::warn!("aster terminal-goal in-place rewind failed: {err}");
+            // Re-open the chat so the user isn't left detached.
+            if let Ok(resumed) = store.resume_with(chat_id, configure_resume).await {
+                self.selected_chat_id = Some(chat_id);
+                self.active_controller = Some(Arc::new(resumed));
+                self.feed_cancel = Some(spawn_local_follower(
+                    store,
+                    self.store_dir.clone(),
+                    chat_id,
+                    self.active_controller.as_deref(),
+                    self.evt_tx.clone(),
+                ));
+            }
+            self.emit(KarBridgeEvent::BannerNotice {
+                title: "上一轮 /goal 目标已结束，自动续开会话未成功".into(),
+                detail: format!("{err}。请新建一个对话继续提问。"),
+                is_error: true,
+            });
+            return;
+        }
+
+        match store.resume_with(chat_id, configure_resume).await {
+            Ok(resumed) => {
+                let caps = Some(resumed.capabilities());
+                let fresh_history = resumed.history().ok();
+                self.selected_chat_id = Some(chat_id);
+                self.active_controller = Some(Arc::new(resumed));
+                self.emit(KarBridgeEvent::AccessModeChanged(
+                    ChatAccessMode::WriteController { chat_id },
+                ));
+                if let Some(h) = fresh_history {
+                    let queued = active_queued_inputs(Some(&store), chat_id);
+                    let mut proj = state_from_history(h, caps, queued);
+                    if let Some(override_mode) = saved_approval
+                        && let Some(ref mut info) = proj.info
+                    {
+                        info.approvals = override_mode;
+                    }
+                    self.emit(KarBridgeEvent::ChatStateUpdated(proj));
+                }
+                self.feed_cancel = Some(spawn_local_follower(
+                    store,
+                    self.store_dir.clone(),
+                    chat_id,
+                    self.active_controller.as_deref(),
+                    self.evt_tx.clone(),
+                ));
+                self.emit(KarBridgeEvent::ToastMessage {
+                    text: "上一轮 /goal 目标已结束，已自动携上下文续开会话".into(),
+                    warning: false,
+                });
+                self.send_prompt_inner(
+                    Uuid::new_v4(),
+                    raw_user_text,
+                    payload,
+                    target,
+                    attachments,
+                    false,
+                );
+            }
+            Err(err) => {
+                log::warn!("aster terminal-goal resume after rewind failed: {err}");
+                self.emit(KarBridgeEvent::BannerNotice {
+                    title: "自动续开会话失败".into(),
+                    detail: format!("{err}。请新建一个对话继续提问。"),
+                    is_error: true,
+                });
+            }
+        }
     }
 
     async fn close_controller(&mut self, abort_if_busy: bool) {
@@ -3371,7 +3624,17 @@ async fn worker_loop(
                 }
 
                 let initial_history = read_chat_history_resilient(&store, &state.store_dir, chat_id);
-                if initial_history.as_ref().is_ok_and(|h| h.handoffs.iter().any(|r| r.status == kar::chat::HandoffStatus::Ready)) {
+                // Only cross-runtime handoffs (`request.id != chat.id` and not created by an
+                // in-place `ContextRewound`) must bind through the workbench host; in-place
+                // rewinds and portable-context forks keep direct `store.resume_with` ownership
+                // so Kwork's live `kantor` Office MCP stays attached.
+                if initial_history.as_ref().is_ok_and(|h| {
+                    h.handoffs.iter().any(|r| {
+                        r.status == kar::chat::HandoffStatus::Ready
+                            && r.request.id != h.chat.id
+                            && !h.rewinds.iter().any(|rw| rw.id == r.request.id)
+                    })
+                }) {
                     let result = async {
                         let host = hosted::Hosted::new(&state,chat_id).await?;
                         host.bind(&mut state).await
@@ -3553,7 +3816,61 @@ async fn worker_loop(
                 target,
                 attachments,
             } => {
-                state.send_prompt(request_id, raw_user_text, payload, target, attachments);
+                // Proactive fast-path: if this Aster ACP chat is locked by a completed `/goal`
+                // and already has a trailing failed turn (e.g. an earlier `Invalid params` card
+                // that the user is retrying or following up on), rotate in-place via
+                // `ChatStore::rewind(..., restore_files: false)` immediately without hitting the
+                // locked native session again. If `/goal` was the very last turn (no trailing
+                // turn yet), `send_prompt` lets `aster-acp` fast-fail (~20ms) and triggers
+                // `ContinueAsterAfterTerminalGoal` to erase that failed turn and rotate cleanly.
+                let terminal_goal_chat = if !crate::aster::is_goal_status_query(&raw_user_text)
+                    && let Some(store) = state.store.as_ref()
+                {
+                    let active_id = state
+                        .active_controller
+                        .as_ref()
+                        .map(|s| s.info().id)
+                        .or_else(|| state.hosted_chat.as_ref().map(|h| h.chat));
+                    active_id.filter(|&cid| {
+                        read_chat_history_resilient(store, &state.store_dir, cid)
+                            .ok()
+                            .is_some_and(|h| crate::aster::terminal_goal_rewind_target(&h).is_some())
+                    })
+                } else {
+                    None
+                };
+                if let Some(chat_id) = terminal_goal_chat {
+                    state
+                        .continue_aster_after_terminal_goal(
+                            chat_id,
+                            raw_user_text,
+                            payload,
+                            target,
+                            attachments,
+                        )
+                        .await;
+                } else {
+                    state.send_prompt(request_id, raw_user_text, payload, target, attachments);
+                }
+            }
+            KarCommand::ContinueAsterAfterTerminalGoal {
+                chat_id,
+                raw_user_text,
+                payload,
+                target,
+                attachments,
+            } => {
+                if state.selected_chat_id == Some(chat_id) {
+                    state
+                        .continue_aster_after_terminal_goal(
+                            chat_id,
+                            raw_user_text,
+                            payload,
+                            target,
+                            attachments,
+                        )
+                        .await;
+                }
             }
             KarCommand::SteerOrQueuePrompt {
                 request_id,
