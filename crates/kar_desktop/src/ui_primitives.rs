@@ -112,21 +112,24 @@ pub(crate) fn titlebar_row(window: &Window) -> Div {
 }
 
 
-pub const FS_TAG: f32 = 10.5;
-pub const FS_META: f32 = 11.5;
-pub const FS_CONTROL: f32 = 12.5;
+// Cursor-grade disciplined integer typography scale (zero fractional half-pixel drift).
+// Every primary surface (sidebar, tabs, buttons, inputs, card titles, chat, thinking)
+// shares ONE unified 13px base size; secondary chrome is 12px; micro badges are 11px.
+pub const FS_TAG: f32 = 11.0;
+pub const FS_META: f32 = 12.0;
+pub const FS_CONTROL: f32 = 13.0;
 pub const FS_UI: f32 = 13.0;
-pub const FS_READ: f32 = 13.5;
-pub const FS_SECTION: f32 = 14.5;
-pub const FS_TITLE: f32 = 16.5;
-pub const FS_METRIC: f32 = 18.5;
-pub const FS_HERO: f32 = 20.0;
+pub const FS_READ: f32 = 13.0;
+pub const FS_SECTION: f32 = 14.0;
+pub const FS_TITLE: f32 = 16.0;
+pub const FS_METRIC: f32 = 18.0;
+pub const FS_HERO: f32 = 18.0;
 
-pub const LH_META: f32 = 15.0;
-pub const LH_CONTROL: f32 = 17.0;
-pub const LH_UI: f32 = 18.5;
+pub const LH_META: f32 = 16.0;
+pub const LH_CONTROL: f32 = 18.0;
+pub const LH_UI: f32 = 19.0;
 pub const LH_METRIC: f32 = 24.0;
-pub const LH_READ: f32 = 20.5;
+pub const LH_READ: f32 = 20.0;
 
 
 pub const CTRL_H: f32 = 28.0;
@@ -172,7 +175,7 @@ pub fn scaled_fs(base: f32, cx: &App) -> f32 {
     let delta = cx
         .try_global::<ActiveTypography>()
         .map_or(0.0, |t| t.ui_delta_px);
-    (base + delta).clamp(10.0, 36.0)
+    (base + delta).clamp(11.0, 32.0)
 }
 
 pub fn effective_code_font_size(cx: &App) -> f32 {

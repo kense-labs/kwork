@@ -2084,23 +2084,35 @@ pub const BRIDGE_INIT_JS: &str = r#"
     return parts.join(' > ') || el.tagName.toLowerCase();
   };
 
-  // 3. Grok Build-Parity Shadow-DOM Visual Annotate Engine
-  // Exact #3a96dd speech-pin cursor, hover glide, cursor-following pill, drag marquee regions,
-  // translucent selection tag pill, ArrowUp/ArrowDown DOM walk, floating dark-glass Note Pill
-  // with Batch edits toggle, 22x22 teardrop numbered pins, hover preview cards, offscreen
-  // directional pills, X-Ray outlines, and 16px pixel rulers + cursor crosshairs.
+  // 3. Cursor + Grok Build-Parity Shadow-DOM Visual Annotate Engine
+  // Animated dual-path SVG viewport frame ring, #3a96dd speech-pin cursor, smooth 45ms hover
+  // glide + secondary hover preview, click radial ripple & selection border pulse, vivid/quiet
+  // identity pills, drag marquee regions, Shift+Click multi-hue selection, ArrowUp/ArrowDown
+  // parent/child & Tab/Shift+Tab sibling DOM walk, Hold Space to temporarily interact with page,
+  // Double-Click inline live text editing, phase-aware sliding cross-fade HUD, floating dark-glass
+  // Note Pill with Batch toggle, zero-jitter 22x22 teardrop pins, hover cards, offscreen pills,
+  // X-Ray outlines, and 16px pixel rulers + cursor crosshairs.
   let hostZoom = 1.0;
   let inspectActive = false;
+  let interactHeld = false;
   let batchMode = false;
   let xrayActive = false;
   let rulersActive = false;
   let overlayHost = null;
   let overlayRoot = null;
+  let frameRingSvg = null;
+  let framePathRight = null;
+  let framePathLeft = null;
+  let frameExitTimer = 0;
   let hoverBoxEl = null;
   let cursorPillEl = null;
   let marqueeEl = null;
   let marqueeSizeEl = null;
+  let rippleLayerEl = null;
   let hudEl = null;
+  let hudPinDotEl = null;
+  let hudHintSlotEl = null;
+  let currentHudPhase = '';
   let xrayBtnEl = null;
   let rulersBtnEl = null;
   let rulersLayerEl = null;
@@ -2112,12 +2124,18 @@ pub const BRIDGE_INIT_JS: &str = r#"
   let dragStart = null;
   let dragMoved = false;
   let dragRect = null;
+  let lastPickAt = 0;
+  let lastPickEl = null;
+  let activeTextEdit = null;
   let pinsHost = null;
   let pinsRoot = null;
   let popoverEl = null;
   let activePopoverPin = null;
   let activeSelectedEl = null;
   let activePins = [];
+  const seenPinSelectors = new Set();
+  const pinHueMap = new Map();
+  let nextHueIdx = 0;
   let pinsRaf = 0;
   let screenshotCleanMode = false;
   let xrayStyleEl = null;
@@ -2125,6 +2143,29 @@ pub const BRIDGE_INIT_JS: &str = r#"
 
   const ANNOTATE_BLUE_RGB = '58,150,221';
   const ANNOTATE_BLUE = '#3a96dd';
+  const HUE_PALETTE = [
+    { hex: '#3a96dd', rgb: '58,150,221' },
+    { hex: '#10b981', rgb: '16,185,129' },
+    { hex: '#f59e0b', rgb: '245,158,11' },
+    { hex: '#a855f7', rgb: '168,85,247' },
+    { hex: '#ec4899', rgb: '236,72,153' }
+  ];
+  const hueForSelector = (sel) => {
+    if (!sel) return HUE_PALETTE[0];
+    if (!pinHueMap.has(sel)) {
+      pinHueMap.set(sel, nextHueIdx % HUE_PALETTE.length);
+      nextHueIdx += 1;
+    }
+    return HUE_PALETTE[pinHueMap.get(sel)] || HUE_PALETTE[0];
+  };
+  const HUD_PHASE_TEXT = {
+    'idle': '点选元素 · 拖拽框选 · 按住 Space 交互 · 双击改字',
+    'element-selected': '↑↓ 父子 · Tab 兄弟 · Shift 多选 · Enter 发送',
+    'region-drawing': '松开完成区域框选 · Esc 取消',
+    'region-selected': '输入修改建议 · Enter 发送 · Esc 取消',
+    'text-editing': '正在直接编辑文案 · Enter 保存 · Esc 还原',
+    'interactive': '交互模式 — 松开 Space 返回批注'
+  };
   const CURSOR_SVG_URL = 'url(\'data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2722%27 height=%2722%27 viewBox=%270 0 22 22%27%3E%3Cpath transform=%27translate(3 19.5) scale(0.05333 -0.05333)%27 d=%27M155 293Q192 293 224 274.5Q256 256 274.5 224Q293 192 293 154.5Q293 117 274.5 85.5Q256 54 224 35Q192 16 155 16L28 16Q23 16 19.5 19.5Q16 23 16 28L16 155Q16 192 35 224Q54 256 85.5 274.5Q117 293 155 293Z%27 fill=%27none%27 stroke=%27rgba(0,0,0,0.22)%27 stroke-width=%2780%27 stroke-linejoin=%27round%27/%3E%3Cpath transform=%27translate(3 19) scale(0.05333 -0.05333)%27 d=%27M155 293Q192 293 224 274.5Q256 256 274.5 224Q293 192 293 154.5Q293 117 274.5 85.5Q256 54 224 35Q192 16 155 16L28 16Q23 16 19.5 19.5Q16 23 16 28L16 155Q16 192 35 224Q54 256 85.5 274.5Q117 293 155 293Z%27 fill=%27white%27 stroke=%27white%27 stroke-width=%2756%27 stroke-linejoin=%27round%27/%3E%3Cpath transform=%27translate(3 19) scale(0.05333 -0.05333)%27 d=%27M155 293Q192 293 224 274.5Q256 256 274.5 224Q293 192 293 154.5Q293 117 274.5 85.5Q256 54 224 35Q192 16 155 16L28 16Q23 16 19.5 19.5Q16 23 16 28L16 155Q16 192 35 224Q54 256 85.5 274.5Q117 293 155 293Z%27 fill=%27rgb(58,150,221)%27/%3E%3C/svg%3E\') 4 18, crosshair';
   const REGION_PREFIX = '__kwrok_region__:';
 
@@ -2265,77 +2306,199 @@ pub const BRIDGE_INIT_JS: &str = r#"
     }
   };
 
+  const prefersReducedMotion = () => {
+    try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (_) { return false; }
+  };
+
+  const animateSafe = (el, keyframes, opts) => {
+    if (!el || typeof el.animate !== 'function' || prefersReducedMotion()) return null;
+    try {
+      const anim = el.animate(keyframes, opts);
+      const dur = (opts && typeof opts.duration === 'number') ? opts.duration : 240;
+      setTimeout(() => {
+        try {
+          if (anim && anim.playState !== 'finished' && anim.playState !== 'idle') {
+            anim.finish();
+          }
+        } catch (_) {}
+      }, dur + 120);
+      return anim;
+    } catch (_) {
+      return null;
+    }
+  };
+
+  const updateFrameRingGeometry = () => {
+    if (!frameRingSvg || !framePathRight || !framePathLeft) return;
+    const w = Math.max(1, window.innerWidth || 800);
+    const h = Math.max(1, window.innerHeight || 600);
+    const ins = 1.5;
+    const mx = w / 2;
+    frameRingSvg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    framePathRight.setAttribute('d', `M ${mx} ${ins} L ${w - ins} ${ins} L ${w - ins} ${h - ins} L ${mx} ${h - ins}`);
+    framePathLeft.setAttribute('d', `M ${mx} ${ins} L ${ins} ${ins} L ${ins} ${h - ins} L ${mx} ${h - ins}`);
+  };
+
+  const setHudPhase = (phase) => {
+    const next = HUD_PHASE_TEXT[phase] ? phase : 'idle';
+    if (!hudHintSlotEl) {
+      currentHudPhase = next;
+      return;
+    }
+    if (hudPinDotEl) {
+      hudPinDotEl.classList.toggle('interactive', next === 'interactive');
+      hudPinDotEl.classList.toggle('editing', next === 'text-editing');
+    }
+    if (currentHudPhase === next && hudHintSlotEl.childElementCount > 0) return;
+    const prevEl = hudHintSlotEl.querySelector('.hud-hint-cur');
+    if (prevEl) {
+      prevEl.className = 'hud-hint-prev';
+      animateSafe(prevEl, [
+        { opacity: 1, transform: 'translateY(0)' },
+        { opacity: 0, transform: 'translateY(-7px)' }
+      ], { duration: 150, easing: 'ease', fill: 'forwards' });
+      setTimeout(() => { if (prevEl.parentNode) prevEl.parentNode.removeChild(prevEl); }, 170);
+    }
+    const curEl = document.createElement('span');
+    curEl.className = 'hud-hint-cur';
+    curEl.textContent = HUD_PHASE_TEXT[next];
+    hudHintSlotEl.appendChild(curEl);
+    if (currentHudPhase) {
+      animateSafe(curEl, [
+        { opacity: 0, transform: 'translateY(7px)' },
+        { opacity: 1, transform: 'translateY(0)' }
+      ], { duration: 180, easing: 'cubic-bezier(0.22,1,0.36,1)' });
+    }
+    currentHudPhase = next;
+  };
+
+  const spawnClickRipple = (x, y, hexColor) => {
+    if (!rippleLayerEl || !Number.isFinite(x) || !Number.isFinite(y)) return;
+    const dot = document.createElement('div');
+    dot.className = 'click-ripple';
+    dot.style.left = `${Math.round(x)}px`;
+    dot.style.top = `${Math.round(y)}px`;
+    if (hexColor) dot.style.borderColor = hexColor;
+    rippleLayerEl.appendChild(dot);
+    animateSafe(dot, [
+      { opacity: 0.78, transform: 'scale(0.35)' },
+      { opacity: 0, transform: 'scale(2.2)' }
+    ], { duration: 380, easing: 'cubic-bezier(0.22,1,0.36,1)', fill: 'forwards' });
+    setTimeout(() => { if (dot.parentNode) dot.parentNode.removeChild(dot); }, 410);
+  };
+
   const ensureOverlay = () => {
-    if (overlayHost && overlayHost.isConnected) return;
-    const mountRoot = document.documentElement || document.body;
+    if (frameExitTimer) {
+      clearTimeout(frameExitTimer);
+      frameExitTimer = 0;
+    }
+    if (overlayHost && overlayHost.isConnected) {
+      if (frameRingSvg) frameRingSvg.classList.remove('dimmed');
+      return;
+    }
+    const mountRoot = document.body || document.documentElement;
     if (!mountRoot) return;
     overlayHost = document.createElement('div');
     overlayHost.id = '__kwrok_inspect_host__';
-    overlayHost.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+    overlayHost.style.cssText = 'position:fixed !important;inset:0 !important;width:100vw !important;height:100vh !important;pointer-events:none !important;z-index:2147483647 !important;display:block !important;visibility:visible !important;opacity:1 !important;';
     overlayRoot = overlayHost.attachShadow ? overlayHost.attachShadow({ mode: 'open' }) : overlayHost;
 
     const style = document.createElement('style');
     style.textContent = `
-      :host { all: initial; font-family: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
-      .box { position: fixed; box-sizing: border-box; pointer-events: none; border-radius: 0; }
+      :host { font-family: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 13px; line-height: 1.4; color: #fff; text-align: left; letter-spacing: normal; }
+      .frame-ring {
+        position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none;
+        overflow: visible; filter: drop-shadow(0 0 6px rgba(${ANNOTATE_BLUE_RGB},0.52));
+        transition: opacity 160ms ease;
+      }
+      .frame-ring.dimmed { opacity: 0.14; }
+      .frame-ring path {
+        fill: none; stroke: ${ANNOTATE_BLUE}; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round;
+        stroke-dasharray: 1; stroke-dashoffset: 0;
+      }
+      .box { position: fixed; box-sizing: border-box; pointer-events: none; border-radius: 3px; }
       .hover {
-        border: 2px solid rgba(${ANNOTATE_BLUE_RGB},0.5);
-        background: rgba(${ANNOTATE_BLUE_RGB},0.02);
+        border: 2px solid rgba(${ANNOTATE_BLUE_RGB},0.58);
+        background: rgba(${ANNOTATE_BLUE_RGB},0.04);
+        box-shadow: inset 0 0 0 1px rgba(255,255,255,0.12);
         display: none;
-        transition: left 45ms cubic-bezier(.25,.1,.35,1), top 45ms cubic-bezier(.25,.1,.35,1), width 45ms cubic-bezier(.25,.1,.35,1), height 45ms cubic-bezier(.25,.1,.35,1);
+        transition: left 48ms cubic-bezier(.22,1,.36,1), top 48ms cubic-bezier(.22,1,.36,1), width 48ms cubic-bezier(.22,1,.36,1), height 48ms cubic-bezier(.22,1,.36,1), border-radius 90ms ease;
+      }
+      .hover.secondary {
+        border-style: dashed;
+        border-color: rgba(${ANNOTATE_BLUE_RGB},0.44);
+        background: rgba(${ANNOTATE_BLUE_RGB},0.02);
+      }
+      .ripple-layer { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
+      .click-ripple {
+        position: fixed; width: 28px; height: 28px; margin-left: -14px; margin-top: -14px;
+        border-radius: 999px; border: 2px solid ${ANNOTATE_BLUE};
+        box-shadow: 0 0 0 2px rgba(${ANNOTATE_BLUE_RGB},0.18);
+        pointer-events: none; opacity: 0;
       }
       .pill {
         position: fixed; display: none; box-sizing: border-box; pointer-events: none; color: #fff;
         white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px;
       }
       .pill.cursor {
-        padding: 6px 12px; border-radius: 8px; font: 500 13px system-ui, -apple-system, sans-serif;
-        background: rgba(${ANNOTATE_BLUE_RGB},0.9); box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+        padding: 5px 11px; border-radius: 8px; font: 500 12.5px/17px system-ui, -apple-system, sans-serif;
+        background: rgba(${ANNOTATE_BLUE_RGB},0.92); backdrop-filter: blur(10px) saturate(1.4);
+        -webkit-backdrop-filter: blur(10px) saturate(1.4);
+        box-shadow: 0 6px 16px rgba(0,0,0,0.22), 0 0 0 1px rgba(255,255,255,0.16);
       }
       .pill .segment + .segment { margin-left: 4px; }
       .marquee {
-        position: fixed; display: none; box-sizing: border-box;
-        border: 2px dashed ${ANNOTATE_BLUE}; background: rgba(${ANNOTATE_BLUE_RGB},0.06);
+        position: fixed; display: none; box-sizing: border-box; border-radius: 4px;
+        border: 2px dashed ${ANNOTATE_BLUE}; background: rgba(${ANNOTATE_BLUE_RGB},0.07);
+        box-shadow: 0 0 0 1px rgba(255,255,255,0.18);
         pointer-events: none;
       }
       .marquee-size {
         position: fixed; display: none; padding: 2px 8px; border-radius: 6px;
-        background: rgba(${ANNOTATE_BLUE_RGB},0.88); color: #fff;
+        background: rgba(${ANNOTATE_BLUE_RGB},0.92); color: #fff;
         font: 500 11px/16px system-ui, -apple-system, sans-serif; font-variant-numeric: tabular-nums;
+        box-shadow: 0 4px 12px rgba(0,0,0,0.22);
         pointer-events: none; white-space: nowrap;
       }
       .hud {
         position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
         padding: 5px 8px 5px 11px; border-radius: 999px;
-        background: rgba(20,20,23,0.88); backdrop-filter: blur(18px) saturate(1.35);
-        -webkit-backdrop-filter: blur(18px) saturate(1.35);
-        color: rgba(255,255,255,0.92); font: 500 12px/1.3 system-ui, -apple-system, "PingFang SC", sans-serif;
+        background: rgba(20,20,23,0.92); backdrop-filter: blur(20px) saturate(1.4);
+        -webkit-backdrop-filter: blur(20px) saturate(1.4);
+        color: rgba(255,255,255,0.94); font: 500 12px/16px system-ui, -apple-system, "PingFang SC", sans-serif;
         display: flex; align-items: center; gap: 6px;
-        box-shadow: 0 10px 28px rgba(0,0,0,0.32), 0 0 0 1px rgba(255,255,255,0.12);
+        box-shadow: 0 10px 28px rgba(0,0,0,0.34), 0 0 0 1px rgba(255,255,255,0.14);
         pointer-events: auto; white-space: nowrap; transform-origin: top center;
-        animation: hud-in 160ms cubic-bezier(0.22,1,0.36,1);
       }
-      @keyframes hud-in { from { opacity: 0; transform: translateX(-50%) translateY(-6px) scale(0.96); } to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); } }
       .hud-pin {
-        width: 14px; height: 14px; border-radius: 7px 7px 7px 1.5px;
+        width: 13px; height: 13px; border-radius: 7px 7px 7px 1.5px;
         background: ${ANNOTATE_BLUE}; flex: none; box-shadow: 0 0 0 1.5px rgba(255,255,255,0.85);
+        transition: background 140ms ease, transform 160ms cubic-bezier(0.22,1,0.36,1);
       }
+      .hud-pin.interactive { background: #10b981; transform: scale(1.12); }
+      .hud-pin.editing { background: #f59e0b; transform: scale(1.12); }
+      .hud-hint-slot {
+        position: relative; display: inline-flex; align-items: center;
+        overflow: hidden; height: 18px; min-width: 120px;
+      }
+      .hud-hint-cur { display: inline-block; }
+      .hud-hint-prev { position: absolute; left: 0; top: 0; pointer-events: none; }
       .hud-sep { width: 1px; height: 13px; background: rgba(255,255,255,0.14); margin: 0 2px; }
       .hud-btn {
         all: unset; box-sizing: border-box; padding: 2px 7px; border-radius: 999px;
         font: 500 11px/16px system-ui, -apple-system, sans-serif;
-        color: rgba(255,255,255,0.74); cursor: pointer; transition: background 110ms ease, color 110ms ease;
+        color: rgba(255,255,255,0.78); cursor: pointer; transition: background 110ms ease, color 110ms ease;
       }
       .hud-btn:hover { background: rgba(255,255,255,0.10); color: #fff; }
       .hud-btn.active { background: rgba(${ANNOTATE_BLUE_RGB},0.28); color: #93d0ff; box-shadow: inset 0 0 0 1px rgba(${ANNOTATE_BLUE_RGB},0.55); }
       .hud-kbd {
         padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.10);
-        color: rgba(255,255,255,0.68); font: 500 10.5px/1.35 ui-monospace, SFMono-Regular, monospace;
+        color: rgba(255,255,255,0.72); font: 500 11px/1.35 ui-monospace, SFMono-Regular, monospace;
       }
       .hud-close {
         all: unset; width: 20px; height: 20px; border-radius: 999px;
         display: flex; align-items: center; justify-content: center;
-        color: rgba(255,255,255,0.68); font-size: 14px; cursor: pointer;
+        color: rgba(255,255,255,0.72); font-size: 14px; cursor: pointer;
       }
       .hud-close:hover { background: rgba(255,255,255,0.12); color: #fff; }
       .rulers { position: fixed; inset: 0; pointer-events: none; display: none; }
@@ -2372,9 +2535,19 @@ pub const BRIDGE_INIT_JS: &str = r#"
       }
       .guide-h { position: fixed; left: 0; right: 0; height: 1px; background: rgba(${ANNOTATE_BLUE_RGB},0.55); display: none; }
       .guide-v { position: fixed; top: 0; bottom: 0; width: 1px; background: rgba(${ANNOTATE_BLUE_RGB},0.55); display: none; }
-      @media (prefers-reduced-motion: reduce) { .hover, .hud { animation: none; transition: none; } }
     `;
     overlayRoot.appendChild(style);
+
+    const svgNS = 'http://www.w3.org/2000/svg';
+    frameRingSvg = document.createElementNS(svgNS, 'svg');
+    frameRingSvg.setAttribute('class', 'frame-ring');
+    framePathRight = document.createElementNS(svgNS, 'path');
+    framePathRight.setAttribute('pathLength', '1');
+    framePathLeft = document.createElementNS(svgNS, 'path');
+    framePathLeft.setAttribute('pathLength', '1');
+    frameRingSvg.appendChild(framePathRight);
+    frameRingSvg.appendChild(framePathLeft);
+    updateFrameRingGeometry();
 
     hoverBoxEl = document.createElement('div');
     hoverBoxEl.className = 'box hover';
@@ -2387,6 +2560,9 @@ pub const BRIDGE_INIT_JS: &str = r#"
 
     marqueeSizeEl = document.createElement('div');
     marqueeSizeEl.className = 'marquee-size';
+
+    rippleLayerEl = document.createElement('div');
+    rippleLayerEl.className = 'ripple-layer';
 
     rulersLayerEl = document.createElement('div');
     rulersLayerEl.className = 'rulers';
@@ -2412,10 +2588,12 @@ pub const BRIDGE_INIT_JS: &str = r#"
     hudEl = document.createElement('div');
     hudEl.className = 'hud';
     stopHostBubble(hudEl);
-    const pinDot = document.createElement('span');
-    pinDot.className = 'hud-pin';
-    const txt = document.createElement('span');
-    txt.textContent = '点选元素 · 拖拽框选区域';
+    hudPinDotEl = document.createElement('span');
+    hudPinDotEl.className = 'hud-pin';
+    hudHintSlotEl = document.createElement('span');
+    hudHintSlotEl.className = 'hud-hint-slot';
+    currentHudPhase = '';
+    setHudPhase('idle');
     const sep1 = document.createElement('span');
     sep1.className = 'hud-sep';
 
@@ -2455,8 +2633,8 @@ pub const BRIDGE_INIT_JS: &str = r#"
       post({ kind: 'inspect_cancelled' });
     });
 
-    hudEl.appendChild(pinDot);
-    hudEl.appendChild(txt);
+    hudEl.appendChild(hudPinDotEl);
+    hudEl.appendChild(hudHintSlotEl);
     hudEl.appendChild(sep1);
     hudEl.appendChild(xrayBtnEl);
     hudEl.appendChild(rulersBtnEl);
@@ -2464,33 +2642,53 @@ pub const BRIDGE_INIT_JS: &str = r#"
     hudEl.appendChild(escHint);
     hudEl.appendChild(closeBtn);
 
+    overlayRoot.appendChild(frameRingSvg);
     overlayRoot.appendChild(rulersLayerEl);
     overlayRoot.appendChild(hoverBoxEl);
     overlayRoot.appendChild(marqueeEl);
     overlayRoot.appendChild(marqueeSizeEl);
+    overlayRoot.appendChild(rippleLayerEl);
     overlayRoot.appendChild(cursorPillEl);
     overlayRoot.appendChild(hudEl);
     mountRoot.appendChild(overlayHost);
+
+    // Native GPU WAAPI entrance (safe resting state is 100% visible!)
+    animateSafe(framePathRight, [
+      { strokeDashoffset: 1, opacity: 0.35 },
+      { strokeDashoffset: 0, opacity: 1 }
+    ], { duration: 420, easing: 'cubic-bezier(0.22,1,0.36,1)' });
+    animateSafe(framePathLeft, [
+      { strokeDashoffset: 1, opacity: 0.35 },
+      { strokeDashoffset: 0, opacity: 1 }
+    ], { duration: 420, easing: 'cubic-bezier(0.22,1,0.36,1)' });
+    animateSafe(hudEl, [
+      { opacity: 0, transform: 'translateX(-50%) translateY(-8px) scale(0.95)' },
+      { opacity: 1, transform: 'translateX(-50%) translateY(0) scale(1)' }
+    ], { duration: 200, easing: 'cubic-bezier(0.22,1,0.36,1)' });
   };
 
-  const teardownOverlay = () => {
-    hoveredEl = null;
-    dragStart = null;
-    dragMoved = false;
-    dragRect = null;
-    setXrayMode(false);
-    setRulersMode(false);
-    setAnnotateCursorActive(false);
+  const destroyOverlayImmediate = () => {
+    if (frameExitTimer) {
+      clearTimeout(frameExitTimer);
+      frameExitTimer = 0;
+    }
     if (overlayHost && overlayHost.parentNode) {
       overlayHost.parentNode.removeChild(overlayHost);
     }
     overlayHost = null;
     overlayRoot = null;
+    frameRingSvg = null;
+    framePathRight = null;
+    framePathLeft = null;
     hoverBoxEl = null;
     cursorPillEl = null;
     marqueeEl = null;
     marqueeSizeEl = null;
+    rippleLayerEl = null;
     hudEl = null;
+    hudPinDotEl = null;
+    hudHintSlotEl = null;
+    currentHudPhase = '';
     xrayBtnEl = null;
     rulersBtnEl = null;
     rulersLayerEl = null;
@@ -2498,39 +2696,75 @@ pub const BRIDGE_INIT_JS: &str = r#"
     guideV = null;
   };
 
+  const teardownOverlay = (animated) => {
+    hoveredEl = null;
+    dragStart = null;
+    dragMoved = false;
+    dragRect = null;
+    interactHeld = false;
+    setXrayMode(false);
+    setRulersMode(false);
+    setAnnotateCursorActive(false);
+    if (hoverBoxEl) hoverBoxEl.style.display = 'none';
+    if (cursorPillEl) cursorPillEl.style.display = 'none';
+    if (marqueeEl) marqueeEl.style.display = 'none';
+    if (marqueeSizeEl) marqueeSizeEl.style.display = 'none';
+    if (animated && framePathRight && framePathLeft && overlayHost && overlayHost.isConnected) {
+      animateSafe(framePathRight, [
+        { strokeDashoffset: 0, opacity: 1 },
+        { strokeDashoffset: 1, opacity: 0 }
+      ], { duration: 210, easing: 'cubic-bezier(0.4,0,1,1)', fill: 'forwards' });
+      animateSafe(framePathLeft, [
+        { strokeDashoffset: 0, opacity: 1 },
+        { strokeDashoffset: 1, opacity: 0 }
+      ], { duration: 210, easing: 'cubic-bezier(0.4,0,1,1)', fill: 'forwards' });
+      if (hudEl) {
+        animateSafe(hudEl, [
+          { opacity: 1, transform: 'translateX(-50%) translateY(0) scale(1)' },
+          { opacity: 0, transform: 'translateX(-50%) translateY(-6px) scale(0.96)' }
+        ], { duration: 160, easing: 'ease', fill: 'forwards' });
+      }
+      frameExitTimer = setTimeout(() => {
+        if (!inspectActive) destroyOverlayImmediate();
+      }, 220);
+    } else {
+      destroyOverlayImmediate();
+    }
+  };
+
   let pinsStyleEl = null;
   let pinsLayerEl = null;
   let hoverCardEl = null;
 
   const ensurePinsRoot = () => {
-    const mountRoot = document.documentElement || document.body;
+    const mountRoot = document.body || document.documentElement;
     if (!mountRoot) return null;
     if (!pinsHost || !pinsHost.isConnected) {
       pinsHost = document.createElement('div');
       pinsHost.id = '__kwrok_pins_host__';
-      pinsHost.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;';
+      pinsHost.style.cssText = 'position:fixed !important;inset:0 !important;width:100vw !important;height:100vh !important;pointer-events:none !important;z-index:2147483646 !important;display:block !important;visibility:visible !important;opacity:1 !important;';
       pinsRoot = pinsHost.attachShadow ? pinsHost.attachShadow({ mode: 'open' }) : pinsHost;
 
       pinsStyleEl = document.createElement('style');
       pinsStyleEl.textContent = `
-        :host { all: initial; font-family: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+        :host { font-family: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; font-size: 13px; line-height: 1.4; color: #fff; text-align: left; letter-spacing: normal; }
         .box {
           position: fixed; box-sizing: border-box;
-          border: 1px solid rgba(${ANNOTATE_BLUE_RGB},0.45); border-radius: 2px;
-          background: rgba(${ANNOTATE_BLUE_RGB},0.08); opacity: 0.7;
-          pointer-events: none; animation: box-in 120ms ease-out;
+          border: 1.5px solid rgba(${ANNOTATE_BLUE_RGB},0.50); border-radius: 3px;
+          background: rgba(${ANNOTATE_BLUE_RGB},0.07); opacity: 0.82;
+          pointer-events: none;
+          transition: left 55ms cubic-bezier(0.22,1,0.36,1), top 55ms cubic-bezier(0.22,1,0.36,1), width 55ms cubic-bezier(0.22,1,0.36,1), height 55ms cubic-bezier(0.22,1,0.36,1);
         }
         .box.active-sel {
-          border: 2px solid ${ANNOTATE_BLUE}; background: rgba(${ANNOTATE_BLUE_RGB},0.06);
-          opacity: 1; border-radius: 0;
+          border: 2px solid ${ANNOTATE_BLUE}; background: rgba(${ANNOTATE_BLUE_RGB},0.08);
+          opacity: 1; border-radius: 3px;
         }
         .box.region { border-style: dashed; border-color: rgb(${ANNOTATE_BLUE_RGB}); }
-        @keyframes box-in { from { opacity: 0; } to { opacity: 0.7; } }
         .pill-sel {
           position: fixed; box-sizing: border-box; pointer-events: none; color: #fff;
           padding: 2px 8px; border-radius: 6px;
           font: 500 11px/16px system-ui, -apple-system, sans-serif;
-          background: rgba(${ANNOTATE_BLUE_RGB},0.75);
+          background: rgba(${ANNOTATE_BLUE_RGB},0.82);
           backdrop-filter: blur(8px) saturate(1.4); -webkit-backdrop-filter: blur(8px) saturate(1.4);
           white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 300px;
         }
@@ -2539,22 +2773,16 @@ pub const BRIDGE_INIT_JS: &str = r#"
           background: rgb(${ANNOTATE_BLUE_RGB}); color: #fff;
           font-family: system-ui, -apple-system, sans-serif; font-weight: 600; line-height: 1;
           font-variant-numeric: tabular-nums;
-          box-shadow: 0 0 0 2px #fff, 0 1px 2px rgba(0,0,0,0.22);
+          box-shadow: 0 0 0 2px #fff, 0 2px 6px rgba(0,0,0,0.24);
           cursor: pointer; pointer-events: auto; user-select: none;
         }
         .badge {
           position: fixed; width: 22px; height: 22px;
           border-radius: 11px 11px 11px 2px; font-size: 12px;
-          animation: badge-pop 170ms cubic-bezier(0.22,1,0.36,1);
-          transition: transform 90ms ease;
+          transition: transform 110ms cubic-bezier(0.22,1,0.36,1), box-shadow 110ms ease;
         }
-        .badge:hover { transform: scale(1.08); }
-        .badge:active, .offscreen-pill:active { transform: scale(0.95); }
-        @keyframes badge-pop {
-          0% { opacity: 0; transform: scale(0.5); }
-          65% { opacity: 1; transform: scale(1.1); }
-          100% { opacity: 1; transform: scale(1); }
-        }
+        .badge:hover { transform: scale(1.12); box-shadow: 0 0 0 2px #fff, 0 4px 10px rgba(0,0,0,0.32); }
+        .badge:active, .offscreen-pill:active { transform: scale(0.94); }
         .card {
           position: fixed; box-sizing: border-box; width: 240px; display: none;
           flex-direction: column; gap: 3px; padding: 8px 10px; border-radius: 8px;
@@ -2569,19 +2797,17 @@ pub const BRIDGE_INIT_JS: &str = r#"
         .offscreen-pill {
           gap: 3px; height: 20px; min-width: 40px; padding: 0 7px 0 5px;
           border-radius: 999px; font-size: 11px;
-          animation: pill-in 120ms ease-out; transition: transform 120ms ease-out;
+          transition: transform 120ms ease-out;
         }
-        @keyframes pill-in { from { opacity: 0; transform: scale(0.9); } }
         .note-pill {
           position: fixed; width: 326px; box-sizing: border-box;
           padding: 8px 9px 7px 11px; border-radius: 14px;
-          background: rgba(24,24,27,0.92); backdrop-filter: blur(22px) saturate(1.45);
+          background: rgba(24,24,27,0.94); backdrop-filter: blur(22px) saturate(1.45);
           -webkit-backdrop-filter: blur(22px) saturate(1.45);
-          color: #f4f4f5; border: 1px solid rgba(255,255,255,0.14);
-          box-shadow: 0 14px 36px rgba(0,0,0,0.38), 0 2px 8px rgba(0,0,0,0.22);
+          color: #f4f4f5; border: 1px solid rgba(255,255,255,0.15);
+          box-shadow: 0 14px 36px rgba(0,0,0,0.42), 0 2px 8px rgba(0,0,0,0.24);
           pointer-events: auto; display: flex; flex-direction: column; gap: 6px;
           transform-origin: top left;
-          animation: note-in 180ms cubic-bezier(0.22,1,0.36,1);
         }
         .note-pill.closing {
           animation: note-out 150ms cubic-bezier(0.4,0,1,1) forwards;
@@ -2642,13 +2868,12 @@ pub const BRIDGE_INIT_JS: &str = r#"
         .note-micro-btn:hover { background: rgba(255,255,255,0.10); color: #fff; }
         .batch-dock {
           position: fixed; right: 14px; bottom: 14px; padding: 5px 7px 5px 11px;
-          border-radius: 999px; background: rgba(24,24,27,0.92);
+          border-radius: 999px; background: rgba(24,24,27,0.94);
           backdrop-filter: blur(18px) saturate(1.4); -webkit-backdrop-filter: blur(18px) saturate(1.4);
           color: #f4f4f5; font: 500 12px/1.3 system-ui, -apple-system, "PingFang SC", sans-serif;
           display: flex; align-items: center; gap: 6px;
-          box-shadow: 0 10px 28px rgba(0,0,0,0.34), 0 0 0 1px rgba(255,255,255,0.14);
+          box-shadow: 0 10px 28px rgba(0,0,0,0.36), 0 0 0 1px rgba(255,255,255,0.15);
           pointer-events: auto; transform-origin: bottom right;
-          animation: note-in 160ms cubic-bezier(0.22,1,0.36,1);
         }
         .dock-btn {
           all: unset; padding: 3px 9px; border-radius: 999px; cursor: pointer;
@@ -2899,22 +3124,33 @@ pub const BRIDGE_INIT_JS: &str = r#"
       }, 145);
     };
 
-    const walkDomTarget = (dir) => {
+    const walkDomTarget = (mode) => {
       if (!activeSelectedEl || activeSelectedEl.nodeType !== 1) return;
       let next = null;
-      if (dir < 0) {
+      const isVisibleEl = (el) => {
+        if (!el || el.nodeType !== 1 || isInternalNode(el)) return false;
+        const cr = el.getBoundingClientRect();
+        return cr.width > 0 || cr.height > 0;
+      };
+      if (mode === 'parent') {
         if (activeSelectedEl.parentElement && activeSelectedEl.parentElement !== document.documentElement) {
           next = activeSelectedEl.parentElement;
         }
-      } else {
+      } else if (mode === 'child') {
         for (const ch of activeSelectedEl.children) {
-          if (ch.nodeType === 1 && !isInternalNode(ch)) {
-            const cr = ch.getBoundingClientRect();
-            if (cr.width > 0 || cr.height > 0) {
-              next = ch;
-              break;
-            }
-          }
+          if (isVisibleEl(ch)) { next = ch; break; }
+        }
+      } else if (mode === 'next-sibling') {
+        let s = activeSelectedEl.nextElementSibling;
+        while (s) {
+          if (isVisibleEl(s)) { next = s; break; }
+          s = s.nextElementSibling;
+        }
+      } else if (mode === 'prev-sibling') {
+        let s = activeSelectedEl.previousElementSibling;
+        while (s) {
+          if (isVisibleEl(s)) { next = s; break; }
+          s = s.previousElementSibling;
         }
       }
       if (!next) return;
@@ -2961,10 +3197,14 @@ pub const BRIDGE_INIT_JS: &str = r#"
       } else if (e.key === 'Escape') {
         e.preventDefault();
         closePopover();
+        if (inspectActive) setHudPhase('idle');
         renderPinsNow();
+      } else if (e.key === 'Tab' && activeSelectedEl) {
+        e.preventDefault();
+        walkDomTarget(e.shiftKey ? 'prev-sibling' : 'next-sibling');
       } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && ta.value.length === 0 && activeSelectedEl) {
         e.preventDefault();
-        walkDomTarget(e.key === 'ArrowUp' ? -1 : 1);
+        walkDomTarget(e.key === 'ArrowUp' ? 'parent' : 'child');
       }
     });
     delBtn.addEventListener('click', (e) => {
@@ -2985,6 +3225,10 @@ pub const BRIDGE_INIT_JS: &str = r#"
     popoverEl = pill;
     root.appendChild(pill);
     positionPopoverNearRect(pill, pinRect, inv);
+    animateSafe(pill, [
+      { opacity: 0, transform: 'scale(0.94) translateY(6px)' },
+      { opacity: 1, transform: 'scale(1) translateY(0)' }
+    ], { duration: 190, easing: 'cubic-bezier(0.22,1.15,0.36,1)' });
     syncPinListeners();
     renderPinsNow();
     requestAnimationFrame(() => {
@@ -3074,17 +3318,30 @@ pub const BRIDGE_INIT_JS: &str = r#"
         continue;
       }
 
+      const hue = hueForSelector(pin.selector);
+      const isNewPin = !seenPinSelectors.has(pin.selector);
+      if (isNewPin) seenPinSelectors.add(pin.selector);
+
       const ring = document.createElement('div');
       ring.className = 'box' + (r.isRegion ? ' region' : '') + (isEditingThis ? ' active-sel' : '');
       ring.style.left = `${r.left}px`;
       ring.style.top = `${r.top}px`;
       ring.style.width = `${Math.max(r.width, 4)}px`;
       ring.style.height = `${Math.max(r.height, 4)}px`;
+      ring.style.borderColor = isEditingThis ? hue.hex : `rgba(${hue.rgb},0.55)`;
+      ring.style.background = `rgba(${hue.rgb},${isEditingThis ? '0.08' : '0.06'})`;
       pinsLayerEl.appendChild(ring);
+      if (isNewPin || isEditingThis) {
+        animateSafe(ring, [
+          { boxShadow: `0 0 0 0 rgba(${hue.rgb},0.52)` },
+          { boxShadow: `0 0 0 7px rgba(${hue.rgb},0)` }
+        ], { duration: 360, easing: 'cubic-bezier(0.22,1,0.36,1)' });
+      }
 
       if (isEditingThis) {
         const selPill = document.createElement('div');
         selPill.className = 'pill-sel';
+        selPill.style.background = `rgba(${hue.rgb},0.84)`;
         selPill.textContent = r.isRegion
           ? `region · ${Math.round(r.width)}×${Math.round(r.height)}`
           : (pin.component ? `${pin.component} · ${pin.tag || 'el'}` : (pin.tag || 'element'));
@@ -3093,6 +3350,12 @@ pub const BRIDGE_INIT_JS: &str = r#"
         selPill.style.left = `${pillLeft}px`;
         selPill.style.top = `${pillTop}px`;
         pinsLayerEl.appendChild(selPill);
+        if (isNewPin) {
+          animateSafe(selPill, [
+            { opacity: 0, transform: 'translateY(4px)' },
+            { opacity: 1, transform: 'translateY(0)' }
+          ], { duration: 150, easing: 'cubic-bezier(0.22,1,0.36,1)' });
+        }
       } else {
         // Exact Grok Build 22x22 teardrop badge placed top-right (r.right + 4, r.top) with collision clearance
         const size = 22;
@@ -3109,6 +3372,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
         const badge = document.createElement('button');
         badge.type = 'button';
         badge.className = 'badge';
+        badge.style.background = hue.hex;
         badge.textContent = String(pin.index);
         badge.style.left = `${Math.round(bLeft)}px`;
         badge.style.top = `${Math.round(bTop)}px`;
@@ -3128,6 +3392,13 @@ pub const BRIDGE_INIT_JS: &str = r#"
           }, r.el);
         });
         pinsLayerEl.appendChild(badge);
+        if (isNewPin) {
+          animateSafe(badge, [
+            { opacity: 0, transform: 'scale(0.45)' },
+            { opacity: 1, transform: 'scale(1.16)', offset: 0.68 },
+            { opacity: 1, transform: 'scale(1)' }
+          ], { duration: 230, easing: 'cubic-bezier(0.22,1,0.36,1)' });
+        }
       }
     }
 
@@ -3136,7 +3407,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
       if (anchorRect) {
         positionPopoverNearRect(popoverEl, anchorRect, inv);
       }
-    } else if (activePins.length > 0 && !inspectActive && !screenshotCleanMode) {
+    } else if (activePins.length > 0 && !screenshotCleanMode) {
       const dock = document.createElement('div');
       dock.className = 'batch-dock';
       if (inv !== 1.0) dock.style.transform = `scale(${inv})`;
@@ -3147,12 +3418,17 @@ pub const BRIDGE_INIT_JS: &str = r#"
       const addMore = document.createElement('button');
       addMore.type = 'button';
       addMore.className = 'dock-btn';
-      addMore.textContent = '+ 继续点选';
+      addMore.textContent = inspectActive ? '完成点选' : '+ 继续点选';
       addMore.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        post({ kind: 'annotation_pick_more' });
-        setInspectMode(true);
+        if (inspectActive) {
+          setInspectMode(false);
+          post({ kind: 'inspect_cancelled' });
+        } else {
+          post({ kind: 'annotation_pick_more' });
+          setInspectMode(true);
+        }
       });
       const sendAll = document.createElement('button');
       sendAll.type = 'button';
@@ -3181,6 +3457,9 @@ pub const BRIDGE_INIT_JS: &str = r#"
         e.stopPropagation();
         closePopover();
         activePins = [];
+        seenPinSelectors.clear();
+        pinHueMap.clear();
+        nextHueIdx = 0;
         renderPinsNow();
         post({ kind: 'annotation_clear_all' });
       });
@@ -3213,11 +3492,20 @@ pub const BRIDGE_INIT_JS: &str = r#"
   const syncPins = function(pinsList) {
     activePins = Array.isArray(pinsList) ? pinsList : [];
     if (!activePins.length) {
+      seenPinSelectors.clear();
+      pinHueMap.clear();
+      nextHueIdx = 0;
       closePopover();
-    } else if (activePopoverPin) {
-      const matched = activePins.find((p) => p.selector === activePopoverPin.selector);
-      if (matched) {
-        activePopoverPin.index = matched.index;
+    } else {
+      const liveSet = new Set(activePins.map((p) => p.selector));
+      for (const k of Array.from(seenPinSelectors)) {
+        if (!liveSet.has(k)) seenPinSelectors.delete(k);
+      }
+      if (activePopoverPin) {
+        const matched = activePins.find((p) => p.selector === activePopoverPin.selector);
+        if (matched) {
+          activePopoverPin.index = matched.index;
+        }
       }
     }
     syncPinListeners();
@@ -3229,7 +3517,8 @@ pub const BRIDGE_INIT_JS: &str = r#"
     const n = Number(z);
     if (Number.isFinite(n) && n > 0.1) {
       hostZoom = n;
-      if (hoveredEl && inspectActive) updateHover(hoveredEl, lastPointerX, lastPointerY);
+      updateFrameRingGeometry();
+      if (hoveredEl && inspectActive && !interactHeld) updateHover(hoveredEl, lastPointerX, lastPointerY);
       if (hudEl) {
         const inv = uiInverseScale();
         hudEl.style.transform = `translateX(-50%) scale(${inv})`;
@@ -3247,16 +3536,28 @@ pub const BRIDGE_INIT_JS: &str = r#"
   };
 
   const updateHover = (target, pxX, pxY) => {
-    if (!inspectActive || !target || target.nodeType !== 1 || isInternalNode(target)) return;
+    if (!inspectActive || interactHeld || activeTextEdit || !target || target.nodeType !== 1 || isInternalNode(target)) return;
     hoveredEl = target;
     ensureOverlay();
     if (!hoverBoxEl || !cursorPillEl) return;
+    if (activeSelectedEl && target === activeSelectedEl && popoverEl) {
+      hoverBoxEl.style.display = 'none';
+      cursorPillEl.style.display = 'none';
+      return;
+    }
     const inv = uiInverseScale();
     if (hudEl) {
       hudEl.style.transform = `translateX(-50%) scale(${inv})`;
     }
     const r = target.getBoundingClientRect();
+    let rad = '3px';
+    try {
+      const cr = window.getComputedStyle(target).borderRadius;
+      if (cr && cr !== '0px') rad = cr;
+    } catch (_) {}
+    hoverBoxEl.classList.toggle('secondary', !!popoverEl);
     hoverBoxEl.style.display = 'block';
+    hoverBoxEl.style.borderRadius = rad;
     hoverBoxEl.style.left = `${r.left}px`;
     hoverBoxEl.style.top = `${r.top}px`;
     hoverBoxEl.style.width = `${Math.max(r.width, 2)}px`;
@@ -3295,21 +3596,131 @@ pub const BRIDGE_INIT_JS: &str = r#"
     return ev.altKey ? raw : promoteSemanticTarget(raw);
   };
 
+  const isInlineTextEditable = (el) => {
+    if (!el || el.nodeType !== 1 || isInternalNode(el)) return false;
+    const tag = el.tagName;
+    if (['INPUT', 'TEXTAREA', 'SELECT', 'IMG', 'VIDEO', 'CANVAS', 'SVG', 'IFRAME', 'HTML', 'BODY'].includes(tag)) return false;
+    const txt = (el.innerText || el.textContent || '').trim();
+    return txt.length > 0 && txt.length <= 260 && el.children.length <= 3;
+  };
+
+  const finishInlineTextEdit = (commit) => {
+    if (!activeTextEdit) return;
+    const { el, origText, origCe, origOutline, origBg, onKey, onBlur } = activeTextEdit;
+    activeTextEdit = null;
+    el.removeEventListener('keydown', onKey, true);
+    el.removeEventListener('blur', onBlur, true);
+    if (origCe === null) el.removeAttribute('contenteditable');
+    else el.setAttribute('contenteditable', origCe);
+    el.style.outline = origOutline;
+    el.style.backgroundColor = origBg;
+    const nextText = (el.innerText || el.textContent || '').trim();
+    if (!commit) {
+      el.textContent = origText;
+      if (inspectActive) setHudPhase('idle');
+      return;
+    }
+    if (nextText && nextText !== origText) {
+      const payload = buildElementPayload(el);
+      const diffNote = `将 <${payload.tag_name}> 文案从「${clampStr(origText, 80)}」改为「${clampStr(nextText, 80)}」`;
+      post({
+        kind: 'element_picked',
+        url: safeWellFormed(location.href || ''),
+        title: safeWellFormed(document.title || ''),
+        ...payload
+      });
+      post({
+        kind: 'annotation_note_updated',
+        selector: payload.selector,
+        note: diffNote
+      });
+      openGrokNotePill({
+        index: activePins.length + 1,
+        selector: payload.selector,
+        tag: payload.tag_name,
+        component: payload.component_name,
+        note: diffNote
+      }, el);
+      if (inspectActive) setHudPhase('element-selected');
+    } else if (inspectActive) {
+      setHudPhase('idle');
+    }
+  };
+
+  const startInlineTextEdit = (el) => {
+    if (!isInlineTextEditable(el)) return false;
+    closePopover();
+    if (hoverBoxEl) hoverBoxEl.style.display = 'none';
+    if (cursorPillEl) cursorPillEl.style.display = 'none';
+    const origText = (el.innerText || el.textContent || '').trim();
+    const origCe = el.getAttribute('contenteditable');
+    const origOutline = el.style.outline;
+    const origBg = el.style.backgroundColor;
+    try { el.contentEditable = 'plaintext-only'; } catch (_) { el.contentEditable = 'true'; }
+    el.style.outline = `2px solid ${ANNOTATE_BLUE}`;
+    el.style.backgroundColor = `rgba(${ANNOTATE_BLUE_RGB},0.06)`;
+    const onKey = (ev) => {
+      ev.stopPropagation();
+      if (ev.isComposing) return;
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        finishInlineTextEdit(true);
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        finishInlineTextEdit(false);
+      }
+    };
+    const onBlur = () => {
+      finishInlineTextEdit(true);
+    };
+    activeTextEdit = { el, origText, origCe, origOutline, origBg, onKey, onBlur };
+    el.addEventListener('keydown', onKey, true);
+    el.addEventListener('blur', onBlur, true);
+    setHudPhase('text-editing');
+    el.focus();
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const sel = window.getSelection();
+      if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+    } catch (_) {}
+    return true;
+  };
+
+  const setInteractHeld = (held) => {
+    const next = !!held;
+    if (interactHeld === next) return;
+    interactHeld = next;
+    setAnnotateCursorActive(inspectActive && !interactHeld);
+    if (frameRingSvg) frameRingSvg.classList.toggle('dimmed', interactHeld);
+    if (interactHeld) {
+      if (hoverBoxEl) hoverBoxEl.style.display = 'none';
+      if (cursorPillEl) cursorPillEl.style.display = 'none';
+      setHudPhase('interactive');
+    } else if (inspectActive) {
+      setHudPhase(popoverEl ? (activeSelectedEl ? 'element-selected' : 'region-selected') : 'idle');
+    }
+  };
+
   const onPointerDown = (ev) => {
-    if (!inspectActive || ev.button !== 0) return;
+    if (!inspectActive || interactHeld || ev.button !== 0) return;
     if (typeof ev.composedPath === 'function') {
       const path = ev.composedPath();
       if (path.includes(overlayHost) || path.includes(pinsHost)) return;
+      if (activeTextEdit && path.includes(activeTextEdit.el)) return;
+    }
+    if (activeTextEdit) {
+      finishInlineTextEdit(true);
     }
     ev.preventDefault();
     ev.stopPropagation();
-    dragStart = { x: ev.clientX, y: ev.clientY };
+    dragStart = { x: ev.clientX, y: ev.clientY, shiftKey: !!ev.shiftKey };
     dragMoved = false;
     dragRect = null;
   };
 
   const onMove = (ev) => {
-    if (!inspectActive) return;
+    if (!inspectActive || interactHeld) return;
     lastPointerX = ev.clientX;
     lastPointerY = ev.clientY;
     if (rulersActive && guideH && guideV) {
@@ -3325,6 +3736,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
         dragMoved = true;
         if (hoverBoxEl) hoverBoxEl.style.display = 'none';
         if (cursorPillEl) cursorPillEl.style.display = 'none';
+        setHudPhase('region-drawing');
       }
       if (dragMoved && marqueeEl && marqueeSizeEl) {
         const left = Math.min(dragStart.x, ev.clientX);
@@ -3355,7 +3767,8 @@ pub const BRIDGE_INIT_JS: &str = r#"
     const h = Math.round(rect.height);
     const selector = `${REGION_PREFIX}${docX},${docY},${w},${h}`;
     const nextIdx = activePins.length + 1;
-    setInspectMode(false);
+    const hue = hueForSelector(selector);
+    spawnClickRipple(rect.left + w / 2, rect.top + h / 2, hue.hex);
     post({
       kind: 'element_picked',
       url: safeWellFormed(location.href || ''),
@@ -3368,43 +3781,78 @@ pub const BRIDGE_INIT_JS: &str = r#"
       bounds_summary: `x=${Math.round(rect.left)}, y=${Math.round(rect.top)}, w=${w}px, h=${h}px (page ${docX},${docY})`,
       computed_styles: 'selection: marquee-region'
     });
-    openGrokNotePill({
+    const pinObj = {
       index: nextIdx,
       selector,
       tag: `region ${w}×${h}`,
       component: '',
       note: ''
-    }, null);
+    };
+    activePins.push(pinObj);
+    openGrokNotePill(pinObj, null);
+    setHudPhase('region-selected');
   };
 
-  const finalizeElementPick = (el) => {
-    setInspectMode(false);
+  const finalizeElementPick = (el, clientX, clientY, shiftKey) => {
     if (!el || el.nodeType !== 1) return;
+    const now = Date.now();
+    if (!shiftKey && lastPickEl === el && (now - lastPickAt) < 360 && isInlineTextEditable(el)) {
+      lastPickAt = 0;
+      lastPickEl = null;
+      if (startInlineTextEdit(el)) return;
+    }
+    lastPickAt = now;
+    lastPickEl = el;
     const payload = buildElementPayload(el);
+    const hue = hueForSelector(payload.selector);
+    spawnClickRipple(clientX, clientY, hue.hex);
     const existingPin = activePins.find((p) => p.selector === payload.selector);
     const nextIdx = existingPin ? existingPin.index : (activePins.length + 1);
+    if (shiftKey) {
+      batchMode = true;
+    }
+    if (!existingPin) {
+      activePins.push({
+        index: nextIdx,
+        selector: payload.selector,
+        tag: payload.tag_name,
+        component: payload.component_name,
+        note: ''
+      });
+    }
     post({
       kind: 'element_picked',
       url: safeWellFormed(location.href || ''),
       title: safeWellFormed(document.title || ''),
       ...payload
     });
-    openGrokNotePill({
-      index: nextIdx,
-      selector: payload.selector,
-      tag: payload.tag_name,
-      component: payload.component_name,
-      note: existingPin ? (existingPin.note || '') : ''
-    }, el);
+    if (shiftKey) {
+      // Multi-select mode: pin immediately with badge pop & keep picking smoothly!
+      closePopover();
+      renderPinsNow();
+      setHudPhase('idle');
+    } else {
+      if (hoverBoxEl) hoverBoxEl.style.display = 'none';
+      if (cursorPillEl) cursorPillEl.style.display = 'none';
+      openGrokNotePill({
+        index: nextIdx,
+        selector: payload.selector,
+        tag: payload.tag_name,
+        component: payload.component_name,
+        note: existingPin ? (existingPin.note || '') : ''
+      }, el);
+      setHudPhase('element-selected');
+    }
   };
 
   const onPointerUp = (ev) => {
-    if (!inspectActive || !dragStart) return;
+    if (!inspectActive || interactHeld || !dragStart) return;
     ev.preventDefault();
     ev.stopPropagation();
     ev.stopImmediatePropagation();
     const wasDrag = dragMoved && dragRect && dragRect.width >= 8 && dragRect.height >= 8;
     const pickedRegion = dragRect;
+    const shiftKey = !!dragStart.shiftKey || !!ev.shiftKey;
     dragStart = null;
     dragMoved = false;
     dragRect = null;
@@ -3414,15 +3862,16 @@ pub const BRIDGE_INIT_JS: &str = r#"
       finalizeRegionPick(pickedRegion);
     } else {
       const el = hoveredEl || resolveDeepTarget(ev) || ev.target;
-      finalizeElementPick(el);
+      finalizeElementPick(el, ev.clientX, ev.clientY, shiftKey);
     }
   };
 
-  const onClickSuppress = (ev) => {
-    if (!inspectActive) return;
+  const onMouseSuppress = (ev) => {
+    if (!inspectActive || interactHeld) return;
     if (typeof ev.composedPath === 'function') {
       const path = ev.composedPath();
       if (path.includes(overlayHost) || path.includes(pinsHost)) return;
+      if (activeTextEdit && path.includes(activeTextEdit.el)) return;
     }
     ev.preventDefault();
     ev.stopPropagation();
@@ -3431,20 +3880,70 @@ pub const BRIDGE_INIT_JS: &str = r#"
 
   const onKeyDown = (ev) => {
     if (!inspectActive) return;
+    if (activeTextEdit) return;
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
+      if (dragStart) {
+        dragStart = null;
+        dragMoved = false;
+        dragRect = null;
+        if (marqueeEl) marqueeEl.style.display = 'none';
+        if (marqueeSizeEl) marqueeSizeEl.style.display = 'none';
+        setHudPhase('idle');
+        return;
+      }
+      if (popoverEl) {
+        closePopover();
+        setHudPhase('idle');
+        renderPinsNow();
+        return;
+      }
       setInspectMode(false);
       post({ kind: 'inspect_cancelled' });
+      return;
+    }
+    if ((ev.code === 'Space' || ev.key === ' ') && !popoverEl && !ev.repeat) {
+      const ae = document.activeElement;
+      const inInput = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable);
+      if (!inInput) {
+        ev.preventDefault();
+        setInteractHeld(true);
+      }
+    }
+  };
+
+  const onKeyUp = (ev) => {
+    if (!inspectActive) return;
+    if (interactHeld && (ev.code === 'Space' || ev.key === ' ')) {
+      ev.preventDefault();
+      setInteractHeld(false);
+    }
+  };
+
+  const onWindowBlur = () => {
+    if (interactHeld) setInteractHeld(false);
+  };
+
+  const onOverlayResize = () => {
+    updateFrameRingGeometry();
+    if (rulersActive && overlayRoot) {
+      const rTop = overlayRoot.querySelector('.ruler-top');
+      const rLeft = overlayRoot.querySelector('.ruler-left');
+      if (rTop) buildRulerNumbers(rTop, true);
+      if (rLeft) buildRulerNumbers(rLeft, false);
     }
   };
 
   const setInspectMode = function(active) {
     inspectActive = !!active;
     if (inspectActive) {
+      finishInlineTextEdit(false);
       closePopover();
       hideHoverCard();
+      interactHeld = false;
       ensureOverlay();
+      setHudPhase('idle');
       if (hudEl) {
         const inv = uiInverseScale();
         hudEl.style.transform = `translateX(-50%) scale(${inv})`;
@@ -3453,16 +3952,27 @@ pub const BRIDGE_INIT_JS: &str = r#"
       window.addEventListener('pointerdown', onPointerDown, true);
       window.addEventListener('pointermove', onMove, true);
       window.addEventListener('pointerup', onPointerUp, true);
-      window.addEventListener('click', onClickSuppress, true);
+      window.addEventListener('mousedown', onMouseSuppress, true);
+      window.addEventListener('mouseup', onMouseSuppress, true);
+      window.addEventListener('click', onMouseSuppress, true);
       window.addEventListener('keydown', onKeyDown, true);
+      window.addEventListener('keyup', onKeyUp, true);
+      window.addEventListener('blur', onWindowBlur, true);
+      window.addEventListener('resize', onOverlayResize, { passive: true });
       renderPinsNow();
     } else {
+      finishInlineTextEdit(false);
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('pointermove', onMove, true);
       window.removeEventListener('pointerup', onPointerUp, true);
-      window.removeEventListener('click', onClickSuppress, true);
+      window.removeEventListener('mousedown', onMouseSuppress, true);
+      window.removeEventListener('mouseup', onMouseSuppress, true);
+      window.removeEventListener('click', onMouseSuppress, true);
       window.removeEventListener('keydown', onKeyDown, true);
-      teardownOverlay();
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onWindowBlur, true);
+      window.removeEventListener('resize', onOverlayResize);
+      teardownOverlay(true);
       renderPinsNow();
     }
     return inspectActive;

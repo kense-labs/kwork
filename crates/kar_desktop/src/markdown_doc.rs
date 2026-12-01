@@ -504,7 +504,7 @@ impl MarkdownDocView {
                 .px(px(6.5))
                 .radius(R_SM)
                 .font_features(tnum_features())
-                .text_size(px(11.5))
+                .text_size(s.font_size(FS_META))
                 .font_weight(FontWeight::SEMIBOLD)
                 .ink(s.text, s.ink)
                 .tip(tip)

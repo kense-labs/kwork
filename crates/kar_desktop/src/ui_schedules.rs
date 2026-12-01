@@ -266,14 +266,15 @@ impl KarWorkbench {
             },
         );
 
+        let pad_x = if avail_w < 600. { 14. } else { 22. };
         let mut page = crate::ui_primitives::workspace_page()
-            .max_w(px(1020.))
-            .px(px(if avail_w < 600. { 14. } else { 22. }))
-            .pt(px(14.))
+            .max_w(px(1040.))
+            .px(px(pad_x))
+            .pt(px(12.))
             .pb(px(28.))
-            .gap(px(14.));
+            .gap(px(12.));
 
-        // Top tabs + compact inline telemetry
+        // Fixed top tabs + compact inline telemetry (zero jump across all 4 tabs!)
         let repo_label = self
             .github_issue_sheet
             .detected_workspace_repo
@@ -285,49 +286,58 @@ impl KarWorkbench {
                     .unwrap_or("workspace")
                     .to_owned()
             });
-        page = page.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .child(stage_tabs)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(px(R_PILL))
-                                .bg(s.tray)
-                                .border_1()
-                                .border_color(s.line_soft)
-                                .font_family(mono_font(cx))
-                                .text_size(s.font_size(FS_TAG))
-                                .text_color(s.muted)
-                                .child(repo_label),
-                        )
-                        .child(
-                            div()
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(px(R_PILL))
-                                .bg(s.pro.green_soft)
-                                .font_features(tnum_features())
-                                .text_size(s.font_size(FS_TAG))
-                                .text_color(s.pro.green_ink)
-                                .child(match loc {
-                                    UiLocale::Zh => format!("{enabled_cnt} 项已启用"),
-                                    UiLocale::En => format!("{enabled_cnt} active"),
-                                }),
-                        ),
-                ),
-        );
+        let top_band = div()
+            .w_full()
+            .flex_none()
+            .border_b_1()
+            .border_color(s.line_soft)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(1040.))
+                    .mx_auto()
+                    .px(px(pad_x))
+                    .py(px(10.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(stage_tabs)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(R_PILL))
+                                    .bg(s.tray)
+                                    .border_1()
+                                    .border_color(s.line_soft)
+                                    .font_family(mono_font(cx))
+                                    .text_size(s.font_size(FS_TAG))
+                                    .text_color(s.muted)
+                                    .child(repo_label),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(R_PILL))
+                                    .bg(s.pro.green_soft)
+                                    .font_features(tnum_features())
+                                    .text_size(s.font_size(FS_TAG))
+                                    .text_color(s.pro.green_ink)
+                                    .child(match loc {
+                                        UiLocale::Zh => format!("{enabled_cnt} 项已启用"),
+                                        UiLocale::En => format!("{enabled_cnt} active"),
+                                    }),
+                            ),
+                    ),
+            );
 
         if let Some(form) = creator_el {
             page = page.child(form);
@@ -694,6 +704,7 @@ impl KarWorkbench {
             .flex()
             .flex_col()
             .child(toolbar)
+            .child(top_band)
             .child(
                 div()
                     .id("automations-stage-scroll")

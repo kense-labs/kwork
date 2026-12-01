@@ -210,7 +210,7 @@ impl GitHubWorkState {
             );
             let mut ed = Editor::new(ph, InputMode::Single, window, cx);
             ed.set_placeholder(ph);
-            ed.font_size = FS_META;
+            ed.font_size = FS_CONTROL;
             if !detected.is_empty() {
                 ed.set_value(detected.clone(), window, cx);
             }
@@ -223,7 +223,7 @@ impl GitHubWorkState {
             );
             let mut ed = Editor::new(ph, InputMode::Single, window, cx);
             ed.set_placeholder(ph);
-            ed.font_size = FS_META;
+            ed.font_size = FS_CONTROL;
             ed
         });
         let issue_comment_editor = cx.new(|cx| {
@@ -257,7 +257,7 @@ impl GitHubWorkState {
             );
             let mut ed = Editor::new(ph, InputMode::Single, window, cx);
             ed.set_placeholder(ph);
-            ed.font_size = FS_META;
+            ed.font_size = FS_CONTROL;
             ed
         });
         let pr_comment_editor = cx.new(|cx| {
@@ -1069,10 +1069,11 @@ impl KarWorkbench {
                 .gap(px(4.))
                 .child({
                     let focus_ed = ed.clone();
+                    let submit_ed = ed.clone();
                     div()
                         .id("gh-repo-editor-wrap")
-                        .w(px(210.))
-                        .h(px(CTRL_SM_H))
+                        .w(px(224.))
+                        .h(px(crate::ui_primitives::CTRL_H))
                         .px(px(8.))
                         .rounded(px(R_CTRL))
                         .bg(s.tray)
@@ -1083,7 +1084,26 @@ impl KarWorkbench {
                         .on_click(cx.listener(move |_, _, win, cx| {
                             focus_ed.update(cx, |e, cx| e.focus(win, cx));
                         }))
-                        .child(div().flex_1().min_w_0().h(px(18.)).child(ed.clone()))
+                        .on_key_down(cx.listener(move |wb, ev: &KeyDownEvent, _, cx| {
+                            if ev.keystroke.key == "enter" {
+                                let next = submit_ed.read(cx).value().trim().to_owned();
+                                wb.github_work.repo_slug = next;
+                                wb.github_work.repo_editing = false;
+                                wb.github_work.selected_issue_number = None;
+                                wb.github_work.selected_pr_number = None;
+                                if is_issues {
+                                    wb.refresh_github_issues_stage(cx);
+                                } else {
+                                    wb.refresh_github_prs_stage(cx);
+                                }
+                                cx.stop_propagation();
+                            } else if ev.keystroke.key == "escape" {
+                                wb.github_work.repo_editing = false;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(div().flex_1().min_w_0().h(px(20.)).child(ed.clone()))
                 })
                 .child(
                     soft_button_sm("gh-repo-apply", loc.pick("切换", "Apply"), s).on_press(
@@ -1374,7 +1394,7 @@ impl KarWorkbench {
                         focus_ed.update(cx, |e, cx| e.focus(win, cx));
                     }))
                     .child(pro_icon(ProIcon::Search, 13., s.faint))
-                    .child(div().flex_1().min_w_0().h(px(19.)).child(search_ed))
+                    .child(div().flex_1().min_w_0().h(px(20.)).child(search_ed))
             });
 
         if let Some(ref err) = self.github_work.issues_error {
@@ -1931,7 +1951,7 @@ impl KarWorkbench {
                         focus_ed.update(cx, |e, cx| e.focus(win, cx));
                     }))
                     .child(pro_icon(ProIcon::Search, 13., s.faint))
-                    .child(div().flex_1().min_w_0().h(px(19.)).child(search_ed))
+                    .child(div().flex_1().min_w_0().h(px(20.)).child(search_ed))
             });
 
         if let Some(ref err) = self.github_work.pulls_error {

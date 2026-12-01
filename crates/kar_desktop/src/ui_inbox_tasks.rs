@@ -178,8 +178,9 @@ impl KarWorkbench {
         let controls = div()
             .w_full()
             .flex()
+            .items_center()
             .gap(px(12.))
-            .when(avail_w < 720., |d| d.flex_col())
+            .when(avail_w < 720., |d| d.flex_col().items_start())
             .child(self.collection_search_field(self.inbox_search.clone(), &s, cx))
             .child(filters);
         content = content.child(controls);

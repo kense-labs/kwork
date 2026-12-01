@@ -243,6 +243,10 @@ fn parse_cli() -> CliOptions {
             "--open-plugins" => {
                 wb.open_plugins = true;
             }
+            "--open-plugins-installed" => {
+                wb.open_plugins = true;
+                wb.open_plugins_installed = true;
+            }
             "--open-issues" => {
                 wb.open_issues = true;
             }

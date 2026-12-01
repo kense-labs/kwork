@@ -6040,17 +6040,24 @@ impl KarWorkbench {
                     selector,
                     note,
                 } => {
-                    if !selector.is_empty()
-                        && let Some(tab) = self.browser.tab_by_id_mut(tab_id)
-                        && let Some(pos) =
-                            tab.annotations.iter().position(|a| a.selector == selector)
-                    {
-                        tab.annotations[pos].note = note;
-                        tab.selected_annotation_idx = Some(pos);
-                        tab.sync_pins_to_webview();
+                    if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
+                        if !selector.is_empty()
+                            && let Some(pos) =
+                                tab.annotations.iter().position(|a| a.selector == selector)
+                        {
+                            tab.annotations[pos].note = note;
+                            tab.selected_annotation_idx = Some(pos);
+                            tab.sync_pins_to_webview();
+                        }
+                        if submit_immediately && tab.inspect_mode {
+                            tab.inspect_mode = false;
+                            if let Some(ref wv) = tab.webview {
+                                wv.set_inspect_mode(false);
+                            }
+                        }
                     }
                     self.send_browser_annotations_to_chat(submit_immediately, window, cx);
-                    false
+                    true
                 }
                 BrowserIpcEvent::ScrollTopState { .. } => false,
                 BrowserIpcEvent::CorruptedStream { url } => {
@@ -6110,7 +6117,6 @@ impl KarWorkbench {
                     let mut composed_target = None;
                     let mut selected_note = String::new();
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
-                        tab.inspect_mode = false;
                         if let Some(existing_idx) =
                             tab.annotations.iter().position(|a| a.selector == selector)
                         {
@@ -7309,8 +7315,8 @@ impl KarWorkbench {
                         .rounded(px(3.))
                         .bg(s.pro.accent_info.opacity(0.14))
                         .font_family(mono_font(cx))
-                        .text_size(px(9.))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(s.font_size(FS_TAG))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(s.pro.accent_info)
                         .child("FILE"),
                 )
@@ -7417,7 +7423,7 @@ impl KarWorkbench {
             .when(show_annotate_label, |b| {
                 b.child(
                     div()
-                        .text_size(s.font_size(FS_META))
+                        .text_size(s.font_size(FS_CONTROL))
                         .text_color(inspect_color)
                         .child(loc.pick("批注", "Annotate")),
                 )
@@ -7425,13 +7431,13 @@ impl KarWorkbench {
             .when(ann_count > 0, |b| {
                 b.child(
                     div()
-                        .px(px(4.5))
+                        .px(px(5.))
                         .py(px(0.5))
                         .rounded(px(R_PILL))
                         .bg(annotate_blue.opacity(0.16))
                         .font_features(tnum_features())
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(s.font_size(FS_TAG))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(annotate_blue)
                         .child(ann_count.to_string()),
                 )
@@ -7489,7 +7495,7 @@ impl KarWorkbench {
                             b.child(
                                 div()
                                     .font_features(tnum_features())
-                                    .text_size(px(10.5))
+                                    .text_size(s.font_size(FS_TAG))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(vp_color)
                                     .child(vp_label),
@@ -7739,7 +7745,7 @@ impl KarWorkbench {
                             r.child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(10.5))
+                                    .text_size(s.font_size(FS_TAG))
                                     .text_color(s.faint)
                                     .child("↵"),
                             )
@@ -8405,7 +8411,7 @@ impl KarWorkbench {
                         div()
                             .font_family(mono_font(cx))
                             .font_features(tnum_features())
-                            .text_size(px(10.5))
+                            .text_size(s.font_size(FS_TAG))
                             .text_color(s.muted)
                             .child(format!(
                                 "{} · {}×{} ({pct}%)",
@@ -8453,7 +8459,7 @@ impl KarWorkbench {
                                 Tactile::ghost("browser-bezel-autofit", s)
                                     .h(px(20.))
                                     .px(px(5.))
-                                    .text_size(px(10.5))
+                                    .text_size(s.font_size(FS_TAG))
                                     .text_color(s.pro.accent_info)
                                     .tip_above(loc.pick("恢复流式 1:1", "Fluid 1:1"))
                                     .child(loc.pick("流式 1:1 ×", "1:1 ×"))
@@ -8759,7 +8765,7 @@ impl KarWorkbench {
                                 div()
                                     .truncate()
                                     .font_family(mono_font(cx))
-                                    .text_size(px(10.))
+                                    .text_size(s.font_size(FS_TAG))
                                     .text_color(s.muted)
                                     .child(host),
                             ),
@@ -8867,7 +8873,7 @@ impl KarWorkbench {
                                                 .max_w(px(160.))
                                                 .truncate()
                                                 .font_family(mono_font(cx))
-                                                .text_size(px(10.5))
+                                                .text_size(s.font_size(FS_TAG))
                                                 .text_color(s.faint)
                                                 .child(host_lbl),
                                         )
@@ -8974,8 +8980,8 @@ impl KarWorkbench {
                             s.pro.amber_soft
                         })
                         .font_features(tnum_features())
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(s.font_size(FS_TAG))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if err_cnt > 0 {
                             s.pro.red_ink
                         } else {
@@ -9001,8 +9007,8 @@ impl KarWorkbench {
                             s.soft
                         })
                         .font_features(tnum_features())
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(s.font_size(FS_TAG))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if fail_net_cnt > 0 {
                             s.pro.red_ink
                         } else {
@@ -9418,8 +9424,8 @@ impl KarWorkbench {
                                             .px(px(4.))
                                             .rounded(px(3.))
                                             .bg(s.soft)
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_size(px(9.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(s.font_size(FS_TAG))
                                             .text_color(fg)
                                             .child(b),
                                     )
@@ -9458,7 +9464,7 @@ impl KarWorkbench {
             .child(
                 div()
                     .font_family(mono_font(cx))
-                    .text_size(px(11.))
+                    .text_size(s.font_size(FS_TAG))
                     .font_weight(FontWeight::BOLD)
                     .text_color(s.pro.accent_info)
                     .child("›"),

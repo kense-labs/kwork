@@ -716,7 +716,7 @@ pub(super) fn branch_header(
         .gap(px(6.))
         .ink(s.muted, s.ink)
         .child(pro_icon(ProIcon::GitBranch, ICON_SM, s.muted))
-        .child(div().min_w_0().truncate().text_size(s.font_size(FS_UI)).child(if show_path {
+        .child(div().min_w_0().truncate().text_size(s.font_size(FS_CONTROL)).child(if show_path {
             caption.into_any_element()
         } else {
             crate::ui_motion::overflow_label("subagent-name", caption).into_any_element()

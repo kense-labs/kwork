@@ -236,6 +236,7 @@ impl RenderOnce for SelectionStrip {
                 .gap(px(5.))
                 .text_size(s.font_size(FS_CONTROL))
                 .line_height(s.line_height(LH_CONTROL))
+                .font_features(tnum_features())
                 .font_weight(FontWeight::MEDIUM)
                 .ink(if item.selected { s.ink } else { s.muted }, s.ink)
                 .child(

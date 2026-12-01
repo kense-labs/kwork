@@ -20,9 +20,12 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     kar_bridge::KarCommand,
-    studio_hub::{InventoryTab, WorkspaceInventorySnapshot},
+    studio_hub::{
+        InventoryTab, WorkspaceInventorySnapshot, localized_skill_presentation,
+        localized_tool_presentation,
+    },
     ui_motion::{
-        Tactile, icon_button_sm,
+        Tactile, icon_button_sm, primary_button_sm,
         selection::{Group, SelectionStrip},
         soft_button_sm, text_button_sm,
     },
@@ -1244,18 +1247,23 @@ impl KarWorkbench {
         let installed_id_refs: HashSet<&str> =
             installed_ids_owned.iter().map(String::as_str).collect();
 
-        let installed_total = self
-            .workspace_inventory
-            .skills
-            .len()
-            .max(installed_ids_owned.len());
+        let mut installed_slugs_union: HashSet<String> = all_plugins
+            .iter()
+            .filter(|p| installed_ids_owned.contains(&p.id))
+            .map(|p| p.slug.to_ascii_lowercase())
+            .collect();
+        for sk in &self.workspace_inventory.skills {
+            installed_slugs_union.insert(sk.name.to_ascii_lowercase());
+        }
+        let installed_total =
+            installed_slugs_union.len() + self.workspace_inventory.mcp_servers.len();
         let mcp_total = all_plugins
             .iter()
-            .filter(|p| p.kind == PluginKind::McpServer)
+            .filter(|p| p.kind == PluginKind::McpServer || p.mcp_count > 0)
             .count();
         let skills_total = all_plugins
             .iter()
-            .filter(|p| p.kind == PluginKind::Skill)
+            .filter(|p| p.skills_count > 0)
             .count();
 
         let toolbar_actions = div()
@@ -1356,10 +1364,8 @@ impl KarWorkbench {
                 wb.plugin_marketplace.tab = tab;
                 wb.plugin_marketplace.selected_plugin_id = None;
                 wb.plugin_marketplace.visible_limit = INITIAL_VISIBLE_PAGE_SIZE;
-                match tab {
-                    PluginStageTab::Installed => wb.active_inventory_tab = InventoryTab::Skills,
-                    PluginStageTab::Mcp => wb.active_inventory_tab = InventoryTab::McpServers,
-                    _ => {}
+                if tab == PluginStageTab::Installed {
+                    wb.active_inventory_tab = InventoryTab::All;
                 }
                 cx.notify();
             },
@@ -1453,61 +1459,72 @@ impl KarWorkbench {
                 )
         });
 
-        let body: AnyElement = match self.plugin_marketplace.tab {
-            PluginStageTab::Installed => div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px(px(if avail_w < 600. { 14. } else { 22. }))
-                        .pt(px(12.))
-                        .pb(px(4.))
-                        .flex_none()
-                        .child(stage_tabs),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(self.render_skills_mcp_panel(&s, window, cx)),
-                )
-                .into_any_element(),
+        let pad_x = if avail_w < 600. { 14. } else { 22. };
+        let query = self
+            .plugin_marketplace
+            .search_editor
+            .read(cx)
+            .value()
+            .to_owned();
+        let query_lower = query.trim().to_lowercase();
+        let selected_plugin = self
+            .plugin_marketplace
+            .selected_plugin_id
+            .as_deref()
+            .and_then(|id| all_plugins.iter().find(|p| p.id == id))
+            .cloned();
 
-            PluginStageTab::Explore
-            | PluginStageTab::Mcp
-            | PluginStageTab::Skills
-            | PluginStageTab::RulesCommands => {
-                let query = self
-                    .plugin_marketplace
-                    .search_editor
-                    .read(cx)
-                    .value()
-                    .to_owned();
-                let selected_plugin = self
-                    .plugin_marketplace
-                    .selected_plugin_id
-                    .as_deref()
-                    .and_then(|id| all_plugins.iter().find(|p| p.id == id))
-                    .cloned();
-
-                let mut page = crate::ui_primitives::workspace_page()
+        // Persistent, non-scrolling top band so switching between Marketplace, Installed,
+        // MCP, Skills, Rules & Commands, and Detail View has 0.0px horizontal or vertical jump.
+        let top_band = div()
+            .w_full()
+            .flex_none()
+            .border_b_1()
+            .border_color(s.line_soft)
+            .child(
+                div()
+                    .w_full()
                     .max_w(px(1040.))
-                    .px(px(if avail_w < 600. { 14. } else { 22. }))
-                    .pt(px(14.))
-                    .pb(px(28.))
-                    .gap(px(12.));
+                    .mx_auto()
+                    .px(px(pad_x))
+                    .py(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .when(avail_w < 760., |d| d.flex_col().items_start())
+                            .child(stage_tabs)
+                            .child(self.collection_search_field(
+                                self.plugin_marketplace.search_editor.clone(),
+                                &s,
+                                cx,
+                            )),
+                    )
+                    .when_some(add_source_drawer, |d, dr| d.child(dr)),
+            );
 
-                if let Some(plugin) = selected_plugin {
-                    // ── Full Grok Build Plugin Detail View ─────────────────────────
-                    let installed = installed_ids_owned.contains(&plugin.id);
-                    let scope = self.plugin_marketplace.install_scope;
-                    let install_dir_preview = match scope {
-                        PluginInstallScope::User => {
-                            format!("~/.agents/skills/{}/SKILL.md", plugin.slug)
-                        }
-                        PluginInstallScope::Project => {
+        let mut page = crate::ui_primitives::workspace_page()
+            .max_w(px(1040.))
+            .px(px(pad_x))
+            .pt(px(12.))
+            .pb(px(28.))
+            .gap(px(12.));
+
+        if let Some(plugin) = selected_plugin {
+            // ── Full Grok Build Plugin Detail View ─────────────────────────
+            let installed = installed_ids_owned.contains(&plugin.id);
+            let scope = self.plugin_marketplace.install_scope;
+            let install_dir_preview = match scope {
+                PluginInstallScope::User => {
+                    format!("~/.agents/skills/{}/SKILL.md", plugin.slug)
+                }
+                PluginInstallScope::Project => {
                             format!("{}/.agents/skills/{}/SKILL.md", ws_dir.display(), plugin.slug)
                         }
                     };
@@ -1786,92 +1803,720 @@ impl KarWorkbench {
                                         }),
                                 ),
                         );
-                } else {
-                    // ── Main Grok Build Marketplace Grid View ──────────────────────
-                    let tab_filtered: Vec<MarketplacePlugin> = all_plugins
-                        .iter()
-                        .filter(|p| match self.plugin_marketplace.tab {
-                            PluginStageTab::Mcp => p.kind == PluginKind::McpServer || p.mcp_count > 0,
-                            PluginStageTab::Skills => p.skills_count > 0,
-                            PluginStageTab::RulesCommands => {
-                                p.hooks_count > 0
-                                    || p.commands_count > 0
-                                    || p.agents_count > 0
-                                    || p.keywords.iter().any(|k| {
-                                        let kl = k.to_ascii_lowercase();
-                                        kl.contains("instruction")
-                                            || kl.contains("rule")
-                                            || kl.contains("hook")
-                                            || kl.contains("command")
-                                    })
-                            }
-                            _ => true,
+        } else if self.plugin_marketplace.tab == PluginStageTab::Installed {
+            // ── Unified Zero-Jump Installed View (same 1040px grid & typography) ──
+            let inv = &self.workspace_inventory;
+            let cols = if avail_w < 700. { 1 } else { 2 };
+
+            let installed_plugins: Vec<&MarketplacePlugin> = all_plugins
+                .iter()
+                .filter(|p| {
+                    installed_ids_owned.contains(&p.id)
+                        && (query_lower.is_empty()
+                            || p.display_name(loc).to_lowercase().contains(&query_lower)
+                            || p.slug.to_lowercase().contains(&query_lower)
+                            || p.publisher.to_lowercase().contains(&query_lower)
+                            || p.display_description(loc).to_lowercase().contains(&query_lower))
+                })
+                .collect();
+            let installed_plugin_slugs: HashSet<String> = installed_plugins
+                .iter()
+                .map(|p| p.slug.to_ascii_lowercase())
+                .collect();
+
+            let local_skills: Vec<_> = inv
+                .skills
+                .iter()
+                .filter(|sk| {
+                    !installed_plugin_slugs.contains(&sk.name.to_ascii_lowercase())
+                        && (query_lower.is_empty() || {
+                            let (zt, zd) = localized_skill_presentation(&sk.name, &sk.description, loc);
+                            sk.name.to_lowercase().contains(&query_lower)
+                                || sk.description.to_lowercase().contains(&query_lower)
+                                || zt.to_lowercase().contains(&query_lower)
+                                || zd.to_lowercase().contains(&query_lower)
                         })
-                        .cloned()
-                        .collect();
+                })
+                .cloned()
+                .collect();
 
-                    let filtered = filter_and_sort_plugins(
-                        &tab_filtered,
-                        self.plugin_marketplace.category,
-                        self.plugin_marketplace.source_filter,
-                        self.plugin_marketplace.sort_order,
-                        &query,
-                        &installed_id_refs,
-                    );
-                    let total_matches = filtered.len();
-                    let visible_cap = if !query.trim().is_empty() {
-                        total_matches.min(80)
-                    } else {
-                        self.plugin_marketplace.visible_limit.min(total_matches)
-                    };
+            let local_mcps: Vec<_> = inv
+                .mcp_servers
+                .iter()
+                .filter(|m| {
+                    query_lower.is_empty()
+                        || m.name.to_lowercase().contains(&query_lower)
+                        || m.id.to_lowercase().contains(&query_lower)
+                })
+                .cloned()
+                .collect();
 
-                    // Row 1: Tabs + Search
-                    page = page.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .when(avail_w < 760., |d| d.flex_col().items_start())
-                            .child(stage_tabs)
-                            .child(self.collection_search_field(
-                                self.plugin_marketplace.search_editor.clone(),
-                                &s,
-                                cx,
-                            )),
-                    );
+            let local_cmds: Vec<_> = inv
+                .commands
+                .iter()
+                .filter(|c| {
+                    query_lower.is_empty()
+                        || c.name.to_lowercase().contains(&query_lower)
+                        || c.description.to_lowercase().contains(&query_lower)
+                })
+                .cloned()
+                .collect();
 
-                    if let Some(drawer) = add_source_drawer {
-                        page = page.child(drawer);
+            let local_tools: Vec<_> = inv
+                .tools
+                .iter()
+                .filter(|t| {
+                    query_lower.is_empty() || {
+                        let (zt, zd) = localized_tool_presentation(&t.name, &t.description, loc);
+                        t.name.to_lowercase().contains(&query_lower)
+                            || t.description.to_lowercase().contains(&query_lower)
+                            || t.server_id.to_lowercase().contains(&query_lower)
+                            || zt.to_lowercase().contains(&query_lower)
+                            || zd.to_lowercase().contains(&query_lower)
                     }
+                })
+                .cloned()
+                .collect();
 
-                    // Row 2: Grok Build Category Pills
-                    let mut cat_row = div().w_full().flex().flex_wrap().items_center().gap(px(5.));
-                    for cat in PluginCategory::ALL {
-                        let active = self.plugin_marketplace.category == cat;
-                        cat_row = cat_row.child(
-                            Tactile::soft(SharedString::from(format!("plugin-cat-{cat:?}")), &s)
-                                .h(px(24.))
-                                .px(px(9.))
-                                .radius(R_PILL)
-                                .lit(active)
-                                .text_size(s.font_size(FS_TAG))
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .ink(if active { s.ink } else { s.muted }, s.ink)
-                                .child(cat.label(loc))
-                                .on_press(cx, move |wb, _, cx| {
-                                    wb.plugin_marketplace.category = cat;
-                                    wb.plugin_marketplace.visible_limit = INITIAL_VISIBLE_PAGE_SIZE;
-                                    cx.notify();
-                                }),
+            let mut sub_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .pb(px(4.))
+                .border_b_1()
+                .border_color(s.line_soft);
+            let mut sub_pills = div().flex().flex_wrap().items_center().gap(px(5.));
+            for tab in InventoryTab::ALL {
+                let active = self.active_inventory_tab == tab;
+                let (en, cnt) = match tab {
+                    InventoryTab::All => (
+                        "All",
+                        installed_plugins.len() + local_skills.len() + local_mcps.len() + local_cmds.len() + local_tools.len(),
+                    ),
+                    InventoryTab::Skills => ("Skills & Plugins", installed_plugins.len() + local_skills.len()),
+                    InventoryTab::McpServers => ("MCP", local_mcps.len()),
+                    InventoryTab::Commands => ("Commands", local_cmds.len()),
+                    InventoryTab::Tools => ("Tools", local_tools.len()),
+                };
+                sub_pills = sub_pills.child(
+                    Tactile::soft(SharedString::from(format!("installed-sub-{tab:?}")), &s)
+                        .h(px(24.))
+                        .px(px(9.))
+                        .radius(R_PILL)
+                        .lit(active)
+                        .font_features(tnum_features())
+                        .text_size(s.font_size(FS_META))
+                        .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .ink(if active { s.ink } else { s.muted }, s.ink)
+                        .child(format!("{} {cnt}", loc.pick(tab.label(), en)))
+                        .on_press(cx, move |wb, _, cx| {
+                            wb.active_inventory_tab = tab;
+                            cx.notify();
+                        }),
+                );
+            }
+            sub_row = sub_row.child(sub_pills);
+            page = page.child(sub_row);
+
+            if self.agent_space_ui.skill_drawer_open {
+                page = page.child(
+                    card_box(&s)
+                        .w_full()
+                        .p(px(14.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(s.font_size(FS_UI))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(s.ink)
+                                .child(loc.pick(
+                                    "新建工作区技能（写入 .agents/skills/<slug>/SKILL.md）",
+                                    "Create Workspace Skill (.agents/skills/<slug>/SKILL.md)",
+                                )),
+                        )
+                        .child(self.agent_space_ui.skill_name_input.clone())
+                        .child(self.agent_space_ui.skill_desc_input.clone())
+                        .child(self.agent_space_ui.skill_body_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    soft_button_sm("plugins-skill-cancel", loc.pick("取消", "Cancel"), &s)
+                                        .on_press(cx, |wb, _, cx| {
+                                            wb.agent_space_ui.skill_drawer_open = false;
+                                            cx.notify();
+                                        }),
+                                )
+                                .child(
+                                    primary_button_sm("plugins-skill-save", loc.pick("保存 SKILL.md", "Save SKILL.md"), &s)
+                                        .on_press(cx, |wb, window, cx| {
+                                            let name = wb.agent_space_ui.skill_name_input.read(cx).value(cx).to_string();
+                                            let desc = wb.agent_space_ui.skill_desc_input.read(cx).value(cx).to_string();
+                                            let body = wb.agent_space_ui.skill_body_input.read(cx).value(cx).to_string();
+                                            let ws = wb.effective_workspace_dir();
+                                            wb.bridge.send(KarCommand::CompoundSkill {
+                                                issue_id: None,
+                                                workspace: ws,
+                                                name,
+                                                description: desc,
+                                                playbook_body: body,
+                                            });
+                                            wb.agent_space_ui.skill_name_input.update(cx, |f, cx| f.set_value("", window, cx));
+                                            wb.agent_space_ui.skill_desc_input.update(cx, |f, cx| f.set_value("", window, cx));
+                                            wb.agent_space_ui.skill_body_input.update(cx, |f, cx| f.set_value("", window, cx));
+                                            wb.agent_space_ui.skill_drawer_open = false;
+                                            cx.notify();
+                                        }),
+                                ),
+                        ),
+                );
+            }
+
+            let show_skills_sec = matches!(self.active_inventory_tab, InventoryTab::All | InventoryTab::Skills);
+            let show_mcp_sec = matches!(self.active_inventory_tab, InventoryTab::All | InventoryTab::McpServers);
+            let show_cmds_sec = matches!(self.active_inventory_tab, InventoryTab::All | InventoryTab::Commands);
+            let show_tools_sec = matches!(self.active_inventory_tab, InventoryTab::All | InventoryTab::Tools);
+            let mut rendered_any = false;
+
+            if show_skills_sec && !installed_plugins.is_empty() {
+                rendered_any = true;
+                let mut grid = div().w_full().flex().flex_col().gap(px(8.)).child(
+                    div()
+                        .text_size(s.font_size(FS_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.muted)
+                        .child(match loc {
+                            UiLocale::Zh => format!("已安装的插件（{}）", installed_plugins.len()),
+                            UiLocale::En => format!("Installed Plugins ({})", installed_plugins.len()),
+                        }),
+                );
+                for chunk in installed_plugins.chunks(cols) {
+                    let mut row = div().w_full().flex().gap(px(8.));
+                    for &plugin in chunk {
+                        let accent = plugin_plate_accent(&plugin.slug, &s);
+                        let pid = plugin.id.clone();
+                        let plugin_rm = plugin.clone();
+                        let comp = plugin.component_summary(loc);
+                        row = row.child(
+                            card_box(&s)
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(px(R_CARD))
+                                .hover(|st| st.bg(s.hover).border_color(s.line_strong))
+                                .flex()
+                                .items_center()
+                                .gap(px(11.))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("inst-pl-open-{}", plugin.id)))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(11.))
+                                        .on_click(cx.listener(move |wb, _, _, cx| {
+                                            wb.plugin_marketplace.selected_plugin_id = Some(pid.clone());
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .size(px(38.))
+                                                .rounded(px(10.))
+                                                .bg(accent.opacity(if s.dark { 0.15 } else { 0.11 }))
+                                                .border_1()
+                                                .border_color(accent.opacity(0.24))
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(render_plugin_plate_icon(plugin, 20., accent)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .text_size(s.font_size(FS_UI))
+                                                        .line_height(s.line_height(LH_CONTROL))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(s.ink)
+                                                        .truncate()
+                                                        .child(plugin.display_name(loc).to_owned()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(s.font_size(FS_META))
+                                                        .line_height(s.line_height(LH_META))
+                                                        .text_color(s.muted)
+                                                        .child(plugin.display_description(loc).to_owned()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(s.font_size(FS_TAG))
+                                                        .text_color(s.faint)
+                                                        .child(format!("{} · v{} · {}", plugin.publisher, plugin.version, comp)),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    Tactile::ghost(SharedString::from(format!("inst-pl-rm-{}", plugin.id)), &s)
+                                        .flex_none()
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .radius(R_PILL)
+                                        .gap(px(4.))
+                                        .fills(s.pro.green_soft, s.pro.red_soft)
+                                        .text_size(s.font_size(FS_TAG))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .ink(s.pro.green_ink, s.pro.red_ink)
+                                        .tip(loc.pick("点击卸载该插件", "Click to uninstall"))
+                                        .child(pro_icon(ProIcon::Check, 11., s.pro.green_ink))
+                                        .child(loc.pick("已安装", "Installed"))
+                                        .on_press(cx, move |wb, _, cx| {
+                                            wb.uninstall_marketplace_plugin_obj(&plugin_rm, cx);
+                                        }),
+                                ),
                         );
                     }
-                    page = page.child(cat_row);
+                    if chunk.len() < cols {
+                        row = row.child(div().flex_1());
+                    }
+                    grid = grid.child(row);
+                }
+                page = page.child(grid);
+            }
+
+            if show_skills_sec && !local_skills.is_empty() {
+                rendered_any = true;
+                let mut grid = div().w_full().flex().flex_col().gap(px(8.)).child(
+                    div()
+                        .text_size(s.font_size(FS_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.muted)
+                        .child(match loc {
+                            UiLocale::Zh => format!("本地工作区技能（{}）", local_skills.len()),
+                            UiLocale::En => format!("Local Workspace Skills ({})", local_skills.len()),
+                        }),
+                );
+                for chunk in local_skills.chunks(cols) {
+                    let mut row = div().w_full().flex().gap(px(8.));
+                    for sk in chunk {
+                        let accent = plugin_plate_accent(&sk.name, &s);
+                        let (title, desc) = localized_skill_presentation(&sk.name, &sk.description, loc);
+                        let tok = format!("${} ", sk.name);
+                        let sk_name = sk.name.clone();
+                        row = row.child(
+                            card_box(&s)
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(px(R_CARD))
+                                .hover(|st| st.bg(s.hover).border_color(s.line_strong))
+                                .flex()
+                                .items_center()
+                                .gap(px(11.))
+                                .child(
+                                    div()
+                                        .size(px(38.))
+                                        .rounded(px(10.))
+                                        .bg(accent.opacity(if s.dark { 0.15 } else { 0.11 }))
+                                        .border_1()
+                                        .border_color(accent.opacity(0.24))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(SkillCardGlyph::from_name(&sk.name).render_tile(20., accent)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .text_size(s.font_size(FS_UI))
+                                                        .line_height(s.line_height(LH_CONTROL))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(s.ink)
+                                                        .truncate()
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(5.))
+                                                        .py(px(0.5))
+                                                        .rounded(px(4.))
+                                                        .bg(s.tray)
+                                                        .font_family(mono_font(cx))
+                                                        .text_size(s.font_size(FS_TAG))
+                                                        .text_color(s.faint)
+                                                        .child(format!("${sk_name}")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(s.font_size(FS_META))
+                                                .line_height(s.line_height(LH_META))
+                                                .text_color(s.muted)
+                                                .child(desc),
+                                        ),
+                                )
+                                .child(
+                                    Tactile::soft(SharedString::from(format!("inst-sk-use-{sk_name}")), &s)
+                                        .flex_none()
+                                        .h(px(24.))
+                                        .px(px(9.))
+                                        .radius(R_PILL)
+                                        .text_size(s.font_size(FS_TAG))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .ink(s.ink, s.ink)
+                                        .child(loc.pick("在对话中使用", "Use"))
+                                        .on_press(cx, move |wb, win, cx| {
+                                            wb.insert_plugin_token_to_chat(&tok, win, cx);
+                                        }),
+                                ),
+                        );
+                    }
+                    if chunk.len() < cols {
+                        row = row.child(div().flex_1());
+                    }
+                    grid = grid.child(row);
+                }
+                page = page.child(grid);
+            }
+
+            if show_mcp_sec && !local_mcps.is_empty() {
+                rendered_any = true;
+                let mut grid = div().w_full().flex().flex_col().gap(px(8.)).child(
+                    div()
+                        .text_size(s.font_size(FS_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.muted)
+                        .child(match loc {
+                            UiLocale::Zh => format!("已连接的 MCP 服务（{}）", local_mcps.len()),
+                            UiLocale::En => format!("Connected MCP Servers ({})", local_mcps.len()),
+                        }),
+                );
+                for chunk in local_mcps.chunks(cols) {
+                    let mut row = div().w_full().flex().gap(px(8.));
+                    for srv in chunk {
+                        let accent = plugin_plate_accent(&srv.name, &s);
+                        let ok = srv.error.is_none();
+                        row = row.child(
+                            card_box(&s)
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(px(R_CARD))
+                                .flex()
+                                .items_center()
+                                .gap(px(11.))
+                                .child(
+                                    div()
+                                        .size(px(38.))
+                                        .rounded(px(10.))
+                                        .bg(accent.opacity(if s.dark { 0.15 } else { 0.11 }))
+                                        .border_1()
+                                        .border_color(accent.opacity(0.24))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(SkillCardGlyph::from_name(&srv.name).render_tile(20., accent)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(s.font_size(FS_UI))
+                                                .line_height(s.line_height(LH_CONTROL))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(s.ink)
+                                                .truncate()
+                                                .child(srv.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(s.font_size(FS_META))
+                                                .text_color(if ok { s.muted } else { s.pro.amber_ink })
+                                                .child(srv.error.clone().unwrap_or_else(|| {
+                                                    format!("{} · {} tools", srv.id, srv.tool_count)
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded(px(R_PILL))
+                                        .bg(if ok { s.pro.green_soft } else { s.pro.amber_soft })
+                                        .text_size(s.font_size(FS_TAG))
+                                        .text_color(if ok { s.pro.green_ink } else { s.pro.amber_ink })
+                                        .child(if ok { loc.pick("已连接", "Connected") } else { loc.pick("异常", "Error") }),
+                                ),
+                        );
+                    }
+                    if chunk.len() < cols {
+                        row = row.child(div().flex_1());
+                    }
+                    grid = grid.child(row);
+                }
+                page = page.child(grid);
+            }
+
+            if show_cmds_sec && !local_cmds.is_empty() {
+                rendered_any = true;
+                let mut grid = div().w_full().flex().flex_col().gap(px(8.)).child(
+                    div()
+                        .text_size(s.font_size(FS_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.muted)
+                        .child(match loc {
+                            UiLocale::Zh => format!("斜杠命令（{}）", local_cmds.len()),
+                            UiLocale::En => format!("Slash Commands ({})", local_cmds.len()),
+                        }),
+                );
+                for chunk in local_cmds.chunks(cols) {
+                    let mut row = div().w_full().flex().gap(px(8.));
+                    for cmd in chunk {
+                        let tok = format!("/{} ", cmd.name);
+                        row = row.child(
+                            card_box(&s)
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(px(R_CARD))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .font_family(mono_font(cx))
+                                                .text_size(s.font_size(FS_UI))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(s.ink)
+                                                .truncate()
+                                                .child(format!("/{}", cmd.name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(s.font_size(FS_META))
+                                                .text_color(s.muted)
+                                                .child(cmd.description.clone()),
+                                        ),
+                                )
+                                .child(
+                                    Tactile::soft(SharedString::from(format!("inst-cmd-{}", cmd.name)), &s)
+                                        .flex_none()
+                                        .h(px(24.))
+                                        .px(px(9.))
+                                        .radius(R_PILL)
+                                        .text_size(s.font_size(FS_TAG))
+                                        .ink(s.ink, s.ink)
+                                        .child(loc.pick("使用", "Run"))
+                                        .on_press(cx, move |wb, win, cx| {
+                                            wb.insert_plugin_token_to_chat(&tok, win, cx);
+                                        }),
+                                ),
+                        );
+                    }
+                    if chunk.len() < cols {
+                        row = row.child(div().flex_1());
+                    }
+                    grid = grid.child(row);
+                }
+                page = page.child(grid);
+            }
+
+            if show_tools_sec && !local_tools.is_empty() {
+                rendered_any = true;
+                let mut grid = div().w_full().flex().flex_col().gap(px(8.)).child(
+                    div()
+                        .text_size(s.font_size(FS_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.muted)
+                        .child(match loc {
+                            UiLocale::Zh => format!("可用工具（{}）", local_tools.len()),
+                            UiLocale::En => format!("Available Tools ({})", local_tools.len()),
+                        }),
+                );
+                for chunk in local_tools.chunks(cols) {
+                    let mut row = div().w_full().flex().gap(px(8.));
+                    for t in chunk {
+                        let (title, desc) = localized_tool_presentation(&t.name, &t.description, loc);
+                        row = row.child(
+                            card_box(&s)
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(12.))
+                                .py(px(10.))
+                                .rounded(px(R_CARD))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(s.font_size(FS_UI))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(s.ink)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(s.font_size(FS_META))
+                                        .text_color(s.muted)
+                                        .child(desc),
+                                ),
+                        );
+                    }
+                    if chunk.len() < cols {
+                        row = row.child(div().flex_1());
+                    }
+                    grid = grid.child(row);
+                }
+                page = page.child(grid);
+            }
+
+            if !rendered_any {
+                page = page.child(
+                    card_box(&s)
+                        .w_full()
+                        .py(px(34.))
+                        .px(px(18.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(s.font_size(FS_SECTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(s.ink)
+                                .child(loc.pick("暂无已安装的插件或技能", "No installed plugins or skills yet")),
+                        )
+                        .child(
+                            div()
+                                .text_size(s.font_size(FS_META))
+                                .text_color(s.muted)
+                                .child(loc.pick(
+                                    "切换到「市场」一键添加 Copilot 官方插件，或点击右上角「新建技能」。",
+                                    "Switch to Marketplace to add Copilot plugins, or click New Skill above.",
+                                )),
+                        ),
+                );
+            }
+        } else {
+            // ── Main Grok Build Marketplace Grid View ──────────────────────
+            let tab_filtered: Vec<MarketplacePlugin> = all_plugins
+                .iter()
+                .filter(|p| match self.plugin_marketplace.tab {
+                    PluginStageTab::Mcp => p.kind == PluginKind::McpServer || p.mcp_count > 0,
+                    PluginStageTab::Skills => p.skills_count > 0,
+                    PluginStageTab::RulesCommands => {
+                        p.hooks_count > 0
+                            || p.commands_count > 0
+                            || p.agents_count > 0
+                            || p.keywords.iter().any(|k| {
+                                let kl = k.to_ascii_lowercase();
+                                kl.contains("instruction")
+                                    || kl.contains("rule")
+                                    || kl.contains("hook")
+                                    || kl.contains("command")
+                            })
+                    }
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+
+            let filtered = filter_and_sort_plugins(
+                &tab_filtered,
+                self.plugin_marketplace.category,
+                self.plugin_marketplace.source_filter,
+                self.plugin_marketplace.sort_order,
+                &query,
+                &installed_id_refs,
+            );
+            let total_matches = filtered.len();
+            let visible_cap = if !query.trim().is_empty() {
+                total_matches.min(80)
+            } else {
+                self.plugin_marketplace.visible_limit.min(total_matches)
+            };
+
+            // Row 2: Grok Build Category Pills
+            let mut cat_row = div().w_full().flex().flex_wrap().items_center().gap(px(5.));
+            for cat in PluginCategory::ALL {
+                let active = self.plugin_marketplace.category == cat;
+                cat_row = cat_row.child(
+                    Tactile::soft(SharedString::from(format!("plugin-cat-{cat:?}")), &s)
+                        .h(px(24.))
+                        .px(px(9.))
+                        .radius(R_PILL)
+                        .lit(active)
+                        .text_size(s.font_size(FS_META))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .ink(if active { s.ink } else { s.muted }, s.ink)
+                        .child(cat.label(loc))
+                        .on_press(cx, move |wb, _, cx| {
+                            wb.plugin_marketplace.category = cat;
+                            wb.plugin_marketplace.visible_limit = INITIAL_VISIBLE_PAGE_SIZE;
+                            cx.notify();
+                        }),
+                );
+            }
+            page = page.child(cat_row);
 
                     // Row 3: Grok Build Manage View Bar (Source Filter + Sort + Scope + Result Count)
                     let mut source_pills = div().flex().flex_wrap().items_center().gap(px(4.));
@@ -2025,108 +2670,116 @@ impl KarWorkbench {
 
                                 row = row.child(
                                     card_box(&s)
-                                        .id(SharedString::from(format!("plugin-card-{}", plugin.id)))
                                         .flex_1()
                                         .min_w_0()
                                         .px(px(12.))
                                         .py(px(10.))
                                         .rounded(px(R_CARD))
-                                        .cursor_pointer()
                                         .hover(|st| st.bg(s.hover).border_color(s.line_strong))
-                                        .on_click(cx.listener(move |wb, _, _, cx| {
-                                            wb.plugin_marketplace.selected_plugin_id =
-                                                Some(pid.clone());
-                                            cx.notify();
-                                        }))
                                         .flex()
                                         .items_center()
                                         .gap(px(11.))
-                                        // Exact Grok Build 38x38px, 10px radius icon plate
                                         .child(
                                             div()
-                                                .size(px(38.))
-                                                .rounded(px(10.))
-                                                .bg(accent.opacity(if s.dark { 0.15 } else { 0.11 }))
-                                                .border_1()
-                                                .border_color(accent.opacity(0.24))
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(render_plugin_plate_icon(plugin, 20., accent)),
-                                        )
-                                        // Center metadata stack
-                                        .child(
-                                            div()
+                                                .id(SharedString::from(format!("plugin-card-{}", plugin.id)))
                                                 .flex_1()
                                                 .min_w_0()
+                                                .cursor_pointer()
                                                 .flex()
-                                                .flex_col()
-                                                .gap(px(2.))
+                                                .items_center()
+                                                .gap(px(11.))
+                                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                                    wb.plugin_marketplace.selected_plugin_id =
+                                                        Some(pid.clone());
+                                                    cx.notify();
+                                                }))
+                                                // Exact Grok Build 38x38px, 10px radius icon plate
                                                 .child(
                                                     div()
+                                                        .size(px(38.))
+                                                        .rounded(px(10.))
+                                                        .bg(accent.opacity(if s.dark { 0.15 } else { 0.11 }))
+                                                        .border_1()
+                                                        .border_color(accent.opacity(0.24))
+                                                        .flex_none()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(5.))
+                                                        .justify_center()
+                                                        .child(render_plugin_plate_icon(plugin, 20., accent)),
+                                                )
+                                                // Center metadata stack
+                                                .child(
+                                                    div()
+                                                        .flex_1()
                                                         .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(2.))
                                                         .child(
                                                             div()
-                                                                .text_size(s.font_size(FS_CONTROL))
-                                                                .line_height(s.line_height(LH_CONTROL))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(s.ink)
-                                                                .truncate()
-                                                                .child(plugin.display_name(loc).to_owned()),
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(5.))
+                                                                .min_w_0()
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(s.font_size(FS_UI))
+                                                                        .line_height(s.line_height(LH_CONTROL))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(s.ink)
+                                                                        .truncate()
+                                                                        .child(plugin.display_name(loc).to_owned()),
+                                                                )
+                                                                .when(plugin.verified, |d| {
+                                                                    d.child(
+                                                                        div()
+                                                                            .flex_none()
+                                                                            .text_size(s.font_size(FS_TAG))
+                                                                            .text_color(s.pro.accent_info)
+                                                                            .child("✓"),
+                                                                    )
+                                                                })
+                                                                .child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .px(px(5.))
+                                                                        .py(px(0.5))
+                                                                        .rounded(px(4.))
+                                                                        .bg(s.tray)
+                                                                        .text_size(s.font_size(FS_TAG))
+                                                                        .text_color(s.faint)
+                                                                        .child(if plugin.mcp_count > 0 {
+                                                                            "MCP"
+                                                                        } else {
+                                                                            plugin.source_badge(loc)
+                                                                        }),
+                                                                ),
                                                         )
-                                                        .when(plugin.verified, |d| {
-                                                            d.child(
-                                                                div()
-                                                                    .flex_none()
-                                                                    .text_size(px(10.))
-                                                                    .text_color(s.pro.accent_info)
-                                                                    .child("✓"),
-                                                            )
-                                                        })
                                                         .child(
                                                             div()
-                                                                .flex_none()
-                                                                .px(px(5.))
-                                                                .py(px(0.5))
-                                                                .rounded(px(4.))
-                                                                .bg(s.tray)
-                                                                .text_size(px(9.5))
-                                                                .text_color(s.faint)
-                                                                .child(if plugin.mcp_count > 0 {
-                                                                    "MCP"
-                                                                } else {
-                                                                    plugin.source_badge(loc)
-                                                                }),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(s.font_size(FS_META))
-                                                        .line_height(s.line_height(LH_META))
-                                                        .text_color(s.muted)
+                                                                .truncate()
+                                                                .text_size(s.font_size(FS_META))
+                                                                .line_height(s.line_height(LH_META))
+                                                                .text_color(s.muted)
+                                                                .child(
+                                                                    plugin
+                                                                        .display_description(loc)
+                                                                        .to_owned(),
+                                                                ),
+                                                        )
                                                         .child(
-                                                            plugin
-                                                                .display_description(loc)
-                                                                .to_owned(),
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(s.font_size(FS_TAG))
+                                                                .text_color(s.faint)
+                                                                .child(format!(
+                                                                    "{} · v{} · {}",
+                                                                    plugin.publisher, plugin.version, comp
+                                                                )),
                                                         ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(s.font_size(FS_TAG))
-                                                        .text_color(s.faint)
-                                                        .child(format!(
-                                                            "{} · v{} · {}",
-                                                            plugin.publisher, plugin.version, comp
-                                                        )),
                                                 ),
                                         )
-                                        // Right Add / Installed action pill
+                                        // Right Add / Installed action pill (sibling to card click!)
                                         .child(div().flex_none().child(right_pill)),
                                 );
                             }
@@ -2157,24 +2810,22 @@ impl KarWorkbench {
                             );
                         }
                     }
-                }
+        }
 
-                div()
-                    .id("plugins-explore-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(page)
-                    .into_any_element()
-            }
-        };
+        let scroll_body = div()
+            .id("plugins-explore-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(page);
 
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(toolbar)
-            .child(body)
+            .child(top_band)
+            .child(scroll_body)
             .into_any_element()
     }
 

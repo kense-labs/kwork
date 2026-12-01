@@ -491,6 +491,7 @@ pub struct WorkbenchConfig {
     pub open_tasks_inbox: bool,
     pub open_automations: bool,
     pub open_plugins: bool,
+    pub open_plugins_installed: bool,
     pub open_issues: bool,
     pub open_prs: bool,
     pub initial_github_repo: Option<String>,
@@ -565,6 +566,7 @@ impl Default for WorkbenchConfig {
             open_tasks_inbox: false,
             open_automations: false,
             open_plugins: false,
+            open_plugins_installed: false,
             open_issues: false,
             open_prs: false,
             initial_github_repo: None,
@@ -1691,8 +1693,11 @@ impl KarWorkbench {
         let agent_space = crate::agent_space::AgentSpaceState::load_or_default(&config.chat_dir);
         let agent_space_ui = crate::ui_agent_space::AgentSpaceUiState::new(window, cx);
         let remote_infra_ui = crate::ui_remote::RemoteInfraUiState::new(window, cx);
-        let plugin_marketplace =
+        let mut plugin_marketplace =
             crate::ui_plugins::PluginMarketplaceState::new(ui_locale, window, cx);
+        if config.open_plugins_installed {
+            plugin_marketplace.tab = crate::ui_plugins::PluginStageTab::Installed;
+        }
         let mut github_work = crate::ui_github_work::GitHubWorkState::new(
             &config.workspace_dir,
             ui_locale,
@@ -2584,16 +2589,16 @@ impl KarWorkbench {
             .id(("collection-search", editor.entity_id()))
             .flex_1()
             .min_w(px(140.))
-            .h(px(34.))
-            .px(px(10.))
-            .gap(px(8.))
+            .h(px(30.))
+            .px(px(9.))
+            .gap(px(7.))
             .border_1()
             .border_color(s.line)
-            .rounded(px(8.))
+            .rounded(px(R_CTRL))
             .flex()
             .items_center()
-            .child(pro_icon(ProIcon::Search, 15., s.muted))
-            .child(div().flex_1().min_w_0().h(px(21.)).child(editor))
+            .child(pro_icon(ProIcon::Search, 13.5, s.muted))
+            .child(div().flex_1().min_w_0().h(px(20.)).child(editor))
             .on_click(
                 cx.listener(move |_, _, win, cx| target.update(cx, |ed, cx| ed.focus(win, cx))),
             )

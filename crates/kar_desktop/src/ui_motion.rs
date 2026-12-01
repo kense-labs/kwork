@@ -520,7 +520,10 @@ impl RenderOnce for Tactile {
                         }
                     })
                     .when_some(on_click, |d, f| {
-                        d.on_click(move |ev, window, cx| f(ev, window, cx))
+                        d.on_click(move |ev, window, cx| {
+                            cx.stop_propagation();
+                            f(ev, window, cx);
+                        })
                     })
             })
             .when(!tip_above, |d| {
@@ -537,7 +540,7 @@ impl RenderOnce for Tactile {
                         .bg(palette.card)
                         .border_1()
                         .border_color(palette.line_strong)
-                        .text_size(px(11.5))
+                        .text_size(palette.font_size(FS_META))
                         .line_height(px(16.))
                         .text_color(palette.ink)
                         .whitespace_nowrap()

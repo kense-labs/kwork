@@ -2415,7 +2415,7 @@ impl KarWorkbench {
                         div()
                             .flex_none()
                             .font_family(mono_font(cx))
-                            .text_size(px(10.5))
+                            .text_size(s.font_size(FS_TAG))
                             .text_color(s.faint)
                             .child(issue.key.clone()),
                     ),
