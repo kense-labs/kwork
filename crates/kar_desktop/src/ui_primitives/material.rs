@@ -70,7 +70,8 @@ pub(crate) fn sidebar_surface(s: &StudioPalette) -> Hsla {
     }
 }
 
-/// Leave clean tonal room below cards so borders stay crisp across Light and Dark modes.
+/// Dense surface for secondary floating containers over live transcripts.
+#[allow(dead_code)]
 pub(crate) fn surface_ground(s: &StudioPalette) -> Hsla {
     if !native_glass() {
         return if s.dark {
@@ -80,9 +81,9 @@ pub(crate) fn surface_ground(s: &StudioPalette) -> Hsla {
         };
     }
     if s.dark {
-        s.surface.opacity(0.72)
+        s.surface.opacity(0.97)
     } else {
-        s.stage.opacity(0.78)
+        s.stage
     }
 }
 
@@ -122,8 +123,8 @@ pub(crate) fn frosted_composer(s: &StudioPalette) -> Div {
 }
 
 pub(crate) fn frosted_panel(s: &StudioPalette) -> Div {
-    // Menus and popovers hover over transcripts — keep dense frosted glass legibility.
-    frost(s, 10., 0.07, if s.dark { 0.94 } else { 1.0 })
+    // Menus and floating modals hover over transcripts — keep dense legibility with zero text ghosting.
+    frost(s, 10., 0.07, if s.dark { 0.97 } else { 1.0 })
         .shadow(s.popover_shadow())
 }
 

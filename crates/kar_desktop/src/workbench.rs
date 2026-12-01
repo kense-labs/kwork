@@ -7537,6 +7537,7 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let weak = cx.weak_entity();
+        let scrim_alpha = if StudioPalette::get(cx).dark { 0.48 } else { 0.18 };
         pro_presence(id, open, 0.17, 0.12, move |amount| {
             div()
                 .absolute()
@@ -7546,7 +7547,7 @@ impl KarWorkbench {
                         div()
                             .id(id)
                             .size_full()
-                            .bg(hsla(0., 0., 0., 0.45 * amount))
+                            .bg(hsla(0., 0., 0., scrim_alpha * amount))
                             .flex()
                             .flex_col()
                             .items_center()
@@ -9555,54 +9556,56 @@ impl Render for KarWorkbench {
             .flex()
             .flex_row()
             .overflow_hidden()
-            .when_some(inline_rail, |d, rail| d.child(rail))
-            .child(main)
-            .children(left_handle)
-            .children(right_handle)
-            .child(self.render_text_selection_capture_guard(cx))
-            .when(self.pane_drag.is_some(), |d| d.child(self.capture_divider_drag(cx)))
-            .when_some(drawer_rail, |d, rail| {
-                d.child(
-                    div().absolute().inset_0().occlude().flex().child(rail).child(
-                        div()
-                            .id("close-compact-sidebar")
-                            .flex_1()
-                            .h_full()
-                            .bg(black().opacity(0.25))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_sidebar_open(false, cx)),
+            .when(self.settings_open, |d| d.child(settings_sheet))
+            .when(!self.settings_open, |d| {
+                d.when_some(inline_rail, |d, rail| d.child(rail))
+                    .child(main)
+                    .children(left_handle)
+                    .children(right_handle)
+                    .child(self.render_text_selection_capture_guard(cx))
+                    .when(self.pane_drag.is_some(), |d| d.child(self.capture_divider_drag(cx)))
+                    .when_some(drawer_rail, |d, rail| {
+                        d.child(
+                            div().absolute().inset_0().occlude().flex().child(rail).child(
+                                div()
+                                    .id("close-compact-sidebar")
+                                    .flex_1()
+                                    .h_full()
+                                    .bg(black().opacity(0.25))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.set_sidebar_open(false, cx)),
+                                    ),
                             ),
-                    ),
-                )
-            })
-            .children(sidebar_toggle)
-            .children(right_toggle)
-            .when(video_fs, |d| {
-                let fs_backing = self
-                    .browser
-                    .active_tab()
-                    .and_then(|t| t.backing_image.clone());
-                d.child(
-                    div()
-                        .id("browser-video-fs-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .bg(black())
-                        .map(|bd| {
-                            if let Some(b) = fs_backing {
-                                bd.child(img(b).size_full().object_fit(gpui::ObjectFit::Fill))
-                            } else {
-                                bd
-                            }
-                        }),
-                )
+                        )
+                    })
+                    .children(sidebar_toggle)
+                    .children(right_toggle)
+                    .when(video_fs, |d| {
+                        let fs_backing = self
+                            .browser
+                            .active_tab()
+                            .and_then(|t| t.backing_image.clone());
+                        d.child(
+                            div()
+                                .id("browser-video-fs-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(black())
+                                .map(|bd| {
+                                    if let Some(b) = fs_backing {
+                                        bd.child(img(b).size_full().object_fit(gpui::ObjectFit::Fill))
+                                    } else {
+                                        bd
+                                    }
+                                }),
+                        )
+                    })
             })
             .when_some(kantor_ui::overlay::menu_shield(window), |d, shield| {
                 d.child(shield)
             })
             .child(command_palette)
-            .child(settings_sheet)
             .child(handoff_sheet)
             .child(side_question_sheet)
             .child(issue_sheet)
