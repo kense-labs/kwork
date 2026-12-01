@@ -67,7 +67,7 @@ use crate::{
     },
     ui_primitives::{
         CTRL_H, CTRL_SM_H, DotTone, FS_CONTROL, FS_META, FS_READ, FS_TAG, FS_UI, HEADER_H, ICON,
-        ICON_SM, ICON_XS, LH_META, LH_READ, LH_UI, R_CARD, R_CTRL, R_HERO, R_PILL, R_SM, R_XS, ROW_H, StudioPalette, UiLocale,
+        ICON_SM, ICON_XS, LH_CONTROL, LH_META, LH_READ, LH_UI, R_CARD, R_CTRL, R_HERO, R_PILL, R_SM, R_XS, ROW_H, StudioPalette, UiLocale,
         THREAD_PAD, TITLEBAR_BUTTON_GAP, TITLEBAR_EDGE_INSET, card_box, clean_display_doc_name, frosted_card, macos_traffic_pad, mono_font,
         render_bg_layers_icon,
         render_file_diff_icon, render_folder_icon, render_git_branch_icon,
@@ -4290,14 +4290,13 @@ impl KarWorkbench {
             }
         }
         let work_grp_key = (turn_id, 900_000);
-        let work_grp_open = running || self.part_is_open(
-            work_grp_key,
-            turn.status != TurnStatus::Completed || !turn_steps.has_answer(),
-        );
+        // Antigravity-style disclosure: ALWAYS default to a single collapsed line while thinking,
+        // running tools, and after completion. Only expand when the user explicitly toggles it.
+        let work_grp_open = self.part_is_open(work_grp_key, false);
         let work_fold = Fold::get(
             SharedString::from(format!("turn-steps-body-{turn_id}")),
             work_grp_open,
-            80.,
+            120.,
             0.20,
             window,
             cx,
@@ -4306,6 +4305,10 @@ impl KarWorkbench {
         let mut work_rows = Vec::new();
         let mut reply_rows = Vec::new();
 
+        let turn_has_tools = turn
+            .items
+            .iter()
+            .any(|entry| matches!(entry.item, Item::Tool { .. }));
         let multiple_answer_parts = turn_steps.has_multiple_answers();
         let mut ix = 0;
         let mut branch_end = 0;
@@ -4318,10 +4321,10 @@ impl KarWorkbench {
                 let content = div()
                     .w_full()
                     .min_w_0()
-                    .pl(px(20.))
+                    .pl(px(16.))
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(4.))
                     .children(rows);
                 let lane = if is_step { &mut work_rows } else { &mut reply_rows };
                 lane.push(fold.wrap(0., content).into_any_element());
@@ -4336,7 +4339,7 @@ impl KarWorkbench {
                 ix += 1;
                 continue;
             }
-            let is_step = turn_steps.is_work(ix, running);
+            let is_step = activity::is_activity_fold_item(turn, &turn_steps, ix);
             if is_step {
                 has_work = true;
                 if !work_fold.mounted() {
@@ -4364,18 +4367,44 @@ impl KarWorkbench {
             let has_later_stream_item = has_later_visible_turn_item(&turn.items, ix, source);
             match item {
                 Item::Message { role: role @ (KarRole::User | KarRole::Reasoning), text, complete, .. } => {
-                    let (icon, label) = match role {
+                    let (icon, fallback_label) = match role {
                         KarRole::User => (ProIcon::Users, loc.pick("子任务指令", "Delegated task")),
-                        _ => (ProIcon::Sparkles, loc.pick("思考过程", "Reasoning")),
+                        _ => (ProIcon::Sparkles, loc.pick("思考过程", "Thinking")),
                     };
                     let (label, body) = if *role == KarRole::Reasoning {
-                        activity::reasoning_summary(text).unwrap_or((label, text.trim()))
+                        if let Some((heading, rest)) = activity::reasoning_summary(text) {
+                            (heading.to_owned(), rest)
+                        } else {
+                            let trimmed = text.trim();
+                            let first_line = trimmed.lines().next().unwrap_or("").trim();
+                            let short_line: String = first_line.chars().take(54).collect();
+                            let title = if short_line.is_empty() {
+                                fallback_label.to_owned()
+                            } else if first_line.chars().count() > 54 {
+                                format!("{fallback_label} · {short_line}…")
+                            } else {
+                                format!("{fallback_label} · {short_line}")
+                            };
+                            (title, trimmed)
+                        }
                     } else {
-                        (label, text.trim())
+                        (fallback_label.to_owned(), text.trim())
                     };
                     let step_active = running && !*complete && !has_later_stream_item;
-                    rows.push(self.render_step_text((turn_id, ix), body, icon, label, step_active, s, window, cx)
-                        .into_any_element());
+                    rows.push(
+                        self.render_step_text(
+                            (turn_id, ix),
+                            body,
+                            icon,
+                            &label,
+                            step_active,
+                            !turn_has_tools,
+                            s,
+                            window,
+                            cx,
+                        )
+                        .into_any_element(),
+                    );
                 }
                 Item::Message {
                     role: KarRole::Assistant,
@@ -4575,35 +4604,113 @@ impl KarWorkbench {
             ix += 1;
         }
 
-        if has_work {
+        let show_work_disclosure = has_work || (running && reply_rows.is_empty());
+        if show_work_disclosure {
             has_parts = true;
+            let runtime = self.projected.info.as_ref().map_or("", |i| i.runtime.as_str());
+            let headline = activity::turn_work_headline(turn, &turn_steps, runtime, running, loc);
             let mut process = div().w_full().min_w_0().flex().flex_col().items_start();
-            if !running {
-                let label = duration.unwrap_or_else(|| loc.pick("执行过程", "Activity").into());
-                let toggle = Tactile::inline(SharedString::from(format!("worked-grp-{turn_id}")), s)
-                    .aria(format!("{label} · {}", loc.pick("执行过程", "Activity")))
-                    .expanded(work_grp_open)
-                    .ml(px(-4.))
-                    .px(px(4.))
-                    .h(px(CTRL_SM_H))
-                    .gap(px(5.))
-                    .font_features(tnum_features())
-                    .text_size(s.font_size(FS_UI))
-                    .ink(s.muted, s.ink)
-                    .child(label)
-                    .child(activity::chevron(
-                        format!("turn-chevron-{turn_id}").into(), work_grp_open, s.muted, window, cx,
+            let headline_el: AnyElement = if headline.active {
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(activity::shimmer(
+                        SharedString::from(format!("turn-work-shimmer-{turn_id}")),
+                        headline.label.clone().into(),
+                        FS_UI,
+                        window,
+                        cx,
                     ))
-                    .on_press(cx, move |this, _, cx| {
+                    .into_any_element()
+            } else {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(headline.label.clone())
+                    .into_any_element()
+            };
+            let toggle = Tactile::inline(SharedString::from(format!("worked-grp-{turn_id}")), s)
+                .aria(format!(
+                    "{} · {}",
+                    headline.label,
+                    loc.pick("思考与执行过程", "Thinking and activity")
+                ))
+                .expanded(work_grp_open)
+                .ml(px(-5.))
+                .px(px(5.))
+                .max_w_full()
+                .h(px(CTRL_SM_H))
+                .gap(px(5.))
+                .font_features(tnum_features())
+                .text_size(s.font_size(FS_UI))
+                .ink(s.muted, s.ink)
+                .child(headline_el)
+                .when(has_work, |btn| {
+                    btn.child(activity::chevron(
+                        format!("turn-chevron-{turn_id}").into(),
+                        work_grp_open,
+                        s.faint,
+                        window,
+                        cx,
+                    ))
+                })
+                .on_press(cx, move |this, _, cx| {
+                    if has_work {
                         this.part_open.insert(work_grp_key, !work_grp_open);
                         cx.notify();
-                    });
-                process = process.child(toggle);
-            }
-            if work_fold.mounted() {
-                let content = div().w_full().min_w_0()
-                    .when(!running, |d| d.pt(px(8.)))
-                    .flex().flex_col().gap(px(10.)).children(work_rows);
+                    }
+                });
+            process = process.child(toggle);
+            if has_work && work_fold.mounted() {
+                let footer_caption: Option<AnyElement> = if headline.active && turn.started_ms > 0 {
+                    Some(
+                        div()
+                            .w_full()
+                            .pt(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.muted)
+                            .child(loc.pick("正在思考", "Thinking"))
+                            .child(message_time::live_clock(turn_id, turn.started_ms, window, cx))
+                            .into_any_element(),
+                    )
+                } else if let Some(end) = ended.filter(|_| turn.started_ms > 0) {
+                    let dur = activity::compact_duration(end - turn.started_ms, loc);
+                    let text = match loc {
+                        UiLocale::Zh => format!("已思考 {dur}"),
+                        UiLocale::En => format!("Thinking for {dur}"),
+                    };
+                    Some(
+                        div()
+                            .w_full()
+                            .pt(px(6.))
+                            .font_features(tnum_features())
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.muted)
+                            .child(text)
+                            .into_any_element(),
+                    )
+                } else {
+                    None
+                };
+                let content = div()
+                    .id(SharedString::from(format!("turn-work-scroll-{turn_id}")))
+                    .w_full()
+                    .min_w_0()
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .pl(px(14.))
+                    .pr(px(8.))
+                    .pt(px(5.))
+                    .pb(px(4.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(work_rows)
+                    .when_some(footer_caption, |d, cap| d.child(cap));
                 process = process.child(work_fold.wrap(0., content));
             }
             parts = parts.child(process);
@@ -5006,11 +5113,11 @@ impl KarWorkbench {
         icon: ProIcon,
         label: &str,
         active: bool,
+        default_open: bool,
         s: &StudioPalette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let default_open = active || text.chars().count() <= 360;
         let open = self.part_is_open(key, default_open);
         let body = reply_stream::ReasoningText {
             turn_id: key.0,

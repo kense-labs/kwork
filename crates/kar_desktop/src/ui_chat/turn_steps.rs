@@ -41,6 +41,7 @@ impl TurnSteps {
 
     /// While streaming, keep late events in arrival order after any visible reply text.
     /// Once settled, gather every intermediate step above the final answer.
+    #[cfg(test)]
     pub(super) fn is_work(&self, index: usize, running: bool) -> bool {
         if running {
             self.answer.first().is_none_or(|first| index < *first)

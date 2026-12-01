@@ -14,12 +14,13 @@ use crate::{
     schedules::{ScheduleCadence, ScheduleRunOutcome, ScheduleToneChoice, ScheduledTask},
     types::OfficeKind,
     ui_motion::{
-        Tactile, icon_button_sm, primary_button, soft_button, soft_button_sm, text_button_sm,
+        Tactile, icon_button_sm, primary_button, soft_button, soft_button_sm,
+        text_button_sm,
     },
     ui_primitives::{
-        FS_META, FS_TAG, FS_UI, ICON_XS, LH_META, R_PILL, R_SM, StudioPalette, card_box,
-        clean_display_doc_name, mono_font, render_office_chip, render_provider_color_tile,
-        settings_page_shell, sub_card_box, tnum_features,
+        FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_XS, LH_META, R_CARD, R_PILL, R_SM, StudioPalette,
+        card_box, clean_display_doc_name, mono_font, render_office_chip,
+        render_provider_color_tile, settings_page_shell, sub_card_box, tnum_features,
     },
     workbench::KarWorkbench,
 };
@@ -52,7 +53,349 @@ fn paint_disc_at(window: &mut Window, center: Point<Pixels>, r: f32, color: Hsla
     }
 }
 
+struct AutomationPreset {
+    id: &'static str,
+    title_zh: &'static str,
+    title_en: &'static str,
+    cadence_label_zh: &'static str,
+    cadence_label_en: &'static str,
+    prompt_zh: &'static str,
+    prompt_en: &'static str,
+    cadence: ScheduleCadence,
+}
+
+const AUTOMATION_PRESETS: &[AutomationPreset] = &[
+    AutomationPreset {
+        id: "preset-daily-audit",
+        title_zh: "每日代码巡检",
+        title_en: "Daily Code Audit",
+        cadence_label_zh: "每个工作日 09:00",
+        cadence_label_en: "Weekdays 09:00",
+        prompt_zh: "检查最近 24 小时的 Git 提交与待处理变更，运行 lint/测试并输出一份简明的风险与待办清单。",
+        prompt_en: "Inspect commits from the last 24h, run lint/tests, and summarize regressions or follow-up items.",
+        cadence: ScheduleCadence::CustomTime {
+            hour: 9,
+            minute: 0,
+            weekdays_mask: 0b001_1111,
+        },
+    },
+    AutomationPreset {
+        id: "preset-pr-triage",
+        title_zh: "PR 与 Issue 晨报",
+        title_en: "PR & Issue Triage",
+        cadence_label_zh: "每日 09:00",
+        cadence_label_en: "Daily 09:00",
+        prompt_zh: "汇总当前仓库未合并的 Pull Request、失败的 CI 检查以及高优先级 Issue，按紧急程度排序。",
+        prompt_en: "Summarize open pull requests, failing CI checks, and high-priority issues ordered by urgency.",
+        cadence: ScheduleCadence::DailyNineAm,
+    },
+    AutomationPreset {
+        id: "preset-deps-check",
+        title_zh: "每周依赖与安全检查",
+        title_en: "Weekly Dependency Check",
+        cadence_label_zh: "每周一 09:00",
+        cadence_label_en: "Mondays 09:00",
+        prompt_zh: "扫描工作区依赖版本与潜在安全告警，梳理可平滑升级的依赖包并说明影响范围。",
+        prompt_en: "Audit workspace dependencies for outdated or vulnerable crates/packages and outline safe upgrades.",
+        cadence: ScheduleCadence::WeeklyMonday,
+    },
+    AutomationPreset {
+        id: "preset-daily-brief",
+        title_zh: "项目进度日报",
+        title_en: "Project Daily Digest",
+        cadence_label_zh: "每个工作日 18:00",
+        cadence_label_en: "Weekdays 18:00",
+        prompt_zh: "根据今日完成的提交、关闭的任务与仍在进行中的分支，生成一份可直接分享给团队的进度简报。",
+        prompt_en: "Draft a concise team digest of today's merged commits, completed tasks, and active work in progress.",
+        cadence: ScheduleCadence::CustomTime {
+            hour: 18,
+            minute: 0,
+            weekdays_mask: 0b001_1111,
+        },
+    },
+];
+
 impl KarWorkbench {
+    pub(crate) fn render_automations_stage(
+        &mut self,
+        avail_w: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        let s = StudioPalette::get(cx);
+        if self.ensure_schedule_workspace() {
+            self.refresh_schedules(crate::remote_link::now_epoch_ms(), false, cx);
+        }
+
+        let new_btn = Tactile::primary("automations-stage-new", &s)
+            .h(px(28.))
+            .px(px(10.))
+            .gap(px(5.))
+            .text_size(s.font_size(FS_META))
+            .font_weight(FontWeight::MEDIUM)
+            .aria(if self.schedule_creator_open {
+                loc.pick("收起编辑器", "Close editor")
+            } else {
+                loc.pick("新建任务", "New task")
+            })
+            .disabled(self.schedule_save_pending)
+            .when(!self.schedule_creator_open, |b| {
+                b.child(pro_icon(ProIcon::Plus, ICON_XS, s.on_primary))
+            })
+            .child(if self.schedule_creator_open {
+                loc.pick("收起编辑器", "Close editor")
+            } else {
+                loc.pick("新建任务", "New task")
+            })
+            .on_press(cx, |wb, window, cx| wb.toggle_schedule_form(window, cx))
+            .into_any_element();
+
+        let toolbar = self.workspace_toolbar(
+            loc.pick("自动化任务", "Automations"),
+            Some(new_btn),
+            &s,
+            window,
+        );
+
+        let tasks = self.schedule_registry.tasks.clone();
+        let enabled_cnt = tasks.iter().filter(|t| t.enabled).count();
+        let total_runs: usize = tasks.iter().map(|t| t.history.len()).sum();
+        let creator_el = self
+            .schedule_creator_open
+            .then(|| self.render_schedule_creator(&s, window, cx).into_any_element());
+        let rhythm_card = self.render_24h_rhythm_card(&tasks, &s, cx);
+
+        let mut page = crate::ui_primitives::workspace_page()
+            .px(px(if avail_w < 600. { 16. } else { 28. }))
+            .pt(px(16.))
+            .pb(px(32.))
+            .gap(px(16.));
+
+        // Crisp monochrome overview metrics bar
+        let stat_card = |label: &str, value: String, hint: &str| {
+            card_box(&s)
+                .flex_1()
+                .min_w(px(150.))
+                .px(px(14.))
+                .py(px(12.))
+                .rounded(px(R_CARD))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(s.font_size(FS_META))
+                        .text_color(s.muted)
+                        .child(label.to_owned()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .font_features(tnum_features())
+                                .text_size(s.font_size(FS_TITLE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(s.ink)
+                                .child(value),
+                        )
+                        .child(
+                            div()
+                                .text_size(s.font_size(FS_TAG))
+                                .text_color(s.faint)
+                                .truncate()
+                                .child(hint.to_owned()),
+                        ),
+                )
+        };
+        page = page.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(10.))
+                .child(stat_card(
+                    loc.pick("已启用任务", "Active"),
+                    enabled_cnt.to_string(),
+                    loc.pick("按计划自动触发", "Scheduled"),
+                ))
+                .child(stat_card(
+                    loc.pick("全部任务", "Total tasks"),
+                    tasks.len().to_string(),
+                    loc.pick("定时 / Webhook", "Cron & Webhook"),
+                ))
+                .child(stat_card(
+                    loc.pick("累计执行", "Total runs"),
+                    total_runs.to_string(),
+                    loc.pick("每次自动归档对话", "Logged threads"),
+                )),
+        );
+
+        if let Some(form) = creator_el {
+            page = page.child(form);
+        }
+
+        page = page.child(rhythm_card);
+
+        // Quick-start automation presets row (always handy to spin up a workflow in 1 click)
+        let cols = if avail_w < 720. { 1 } else { 2 };
+        let mut presets_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(crate::ui_primitives::section_heading(
+                loc.pick("快捷自动化模板", "Quick-start templates"),
+                Some(AUTOMATION_PRESETS.len()),
+                &s,
+            ));
+        for chunk in AUTOMATION_PRESETS.chunks(cols) {
+            let mut row = div().w_full().flex().gap(px(10.));
+            for preset in chunk {
+                let title = loc.pick(preset.title_zh, preset.title_en).to_owned();
+                let cadence_lbl = loc.pick(preset.cadence_label_zh, preset.cadence_label_en);
+                let prompt = loc.pick(preset.prompt_zh, preset.prompt_en).to_owned();
+                let cadence = preset.cadence.clone();
+                let title_for_click = title.clone();
+                let prompt_for_click = prompt.clone();
+                row = row.child(
+                    card_box(&s)
+                        .id(preset.id)
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(12.))
+                        .rounded(px(R_CARD))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(s.hover).border_color(s.line_strong))
+                        .on_click(cx.listener(move |wb, _, window, cx| {
+                            wb.editing_schedule_id = None;
+                            wb.schedule_creator_open = true;
+                            wb.schedule_draft_cadence = cadence.clone();
+                            wb.schedule_title_input.update(cx, |inp, cx| {
+                                inp.set_value(title_for_click.clone(), window, cx);
+                            });
+                            wb.schedule_prompt_input.update(cx, |inp, cx| {
+                                inp.set_value(prompt_for_click.clone(), window, cx);
+                            });
+                            cx.notify();
+                        }))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(s.font_size(FS_UI))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(s.ink)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(R_PILL))
+                                        .bg(s.tray)
+                                        .text_size(s.font_size(FS_TAG))
+                                        .text_color(s.muted)
+                                        .child(cadence_lbl),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .line_clamp(2)
+                                .text_size(s.font_size(FS_META))
+                                .line_height(s.line_height(LH_META))
+                                .text_color(s.muted)
+                                .child(prompt),
+                        ),
+                );
+            }
+            if chunk.len() < cols {
+                row = row.child(div().flex_1());
+            }
+            presets_section = presets_section.child(row);
+        }
+
+        // Scheduled task list
+        let mut list = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(crate::ui_primitives::section_heading(
+                loc.pick("已配置的自动化任务", "Configured tasks"),
+                Some(tasks.len()),
+                &s,
+            ));
+        for warning in &self.schedule_registry.migration_warnings {
+            list = list.child(
+                div()
+                    .text_size(s.font_size(FS_META))
+                    .text_color(s.muted)
+                    .child(warning.clone()),
+            );
+        }
+        if let Some(error) = &self.schedule_error {
+            list = list.child(
+                div()
+                    .text_size(s.font_size(FS_META))
+                    .text_color(s.pro.red_ink)
+                    .child(error.clone()),
+            );
+        }
+        if tasks.is_empty() && !self.schedule_loaded && self.schedule_error.is_none() {
+            list = list.child(
+                div()
+                    .text_size(s.font_size(FS_META))
+                    .text_color(s.muted)
+                    .child(loc.pick("正在读取工作区任务…", "Loading workspace schedules…")),
+            );
+        } else if tasks.is_empty() && self.schedule_error.is_none() {
+            list = list.child(
+                card_box(&s)
+                    .w_full()
+                    .p(px(18.))
+                    .text_size(s.font_size(FS_UI))
+                    .text_color(s.muted)
+                    .child(loc.pick(
+                        "还没有配置自动化任务。可以直接点击下方模板，或点击右上角「新建任务」创建。",
+                        "No automated tasks yet. Pick a template below or click New task to get started.",
+                    )),
+            );
+        } else {
+            for task in &tasks {
+                list = list.child(self.render_schedule_card(task, &s, cx));
+            }
+        }
+
+        page = page.child(list).child(presets_section);
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(
+                div()
+                    .id("automations-stage-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(page),
+            )
+            .into_any_element()
+    }
+
     pub(crate) fn render_schedules_panel(
         &mut self,
         s: &StudioPalette,

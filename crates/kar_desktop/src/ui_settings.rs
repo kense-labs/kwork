@@ -4,8 +4,8 @@ use crate::ui_motion::selection::{Group, SelectionStrip};
 use gpui::{prelude::*, *};
 use kui::{
     components::pro_chrome::{
-        pro_mark_selected, pro_pill_indicator, pro_presence, pro_selection_sensor, pro_spring_f32,
-        pro_view_transition_fill,
+        pro_mark_selected, pro_person_avatar, pro_pill_indicator, pro_presence,
+        pro_selection_sensor, pro_spring_f32, pro_view_transition_fill,
     },
     primitives::{
         editor::{Editor, InputMode},
@@ -15,14 +15,20 @@ use kui::{
 };
 
 use crate::{
-    kar_bridge::KarCommand,
+    github_auth::{
+        GITHUB_TOKEN_CREATE_URL, GitHubAuthStatus, render_github_mark_icon,
+    },
+    kar_bridge::{GitHubAccountAction, KarCommand},
     prefs::{DesktopPreferences, NotificationLevel, ProjectSortOrder, QuitShortcutMode},
-    ui_motion::{Tactile, icon_button, outline_button, overflow_label, soft_button, text_button},
+    ui_motion::{
+        Tactile, icon_button, outline_button, overflow_label, primary_button, soft_button,
+        spinner, text_button,
+    },
     ui_primitives::{
-        FS_META, FS_TAG, FS_UI, R_MODAL, R_PILL, R_SM, StudioPalette, UiLocale, card_box,
-        render_kbd, render_schedule_repeat_icon, render_skills_puzzle_icon,
-        render_usage_pulse_icon, settings_divider, settings_page_shell, settings_row_item,
-        settings_section_title,
+        FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS, R_CARD, R_MODAL, R_PILL, R_SM,
+        StudioPalette, UiLocale, card_box, mono_font, render_kbd, render_schedule_repeat_icon,
+        render_skills_puzzle_icon, render_usage_pulse_icon, settings_divider, settings_page_shell,
+        settings_row_item, settings_section_title, tnum_features,
     },
     workbench::KarWorkbench,
 };
@@ -50,10 +56,11 @@ pub enum SettingsTab {
     Devices,
     Remote,
     Logs,
+    Account,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::General,
         Self::Appearance,
         Self::Keybindings,
@@ -67,6 +74,7 @@ impl SettingsTab {
         Self::Devices,
         Self::Remote,
         Self::Logs,
+        Self::Account,
     ];
 
     pub const PRIMARY_NAV: [Self; 8] = [
@@ -98,6 +106,7 @@ impl SettingsTab {
             Self::SkillsMcp => locale.pick("技能与工具", "Skills & Tools"),
             Self::Schedules => locale.pick("自动化与协同", "Automation & Sync"),
             Self::Usage => locale.pick("工程与维护", "Projects & System"),
+            Self::Account => locale.pick("账号", "Account"),
             _ => self.title(locale),
         }
     }
@@ -117,6 +126,7 @@ impl SettingsTab {
             Self::Devices => "settings-devices",
             Self::Remote => "settings-remote",
             Self::Logs => "settings-logs",
+            Self::Account => "settings-account",
         }
     }
 
@@ -135,6 +145,7 @@ impl SettingsTab {
             Self::Devices => "移动与预览",
             Self::Remote => "多端扫码协同",
             Self::Logs => "清理与关于",
+            Self::Account => "账号",
         }
     }
 
@@ -153,6 +164,7 @@ impl SettingsTab {
             Self::Devices => "Devices & Preview",
             Self::Remote => "Sharing & Remote",
             Self::Logs => "Maintenance & About",
+            Self::Account => "Account",
         };
         locale.pick(self.label(), english)
     }
@@ -285,6 +297,12 @@ const SETTINGS_DEEP_INDEX: &[DeepSettingItem] = &[
         title_zh: "诊断日志、缓存清理、防休眠、旧会话导入与软件更新",
         title_en: "Diagnostics, storage cleanup, caffeinate, import & updates",
         keywords: "logs cache cleanup caffeinate awake import update about version 日志 清理 缓存 防休眠 导入 更新 关于 版本",
+    },
+    DeepSettingItem {
+        tab: SettingsTab::Account,
+        title_zh: "GitHub 账号登录、个人资料与本地凭证管理",
+        title_en: "GitHub account sign-in, profile, and local credentials",
+        keywords: "github account login logout sign in profile avatar token gh 账号 用户 登录 退出 资料 头像",
     },
 ];
 
@@ -1230,6 +1248,825 @@ impl KarWorkbench {
             .into_any_element()
     }
 
+    fn render_github_avatar_circle(
+        &self,
+        display_name: &str,
+        side: f32,
+        s: &StudioPalette,
+        cx: &App,
+    ) -> AnyElement {
+        if let Some(image) = self.github_avatar_image.clone() {
+            div()
+                .flex_none()
+                .size(px(side))
+                .rounded_full()
+                .overflow_hidden()
+                .border_1()
+                .border_color(s.line)
+                .bg(s.soft)
+                .child(
+                    img(image)
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element()
+        } else {
+            pro_person_avatar(display_name, side, false, None, cx).into_any_element()
+        }
+    }
+
+    /// Bottom-left pinned user profile card inside the Settings rail, styled in Kwork's
+    /// monochrome editorial language (light & dark).
+    fn render_settings_rail_account_card(
+        &self,
+        active_tab: SettingsTab,
+        compact: bool,
+        s: &StudioPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let loc = self.ui_locale;
+        let selected = active_tab == SettingsTab::Account;
+
+        let (leading, title, subtitle, tooltip_text): (AnyElement, String, String, String) =
+            match &self.github_auth_status {
+                GitHubAuthStatus::SignedIn(profile) => {
+                    let name = profile.display_name().to_owned();
+                    let sub = profile.subtitle();
+                    let tip = format!("{name} · @{}\n{}", profile.login, loc.pick("查看账号设置", "Account settings"));
+                    (
+                        self.render_github_avatar_circle(&name, 30., s, cx),
+                        name,
+                        sub,
+                        tip,
+                    )
+                }
+                GitHubAuthStatus::Authenticating | GitHubAuthStatus::DeviceCodeReady(_) => (
+                    div()
+                        .flex_none()
+                        .size(px(30.))
+                        .rounded_full()
+                        .bg(s.soft)
+                        .border_1()
+                        .border_color(s.line)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(spinner(14., s.ink, window, cx))
+                        .into_any_element(),
+                    loc.pick("正在连接 GitHub", "Connecting GitHub").to_owned(),
+                    loc.pick("点击查看授权状态", "View verification status").to_owned(),
+                    loc.pick("正在登录 GitHub", "Signing in with GitHub").to_owned(),
+                ),
+                GitHubAuthStatus::SignedOut | GitHubAuthStatus::Error(_) => (
+                    div()
+                        .flex_none()
+                        .size(px(30.))
+                        .rounded_full()
+                        .bg(s.soft)
+                        .border_1()
+                        .border_color(s.line)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(render_github_mark_icon(16., s.ink))
+                        .into_any_element(),
+                    loc.pick("登录 GitHub", "Sign in with GitHub").to_owned(),
+                    loc.pick("账号与仓库协作", "Account & GitHub sync").to_owned(),
+                    loc.pick("使用 GitHub 账号登录 Kwork", "Sign in with GitHub").to_owned(),
+                ),
+            };
+
+        let card_btn = Tactile::ghost("settings-rail-account-card", s)
+            .w_full()
+            .px(px(if compact { 4. } else { 8. }))
+            .py(px(7.))
+            .gap(px(9.))
+            .radius(R_SM)
+            .lit(selected)
+            .lit_fill(s.sidebar_selected)
+            .aria(tooltip_text.clone())
+            .when(compact, |b| b.justify_center().tip(tooltip_text))
+            .child(leading)
+            .when(!compact, |b| {
+                b.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .text_size(s.font_size(FS_UI))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(s.ink)
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(s.font_size(FS_TAG))
+                                .text_color(s.muted)
+                                .truncate()
+                                .child(subtitle),
+                        ),
+                )
+            })
+            .on_press(cx, |wb, _, cx| {
+                wb.select_settings_tab(SettingsTab::Account, cx);
+            });
+
+        div()
+            .flex_none()
+            .w_full()
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(s.line_soft)
+            .child(card_btn)
+    }
+
+    fn render_account_settings(
+        &self,
+        s: &StudioPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        let stacked = f32::from(window.viewport_size().width) < 620.;
+
+        let mut shell = settings_page_shell().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(s.font_size(FS_TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(s.ink)
+                        .child(loc.pick("账号与身份", "Account")),
+                )
+                .child(
+                    div()
+                        .text_size(s.font_size(FS_META))
+                        .text_color(s.muted)
+                        .child(loc.pick(
+                            "管理你的 GitHub 登录身份、个人资料与本地凭证安全。",
+                            "Manage your GitHub identity, profile details, and local credentials.",
+                        )),
+                ),
+        );
+
+        match &self.github_auth_status {
+            GitHubAuthStatus::SignedIn(profile) => {
+                let name = profile.display_name().to_owned();
+                let login = profile.login.clone();
+                let html_url = profile.html_url.clone();
+                let email = profile.email.clone();
+                let bio = profile.bio.clone();
+                let repos = profile.public_repos;
+                let followers = profile.followers;
+                let source_lbl = profile.auth_source.label(loc);
+
+                let hero_card = card_box(s)
+                    .w_full()
+                    .p(px(18.))
+                    .rounded(px(R_CARD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(14.))
+                                    .min_w_0()
+                                    .child(self.render_github_avatar_circle(&name, 52., s, cx))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap(px(7.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(s.font_size(FS_TITLE))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(s.ink)
+                                                            .child(name),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(7.))
+                                                            .py(px(1.5))
+                                                            .rounded(px(R_PILL))
+                                                            .bg(s.tray)
+                                                            .font_family(mono_font(cx))
+                                                            .text_size(s.font_size(FS_TAG))
+                                                            .text_color(s.muted)
+                                                            .child(format!("@{login}")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(7.))
+                                                            .py(px(1.5))
+                                                            .rounded(px(R_PILL))
+                                                            .bg(s.pro.green_soft)
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .text_size(s.font_size(FS_TAG))
+                                                            .text_color(s.pro.green_ink)
+                                                            .child(
+                                                                div()
+                                                                    .size(px(5.5))
+                                                                    .rounded_full()
+                                                                    .bg(s.pro.green),
+                                                            )
+                                                            .child(loc.pick("已登录", "Connected")),
+                                                    ),
+                                            )
+                                            .when_some(email, |col, mail| {
+                                                col.child(
+                                                    div()
+                                                        .text_size(s.font_size(FS_META))
+                                                        .text_color(s.muted)
+                                                        .truncate()
+                                                        .child(mail),
+                                                )
+                                            })
+                                            .when_some(bio, |col, text| {
+                                                col.child(
+                                                    div()
+                                                        .text_size(s.font_size(FS_META))
+                                                        .text_color(s.text)
+                                                        .line_clamp(2)
+                                                        .child(text),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        outline_button(
+                                            "account-open-github-profile",
+                                            loc.pick("GitHub 主页", "GitHub profile"),
+                                            s,
+                                        )
+                                        .child(pro_icon(ProIcon::ExternalArrow, ICON_XS, s.muted))
+                                        .on_press(cx, move |_, _, cx| {
+                                            cx.open_url(&html_url);
+                                        }),
+                                    )
+                                    .child(
+                                        soft_button(
+                                            "account-sign-out",
+                                            loc.pick("退出登录", "Sign out"),
+                                            s,
+                                        )
+                                        .ink(s.pro.red_ink, s.pro.red_ink)
+                                        .on_press(cx, |wb, _, cx| {
+                                            wb.bridge.send(KarCommand::GitHubAccount(
+                                                GitHubAccountAction::SignOut,
+                                            ));
+                                            cx.notify();
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(settings_divider(s))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(18.))
+                            .font_features(tnum_features())
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.muted)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(render_github_mark_icon(13., s.muted))
+                                    .child(format!(
+                                        "{}：{source_lbl}",
+                                        loc.pick("登录方式", "Method")
+                                    )),
+                            )
+                            .child(format!(
+                                "{}：{repos}",
+                                loc.pick("公开仓库", "Public repos")
+                            ))
+                            .child(format!(
+                                "{}：{followers}",
+                                loc.pick("关注者", "Followers")
+                            )),
+                    );
+
+                let sync_sw = Self::settings_switch(
+                    "account-sync-agent-space",
+                    loc.pick("同步 GitHub 身份到智能体空间", "Sync identity to Agent Space"),
+                    self.github_sync_agent_space,
+                    |wb, cx| {
+                        let next = !wb.github_sync_agent_space;
+                        wb.github_sync_agent_space = next;
+                        wb.bridge.send(KarCommand::GitHubAccount(
+                            GitHubAccountAction::SetSyncToAgentSpace(next),
+                        ));
+                        cx.notify();
+                    },
+                    s,
+                    window,
+                    cx,
+                );
+
+                let prefs_card = card_box(s)
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(settings_row_item(
+                        loc.pick("同步 GitHub 身份到团队协作", "Sync profile to team collaboration"),
+                        loc.pick(
+                            "在智能体空间与 GitHub Issue 反馈中优先使用当前 GitHub 资料。",
+                            "Use your GitHub identity across Agent Space and GitHub Issue actions.",
+                        ),
+                        sync_sw,
+                        stacked,
+                        s,
+                    ))
+                    .child(settings_divider(s))
+                    .child(settings_row_item(
+                        loc.pick("GitHub CLI (gh) 状态", "GitHub CLI (gh) status"),
+                        if self.github_gh_cli_available {
+                            loc.pick(
+                                "已检测到本机 gh CLI，支持直接联动仓库 PR 与 Issue 操作。",
+                                "Local gh CLI detected and ready for repository PR and Issue workflows.",
+                            )
+                        } else {
+                            loc.pick(
+                                "未检测到 gh CLI，当前通过个人访问令牌安全认证。",
+                                "gh CLI not detected; authenticated via your Personal Access Token.",
+                            )
+                        },
+                        Tactile::soft("account-refresh-profile", s)
+                            .h(px(30.))
+                            .px(px(11.))
+                            .gap(px(6.))
+                            .text_size(s.font_size(FS_META))
+                            .font_weight(FontWeight::MEDIUM)
+                            .ink(s.ink, s.ink)
+                            .aria(loc.pick("刷新 GitHub 资料", "Refresh GitHub profile"))
+                            .child(pro_icon(ProIcon::Refresh, ICON_XS, s.muted))
+                            .child(loc.pick("刷新资料", "Refresh"))
+                            .on_press(cx, |wb, _, cx| {
+                                wb.bridge.send(KarCommand::GitHubAccount(
+                                    GitHubAccountAction::RefreshProfile,
+                                ));
+                                wb.notify_toast(
+                                    wb.ui_locale.pick(
+                                        "正在同步 GitHub 资料…",
+                                        "Refreshing GitHub profile…",
+                                    ),
+                                    cx,
+                                );
+                            })
+                            .into_any_element(),
+                        stacked,
+                        s,
+                    ))
+                    .child(settings_divider(s))
+                    .child(settings_row_item(
+                        loc.pick("本地凭证存储", "Local credential storage"),
+                        loc.pick(
+                            "账号资料与令牌仅以私有权限（0600）保存在本机目录，不会上传至第三方服务器。",
+                            "Profile and credentials stay strictly on this device with owner-only (0600) permissions.",
+                        ),
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(R_PILL))
+                            .bg(s.tray)
+                            .font_family(mono_font(cx))
+                            .text_size(s.font_size(FS_TAG))
+                            .text_color(s.muted)
+                            .child("0600 · Local only")
+                            .into_any_element(),
+                        stacked,
+                        s,
+                    ));
+
+                shell = shell
+                    .child(hero_card)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(settings_section_title(
+                                loc.pick("账号与凭证", "Preferences & security"),
+                                s,
+                            ))
+                            .child(prefs_card),
+                    );
+            }
+            GitHubAuthStatus::DeviceCodeReady(prompt) => {
+                let code = prompt.user_code.clone();
+                let code_for_copy = code.clone();
+                let uri = prompt.verification_uri.clone();
+                let uri_for_open = uri.clone();
+
+                shell = shell.child(
+                    card_box(s)
+                        .w_full()
+                        .p(px(22.))
+                        .rounded(px(R_CARD))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(14.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .size(px(36.))
+                                        .rounded(px(10.))
+                                        .bg(s.soft)
+                                        .border_1()
+                                        .border_color(s.line)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(render_github_mark_icon(18., s.ink)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(s.font_size(FS_UI))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(s.ink)
+                                                .child(loc.pick(
+                                                    "在浏览器中完成 GitHub 授权",
+                                                    "Complete GitHub authorization in your browser",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(s.font_size(FS_META))
+                                                .text_color(s.muted)
+                                                .child(loc.pick(
+                                                    "复制下方一次性验证码并粘贴到 GitHub 设备验证页，完成后将自动登录。",
+                                                    "Copy this one-time code into GitHub's device page — Kwork signs in automatically once approved.",
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(16.))
+                                .py(px(12.))
+                                .rounded(px(R_SM))
+                                .bg(s.tray)
+                                .border_1()
+                                .border_color(s.line)
+                                .font_family(mono_font(cx))
+                                .text_size(px(22.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(s.ink)
+                                .child(code),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(10.))
+                                .child(
+                                    primary_button(
+                                        "account-copy-device-code",
+                                        loc.pick("复制验证码并打开浏览器", "Copy code & open GitHub"),
+                                        s,
+                                    )
+                                    .child(pro_icon(ProIcon::ExternalArrow, ICON_XS, s.on_primary))
+                                    .on_press(cx, move |wb, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            code_for_copy.clone(),
+                                        ));
+                                        cx.open_url(&uri_for_open);
+                                        wb.notify_toast(
+                                            wb.ui_locale.pick(
+                                                "已复制验证码并打开 GitHub 验证页面",
+                                                "Copied code and opened GitHub",
+                                            ),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(
+                                    soft_button(
+                                        "account-cancel-device",
+                                        loc.pick("返回", "Cancel"),
+                                        s,
+                                    )
+                                    .on_press(cx, |wb, _, cx| {
+                                        wb.github_auth_status = GitHubAuthStatus::SignedOut;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(s.font_size(FS_META))
+                                        .text_color(s.muted)
+                                        .child(spinner(13., s.muted, window, cx))
+                                        .child(loc.pick("等待授权确认…", "Waiting for approval…")),
+                                ),
+                        ),
+                );
+            }
+            GitHubAuthStatus::Authenticating => {
+                shell = shell.child(
+                    card_box(s)
+                        .w_full()
+                        .p(px(24.))
+                        .rounded(px(R_CARD))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(spinner(16., s.ink, window, cx))
+                                .child(
+                                    div()
+                                        .text_size(s.font_size(FS_UI))
+                                        .text_color(s.ink)
+                                        .child(loc.pick(
+                                            "正在连接 GitHub 并验证账号资料…",
+                                            "Connecting to GitHub and verifying your profile…",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            soft_button("account-cancel-auth", loc.pick("取消", "Cancel"), s)
+                                .on_press(cx, |wb, _, cx| {
+                                    wb.github_auth_status = GitHubAuthStatus::SignedOut;
+                                    cx.notify();
+                                }),
+                        ),
+                );
+            }
+            GitHubAuthStatus::SignedOut | GitHubAuthStatus::Error(_) => {
+                let err_msg = match &self.github_auth_status {
+                    GitHubAuthStatus::Error(msg) => Some(msg.clone()),
+                    _ => None,
+                };
+                let token_open = self.github_token_panel_open || !self.github_gh_cli_available;
+
+                shell = shell.child(
+                    card_box(s)
+                        .w_full()
+                        .p(px(20.))
+                        .rounded(px(R_CARD))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(42.))
+                                        .rounded(px(11.))
+                                        .bg(s.soft)
+                                        .border_1()
+                                        .border_color(s.line)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(render_github_mark_icon(22., s.ink)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .text_size(s.font_size(FS_UI))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(s.ink)
+                                                .child(loc.pick(
+                                                    "使用 GitHub 账号登录 Kwork",
+                                                    "Sign in to Kwork with GitHub",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(s.font_size(FS_META))
+                                                .text_color(s.muted)
+                                                .child(loc.pick(
+                                                    "一键复用本机 GitHub CLI 授权，或通过浏览器设备码 / 访问令牌登录。",
+                                                    "Sign in instantly via GitHub CLI, browser device verification, or a Personal Access Token.",
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .when_some(err_msg, |card, msg| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .rounded(px(R_SM))
+                                    .bg(s.pro.red_soft)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(pro_icon(ProIcon::AlertTriangle, ICON_SM, s.pro.red))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(s.font_size(FS_META))
+                                            .text_color(s.pro.red_ink)
+                                            .child(msg),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(10.))
+                                .child(
+                                    Tactile::primary("account-signin-github", s)
+                                        .h(px(32.))
+                                        .px(px(13.))
+                                        .gap(px(7.))
+                                        .text_size(s.font_size(FS_UI))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .aria(loc.pick("使用 GitHub 登录", "Sign in with GitHub"))
+                                        .child(render_github_mark_icon(15., s.on_primary))
+                                        .child(loc.pick("使用 GitHub 登录", "Sign in with GitHub"))
+                                        .on_press(cx, |wb, _, cx| {
+                                            wb.github_auth_status =
+                                                GitHubAuthStatus::Authenticating;
+                                            wb.bridge.send(KarCommand::GitHubAccount(
+                                                GitHubAccountAction::SignInWithGhCli,
+                                            ));
+                                            cx.notify();
+                                        }),
+                                )
+                                .child(
+                                    outline_button(
+                                        "account-toggle-token-panel",
+                                        if token_open {
+                                            loc.pick("收起 Token 登录", "Hide Token sign-in")
+                                        } else {
+                                            loc.pick("使用 GitHub Token 登录", "Sign in with Token")
+                                        },
+                                        s,
+                                    )
+                                    .on_press(cx, |wb, _, cx| {
+                                        wb.github_token_panel_open = !wb.github_token_panel_open;
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                        .when(token_open, |card| {
+                            card.child(settings_divider(s)).child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(s.font_size(FS_META))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(s.ink)
+                                                    .child(loc.pick(
+                                                        "Personal Access Token (read:user / user:email)",
+                                                        "Personal Access Token (read:user / user:email)",
+                                                    )),
+                                            )
+                                            .child(
+                                                text_button(
+                                                    "account-create-token-link",
+                                                    loc.pick("前往 GitHub 生成", "Create on GitHub"),
+                                                    s,
+                                                )
+                                                .child(pro_icon(
+                                                    ProIcon::ExternalArrow,
+                                                    ICON_XS,
+                                                    s.muted,
+                                                ))
+                                                .on_press(cx, |_, _, cx| {
+                                                    cx.open_url(GITHUB_TOKEN_CREATE_URL);
+                                                }),
+                                            ),
+                                    )
+                                    .child(self.github_token_input.clone())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_end()
+                                            .child(
+                                                primary_button(
+                                                    "account-submit-token",
+                                                    loc.pick("验证并登录", "Verify & sign in"),
+                                                    s,
+                                                )
+                                                .on_press(cx, |wb, window, cx| {
+                                                    let raw = wb
+                                                        .github_token_input
+                                                        .read(cx)
+                                                        .value(cx)
+                                                        .trim()
+                                                        .to_owned();
+                                                    if raw.is_empty() {
+                                                        wb.notify_warning(
+                                                            wb.ui_locale.pick(
+                                                                "请先粘贴你的 GitHub Token",
+                                                                "Please paste a GitHub token first",
+                                                            ),
+                                                            cx,
+                                                        );
+                                                        return;
+                                                    }
+                                                    wb.github_token_input.update(cx, |f, cx| {
+                                                        f.set_value("", window, cx);
+                                                    });
+                                                    wb.github_auth_status =
+                                                        GitHubAuthStatus::Authenticating;
+                                                    wb.bridge.send(KarCommand::GitHubAccount(
+                                                        GitHubAccountAction::SignInWithToken(raw),
+                                                    ));
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            )
+                        }),
+                );
+            }
+        }
+
+        div()
+            .id("settings-account-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(shell)
+            .into_any_element()
+    }
+
     fn settings_header(&self, tab: SettingsTab, s: &StudioPalette, cx: &mut Context<Self>) -> Div {
         let loc = self.ui_locale;
         let action: Option<AnyElement> = match tab {
@@ -1284,6 +2121,27 @@ impl KarWorkbench {
                 .on_press(cx, |wb, window, cx| wb.toggle_schedule_form(window,cx))
                 .into_any_element(),
             ),
+            SettingsTab::Account
+                if matches!(self.github_auth_status, GitHubAuthStatus::SignedIn(_)) =>
+            {
+                Some(
+                    text_button(
+                        "settings-account-refresh",
+                        loc.pick("同步资料", "Sync profile"),
+                        s,
+                    )
+                    .on_press(cx, |wb, _, cx| {
+                        wb.bridge.send(KarCommand::GitHubAccount(
+                            GitHubAccountAction::RefreshProfile,
+                        ));
+                        wb.notify_toast(
+                            wb.ui_locale.pick("正在同步 GitHub 资料…", "Syncing GitHub profile…"),
+                            cx,
+                        );
+                    })
+                    .into_any_element(),
+                )
+            }
             _ => None,
         };
 
@@ -1450,6 +2308,7 @@ impl KarWorkbench {
                 SettingsTab::SkillsMcp => render_skills_puzzle_icon(15., color),
                 SettingsTab::Schedules => render_schedule_repeat_icon(15., color),
                 SettingsTab::Usage => render_usage_pulse_icon(15., color),
+                SettingsTab::Account => render_github_mark_icon(15., color),
                 _ => pro_icon(ProIcon::Settings, 15., color),
             };
             let rail_archived_count = (tab == SettingsTab::Archived && !compact).then(|| {
@@ -1657,7 +2516,8 @@ impl KarWorkbench {
                     .id("settings-rail-scroll")
                     .overflow_y_scroll()
                     .child(nav_items),
-            );
+            )
+            .child(self.render_settings_rail_account_card(active_tab, compact, s, window, cx));
 
         let content: AnyElement = match active_tab {
             SettingsTab::General => self.render_general_settings(s, window, cx),
@@ -1688,6 +2548,7 @@ impl KarWorkbench {
                 .child(self.render_remote_panel(s, window, cx))
                 .into_any_element(),
             SettingsTab::Logs => self.render_maintenance_about_settings(s, window, cx),
+            SettingsTab::Account => self.render_account_settings(s, window, cx),
         };
 
         let sub_strip: Option<Div> = match rail_active {
@@ -1886,8 +2747,11 @@ mod tests {
             ("whisper", Some(SettingsTab::Voice)),
             ("已结项", Some(SettingsTab::Archived)),
             ("归档", Some(SettingsTab::Archived)),
+            ("github 账号", Some(SettingsTab::Account)),
         ] {
             assert_eq!(SettingsMatches::for_query(input).first(), target, "{input}");
         }
+        assert!(SettingsMatches::for_query("account").pages.contains(&SettingsTab::Account));
+        assert!(SettingsMatches::for_query("账号").pages.contains(&SettingsTab::Account));
     }
 }

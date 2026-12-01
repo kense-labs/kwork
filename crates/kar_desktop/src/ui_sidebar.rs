@@ -32,7 +32,7 @@ use crate::{
         render_circle_check_icon,
         sidebar_texture, render_office_chip,
         render_radar_link_icon, render_runtime_mark, render_sample_tag,
-        render_schedule_repeat_icon,
+        render_schedule_repeat_icon, render_skills_puzzle_icon,
         tnum_features,
     },
     ui_settings::SettingsTab,
@@ -966,7 +966,7 @@ impl KarWorkbench {
 
         let _ = settled_entries;
 
-        let nav_row = |id, icon, label: &'static str, selected| {
+        let nav_row_el = |id, icon_el: AnyElement, label: &'static str, selected| {
             Tactile::ghost(id, &s)
                 .w_full()
                 .h(px(CTRL_H))
@@ -977,7 +977,7 @@ impl KarWorkbench {
                 .lit(selected)
                 .lit_fill(s.sidebar_selected)
                 .radius(R_CTRL)
-                .child(pro_icon(icon, ICON, s.text))
+                .child(icon_el)
                 .child(
                     div()
                         .flex_1()
@@ -988,6 +988,9 @@ impl KarWorkbench {
                         .text_color(s.ink)
                         .child(label),
                 )
+        };
+        let nav_row = |id, icon: ProIcon, label: &'static str, selected| {
+            nav_row_el(id, pro_icon(icon, ICON, s.text), label, selected)
         };
         let docs_selected = self.main_stage_view == MainStageView::OfficeGallery && !self.settings_open;
         let more = menu_host(
@@ -1008,6 +1011,12 @@ impl KarWorkbench {
         );
         let space_attention = self.agent_space.attention_count();
         let space_running = self.agent_space.running_count();
+        let active_automations_count = self
+            .schedule_registry
+            .tasks
+            .iter()
+            .filter(|t| t.enabled)
+            .count();
         let navigation = div()
             .w_full()
             .flex()
@@ -1033,7 +1042,7 @@ impl KarWorkbench {
                     "side-nav-agent-space",
                     ProIcon::Grid,
                     loc.pick("智能体空间", "Agent Space"),
-                    self.main_stage_view == MainStageView::AgentSpace,
+                    self.main_stage_view == MainStageView::AgentSpace && !self.settings_open,
                 )
                 .when(space_attention > 0 || space_running > 0, |row| {
                     row.child(
@@ -1055,7 +1064,7 @@ impl KarWorkbench {
                     "side-nav-tasks-inbox",
                     ProIcon::Inbox,
                     loc.pick("收件箱", "Inbox"),
-                    self.main_stage_view == MainStageView::TasksInbox,
+                    self.main_stage_view == MainStageView::TasksInbox && !self.settings_open,
                 )
                 .when(inbox_attention_count > 0, |row| {
                     row.child(
@@ -1067,6 +1076,33 @@ impl KarWorkbench {
                     )
                 })
                 .on_press(cx, |this, _, cx| this.open_tasks_inbox_stage(cx)),
+            )
+            .child(
+                nav_row_el(
+                    "side-nav-automations",
+                    render_schedule_repeat_icon(ICON, s.text),
+                    loc.pick("自动化任务", "Automations"),
+                    self.main_stage_view == MainStageView::Automations && !self.settings_open,
+                )
+                .when(active_automations_count > 0, |row| {
+                    row.child(
+                        div()
+                            .text_size(s.font_size(FS_META))
+                            .font_features(tnum_features())
+                            .text_color(s.muted)
+                            .child(active_automations_count.to_string()),
+                    )
+                })
+                .on_press(cx, |this, _, cx| this.open_automations_stage(cx)),
+            )
+            .child(
+                nav_row_el(
+                    "side-nav-plugins",
+                    render_skills_puzzle_icon(ICON, s.text),
+                    loc.pick("插件市场", "Plugin Marketplace"),
+                    self.main_stage_view == MainStageView::Plugins && !self.settings_open,
+                )
+                .on_press(cx, |this, _, cx| this.open_plugins_stage(cx)),
             )
             .child(more);
         let settings_footer = div()

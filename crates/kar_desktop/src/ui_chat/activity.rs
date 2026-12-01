@@ -43,9 +43,219 @@ impl Phase {
             Self::Unfinished => loc.pick("未记录结果", "No result recorded"),
         }
     }
+}
 
-    fn groupable(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Ended)
+/// Compact Antigravity-style single-line header for a turn's collapsed activity disclosure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WorkHeadline {
+    pub(super) label: String,
+    pub(super) active: bool,
+    pub(super) step_count: usize,
+}
+
+pub(super) fn file_basename(path: &str) -> &str {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+pub(super) fn file_line_range(input: Option<&Value>) -> Option<String> {
+    let obj = input?.as_object()?;
+    let get_u64 = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+    };
+    if let Some(start) = get_u64(&["StartLine", "start_line", "startLine", "line", "from_line"]) {
+        let end = get_u64(&["EndLine", "end_line", "endLine", "to_line"]);
+        return Some(match end {
+            Some(e) if e >= start => format!("#L{start}-{e}"),
+            _ => format!("#L{start}"),
+        });
+    }
+    if let Some(offset) = get_u64(&["offset", "line_offset"]) {
+        let start = offset.max(1);
+        if let Some(limit) = get_u64(&["limit", "max_lines"]).filter(|&l| l > 0) {
+            let end = start.saturating_add(limit.saturating_sub(1));
+            return Some(format!("#L{start}-{end}"));
+        }
+        return Some(format!("#L{start}"));
+    }
+    None
+}
+
+pub(super) fn compact_duration(ms: u64, loc: UiLocale) -> String {
+    let total_secs = ms / 1000;
+    if total_secs == 0 {
+        return loc.pick("不到 1 秒", "<1s").to_owned();
+    }
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    match loc {
+        UiLocale::Zh => {
+            if hours > 0 {
+                format!("{hours} 小时 {mins} 分")
+            } else if mins > 0 {
+                format!("{mins} 分 {secs} 秒")
+            } else {
+                format!("{secs} 秒")
+            }
+        }
+        UiLocale::En => {
+            if hours > 0 {
+                format!("{hours}h {mins}m")
+            } else if mins > 0 {
+                format!("{mins}m {secs}s")
+            } else {
+                format!("{secs}s")
+            }
+        }
+    }
+}
+
+/// Returns whether a timeline item belongs inside the turn's collapsible single-line
+/// thinking/activity disclosure (rather than streaming as the visible final reply).
+pub(super) fn is_activity_fold_item(
+    turn: &ChatTurn,
+    steps: &turn_steps::TurnSteps,
+    ix: usize,
+) -> bool {
+    let Some(entry) = turn.items.get(ix) else {
+        return false;
+    };
+    match &entry.item {
+        // User-facing delivery errors must stay visible outside the collapsed fold.
+        Item::RequestError { .. } => false,
+        // Final root assistant prose streams immediately below the single-line disclosure.
+        Item::Message {
+            role: KarRole::Assistant,
+            ..
+        } if !steps.is_child(turn, ix) && steps.is_answer(ix) => false,
+        // User prompts are rendered in the user bubble, not the assistant fold.
+        Item::Message {
+            role: KarRole::User,
+            ..
+        } if !steps.is_child(turn, ix) => false,
+        // Reasoning, tool runs, subagent traces, diffs, retries, compactions, and superseded
+        // pre-tool assistant preambles stay neatly inside the 1-line collapsible disclosure.
+        _ => true,
+    }
+}
+
+/// Compute the concise Antigravity-style 1-line summary for a turn's work disclosure:
+/// - While actively running a tool: `正在读取 Cargo.toml` / `Reading Cargo.toml`
+/// - While thinking / reasoning: `正在思考` / `Thinking`
+/// - Once settled (or while final answer streams): `已思考 39 秒 · 12 步` / `Thought for 39s · 12 steps`
+pub(super) fn turn_work_headline(
+    turn: &ChatTurn,
+    steps: &turn_steps::TurnSteps,
+    runtime: &str,
+    running: bool,
+    loc: UiLocale,
+) -> WorkHeadline {
+    let mut tool_count = 0usize;
+    let mut reasoning_count = 0usize;
+    let mut active_tool: Option<&Tool> = None;
+    let mut active_reasoning = false;
+
+    for (ix, entry) in turn.items.iter().enumerate() {
+        if !is_activity_fold_item(turn, steps, ix) {
+            continue;
+        }
+        match &entry.item {
+            Item::Tool { activity, .. } => {
+                tool_count += 1;
+                if running && phase(activity, true) == Phase::Running {
+                    active_tool = Some(activity);
+                }
+            }
+            Item::Message {
+                role: KarRole::Reasoning,
+                text,
+                complete,
+                ..
+            } if !text.trim().is_empty() => {
+                reasoning_count += 1;
+                if running && !*complete {
+                    active_reasoning = true;
+                }
+            }
+            Item::Retry { .. } | Item::Compaction { .. } => {
+                tool_count += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let step_count = tool_count + reasoning_count;
+    let answer_streaming = running && steps.has_answer() && active_tool.is_none() && !active_reasoning;
+    let work_active = running && !answer_streaming;
+
+    if work_active {
+        if let Some(tool) = active_tool {
+            let item = summary(tool, runtime, loc);
+            let data = args(tool);
+            let input = data.as_deref();
+            let file_path = string_arg(
+                input,
+                &["file_path", "path", "Path", "TargetFile", "target_file"],
+            );
+            let subject = match item.kind {
+                Kind::Read | Kind::Edit | Kind::List => file_path
+                    .map(file_basename)
+                    .map(str::to_owned)
+                    .or_else(|| item.subject.as_deref().map(file_basename).map(str::to_owned)),
+                _ => item.subject.clone(),
+            };
+            let label = item.live_headline(subject.as_deref(), loc);
+            return WorkHeadline {
+                label,
+                active: true,
+                step_count,
+            };
+        }
+        return WorkHeadline {
+            label: loc.pick("正在思考", "Thinking").to_owned(),
+            active: true,
+            step_count,
+        };
+    }
+
+    let elapsed_ms = turn
+        .finished_ms
+        .filter(|&end| !running && turn.started_ms > 0 && end >= turn.started_ms)
+        .map(|end| end - turn.started_ms);
+    let label = match (elapsed_ms, tool_count) {
+        (Some(ms), 0) => {
+            let dur = compact_duration(ms, loc);
+            match loc {
+                UiLocale::Zh => format!("已思考 {dur}"),
+                UiLocale::En => format!("Thought for {dur}"),
+            }
+        }
+        (Some(ms), t) => {
+            let dur = compact_duration(ms, loc);
+            match loc {
+                UiLocale::Zh => format!("已思考 {dur} · {t} 步"),
+                UiLocale::En if t == 1 => format!("Thought for {dur} · 1 step"),
+                UiLocale::En => format!("Thought for {dur} · {t} steps"),
+            }
+        }
+        (None, 0) => loc.pick("已思考", "Thought").to_owned(),
+        (None, t) => match loc {
+            UiLocale::Zh => format!("已思考 · {t} 步"),
+            UiLocale::En if t == 1 => "Thought · 1 step".to_owned(),
+            UiLocale::En => format!("Thought · {t} steps"),
+        },
+    };
+
+    WorkHeadline {
+        label,
+        active: false,
+        step_count,
     }
 }
 
@@ -66,26 +276,6 @@ enum Kind {
 }
 
 impl Kind {
-    fn exploratory(self) -> bool {
-        matches!(self, Self::Search | Self::Read | Self::List | Self::Command)
-    }
-
-    fn icon(self) -> ProIcon {
-        match self {
-            Self::Search => ProIcon::Search,
-            Self::Read => ProIcon::PageDoc,
-            Self::List => ProIcon::Folder,
-            Self::Command => ProIcon::Terminal,
-            Self::JavaScript => ProIcon::Code,
-            Self::Edit => ProIcon::NewChat,
-            Self::Web | Self::Fetch => ProIcon::Globe,
-            Self::Agent => ProIcon::Users,
-            Self::Wait => ProIcon::Clock,
-            Self::Image => ProIcon::Eye,
-            Self::Other => ProIcon::Grid,
-        }
-    }
-
     fn phrase(self, running: bool, loc: UiLocale) -> &'static str {
         let (present, past) = match self {
             Self::Search => (("正在搜索", "Searching"), ("已搜索", "Searched")),
@@ -214,6 +404,51 @@ impl Summary {
             Some(subject) if self.kind == Kind::Other => subject.to_owned(),
             Some(subject) => format!("{label} · {subject}"),
             None => label.to_owned(),
+        }
+    }
+
+    /// Crisp Antigravity-style single-line headline while actively running a tool
+    /// (e.g. `Reading Cargo.toml`, `正在读取 Cargo.toml`, `Running cargo test`).
+    fn live_headline(&self, subject: Option<&str>, loc: UiLocale) -> String {
+        let verb = match self.kind {
+            Kind::Read => loc.pick("正在读取", "Reading"),
+            Kind::Edit => loc.pick("正在编辑", "Editing"),
+            Kind::Command => loc.pick("正在运行", "Running"),
+            Kind::Search => loc.pick("正在搜索", "Searching"),
+            Kind::List => loc.pick("正在查看", "Listing"),
+            Kind::JavaScript => loc.pick("正在运行 JS", "Running JS"),
+            Kind::Web => loc.pick("正在检索网页", "Searching web"),
+            Kind::Fetch => loc.pick("正在获取网页", "Fetching"),
+            Kind::Agent => loc.pick("正在执行子任务", "Running subagent"),
+            Kind::Wait => loc.pick("正在等待", "Waiting"),
+            Kind::Image => loc.pick("正在查看图像", "Viewing"),
+            Kind::Other => loc.pick("正在调用", "Running"),
+        };
+        match subject.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => format!("{verb} {s}"),
+            None => verb.to_owned(),
+        }
+    }
+
+    /// Short past/present verb for each row inside the expanded Antigravity activity list.
+    fn compact_verb(&self, state: Phase, loc: UiLocale) -> &'static str {
+        if matches!(state, Phase::Failed | Phase::Cancelled | Phase::Unfinished) {
+            return state.label(loc);
+        }
+        let running = state == Phase::Running;
+        match self.kind {
+            Kind::Read => if running { loc.pick("正在读取", "Reading") } else { loc.pick("已读取", "Analyzed") },
+            Kind::Edit => if running { loc.pick("正在编辑", "Editing") } else { loc.pick("已编辑", "Edited") },
+            Kind::Command => if running { loc.pick("正在运行", "Running") } else { loc.pick("运行了", "Ran") },
+            Kind::Search => if running { loc.pick("正在搜索", "Searching") } else { loc.pick("搜索了", "Searched") },
+            Kind::List => if running { loc.pick("正在查看", "Listing") } else { loc.pick("查看了", "Listed") },
+            Kind::JavaScript => if running { loc.pick("正在运行", "Running") } else { loc.pick("运行了", "Ran") },
+            Kind::Web => if running { loc.pick("正在检索", "Searching") } else { loc.pick("检索了", "Searched") },
+            Kind::Fetch => if running { loc.pick("正在获取", "Fetching") } else { loc.pick("获取了", "Fetched") },
+            Kind::Agent => if running { loc.pick("子任务", "Running") } else { loc.pick("子任务", "Subagent") },
+            Kind::Wait => if running { loc.pick("等待中", "Waiting") } else { loc.pick("已等待", "Waited") },
+            Kind::Image => if running { loc.pick("查看图像", "Viewing") } else { loc.pick("查看了", "Viewed") },
+            Kind::Other => if running { loc.pick("调用中", "Calling") } else { loc.pick("调用了", "Called") },
         }
     }
 }
@@ -500,6 +735,183 @@ pub(super) fn branch_header(
     (header.into_any_element(), fold)
 }
 
+fn file_ext_badge(filename: &str, s: &StudioPalette) -> AnyElement {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|e| *e != filename)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let badge: Option<(&'static str, Hsla)> = match ext.as_str() {
+        "rs" => Some(("R", s.pro.orange)),
+        "ts" | "tsx" => Some(("TS", s.pro.blue)),
+        "js" | "jsx" | "mjs" => Some(("JS", s.pro.amber)),
+        "py" => Some(("PY", s.pro.teal)),
+        "go" => Some(("GO", s.pro.cyan)),
+        "toml" | "yaml" | "yml" | "json" => Some(("{}", s.muted)),
+        "md" | "mdx" | "txt" => Some(("M", s.muted)),
+        "sh" | "zsh" | "bash" => Some(("$", s.pro.green)),
+        "html" | "css" | "scss" => Some(("<>", s.pro.purple)),
+        _ => None,
+    };
+    if let Some((glyph, tone)) = badge {
+        div()
+            .flex_none()
+            .min_w(px(16.))
+            .h(px(16.))
+            .px(px(3.))
+            .rounded(px(4.))
+            .bg(tone.opacity(if s.dark { 0.16 } else { 0.12 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(9.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(tone)
+            .child(glyph)
+            .into_any_element()
+    } else {
+        div()
+            .flex_none()
+            .size(px(15.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(pro_icon(ProIcon::PageDoc, 12.5, s.muted))
+            .into_any_element()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_tool_row(
+    id: SharedString,
+    tool: &Tool,
+    item: &Summary,
+    state: Phase,
+    open: bool,
+    loc: UiLocale,
+    s: &StudioPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Tactile {
+    let active = state == Phase::Running;
+    let verb = item.compact_verb(state, loc);
+    let verb_color = if state == Phase::Failed {
+        s.pro.red_ink
+    } else {
+        s.muted
+    };
+    let data = args(tool);
+    let input = data.as_deref();
+    let is_file_step = matches!(item.kind, Kind::Read | Kind::Edit);
+    let raw_file = is_file_step.then(|| {
+        string_arg(
+            input,
+            &["file_path", "path", "Path", "TargetFile", "target_file"],
+        )
+        .map(str::to_owned)
+        .or_else(|| item.subject.clone())
+    }).flatten();
+    let line_range = is_file_step.then(|| file_line_range(input)).flatten();
+
+    let aria_label = item.label(state, loc);
+    let mut row = div()
+        .group(id.clone())
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.));
+
+    if active {
+        let shimmer_text = if let Some(ref f) = raw_file {
+            let base = file_basename(f);
+            match line_range.as_deref() {
+                Some(r) => format!("{verb} {base} {r}"),
+                None => format!("{verb} {base}"),
+            }
+        } else {
+            item.live_headline(item.subject.as_deref(), loc)
+        };
+        row = row.child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .child(shimmer(
+                    format!("{id}-shimmer").into(),
+                    shimmer_text.into(),
+                    FS_CONTROL,
+                    window,
+                    cx,
+                )),
+        );
+    } else if let Some(ref f) = raw_file {
+        let base = file_basename(f).to_owned();
+        row = row
+            .child(div().flex_none().text_color(verb_color).child(verb))
+            .child(file_ext_badge(&base, s))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(s.text)
+                    .child(base),
+            )
+            .when_some(line_range, |r, range| {
+                r.child(
+                    div()
+                        .flex_none()
+                        .font_features(tnum_features())
+                        .text_size(s.font_size(FS_META))
+                        .text_color(s.faint)
+                        .child(range),
+                )
+            });
+    } else {
+        let subject = item
+            .subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        row = row
+            .child(div().flex_none().text_color(verb_color).child(verb))
+            .when_some(subject, |r, subj| {
+                r.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(s.text)
+                        .child(subj.to_owned()),
+                )
+            });
+    }
+
+    row = row.child(
+        div()
+            .flex_none()
+            .opacity(if open { 0.85 } else { 0.45 })
+            .group_hover(id.clone(), |h| h.opacity(0.95))
+            .child(chevron(
+                format!("{id}-chevron").into(),
+                open,
+                s.faint,
+                window,
+                cx,
+            )),
+    );
+
+    Tactile::inline(id, s)
+        .aria(aria_label)
+        .expanded(open)
+        .ml(px(-5.))
+        .px(px(5.))
+        .max_w_full()
+        .h(px(26.))
+        .text_size(s.font_size(FS_CONTROL))
+        .line_height(s.line_height(LH_CONTROL))
+        .ink(verb_color, s.ink)
+        .child(row)
+}
+
 impl KarWorkbench {
     pub(super) fn render_tool_run(
         &self,
@@ -511,116 +923,44 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) -> Div {
         let loc = self.ui_locale;
-        let items: Vec<_> = calls
-            .iter()
-            .map(|(ix, tool)| {
-                (
-                    *ix,
-                    *tool,
-                    summary(
-                        tool,
-                        self.projected.info.as_ref().map_or("", |i| &i.runtime),
-                        loc,
-                    ),
-                    phase(tool, running),
-                )
-            })
-            .collect();
+        let runtime = self.projected.info.as_ref().map_or("", |i| &i.runtime);
         let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(2.));
-        let mut start = 0;
-        while start < items.len() {
-            let (ix, _, first, state) = &items[start];
-            let mut end = start + 1;
-            if state.groupable() && !matches!(first.kind, Kind::Other | Kind::Agent | Kind::Image) {
-                while end < items.len()
-                    && items[end].3 == *state
-                    && (items[end].2.kind == first.kind
-                        || first.kind.exploratory() && items[end].2.kind.exploratory())
-                {
-                    end += 1;
-                }
-            }
-            let group = &items[start..end];
-            let key = (turn_id, *ix);
-            let multiple = group.len() > 1;
-            let group_open = self.part_is_open(key, !self.prefs.default_collapse_tools);
-            let fold = multiple.then(|| Fold::get(
-                SharedString::from(format!("activity-list-{turn_id}-{ix}")),
-                group_open, group.len() as f32 * CTRL_SM_H, 0.18, window, cx,
-            ));
-            let mut rows = div().w_full().min_w_0().flex().flex_col().gap(px(3.));
-            if fold.as_ref().is_none_or(Fold::mounted) {
-                for (number, (ix, tool, item, state)) in group.iter().enumerate() {
-                    let address = (turn_id, *ix);
-                    let open = self.tool_detail == Some(address);
-                    let mut title = item.label(*state, loc);
-                    if multiple && item.subject.is_none() {
-                        title.push_str(&format!(" · {}", number + 1));
-                    }
-                    let id = SharedString::from(format!("activity-{turn_id}-{ix}"));
-                    let row =
-                        activity_line(id, item.kind.icon(), title, *state, open, s, window, cx)
-                            .on_press(cx, move |wb, _, cx| {
-                                wb.tool_detail = (!open).then_some(address);
-                                cx.notify();
-                            });
-                    rows = rows.child(if running {
-                        arrive(div().child(row), SharedString::from(format!("tool-arrival-{turn_id}-{ix}")), 0, 6., cx)
-                    } else { row.into_any_element() });
-                    let detail = Fold::get(
-                        SharedString::from(format!("activity-detail-{turn_id}-{ix}")),
-                        open, 64., 0.18, window, cx,
-                    );
-                    if detail.mounted() {
-                        rows = rows.child(detail.wrap(0., self.render_activity_detail(
-                            address, tool, item.kind, *state, s, window, cx,
-                        )));
-                    }
-                }
-            }
-            if let Some(fold) = fold {
-                let count = group.len();
-                let mut kinds = Vec::new();
-                for (_, _, item, _) in group {
-                    if !kinds.contains(&item.kind) {
-                        kinds.push(item.kind);
-                    }
-                }
-                let title = if kinds.len() == 1 {
-                    format!(
-                        "{} · {count} {}",
-                        first.kind.phrase(false, loc),
-                        loc.pick("次", "calls")
-                    )
-                } else {
-                    kinds
-                        .iter()
-                        .map(|kind| kind.phrase(false, loc))
-                        .collect::<Vec<_>>()
-                        .join(loc.pick("、", ", "))
-                };
-                list = list
-                    .child(
-                        activity_line(
-                            SharedString::from(format!("activity-group-{turn_id}-{ix}")),
-                            first.kind.icon(),
-                            title,
-                            *state,
-                            group_open,
-                            s,
-                            window,
-                            cx,
-                        )
-                        .on_press(cx, move |wb, _, cx| {
-                            wb.part_open.insert(key, !group_open);
-                            cx.notify();
-                        }),
-                    )
-                    .when(fold.mounted(), |list| list.child(fold.wrap(0., rows.pl(px(20.)))));
+        for (ix, tool) in calls {
+            let item = summary(tool, runtime, loc);
+            let state = phase(tool, running);
+            let address = (turn_id, *ix);
+            let open = self.tool_detail == Some(address);
+            let id = SharedString::from(format!("activity-{turn_id}-{ix}"));
+            let row = compact_tool_row(id, tool, &item, state, open, loc, s, window, cx)
+                .on_press(cx, move |wb, _, cx| {
+                    wb.tool_detail = (!open).then_some(address);
+                    cx.notify();
+                });
+            list = list.child(if running {
+                arrive(
+                    div().child(row),
+                    SharedString::from(format!("tool-arrival-{turn_id}-{ix}")),
+                    0,
+                    4.,
+                    cx,
+                )
             } else {
-                list = list.child(rows);
+                row.into_any_element()
+            });
+            let detail = Fold::get(
+                SharedString::from(format!("activity-detail-{turn_id}-{ix}")),
+                open,
+                64.,
+                0.18,
+                window,
+                cx,
+            );
+            if detail.mounted() {
+                list = list.child(detail.wrap(
+                    0.,
+                    self.render_activity_detail(address, tool, item.kind, state, s, window, cx),
+                ));
             }
-            start = end;
         }
         list
     }
@@ -1041,5 +1381,155 @@ mod tests {
             summary(&js, "codex", UiLocale::En).label(Phase::Running, UiLocale::En),
             "Running JavaScript · Inspect document"
         );
+    }
+
+    #[test]
+    fn antigravity_single_line_headline_tracks_thinking_tools_streaming_and_settlement() {
+        use super::{
+            compact_duration, file_basename, file_line_range, is_activity_fold_item,
+            turn_work_headline,
+        };
+        use kar::{
+            chat::{ChatTurn, Item, Role, TimelineItem},
+            observe::Agent,
+        };
+
+        let root = Agent {
+            session_id: Some("root".into()),
+            path: vec![],
+        };
+        let mut turn: ChatTurn = serde_json::from_value(json!({
+            "id": uuid::Uuid::new_v4(),
+            "started_ms": 1_000_000,
+            "status": "running",
+            "items": []
+        }))
+        .unwrap();
+
+        // 1. Fresh turn with only user prompt -> shimmering "Thinking" / "正在思考"
+        turn.items.push(TimelineItem {
+            source: root.clone(),
+            item: Item::Message {
+                role: Role::User,
+                text: "Fix terminal IME".into(),
+                provider_id: None,
+                complete: true,
+            },
+        });
+        let steps = crate::ui_chat::turn_steps::TurnSteps::new(&turn, Some("root"));
+        let hl_zh = turn_work_headline(&turn, &steps, "claude", true, UiLocale::Zh);
+        let hl_en = turn_work_headline(&turn, &steps, "claude", true, UiLocale::En);
+        assert!(hl_zh.active);
+        assert_eq!(hl_zh.label, "正在思考");
+        assert_eq!(hl_en.label, "Thinking");
+
+        // 2. Active Reasoning + active Read tool -> "正在读取 Cargo.toml" / "Reading Cargo.toml"
+        turn.items.push(TimelineItem {
+            source: root.clone(),
+            item: Item::Message {
+                role: Role::Reasoning,
+                text: "Checking workspace Cargo manifest".into(),
+                provider_id: None,
+                complete: true,
+            },
+        });
+        turn.items.push(TimelineItem {
+            source: root.clone(),
+            item: Item::Tool {
+                id: "t1".into(),
+                activity: Tool {
+                    name: Some("Read".into()),
+                    input: Some(json!({
+                        "file_path": "/Users/leon/Documents/KWrok/kar-frontend/Cargo.toml",
+                        "StartLine": 1,
+                        "EndLine": 120
+                    })),
+                    finished: false,
+                    ..Default::default()
+                },
+            },
+        });
+        let steps = crate::ui_chat::turn_steps::TurnSteps::new(&turn, Some("root"));
+        assert!(is_activity_fold_item(&turn, &steps, 1));
+        assert!(is_activity_fold_item(&turn, &steps, 2));
+        let hl_zh = turn_work_headline(&turn, &steps, "claude", true, UiLocale::Zh);
+        let hl_en = turn_work_headline(&turn, &steps, "claude", true, UiLocale::En);
+        assert!(hl_zh.active);
+        assert_eq!(hl_zh.label, "正在读取 Cargo.toml");
+        assert_eq!(hl_en.label, "Reading Cargo.toml");
+
+        // 3. Tool finishes, intermediate preamble arrives, then a second tool runs:
+        //    second tool MUST still fold into work_rows (not dump into reply_rows!)
+        if let Item::Tool { activity, .. } = &mut turn.items[2].item {
+            activity.finished = true;
+        }
+        turn.items.push(TimelineItem {
+            source: root.clone(),
+            item: Item::Message {
+                role: Role::Assistant,
+                text: "Let me run cargo test next.".into(),
+                provider_id: None,
+                complete: true,
+            },
+        });
+        turn.items.push(TimelineItem {
+            source: root.clone(),
+            item: Item::Tool {
+                id: "t2".into(),
+                activity: Tool {
+                    name: Some("Bash".into()),
+                    input: Some(json!({"command": "cargo test --locked"})),
+                    finished: false,
+                    ..Default::default()
+                },
+            },
+        });
+        let steps = crate::ui_chat::turn_steps::TurnSteps::new(&turn, Some("root"));
+        assert!(is_activity_fold_item(&turn, &steps, 4));
+        let hl_en = turn_work_headline(&turn, &steps, "claude", true, UiLocale::En);
+        assert!(hl_en.active);
+        assert_eq!(hl_en.label, "Running cargo test");
+
+        // 4. Second tool finishes and final answer begins streaming -> shimmer stops, answer stays outside fold!
+        if let Item::Tool { activity, .. } = &mut turn.items[4].item {
+            activity.finished = true;
+        }
+        turn.items.push(TimelineItem {
+            source: root.clone(),
+            item: Item::Message {
+                role: Role::Assistant,
+                text: "All terminal IME issues are now fixed.".into(),
+                provider_id: None,
+                complete: false,
+            },
+        });
+        let steps = crate::ui_chat::turn_steps::TurnSteps::new(&turn, Some("root"));
+        assert!(!is_activity_fold_item(&turn, &steps, 5)); // final answer streams outside fold!
+        assert!(is_activity_fold_item(&turn, &steps, 3)); // superseded preamble folds cleanly!
+        let hl_stream = turn_work_headline(&turn, &steps, "claude", true, UiLocale::Zh);
+        assert!(!hl_stream.active);
+        assert_eq!(hl_stream.label, "已思考 · 2 步");
+
+        // 5. Turn completes after 39s -> settled duration + step count
+        turn.finished_ms = Some(1_039_000);
+        turn.status = kar::chat::TurnStatus::Completed;
+        let hl_done_zh = turn_work_headline(&turn, &steps, "claude", false, UiLocale::Zh);
+        let hl_done_en = turn_work_headline(&turn, &steps, "claude", false, UiLocale::En);
+        assert!(!hl_done_zh.active);
+        assert_eq!(hl_done_zh.label, "已思考 39 秒 · 2 步");
+        assert_eq!(hl_done_en.label, "Thought for 39s · 2 steps");
+
+        // 6. Line range & basename & compact duration helpers
+        assert_eq!(file_basename("/a/b/pty_terminal.rs"), "pty_terminal.rs");
+        assert_eq!(
+            file_line_range(Some(&json!({"StartLine": 1, "EndLine": 544}))).as_deref(),
+            Some("#L1-544")
+        );
+        assert_eq!(
+            file_line_range(Some(&json!({"offset": 10, "limit": 50}))).as_deref(),
+            Some("#L10-59")
+        );
+        assert_eq!(compact_duration(500, UiLocale::En), "<1s");
+        assert_eq!(compact_duration(95_000, UiLocale::Zh), "1 分 35 秒");
     }
 }

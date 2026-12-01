@@ -457,7 +457,26 @@ pub enum KarCommand {
         message: String,
         is_test_ping: bool,
     },
+    /// GitHub account sign-in, profile refresh, device-code login, and sign-out.
+    GitHubAccount(GitHubAccountAction),
     Shutdown,
+}
+
+#[derive(Clone, Debug)]
+pub enum GitHubAccountAction {
+    /// Quiet startup check: restores persisted account or detects already-logged-in `gh` CLI
+    /// (unless the user explicitly signed out).
+    StartupCheck,
+    /// Interactive sign-in via GitHub CLI (`gh auth token` if already logged in, otherwise `gh auth login --web`).
+    SignInWithGhCli,
+    /// Interactive sign-in with a GitHub Personal Access Token verified live against `api.github.com/user`.
+    SignInWithToken(String),
+    /// Refresh the currently signed-in GitHub profile and avatar.
+    RefreshProfile,
+    /// Clear local GitHub credentials & cached avatar and mark explicitly signed out.
+    SignOut,
+    /// Toggle syncing GitHub display identity into Agent Space preferences.
+    SetSyncToAgentSpace(bool),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -709,6 +728,13 @@ pub enum KarBridgeEvent {
         channel_id: Uuid,
         ok: bool,
     },
+    GitHubAccountUpdated {
+        status: crate::github_auth::GitHubAuthStatus,
+        gh_cli_available: bool,
+        sync_to_agent_space: bool,
+        avatar: Option<crate::github_auth::CachedAvatarPayload>,
+    },
+    GitHubDeviceCode(crate::github_auth::GitHubDevicePrompt),
 }
 
 #[derive(Clone)]
@@ -6475,6 +6501,13 @@ async fn worker_loop(
                     state.evt_tx.clone(),
                 );
             }
+            KarCommand::GitHubAccount(action) => {
+                spawn_github_account_action(
+                    action,
+                    state.store_dir.clone(),
+                    state.evt_tx.clone(),
+                );
+            }
             KarCommand::Shutdown => {
                 for (_, probe) in std::mem::take(&mut inventory_probes) {
                     probe.abort();
@@ -6505,6 +6538,432 @@ async fn worker_loop(
     drop(inventory_probes);
     drop(state);
     cmd_rx.close();
+}
+
+fn spawn_github_account_action(
+    action: GitHubAccountAction,
+    store_dir: PathBuf,
+    evt_tx: async_channel::Sender<KarBridgeEvent>,
+) {
+    tokio::spawn(async move {
+        use crate::github_auth::{
+            GITHUB_API_BASE, GitHubAuthSource, GitHubAuthStatus, PersistedGitHubAccount,
+            fetch_avatar_bytes, fetch_github_profile_from_api, load_cached_avatar,
+            load_persisted_account, parse_gh_device_prompt, probe_gh_cli_installed,
+            read_gh_cli_token, save_cached_avatar, save_persisted_account,
+            sign_out_persisted_account,
+        };
+
+        let gh_available = tokio::task::spawn_blocking(probe_gh_cli_installed)
+            .await
+            .unwrap_or(false);
+
+        let sync_and_emit = |profile: crate::github_auth::GitHubAccountProfile,
+                             token_to_save: Option<String>,
+                             sync_to_agent_space: bool,
+                             store_dir: PathBuf,
+                             evt_tx: async_channel::Sender<KarBridgeEvent>| async move {
+            let avatar = if let Some(ref url) = profile.avatar_url {
+                match fetch_avatar_bytes(url).await {
+                    Some(av) => {
+                        save_cached_avatar(&store_dir, &av.bytes);
+                        Some(av)
+                    }
+                    None => load_cached_avatar(&store_dir),
+                }
+            } else {
+                load_cached_avatar(&store_dir)
+            };
+            let persisted = PersistedGitHubAccount {
+                profile: Some(profile.clone()),
+                token: token_to_save,
+                signed_out_explicitly: false,
+                sync_to_agent_space,
+            };
+            let _ = save_persisted_account(&store_dir, &persisted);
+            let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                status: GitHubAuthStatus::SignedIn(profile),
+                gh_cli_available: gh_available,
+                sync_to_agent_space,
+                avatar,
+            });
+        };
+
+        match action {
+            GitHubAccountAction::SignOut => {
+                let prev = load_persisted_account(&store_dir);
+                let _ = sign_out_persisted_account(&store_dir);
+                let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                    status: GitHubAuthStatus::SignedOut,
+                    gh_cli_available: gh_available,
+                    sync_to_agent_space: prev.sync_to_agent_space,
+                    avatar: None,
+                });
+            }
+            GitHubAccountAction::SetSyncToAgentSpace(enabled) => {
+                let mut persisted = load_persisted_account(&store_dir);
+                persisted.sync_to_agent_space = enabled;
+                let _ = save_persisted_account(&store_dir, &persisted);
+                let status = match persisted.profile {
+                    Some(p) => GitHubAuthStatus::SignedIn(p),
+                    None => GitHubAuthStatus::SignedOut,
+                };
+                let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                    status,
+                    gh_cli_available: gh_available,
+                    sync_to_agent_space: enabled,
+                    avatar: load_cached_avatar(&store_dir),
+                });
+            }
+            GitHubAccountAction::StartupCheck => {
+                let persisted = load_persisted_account(&store_dir);
+                let cached_avatar = load_cached_avatar(&store_dir);
+                if let Some(ref profile) = persisted.profile {
+                    let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                        status: GitHubAuthStatus::SignedIn(profile.clone()),
+                        gh_cli_available: gh_available,
+                        sync_to_agent_space: persisted.sync_to_agent_space,
+                        avatar: cached_avatar,
+                    });
+                    // Quiet background refresh if credentials are still available.
+                    let (token, src) = if let Some(tok) = persisted.token.clone() {
+                        (Some(tok), GitHubAuthSource::Token)
+                    } else if gh_available {
+                        let tok = tokio::task::spawn_blocking(read_gh_cli_token)
+                            .await
+                            .ok()
+                            .flatten();
+                        (tok, GitHubAuthSource::GhCli)
+                    } else {
+                        (None, GitHubAuthSource::GhCli)
+                    };
+                    if let Some(tok) = token
+                        && let Ok(fresh) =
+                            fetch_github_profile_from_api(GITHUB_API_BASE, &tok, src).await
+                    {
+                        let save_tok = (src == GitHubAuthSource::Token).then_some(tok);
+                        sync_and_emit(
+                            fresh,
+                            save_tok,
+                            persisted.sync_to_agent_space,
+                            store_dir,
+                            evt_tx,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                if !persisted.signed_out_explicitly && gh_available {
+                    let tok = tokio::task::spawn_blocking(read_gh_cli_token)
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(tok) = tok
+                        && let Ok(profile) = fetch_github_profile_from_api(
+                            GITHUB_API_BASE,
+                            &tok,
+                            GitHubAuthSource::GhCli,
+                        )
+                        .await
+                    {
+                        sync_and_emit(
+                            profile,
+                            None,
+                            persisted.sync_to_agent_space,
+                            store_dir,
+                            evt_tx,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+                let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                    status: GitHubAuthStatus::SignedOut,
+                    gh_cli_available: gh_available,
+                    sync_to_agent_space: persisted.sync_to_agent_space,
+                    avatar: None,
+                });
+            }
+            GitHubAccountAction::RefreshProfile => {
+                let persisted = load_persisted_account(&store_dir);
+                let (token, src) = if let Some(tok) = persisted.token.clone() {
+                    (Some(tok), GitHubAuthSource::Token)
+                } else if gh_available {
+                    let tok = tokio::task::spawn_blocking(read_gh_cli_token)
+                        .await
+                        .ok()
+                        .flatten();
+                    (tok, GitHubAuthSource::GhCli)
+                } else {
+                    (None, GitHubAuthSource::GhCli)
+                };
+                match token {
+                    Some(tok) => {
+                        match fetch_github_profile_from_api(GITHUB_API_BASE, &tok, src).await {
+                            Ok(profile) => {
+                                let save_tok = (src == GitHubAuthSource::Token).then_some(tok);
+                                sync_and_emit(
+                                    profile,
+                                    save_tok,
+                                    persisted.sync_to_agent_space,
+                                    store_dir,
+                                    evt_tx,
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                let _ =
+                                    evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                                        status: persisted
+                                            .profile
+                                            .map(GitHubAuthStatus::SignedIn)
+                                            .unwrap_or_else(|| {
+                                                GitHubAuthStatus::Error(err.to_string())
+                                            }),
+                                        gh_cli_available: gh_available,
+                                        sync_to_agent_space: persisted.sync_to_agent_space,
+                                        avatar: load_cached_avatar(&store_dir),
+                                    });
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                            status: GitHubAuthStatus::Error(
+                                "未检测到有效 GitHub 登录凭证，请重新登录".into(),
+                            ),
+                            gh_cli_available: gh_available,
+                            sync_to_agent_space: persisted.sync_to_agent_space,
+                            avatar: None,
+                        });
+                    }
+                }
+            }
+            GitHubAccountAction::SignInWithToken(raw_token) => {
+                let persisted = load_persisted_account(&store_dir);
+                let clean = raw_token.trim().to_owned();
+                match fetch_github_profile_from_api(
+                    GITHUB_API_BASE,
+                    &clean,
+                    GitHubAuthSource::Token,
+                )
+                .await
+                {
+                    Ok(profile) => {
+                        sync_and_emit(
+                            profile,
+                            Some(clean),
+                            persisted.sync_to_agent_space,
+                            store_dir,
+                            evt_tx,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                            status: GitHubAuthStatus::Error(err.to_string()),
+                            gh_cli_available: gh_available,
+                            sync_to_agent_space: persisted.sync_to_agent_space,
+                            avatar: None,
+                        });
+                    }
+                }
+            }
+            GitHubAccountAction::SignInWithGhCli => {
+                let persisted = load_persisted_account(&store_dir);
+                if !gh_available {
+                    let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                        status: GitHubAuthStatus::Error(
+                            "本机未安装 GitHub CLI (gh)，请使用下方的 GitHub Token 登录".into(),
+                        ),
+                        gh_cli_available: false,
+                        sync_to_agent_space: persisted.sync_to_agent_space,
+                        avatar: None,
+                    });
+                    return;
+                }
+                // 1. Fast path: `gh` already authenticated -> verify & sign in immediately.
+                if let Some(tok) = tokio::task::spawn_blocking(read_gh_cli_token)
+                    .await
+                    .ok()
+                    .flatten()
+                {
+                    match fetch_github_profile_from_api(
+                        GITHUB_API_BASE,
+                        &tok,
+                        GitHubAuthSource::GhCli,
+                    )
+                    .await
+                    {
+                        Ok(profile) => {
+                            sync_and_emit(
+                                profile,
+                                None,
+                                persisted.sync_to_agent_space,
+                                store_dir,
+                                evt_tx,
+                            )
+                            .await;
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                                status: GitHubAuthStatus::Error(err.to_string()),
+                                gh_cli_available: true,
+                                sync_to_agent_space: persisted.sync_to_agent_space,
+                                avatar: None,
+                            });
+                            return;
+                        }
+                    }
+                }
+
+                // 2. Interactive web device-code flow via `gh auth login --web`.
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let mut cmd = tokio::process::Command::new("gh");
+                cmd.env("PATH", augmented_path_os())
+                    .args([
+                        "auth",
+                        "login",
+                        "--hostname",
+                        "github.com",
+                        "--git-protocol",
+                        "https",
+                        "--web",
+                    ])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+
+                let mut child = match cmd.spawn() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                            status: GitHubAuthStatus::Error(format!(
+                                "启动 GitHub CLI 登录失败：{err}"
+                            )),
+                            gh_cli_available: true,
+                            sync_to_agent_space: persisted.sync_to_agent_space,
+                            avatar: None,
+                        });
+                        return;
+                    }
+                };
+
+                let mut stdin = child.stdin.take();
+                let stderr = child.stderr.take();
+                let stdout = child.stdout.take();
+                let prompt_tx = evt_tx.clone();
+                let read_stream = |stream_opt: Option<tokio::process::ChildStderr>,
+                                   out_opt: Option<tokio::process::ChildStdout>,
+                                   tx: async_channel::Sender<KarBridgeEvent>| async move {
+                    let mut buf = String::new();
+                    let mut emitted = false;
+                    if let Some(err_stream) = stream_opt {
+                        let mut lines = BufReader::new(err_stream).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            buf.push_str(&line);
+                            buf.push('\n');
+                            if !emitted && let Some(prompt) = parse_gh_device_prompt(&buf) {
+                                emitted = true;
+                                let _ = tx.send_blocking(KarBridgeEvent::GitHubDeviceCode(prompt));
+                            }
+                        }
+                    }
+                    if let Some(out_stream) = out_opt {
+                        let mut lines = BufReader::new(out_stream).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            buf.push_str(&line);
+                            buf.push('\n');
+                            if !emitted && let Some(prompt) = parse_gh_device_prompt(&buf) {
+                                emitted = true;
+                                let _ = tx.send_blocking(KarBridgeEvent::GitHubDeviceCode(prompt));
+                            }
+                        }
+                    }
+                };
+
+                let reader_task = tokio::spawn(read_stream(stderr, stdout, prompt_tx));
+                if let Some(mut s_in) = stdin.take() {
+                    let _ = s_in.write_all(b"\n").await;
+                    let _ = s_in.flush().await;
+                }
+
+                let wait_res =
+                    tokio::time::timeout(Duration::from_secs(180), child.wait()).await;
+                let _ = reader_task.await;
+                match wait_res {
+                    Ok(Ok(status)) if status.success() => {
+                        if let Some(tok) = tokio::task::spawn_blocking(read_gh_cli_token)
+                            .await
+                            .ok()
+                            .flatten()
+                        {
+                            match fetch_github_profile_from_api(
+                                GITHUB_API_BASE,
+                                &tok,
+                                GitHubAuthSource::GhCli,
+                            )
+                            .await
+                            {
+                                Ok(profile) => {
+                                    sync_and_emit(
+                                        profile,
+                                        None,
+                                        persisted.sync_to_agent_space,
+                                        store_dir,
+                                        evt_tx,
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                Err(err) => {
+                                    let _ = evt_tx.send_blocking(
+                                        KarBridgeEvent::GitHubAccountUpdated {
+                                            status: GitHubAuthStatus::Error(err.to_string()),
+                                            gh_cli_available: true,
+                                            sync_to_agent_space: persisted.sync_to_agent_space,
+                                            avatar: None,
+                                        },
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                            status: GitHubAuthStatus::Error(
+                                "GitHub 授权已完成但未读取到令牌，请点击重试".into(),
+                            ),
+                            gh_cli_available: true,
+                            sync_to_agent_space: persisted.sync_to_agent_space,
+                            avatar: None,
+                        });
+                    }
+                    Ok(_) => {
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                            status: GitHubAuthStatus::Error(
+                                "GitHub 浏览器授权未完成，可重试或使用 Token 登录".into(),
+                            ),
+                            gh_cli_available: true,
+                            sync_to_agent_space: persisted.sync_to_agent_space,
+                            avatar: None,
+                        });
+                    }
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                            status: GitHubAuthStatus::Error(
+                                "GitHub 登录等待超时，请重试".into(),
+                            ),
+                            gh_cli_available: true,
+                            sync_to_agent_space: persisted.sync_to_agent_space,
+                            avatar: None,
+                        });
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn init_store_and_providers(

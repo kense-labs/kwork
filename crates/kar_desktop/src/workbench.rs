@@ -169,13 +169,15 @@ pub enum GitSubMode {
     Issues,
 }
 
-/// Primary stage surface inside the floating sheet (`Conversation` | `AgentSpace` | `TasksInbox` | `OfficeGallery`).
+/// Primary stage surface inside the floating sheet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MainStageView {
     #[default]
     Conversation,
     AgentSpace,
     TasksInbox,
+    Automations,
+    Plugins,
     OfficeGallery,
 }
 
@@ -186,6 +188,8 @@ enum WorkspaceLocation {
     Live(String),
     AgentSpace,
     Inbox,
+    Automations,
+    Plugins,
     Documents,
     Demo,
 }
@@ -481,6 +485,8 @@ pub struct WorkbenchConfig {
     pub initial_terminal_cmd: Option<String>,
     pub open_git_graph: bool,
     pub open_tasks_inbox: bool,
+    pub open_automations: bool,
+    pub open_plugins: bool,
     pub open_office_gallery: bool,
     pub open_browser_tab: bool,
     pub initial_browser_url: Option<String>,
@@ -550,6 +556,8 @@ impl Default for WorkbenchConfig {
             initial_terminal_cmd: None,
             open_git_graph: false,
             open_tasks_inbox: false,
+            open_automations: false,
+            open_plugins: false,
             open_office_gallery: false,
             open_browser_tab: false,
             initial_browser_url: None,
@@ -843,6 +851,15 @@ pub struct KarWorkbench {
     pub usage_by_project: bool,
     pub usage_period_days: u32,
     pub selected_skill_inspector: Option<String>,
+    pub plugin_marketplace: crate::ui_plugins::PluginMarketplaceState,
+
+    // ── GitHub Account Sign-In & Profile State ──────────────────────────────
+    pub github_auth_status: crate::github_auth::GitHubAuthStatus,
+    pub github_gh_cli_available: bool,
+    pub github_sync_agent_space: bool,
+    pub github_avatar_image: Option<std::sync::Arc<gpui::Image>>,
+    pub github_token_panel_open: bool,
+    pub github_token_input: Entity<kui::components::password_field::PasswordField>,
 
     // ── Complete Preferences, PTY, Voice, Forge, Devices & Search ───────────
     pub prefs: crate::prefs::DesktopPreferences,
@@ -891,7 +908,8 @@ impl KarWorkbench {
         config.workspace_dir = crate::studio_hub::normalize_project_path(&config.workspace_dir);
         config.resume_last_chat &= config.subscribe_http.is_none()
             && !config.start_demo_chat && !config.start_brief_demo && !config.start_coedit_demo
-            && !config.open_tasks_inbox && !config.open_office_gallery
+            && !config.open_tasks_inbox && !config.open_automations && !config.open_plugins
+            && !config.open_office_gallery
             && !config.open_browser_tab && config.initial_browser_url.is_none()
             && config.open_files.is_empty() && config.initial_terminal_cmd.is_none();
 
@@ -1640,15 +1658,40 @@ impl KarWorkbench {
         let mut navigation = vec![WorkspaceLocation::Draft(config.workspace_dir.clone())];
         if config.open_tasks_inbox {
             navigation.push(WorkspaceLocation::Inbox);
+        } else if config.open_automations {
+            navigation.push(WorkspaceLocation::Automations);
+        } else if config.open_plugins {
+            navigation.push(WorkspaceLocation::Plugins);
         } else if config.open_office_gallery {
             navigation.push(WorkspaceLocation::Documents);
         }
         let agent_space = crate::agent_space::AgentSpaceState::load_or_default(&config.chat_dir);
         let agent_space_ui = crate::ui_agent_space::AgentSpaceUiState::new(window, cx);
         let remote_infra_ui = crate::ui_remote::RemoteInfraUiState::new(window, cx);
+        let plugin_marketplace =
+            crate::ui_plugins::PluginMarketplaceState::new(ui_locale, window, cx);
+        let persisted_github = crate::github_auth::load_persisted_account(&config.chat_dir);
+        let initial_github_avatar = crate::github_auth::load_cached_avatar(&config.chat_dir)
+            .map(crate::github_auth::CachedAvatarPayload::into_gpui_image);
+        let initial_github_status = match persisted_github.profile {
+            Some(profile) => crate::github_auth::GitHubAuthStatus::SignedIn(profile),
+            None => crate::github_auth::GitHubAuthStatus::SignedOut,
+        };
+        let github_token_input = cx.new(|cx| {
+            kui::components::password_field::PasswordField::new(
+                "github-account-pat",
+                ui_locale.pick("GitHub Personal Access Token", "GitHub Personal Access Token"),
+                window,
+                cx,
+            )
+            .with_placeholder("ghp_… / github_pat_…", cx)
+        });
         bridge.send(KarCommand::SyncAgentSpaceSnapshot(Box::new(
             agent_space.clone(),
         )));
+        bridge.send(KarCommand::GitHubAccount(
+            crate::kar_bridge::GitHubAccountAction::StartupCheck,
+        ));
 
         let mut this = Self {
             config: config.clone(),
@@ -1899,6 +1942,10 @@ impl KarWorkbench {
             live_prompt_suggestion: None,
             main_stage_view: if config.open_tasks_inbox {
                 MainStageView::TasksInbox
+            } else if config.open_automations {
+                MainStageView::Automations
+            } else if config.open_plugins {
+                MainStageView::Plugins
             } else if config.open_office_gallery {
                 MainStageView::OfficeGallery
             } else {
@@ -1908,6 +1955,13 @@ impl KarWorkbench {
             usage_by_project: false,
             usage_period_days: 28,
             selected_skill_inspector: None,
+            plugin_marketplace,
+            github_auth_status: initial_github_status,
+            github_gh_cli_available: false,
+            github_sync_agent_space: persisted_github.sync_to_agent_space,
+            github_avatar_image: initial_github_avatar,
+            github_token_panel_open: false,
+            github_token_input,
             prefs: loaded_prefs,
             active_pty: None,
             terminal_surface,
@@ -4699,6 +4753,62 @@ impl KarWorkbench {
                     self.persist_and_sync_agent_space();
                 }
             }
+            KarBridgeEvent::GitHubAccountUpdated {
+                status,
+                gh_cli_available,
+                sync_to_agent_space,
+                avatar,
+            } => {
+                let was_signed_in = matches!(
+                    self.github_auth_status,
+                    crate::github_auth::GitHubAuthStatus::SignedIn(_)
+                );
+                let was_authenticating = matches!(
+                    self.github_auth_status,
+                    crate::github_auth::GitHubAuthStatus::Authenticating
+                        | crate::github_auth::GitHubAuthStatus::DeviceCodeReady(_)
+                );
+                self.github_gh_cli_available = gh_cli_available;
+                self.github_sync_agent_space = sync_to_agent_space;
+                if let Some(av) = avatar {
+                    self.github_avatar_image = Some(av.into_gpui_image());
+                } else if !matches!(status, crate::github_auth::GitHubAuthStatus::SignedIn(_)) {
+                    self.github_avatar_image = None;
+                }
+                match &status {
+                    crate::github_auth::GitHubAuthStatus::SignedIn(profile) => {
+                        self.github_token_panel_open = false;
+                        if was_authenticating {
+                            let name = profile.display_name().to_owned();
+                            self.notify_toast(
+                                match self.ui_locale {
+                                    UiLocale::Zh => format!("已使用 GitHub 账号 {name} 登录"),
+                                    UiLocale::En => format!("Signed in as {name} on GitHub"),
+                                },
+                                cx,
+                            );
+                        }
+                    }
+                    crate::github_auth::GitHubAuthStatus::SignedOut if was_signed_in => {
+                        self.notify_toast(
+                            self.ui_locale.pick("已退出 GitHub 账号", "Signed out of GitHub"),
+                            cx,
+                        );
+                    }
+                    crate::github_auth::GitHubAuthStatus::Error(msg) if was_authenticating => {
+                        if !gh_cli_available {
+                            self.github_token_panel_open = true;
+                        }
+                        self.notify_warning(msg.clone(), cx);
+                    }
+                    _ => {}
+                }
+                self.github_auth_status = status;
+            }
+            KarBridgeEvent::GitHubDeviceCode(prompt) => {
+                self.github_auth_status =
+                    crate::github_auth::GitHubAuthStatus::DeviceCodeReady(prompt);
+            }
         }
         cx.notify();
     }
@@ -5153,6 +5263,8 @@ impl KarWorkbench {
             }
             WorkspaceLocation::AgentSpace => self.open_agent_space_stage(cx),
             WorkspaceLocation::Inbox => self.open_tasks_inbox_stage(cx),
+            WorkspaceLocation::Automations => self.open_automations_stage(cx),
+            WorkspaceLocation::Plugins => self.open_plugins_stage(cx),
             WorkspaceLocation::Documents => self.open_office_gallery_stage(cx),
             WorkspaceLocation::Demo => self.open_sample_chat(window, cx),
         }
@@ -5183,6 +5295,28 @@ impl KarWorkbench {
         self.record_location(WorkspaceLocation::Inbox);
         self.close_all_overlays(cx);
         self.main_stage_view = MainStageView::TasksInbox;
+        cx.notify();
+    }
+
+    pub fn open_automations_stage(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_compact_sidebar(cx);
+        self.record_location(WorkspaceLocation::Automations);
+        self.close_all_overlays(cx);
+        self.main_stage_view = MainStageView::Automations;
+        self.refresh_schedules(crate::remote_link::now_epoch_ms(), true, cx);
+        cx.notify();
+    }
+
+    pub fn open_plugins_stage(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_compact_sidebar(cx);
+        self.record_location(WorkspaceLocation::Plugins);
+        self.close_all_overlays(cx);
+        self.main_stage_view = MainStageView::Plugins;
+        let rt = self.active_or_selected_runtime_id().to_owned();
+        self.bridge.send(KarCommand::ProbeWorkspaceInventory {
+            workspace: self.effective_workspace_dir(),
+            runtime_id: rt,
+        });
         cx.notify();
     }
 
@@ -8926,6 +9060,12 @@ impl Render for KarWorkbench {
             }
             MainStageView::TasksInbox => {
                 ("stage-tasks-inbox", self.render_tasks_inbox_screen(usable, window, cx), false)
+            }
+            MainStageView::Automations => {
+                ("stage-automations", self.render_automations_stage(usable, window, cx), false)
+            }
+            MainStageView::Plugins => {
+                ("stage-plugins", self.render_plugins_stage(usable, window, cx), false)
             }
             MainStageView::OfficeGallery => {
                 ("stage-office-gallery", self.render_office_gallery_screen(usable, window, cx), false)

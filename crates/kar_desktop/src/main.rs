@@ -237,6 +237,12 @@ fn parse_cli() -> CliOptions {
             "--open-tasks-inbox" => {
                 wb.open_tasks_inbox = true;
             }
+            "--open-automations" => {
+                wb.open_automations = true;
+            }
+            "--open-plugins" => {
+                wb.open_plugins = true;
+            }
             "--open-office-gallery" => {
                 wb.open_office_gallery = true;
             }
@@ -356,6 +362,7 @@ fn parse_cli() -> CliOptions {
                         "logs" | "diag" | "about" => SettingsTab::Logs,
                         "agents" | "providers" => SettingsTab::Agents,
                         "voice" => SettingsTab::Voice,
+                        "account" | "github" => SettingsTab::Account,
                         _ => SettingsTab::General,
                     });
                 } else {
