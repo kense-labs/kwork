@@ -461,7 +461,7 @@ impl RenderOnce for ReplyMarkdown {
         table.overflow.x = Some(Overflow::Scroll);
 
         let base_style = TextViewStyle {
-            paragraph_gap: rems(0.82),
+            paragraph_gap: rems(0.85),
             heading_base_font_size: s.font_size(FS_READ),
             highlight_theme: if s.dark {
                 HighlightTheme::default_dark()
@@ -473,10 +473,12 @@ impl RenderOnce for ReplyMarkdown {
         };
         let style = base_style
             .heading_font_size(move |level, _| {
+                // Cursor `.agent-transcript-row-markdown .markdown-root`:
+                // h1 = 1.428em (~21px), h2 = 1.318em (~20px), h3 = 1.214em (~18px), h4+ = 15px.
                 s.font_size(match level {
-                    1 => 19.,
-                    2 => 17.,
-                    3 => 15.5,
+                    1 => 21.,
+                    2 => 20.,
+                    3 => 18.,
                     _ => FS_READ,
                 })
             })

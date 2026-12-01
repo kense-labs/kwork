@@ -66,8 +66,9 @@ use crate::{
         pulse_beacon, soft_button, soft_button_sm, spinner, text_button, text_button_sm,
     },
     ui_primitives::{
-        CTRL_H, CTRL_SM_H, DotTone, FS_CONTROL, FS_META, FS_READ, FS_TAG, FS_UI, HEADER_H, ICON,
-        ICON_SM, ICON_XS, LH_CONTROL, LH_META, LH_READ, LH_UI, R_CARD, R_CTRL, R_HERO, R_PILL, R_SM, R_XS, ROW_H, StudioPalette, UiLocale,
+        CTRL_H, CTRL_SM_H, DotTone, FS_CHAT_TOOL, FS_CONTROL, FS_META, FS_READ, FS_TAG, FS_UI,
+        HEADER_H, ICON, ICON_SM, ICON_XS, LH_CHAT_TOOL, LH_CONTROL, LH_META, LH_READ, LH_UI,
+        R_CARD, R_CTRL, R_HERO, R_PILL, R_SM, R_XS, ROW_H, StudioPalette, UiLocale,
         THREAD_PAD, TITLEBAR_BUTTON_GAP, TITLEBAR_EDGE_INSET, card_box, clean_display_doc_name, frosted_card, macos_traffic_pad, mono_font,
         render_bg_layers_icon,
         render_file_diff_icon, render_folder_icon, render_git_branch_icon,
@@ -1897,6 +1898,12 @@ impl KarWorkbench {
         if self.composer_editor.read(cx).mode != desired_mode {
             self.composer_editor
                 .update(cx, |ed, _| ed.mode = desired_mode);
+        }
+        let target_composer_fs = f32::from(s.font_size(FS_READ));
+        if (self.composer_editor.read(cx).font_size - target_composer_fs).abs() > 0.05 {
+            self.composer_editor.update(cx, |editor, _| {
+                editor.font_size = target_composer_fs;
+            });
         }
         let mut visible_draft = self.composer_editor.read(cx).value().to_owned();
         let has_draft = !visible_draft.trim().is_empty() || !self.pending_attachments.is_empty();
@@ -4619,7 +4626,7 @@ impl KarWorkbench {
                     .child(activity::shimmer(
                         SharedString::from(format!("turn-work-shimmer-{turn_id}")),
                         headline.label.clone().into(),
-                        FS_CONTROL,
+                        FS_CHAT_TOOL,
                         window,
                         cx,
                     ))
@@ -4641,11 +4648,11 @@ impl KarWorkbench {
                 .ml(px(-5.))
                 .px(px(5.))
                 .max_w_full()
-                .h(px(CTRL_SM_H))
+                .h(px(26.))
                 .gap(px(5.))
                 .font_features(tnum_features())
-                .text_size(s.font_size(FS_CONTROL))
-                .line_height(s.line_height(LH_CONTROL))
+                .text_size(s.font_size(FS_CHAT_TOOL))
+                .line_height(s.line_height(LH_CHAT_TOOL))
                 .ink(s.muted, s.ink)
                 .child(headline_el)
                 .when(has_work, |btn| {
@@ -5093,8 +5100,8 @@ impl KarWorkbench {
             step_ix: key.1,
             source: SharedString::from(text.to_owned()),
             active,
-            font_size: s.font_size(FS_CONTROL),
-            line_height: s.line_height(LH_CONTROL),
+            font_size: s.font_size(FS_CHAT_TOOL),
+            line_height: s.line_height(LH_CHAT_TOOL),
             color: s.muted,
         }
         .into_any_element();
@@ -6281,7 +6288,7 @@ fn user_bubble(
         .min_w_0()
         .max_w_full()
         .px(px(14.))
-        .py(px(7.))
+        .py(px(9.))
         .rounded(px(12.))
         .bg(s.message_surface)
         .text_size(s.font_size(FS_READ))

@@ -112,14 +112,17 @@ pub(crate) fn titlebar_row(window: &Window) -> Div {
 }
 
 
-// Cursor-grade disciplined integer typography scale (zero fractional half-pixel drift).
-// Every primary surface (sidebar, tabs, buttons, inputs, card titles, chat, thinking)
-// shares ONE unified 13px base size; secondary chrome is 12px; micro badges are 11px.
+// Cursor / Grok Build exact integer typography scale (extracted from boot.css / workbench.glass.main.css):
+// - Chrome / sidebar / tabs / buttons (`--cursor-font-size-base`): 13px / 18-19px
+// - Secondary metadata (`--cursor-font-size-sm`): 12px / 16px; micro badges (`xs`): 11px
+// - Chat tool / thinking / worked-for (`--cursor-font-size-lg`): 14px / 22px
+// - Chat transcript & user bubbles & composer (`--cursor-font-size-transcript`): 15px / 24px
 pub const FS_TAG: f32 = 11.0;
 pub const FS_META: f32 = 12.0;
 pub const FS_CONTROL: f32 = 13.0;
 pub const FS_UI: f32 = 13.0;
-pub const FS_READ: f32 = 13.0;
+pub const FS_CHAT_TOOL: f32 = 14.0;
+pub const FS_READ: f32 = 15.0;
 pub const FS_SECTION: f32 = 14.0;
 pub const FS_TITLE: f32 = 16.0;
 pub const FS_METRIC: f32 = 18.0;
@@ -128,8 +131,9 @@ pub const FS_HERO: f32 = 18.0;
 pub const LH_META: f32 = 16.0;
 pub const LH_CONTROL: f32 = 18.0;
 pub const LH_UI: f32 = 19.0;
+pub const LH_CHAT_TOOL: f32 = 22.0;
 pub const LH_METRIC: f32 = 24.0;
-pub const LH_READ: f32 = 20.0;
+pub const LH_READ: f32 = 24.0;
 
 
 pub const CTRL_H: f32 = 28.0;

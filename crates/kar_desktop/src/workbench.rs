@@ -1711,10 +1711,7 @@ impl KarWorkbench {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            github_work.repo_slug = repo.to_owned();
-            github_work
-                .repo_editor
-                .update(cx, |ed, cx| ed.set_value(repo, window, cx));
+            github_work.set_explicit_repo(repo, window, cx);
         }
         let persisted_github = crate::github_auth::load_persisted_account(&config.chat_dir);
         let initial_github_avatar = crate::github_auth::load_cached_avatar(&config.chat_dir)

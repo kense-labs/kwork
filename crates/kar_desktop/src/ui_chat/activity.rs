@@ -647,7 +647,7 @@ pub(super) fn activity_line(
     };
     let text: AnyElement = if active {
         let text: SharedString = label.clone().into();
-        let shimmer = shimmer(format!("{id}-shimmer").into(), text, FS_CONTROL, window, cx);
+        let shimmer = shimmer(format!("{id}-shimmer").into(), text, FS_CHAT_TOOL, window, cx);
         div()
             .min_w_0()
             .overflow_hidden()
@@ -680,9 +680,9 @@ pub(super) fn activity_line(
         .ml(px(-5.))
         .px(px(5.))
         .max_w_full()
-        .h(px(CTRL_SM_H))
-        .text_size(s.font_size(FS_CONTROL))
-        .line_height(s.line_height(LH_CONTROL))
+        .h(px(26.))
+        .text_size(s.font_size(FS_CHAT_TOOL))
+        .line_height(s.line_height(LH_CHAT_TOOL))
         .ink(tone, s.ink)
         .child(body)
 }
@@ -788,7 +788,7 @@ fn compact_tool_row(
                 .child(shimmer(
                     format!("{id}-shimmer").into(),
                     shimmer_text.into(),
-                    FS_CONTROL,
+                    FS_CHAT_TOOL,
                     window,
                     cx,
                 )),
@@ -852,9 +852,9 @@ fn compact_tool_row(
         .ml(px(-5.))
         .px(px(5.))
         .max_w_full()
-        .h(px(CTRL_SM_H))
-        .text_size(s.font_size(FS_CONTROL))
-        .line_height(s.line_height(LH_CONTROL))
+        .h(px(26.))
+        .text_size(s.font_size(FS_CHAT_TOOL))
+        .line_height(s.line_height(LH_CHAT_TOOL))
         .ink(verb_color, s.ink)
         .child(row)
 }
