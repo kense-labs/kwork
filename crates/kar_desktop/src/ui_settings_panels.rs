@@ -91,12 +91,9 @@ impl KarWorkbench {
         let theme_q = theme_search.read(cx).value().trim().to_lowercase();
         let theme_focused = theme_search.focus_handle(cx).is_focused(window);
 
-        let all_themes = window
-            .use_keyed_state("kantor-theme-catalog", cx, |_, _| {
-                kantor_theme::catalog::all()
-            })
-            .read(cx)
-            .clone();
+        static THEME_CATALOG: std::sync::OnceLock<Vec<kantor_theme::catalog::ThemeEntry>> =
+            std::sync::OnceLock::new();
+        let all_themes = THEME_CATALOG.get_or_init(kantor_theme::catalog::all);
 
         let active_named = self.prefs.named_theme_id.clone();
         let mut swatch_grid = div().w_full().flex().flex_wrap().gap(px(8.));

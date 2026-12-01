@@ -1858,8 +1858,8 @@ impl RenderOnce for ProViewTransition {
                 s.step = next_step;
                 s.clock.restart(cx);
             }
-            let age = s.clock.time(0.20, w, cx);
-            let t = pro_ease((age / 0.20).clamp(0., 1.));
+            let age = s.clock.time(0.13, w, cx);
+            let t = pro_ease((age / 0.13).clamp(0., 1.));
             if t >= 0.999 {
                 (0., 0., 1.)
             } else if self.step.is_some() {

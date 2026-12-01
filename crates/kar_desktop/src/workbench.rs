@@ -114,7 +114,7 @@ const CHAT_MIN_W: f32 = 360.0;
 const AUTO_COLLAPSE_RAIL_WIDTH: f32 = 1040.0;
 const COMPACT_WORKSPACE_WIDTH: f32 = 700.;
 /// Seconds for the rail and the document pane to settle after opening or closing.
-const SHELL_SETTLE: f32 = 0.28;
+const SHELL_SETTLE: f32 = 0.22;
 /// A press this recent on a menu's trigger closed the menu; it must not reopen it.
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -632,8 +632,14 @@ pub struct KarWorkbench {
     pub(crate) browser_full_animated_target: bool,
     /// Fraction of the inline sidebar present in the layout. Overlay drawers reserve no space.
     pub(crate) inline_sidebar_reveal: f32,
-    /// Current inline sidebar width in logical points (`0`, `72`, or `sidebar_width`).
+    /// Current inline sidebar width in logical points (`0`, `86`, or `sidebar_width`).
     pub(crate) inline_sidebar_width: f32,
+    /// Latched constant `WKWebView` & chat/stage layout widths during animated sidebar/dock
+    /// transitions so neither WebKit nor CoreText/Markdown reflows mid-flight at 120 Hz.
+    browser_slide_pinned_w: Option<f32>,
+    chat_slide_pinned_w: Option<f32>,
+    /// Per-path `std::fs::canonicalize` memoization eliminating per-frame `realpath()` syscalls.
+    canonical_path_cache: std::cell::RefCell<std::collections::HashMap<PathBuf, PathBuf>>,
 
     // ── Overlays ────────────────────────────────────────────────────────────
     pub open_menu: Option<Menu>,
@@ -1808,6 +1814,9 @@ impl KarWorkbench {
             browser_full_animated_target: false,
             inline_sidebar_reveal: (initial_sidebar_w / sidebar_width.max(1.)).clamp(0., 1.),
             inline_sidebar_width: initial_sidebar_w,
+            browser_slide_pinned_w: None,
+            chat_slide_pinned_w: None,
+            canonical_path_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             open_menu: config.open_context_popover.then_some(Menu::ContextUsage),
             menu_cursor_anchor: None,
             folder_context_menu_target: None,
@@ -2235,6 +2244,8 @@ impl KarWorkbench {
                 }
             }
             self.layout_mode = mode;
+            self.browser_slide_pinned_w = None;
+            self.chat_slide_pinned_w = None;
             let visible = mode != WorkspaceLayoutMode::ChatFocus;
             self.dock_reveal.duration(f32::from(visible), SHELL_SETTLE, cx);
             cx.notify();
@@ -2273,6 +2284,8 @@ impl KarWorkbench {
         if self.browser.full_stage == full && self.browser_full_animated_target == full {
             return;
         }
+        self.browser_slide_pinned_w = None;
+        self.chat_slide_pinned_w = None;
         if full {
             // Preserve the ultra-slim Mini Icon Rail (`72pt`) so users can watch widescreen
             // browser content while still monitoring live agent spinners & `?` alerts on the left.
@@ -2389,7 +2402,21 @@ impl KarWorkbench {
     }
 
     pub fn save_prefs(&self) {
-        self.prefs.save(&self.config.chat_dir);
+        self.prefs.save_async(&self.config.chat_dir);
+    }
+
+    /// Memoized `std::fs::canonicalize` eliminating repeated `realpath()` syscalls in hot render loops.
+    pub(crate) fn cached_canonical_path(&self, path: &Path) -> PathBuf {
+        if let Some(hit) = self.canonical_path_cache.borrow().get(path) {
+            return hit.clone();
+        }
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let mut cache = self.canonical_path_cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), resolved.clone());
+        resolved
     }
 
     pub(crate) fn forge_operation(&mut self,key:&str) -> Uuid {
@@ -2673,6 +2700,8 @@ impl KarWorkbench {
         self.restore_sidebar_after_browser_full = false;
         self.sidebar_mode = effective;
         self.sidebar_open = effective.is_visible();
+        self.browser_slide_pinned_w = None;
+        self.chat_slide_pinned_w = None;
         if effective != SidebarMode::Hidden {
             self.sidebar_last_visible_mode = effective;
         }
@@ -5499,7 +5528,15 @@ impl KarWorkbench {
         self.record_location(WorkspaceLocation::Issues);
         self.close_all_overlays(cx);
         self.main_stage_view = MainStageView::Issues;
-        self.refresh_github_issues_stage(cx);
+        let stale = !self.github_work.issues_loaded_once
+            || self.github_work.issues_error.is_some()
+            || self
+                .github_work
+                .issues_fetched_at
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(45));
+        if stale {
+            self.refresh_github_issues_stage(cx);
+        }
         cx.notify();
     }
 
@@ -5508,7 +5545,15 @@ impl KarWorkbench {
         self.record_location(WorkspaceLocation::PullRequests);
         self.close_all_overlays(cx);
         self.main_stage_view = MainStageView::PullRequests;
-        self.refresh_github_prs_stage(cx);
+        let stale = !self.github_work.pulls_loaded_once
+            || self.github_work.pulls_error.is_some()
+            || self
+                .github_work
+                .pulls_fetched_at
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(45));
+        if stale {
+            self.refresh_github_prs_stage(cx);
+        }
         cx.notify();
     }
 
@@ -9134,8 +9179,10 @@ impl Render for KarWorkbench {
         } else {
             self.sidebar_anim.get(window, cx).clamp(0., expanded_rail_width)
         };
+        // Keep the Expanded Sidebar clipped during `Expanded → Rail` until near-rest (`+10pt`)
+        // so the DOM never tears down and remounts at peak mid-slide velocity.
         let render_mini_rail = !compact
-            && ((self.sidebar_mode == SidebarMode::Rail && sidebar_w <= 136.)
+            && ((self.sidebar_mode == SidebarMode::Rail && sidebar_w <= SIDEBAR_RAIL_W + 10.)
                 || (self.sidebar_mode == SidebarMode::Hidden
                     && self.sidebar_last_visible_mode == SidebarMode::Rail
                     && sidebar_w <= SIDEBAR_RAIL_W + 4.));
@@ -9277,18 +9324,61 @@ impl Render for KarWorkbench {
             0.
         };
         let chat_w = (usable - revealed_width).max(0.);
-        // Pin `WKWebView` to constant full window width during the 280ms `full_in_flight` slide so
-        // WebKit performs zero mid-flight CSS reflows as `doc_left_x` glides smoothly at 120fps.
-        self.browser.full_stage_slide_width = if full_in_flight && !video_fs {
-            let target_rail = if !compact && self.sidebar_mode == SidebarMode::Rail {
-                SIDEBAR_RAIL_W
-            } else {
-                0.
-            };
-            Some((window_w - target_rail).max(dock_w))
+        let target_sidebar_w = if compact {
+            if self.sidebar_open { SIDEBAR_W } else { 0. }
         } else {
+            match self.sidebar_mode {
+                SidebarMode::Expanded => expanded_rail_width,
+                SidebarMode::Rail => SIDEBAR_RAIL_W,
+                SidebarMode::Hidden => 0.,
+            }
+        };
+        let sidebar_in_flight =
+            !compact && self.pane_drag.is_none() && (sidebar_w - target_sidebar_w).abs() > 1.0;
+        let target_dock_reveal = f32::from(!dock_closed);
+        let dock_in_flight = !compact
+            && self.pane_drag.is_none()
+            && (dock_reveal - target_dock_reveal).abs() > 0.012;
+        let layout_sliding = full_in_flight || sidebar_in_flight || dock_in_flight;
+
+        let target_usable = (window_w - if compact { 0. } else { target_sidebar_w }).max(1.);
+        let target_split =
+            resize::chat_span((target_usable - SHEET_GUTTER).max(1.), self.split_ratio);
+        let target_dock_w = if self.browser.full_stage {
+            target_usable
+        } else {
+            (target_split.extent - target_split.value).max(1.)
+        };
+        let target_chat_w = if !dock_closed && in_conversation_stage {
+            target_split.value.max(1.)
+        } else {
+            target_usable
+        };
+
+        // Pin `WKWebView` to a constant >= visible width during ALL animated layout slides
+        // (`full_in_flight`, `sidebar_in_flight`, `dock_in_flight`) so WebKit performs zero
+        // mid-flight CSS reflows and slides via hardware CALayer clipping at 120fps.
+        self.browser.full_stage_slide_width = if layout_sliding && !video_fs {
+            let pinned_w = if full_in_flight {
+                let target_rail = if !compact && self.sidebar_mode == SidebarMode::Rail {
+                    SIDEBAR_RAIL_W
+                } else {
+                    0.
+                };
+                (window_w - target_rail).max(dock_w)
+            } else {
+                *self
+                    .browser_slide_pinned_w
+                    .get_or_insert_with(|| dock_w.max(target_dock_w))
+            };
+            Some(pinned_w.max(dock_w))
+        } else {
+            self.browser_slide_pinned_w = None;
             None
         };
+
+        // Pin Chat / Stage content layout width during animated sidebar/dock/full-stage slides
+        // so CoreText, Markdown, tables, and card grids perform zero mid-flight re-wrapping.
         let pinned_chat_layout_w = if full_in_flight {
             let split_rail = if self.restore_sidebar_after_browser_full {
                 expanded_rail_width
@@ -9303,8 +9393,25 @@ impl Render for KarWorkbench {
                 self.split_anim.get(window, cx),
             );
             split_ref.value.max(1.)
+        } else if sidebar_in_flight || dock_in_flight {
+            let desired = if in_conversation_stage {
+                chat_w.max(target_chat_w).max(1.)
+            } else {
+                usable.max(target_usable).max(1.)
+            };
+            (*self.chat_slide_pinned_w.get_or_insert(desired)).max(if in_conversation_stage {
+                chat_w.max(1.)
+            } else {
+                usable.max(1.)
+            })
         } else {
+            self.chat_slide_pinned_w = None;
             chat_w.max(1.)
+        };
+        let stage_avail_w = if sidebar_in_flight && !in_conversation_stage {
+            pinned_chat_layout_w
+        } else {
+            usable
         };
         let (stage_key, inner_stage, review_rail_open) = match self.main_stage_view {
             MainStageView::Conversation if single_dock => ("stage-conversation", div().into_any_element(), false),
@@ -9313,25 +9420,25 @@ impl Render for KarWorkbench {
                 ("stage-conversation", chat, rail)
             }
             MainStageView::AgentSpace => {
-                ("stage-agent-space", self.render_agent_space_screen(usable, window, cx), false)
+                ("stage-agent-space", self.render_agent_space_screen(stage_avail_w, window, cx), false)
             }
             MainStageView::TasksInbox => {
-                ("stage-tasks-inbox", self.render_tasks_inbox_screen(usable, window, cx), false)
+                ("stage-tasks-inbox", self.render_tasks_inbox_screen(stage_avail_w, window, cx), false)
             }
             MainStageView::Automations => {
-                ("stage-automations", self.render_automations_stage(usable, window, cx), false)
+                ("stage-automations", self.render_automations_stage(stage_avail_w, window, cx), false)
             }
             MainStageView::Plugins => {
-                ("stage-plugins", self.render_plugins_stage(usable, window, cx), false)
+                ("stage-plugins", self.render_plugins_stage(stage_avail_w, window, cx), false)
             }
             MainStageView::Issues => {
-                ("stage-issues", self.render_issues_stage(usable, window, cx), false)
+                ("stage-issues", self.render_issues_stage(stage_avail_w, window, cx), false)
             }
             MainStageView::PullRequests => {
-                ("stage-prs", self.render_prs_stage(usable, window, cx), false)
+                ("stage-prs", self.render_prs_stage(stage_avail_w, window, cx), false)
             }
             MainStageView::OfficeGallery => {
-                ("stage-office-gallery", self.render_office_gallery_screen(usable, window, cx), false)
+                ("stage-office-gallery", self.render_office_gallery_screen(stage_avail_w, window, cx), false)
             }
         };
         let chat_view = pro_view_transition_fill("kar-main-stage-vtx", stage_key, inner_stage);
@@ -9396,6 +9503,26 @@ impl Render for KarWorkbench {
                         .top_0()
                         .bottom_0()
                         .w(px(pinned_chat_layout_w))
+                        .overflow_hidden()
+                        .child(chat_view),
+                )
+        } else if sidebar_in_flight || dock_in_flight {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(if in_conversation_stage {
+                            pinned_chat_layout_w
+                        } else {
+                            stage_avail_w
+                        }))
                         .overflow_hidden()
                         .child(chat_view),
                 )

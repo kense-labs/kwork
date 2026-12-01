@@ -17,6 +17,7 @@ const PAD_X: usize = 24;
 const PAD_Y: usize = 18;
 const GW: usize = TEX_W + 2 * PAD_X;
 const GH: usize = TEX_H + 2 * PAD_Y;
+const PHASE_SLOTS: usize = 48;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CacheKey {
@@ -34,7 +35,8 @@ struct LiveSurface {
     last_phase: f32,
     phase: f32,
     last_tick: Option<Instant>,
-    image: Option<Arc<RenderImage>>,
+    static_image: Option<Arc<RenderImage>>,
+    ring: Vec<Option<Arc<RenderImage>>>,
     color_buf: Vec<[f32; 4]>,
     color_tmp: Vec<[f32; 4]>,
     light_buf: Vec<[f32; 1]>,
@@ -49,11 +51,23 @@ impl LiveSurface {
             last_phase: -2.0,
             phase: 0.0,
             last_tick: None,
-            image: None,
+            static_image: None,
+            ring: vec![None; PHASE_SLOTS],
             color_buf: vec![[0.0; 4]; GW * GH],
             color_tmp: vec![[0.0; 4]; GW * GH],
             light_buf: vec![[0.0; 1]; GW * GH],
             light_tmp: vec![[0.0; 1]; GW * GH],
+        }
+    }
+
+    fn clear_cache(&mut self, window: &mut Window) {
+        if let Some(prev) = self.static_image.take() {
+            let _ = window.drop_image(prev);
+        }
+        for slot in &mut self.ring {
+            if let Some(prev) = slot.take() {
+                let _ = window.drop_image(prev);
+            }
         }
     }
 
@@ -80,29 +94,42 @@ impl LiveSurface {
     }
 
     fn frame(&mut self, key: CacheKey, phase: f32, window: &mut Window) -> Arc<RenderImage> {
-        let delta = (phase - self.last_phase).abs();
-        let same_phase =
-            delta == 0. || (phase >= 0. && self.last_phase >= 0. && delta.min(1. - delta) < 0.005);
-        if self.key == Some(key)
-            && same_phase
-            && let Some(existing) = &self.image
-        {
+        if self.key != Some(key) {
+            self.clear_cache(window);
+            self.key = Some(key);
+        }
+        if phase < 0.0 {
+            self.last_phase = phase;
+            if let Some(existing) = &self.static_image {
+                return existing.clone();
+            }
+            let rendered = Arc::new(rasterize_floor_frame(
+                key,
+                phase,
+                &mut self.color_buf,
+                &mut self.color_tmp,
+                &mut self.light_buf,
+                &mut self.light_tmp,
+            ));
+            self.static_image = Some(rendered.clone());
+            return rendered;
+        }
+        let wrapped = phase.rem_euclid(1.0);
+        let slot_idx = ((wrapped * PHASE_SLOTS as f32).floor() as usize) % PHASE_SLOTS;
+        self.last_phase = wrapped;
+        if let Some(existing) = &self.ring[slot_idx] {
             return existing.clone();
         }
-
+        let quantized_phase = slot_idx as f32 / PHASE_SLOTS as f32;
         let rendered = Arc::new(rasterize_floor_frame(
             key,
-            phase,
+            quantized_phase,
             &mut self.color_buf,
             &mut self.color_tmp,
             &mut self.light_buf,
             &mut self.light_tmp,
         ));
-        if let Some(prev) = self.image.replace(rendered.clone()) {
-            let _ = window.drop_image(prev);
-        }
-        self.key = Some(key);
-        self.last_phase = phase;
+        self.ring[slot_idx] = Some(rendered.clone());
         rendered
     }
 }
@@ -469,6 +496,7 @@ pub struct GradientFloor {
     top_anchored: bool,
     over_backdrop: bool,
     blur_scale: f32,
+    self_request_frame: bool,
     surface: Option<Rc<RefCell<LiveSurface>>>,
 }
 
@@ -491,6 +519,7 @@ impl GradientFloor {
             top_anchored: false,
             over_backdrop: false,
             blur_scale: 1.0,
+            self_request_frame: true,
             surface: None,
         }
     }
@@ -551,6 +580,14 @@ impl GradientFloor {
     /// Scale the crest Gaussian diffusion radius (`1.0` default; `< 1.0` yields a crisper ribbon).
     pub fn with_blur_scale(mut self, scale: f32) -> Self {
         self.blur_scale = scale.clamp(0.15, 2.0);
+        self
+    }
+
+    /// Control whether the canvas schedules full-window animation frames (`true` default).
+    /// Set `false` when driven by an isolated GPUI `Entity` timer so the parent workbench
+    /// is never re-rendered at 120 Hz.
+    pub fn with_self_request_frame(mut self, enabled: bool) -> Self {
+        self.self_request_frame = enabled;
         self
     }
 
@@ -632,6 +669,7 @@ impl GradientFloor {
         let animate = !theme.reduced_motion && !cx.reduce_motion() && !self.paused && speed > 0.001;
         let top_anchored = self.top_anchored;
         let over_backdrop = self.over_backdrop;
+        let self_request_frame = self.self_request_frame;
         let blur_scale_q = ((self.blur_scale.clamp(0.15, 2.0) * 100.).round() as u16).clamp(15, 200);
         let stops = self.colors.map(hsla_to_rgb8);
         let bg_rgb = hsla_to_rgb8(bg);
@@ -676,7 +714,7 @@ impl GradientFloor {
                             0,
                             false,
                         );
-                        if animate {
+                        if animate && self_request_frame {
                             window.request_animation_frame();
                         }
                     },

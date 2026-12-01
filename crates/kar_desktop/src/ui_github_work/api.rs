@@ -1482,16 +1482,13 @@ pub fn merge_pull_request(
 // ── Local Git Helpers (Branch Detection & PR Checkout) ───────────────────────
 
 pub fn detect_local_git_branch(workspace: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .current_dir(workspace)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!name.is_empty() && name != "HEAD").then_some(name)
+    let git_dir = crate::ui_github_issue::resolve_git_dir_fast(workspace)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let name = head
+        .trim()
+        .strip_prefix("ref: refs/heads/")
+        .map(str::trim)?;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 pub fn checkout_pr_branch_locally(workspace: &Path, repo: &str, number: u64) -> Result<String> {

@@ -62,6 +62,9 @@ pub struct GitHubWorkState {
     pub repo_picker_open: bool,
     pub available_repos: Vec<GitHubRepoOption>,
     pub repos_loaded_once: bool,
+    pub local_repos_cache: Option<(std::path::PathBuf, usize, Vec<String>)>,
+    pub issues_fetched_at: Option<std::time::Instant>,
+    pub pulls_fetched_at: Option<std::time::Instant>,
     pub resolved_login: Option<String>,
     pub repo_editor: Entity<Editor>,
 
@@ -244,6 +247,9 @@ impl GitHubWorkState {
             repo_picker_open: false,
             available_repos,
             repos_loaded_once: false,
+            local_repos_cache: None,
+            issues_fetched_at: None,
+            pulls_fetched_at: None,
             resolved_login: None,
             repo_editor,
             issue_filter: IssueFilterTab::Open,
@@ -342,7 +348,15 @@ impl KarWorkbench {
         }
     }
 
-    pub(crate) fn collect_local_github_repos(&self) -> Vec<String> {
+    pub(crate) fn collect_local_github_repos(&mut self) -> Vec<String> {
+        let ws = self.effective_workspace_dir();
+        let proj_count = self.project_registry.projects.len();
+        if let Some((ref cached_ws, cached_n, ref cached)) = self.github_work.local_repos_cache
+            && *cached_ws == ws
+            && cached_n == proj_count
+        {
+            return cached.clone();
+        }
         let mut out = Vec::new();
         let mut push_unique = |slug: String| {
             if !slug.trim().is_empty() && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(&slug))
@@ -350,7 +364,6 @@ impl KarWorkbench {
                 out.push(slug);
             }
         };
-        let ws = self.effective_workspace_dir();
         if let Some(det) = detect_workspace_github_repo(&ws) {
             push_unique(det);
         } else if let Ok(entries) = std::fs::read_dir(&ws) {
@@ -368,6 +381,7 @@ impl KarWorkbench {
                 push_unique(det);
             }
         }
+        self.github_work.local_repos_cache = Some((ws, proj_count, out.clone()));
         out
     }
 
@@ -583,6 +597,7 @@ impl KarWorkbench {
                                 .or_else(|| items.first().map(|i| i.key()));
                         wb.github_work.issues = items;
                         wb.github_work.issues_error = None;
+                        wb.github_work.issues_fetched_at = Some(std::time::Instant::now());
                         let keep_sel = wb
                             .github_work
                             .selected_issue_key
@@ -745,6 +760,7 @@ impl KarWorkbench {
                                 .or_else(|| items.first().map(|p| p.key()));
                         wb.github_work.pulls = items;
                         wb.github_work.pulls_error = None;
+                        wb.github_work.pulls_fetched_at = Some(std::time::Instant::now());
                         let keep_sel = wb
                             .github_work
                             .selected_pr_key

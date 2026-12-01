@@ -731,6 +731,53 @@ impl DesktopPreferences {
         self.save_keybindings_json(store_dir);
     }
 
+    /// Coalesced non-blocking background persistence so interactive UI transitions
+    /// (sidebar toggle, switches, divider snap) never stall the main thread on APFS writes.
+    pub fn save_async(&self, store_dir: &Path) {
+        use std::sync::{Arc, Condvar, Mutex, OnceLock};
+        struct CoalescedSlot {
+            pending: Mutex<Option<(PathBuf, DesktopPreferences)>>,
+            cv: Condvar,
+        }
+        static WORKER: OnceLock<Arc<CoalescedSlot>> = OnceLock::new();
+        let slot = WORKER.get_or_init(|| {
+            let shared = Arc::new(CoalescedSlot {
+                pending: Mutex::new(None),
+                cv: Condvar::new(),
+            });
+            let bg = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name("kwork-prefs-saver".into())
+                .spawn(move || {
+                    loop {
+                        let job = {
+                            let mut guard = match bg.pending.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            while guard.is_none() {
+                                guard = match bg.cv.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                            }
+                            guard.take()
+                        };
+                        if let Some((dir, prefs)) = job {
+                            prefs.save(&dir);
+                        }
+                    }
+                });
+            shared
+        });
+        let mut guard = match slot.pending.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some((store_dir.to_path_buf(), self.clone()));
+        slot.cv.notify_one();
+    }
+
     pub fn save_keybindings_json(&self, store_dir: &Path) {
         let _ = std::fs::create_dir_all(store_dir);
         let entries: Vec<KeybindingFileEntry> = KEYBINDING_COMMANDS

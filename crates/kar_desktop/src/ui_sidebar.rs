@@ -375,6 +375,7 @@ impl KarWorkbench {
             .collect();
         let scope = self.prefs.active_project_filter.as_deref();
         let grouped = scope.is_none();
+        let mut hidden_roots: HashSet<&Path> = HashSet::new();
         for entry in &self.chat_list {
             if self
                 .deferred_delete_chat
@@ -388,11 +389,14 @@ impl KarWorkbench {
                 .project_root_for_chat(&entry.info.workspace, entry.info.id);
             let index = if let Some(index) = by_root.get(root) {
                 *index
+            } else if hidden_roots.contains(root) {
+                continue;
             } else {
-                // Resolve aliases once per distinct workspace, including unregistered history.
-                let canonical = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+                // Resolve aliases via cache (0 syscalls per frame after first lookup).
+                let canonical = self.cached_canonical_path(root);
                 let candidate_id = project_id_for_path(&canonical);
                 if self.project_registry.is_project_hidden(&candidate_id) {
+                    hidden_roots.insert(root);
                     continue;
                 }
                 let index = *by_root.entry(canonical.clone()).or_insert_with(|| {
@@ -1227,7 +1231,7 @@ impl KarWorkbench {
             .overflow_hidden()
             .border_r_1()
             .border_color(s.line)
-            .child(sidebar_texture(&s, width, has_running_task, window))
+            .child(sidebar_texture(&s, width, has_running_task, window, cx))
             .child(top_bar)
             .child(search_bar)
             .child(body_scroll)
@@ -1483,7 +1487,8 @@ impl KarWorkbench {
                         .into_any_element(),
                 )
             } else if running {
-                // Smooth animated spinner badge (`转圈圈`)
+                // Smooth isolated spinner badge (`转圈圈`, never triggers 120Hz full workbench re-render)
+                let spin_id: SharedString = format!("mini-rail-spin-{tile_id}").into();
                 Some(
                     div()
                         .absolute()
@@ -1497,7 +1502,7 @@ impl KarWorkbench {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(crate::ui_motion::spinner(12., s.ink, window, cx))
+                        .child(crate::ui_motion::isolated_spinner(spin_id, 12., s.ink, window, cx))
                         .into_any_element(),
                 )
             } else if unread {
@@ -1676,7 +1681,7 @@ impl KarWorkbench {
             .overflow_hidden()
             .border_r_1()
             .border_color(s.line)
-            .child(sidebar_texture(&s, width, has_running_task, window))
+            .child(sidebar_texture(&s, width, has_running_task, window, cx))
             .child(traffic_header)
             .child(top_controls)
             .child(div().w(px(36.)).h(px(1.)).bg(s.line_soft).flex_none())
@@ -1799,7 +1804,8 @@ impl KarWorkbench {
                 };
                 trailing.text_color(s.pro.amber_ink).child(badge_label)
             } else if running {
-                trailing.child(crate::ui_motion::spinner(ICON, s.muted, window, cx))
+                let spin_id: SharedString = format!("sidebar-spin-{prefix}-{chat_id}").into();
+                trailing.child(crate::ui_motion::isolated_spinner(spin_id, ICON, s.muted, window, cx))
             } else if unread {
                 trailing
                     .when(show_actions, |d| d.ml(px(CTRL_SM_H)))

@@ -63,7 +63,7 @@ use crate::{
         MenuPlacement, Tactile, close_button, disclosure_body, disclosure_line, icon_button,
         icon_button_sm, menu_caption,
         menu_check, menu_divider, menu_hint, menu_host, menu_icon_item, menu_item,
-        pulse_beacon, soft_button, soft_button_sm, spinner, text_button, text_button_sm,
+        pulse_beacon, soft_button, soft_button_sm, text_button, text_button_sm,
     },
     ui_primitives::{
         CTRL_H, CTRL_SM_H, DotTone, FS_CHAT_TOOL, FS_CONTROL, FS_META, FS_READ, FS_TAG, FS_UI,
@@ -2607,19 +2607,6 @@ impl KarWorkbench {
     ) -> AnyElement {
         let loc = self.ui_locale;
         let open = self.open_menu == Some(Menu::ComposerProject);
-        let cur_norm = self
-            .config
-            .workspace_dir
-            .canonicalize()
-            .unwrap_or_else(|_| self.config.workspace_dir.clone());
-        let current = self.project_registry.projects.iter().position(|project| {
-            project
-                .root_path
-                .canonicalize()
-                .unwrap_or_else(|_| project.root_path.clone())
-                == cur_norm
-        });
-        let count = self.project_registry.projects.len();
         let nav = window.use_keyed_state("home-project-navigation", cx, |_, cx| HomeProjectMenu {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -2627,7 +2614,23 @@ impl KarWorkbench {
             open: false,
             focus_on_mount: false,
         });
-        if nav.read(cx).open != open {
+        let was_open = nav.read(cx).open;
+        if !open && !was_open {
+            return self.render_menu(
+                Menu::ComposerProject,
+                MenuPlacement::BelowStart,
+                232.,
+                Vec::new(),
+                s,
+                cx,
+            );
+        }
+        let cur_norm = self.cached_canonical_path(&self.config.workspace_dir);
+        let current = self.project_registry.projects.iter().position(|project| {
+            self.cached_canonical_path(&project.root_path) == cur_norm
+        });
+        let count = self.project_registry.projects.len();
+        if was_open != open {
             nav.update(cx, |state, cx| {
                 state.open = open;
                 if open {
@@ -4134,7 +4137,13 @@ impl KarWorkbench {
             let mark = match task.status {
                 TaskStatus::Paused => pro_icon(ProIcon::Pause, ICON_SM, s.muted),
                 TaskStatus::Pending => pro_icon(ProIcon::Clock, ICON_SM, s.muted),
-                _ => spinner(ICON_SM, s.muted, window, cx),
+                _ => crate::ui_motion::isolated_spinner(
+                    SharedString::from(format!("live-task-spin-{id}")),
+                    ICON_SM,
+                    s.muted,
+                    window,
+                    cx,
+                ),
             };
             let name = if running {
                 activity::shimmer(format!("{group}-shimmer").into(), label.into(), FS_UI, window, cx)

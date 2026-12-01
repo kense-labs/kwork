@@ -555,6 +555,71 @@ fn run_macos_frame_bench() {
                 }
             });
 
+            // ── Scenario 4B: Sidebar Mode (`Expanded <-> Rail <-> Hidden`), Dock Toggle & Main Stage Switching ──
+            let mut stats_switches = FrameStats::new("sidebar_rail_and_stage_switches", 160);
+            let _ = window.update(cx, |_, win, cx| {
+                // 1. Cycle sidebar 3 times (`Expanded -> Rail -> Hidden -> Expanded`) with live Browser mounted
+                for _ in 0..3 {
+                    wb_ent.update(cx, |wb, cx| wb.toggle_sidebar(cx));
+                    for _ in 0..16 {
+                        stats_switches.record(measure_frame(win, cx));
+                    }
+                }
+                // 2. Toggle right dock (`Split -> ChatFocus -> Split`)
+                for _ in 0..2 {
+                    wb_ent.update(cx, |wb, cx| wb.toggle_document_pane(cx));
+                    for _ in 0..12 {
+                        stats_switches.record(measure_frame(win, cx));
+                    }
+                }
+                // 3. Switch across all sidebar main stages (`AgentSpace -> Inbox -> Automations -> Plugins -> Issues -> PRs -> Conversation`)
+                wb_ent.update(cx, |wb, cx| wb.open_agent_space_stage(cx));
+                for _ in 0..8 {
+                    stats_switches.record(measure_frame(win, cx));
+                }
+                wb_ent.update(cx, |wb, cx| wb.open_tasks_inbox_stage(cx));
+                for _ in 0..8 {
+                    stats_switches.record(measure_frame(win, cx));
+                }
+                wb_ent.update(cx, |wb, cx| wb.open_automations_stage(cx));
+                for _ in 0..8 {
+                    stats_switches.record(measure_frame(win, cx));
+                }
+                wb_ent.update(cx, |wb, cx| wb.open_plugins_stage(cx));
+                for _ in 0..8 {
+                    stats_switches.record(measure_frame(win, cx));
+                }
+                wb_ent.update(cx, |wb, cx| wb.open_issues_stage(cx));
+                for _ in 0..8 {
+                    stats_switches.record(measure_frame(win, cx));
+                }
+                wb_ent.update(cx, |wb, cx| wb.open_prs_stage(cx));
+                for _ in 0..8 {
+                    stats_switches.record(measure_frame(win, cx));
+                }
+                wb_ent.update(cx, |wb, cx| wb.open_browser_dock_tab(cx));
+                for _ in 0..8 {
+                    stats_switches.record(measure_frame(win, cx));
+                }
+                // 4. Open/switch/close floating Settings modal
+                wb_ent.update(cx, |wb, cx| {
+                    wb.toggle_settings(kar_desktop::ui_settings::SettingsTab::General, cx);
+                });
+                for _ in 0..6 {
+                    stats_switches.record(measure_frame(win, cx));
+                }
+                wb_ent.update(cx, |wb, cx| {
+                    wb.select_settings_tab(kar_desktop::ui_settings::SettingsTab::Appearance, cx);
+                });
+                for _ in 0..6 {
+                    stats_switches.record(measure_frame(win, cx));
+                }
+                wb_ent.update(cx, |wb, cx| wb.close_all_overlays(cx));
+                for _ in 0..6 {
+                    stats_switches.record(measure_frame(win, cx));
+                }
+            });
+
             // ── Scenario 5 (Pitfall #4): Verify `CAMetalDisplayLink` Pauses (`0` Idle Wakeups) ──
             // Let all springs (`~280ms`) settle completely first, and ensure no background network
             // favicon fetch calls `cx.notify()` mid-idle-window by using local/cached URLs.
@@ -784,10 +849,12 @@ fn run_macos_frame_bench() {
                 let r2 = stats_scroll.summary_and_verify();
                 let r3 = stats_menus.summary_and_verify();
                 let r4 = stats_tabs.summary_and_verify();
+                let r5 = stats_switches.summary_and_verify();
                 r1?;
                 r2?;
                 r3?;
                 r4?;
+                r5?;
                 if idle_wakeups > 1 {
                     return Err(format!(
                         "Pitfall #4 FAILED: DisplayLink kept waking up while idle ({idle_wakeups} frames in 600ms; expected 0)"
