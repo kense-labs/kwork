@@ -15,6 +15,37 @@ use crate::{types::ProviderModelOption, ui_primitives::UiLocale};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SidebarMode {
+    #[default]
+    Expanded,
+    Rail,
+    Hidden,
+}
+
+impl SidebarMode {
+    pub fn is_visible(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    pub fn is_expanded(self) -> bool {
+        matches!(self, Self::Expanded)
+    }
+
+    pub fn is_rail(self) -> bool {
+        matches!(self, Self::Rail)
+    }
+
+    pub fn next_cycle(self) -> Self {
+        match self {
+            Self::Expanded => Self::Rail,
+            Self::Rail => Self::Hidden,
+            Self::Hidden => Self::Expanded,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NotificationLevel {
     Off,
     #[default]
@@ -413,6 +444,7 @@ pub fn all_approval_modes() -> Vec<ApprovalMode> {
 pub struct DesktopPreferences {
     // 1. Persisted workspace shell state
     pub sidebar_open: Option<bool>,
+    pub sidebar_mode: Option<SidebarMode>,
     pub thread_details_open: bool,
     pub tree_show_hidden: bool,
     pub bottom_terminal_open: bool,
@@ -533,6 +565,7 @@ impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
             sidebar_open: None,
+            sidebar_mode: None,
             thread_details_open: true,
             tree_show_hidden: false,
             bottom_terminal_open: false,
@@ -602,6 +635,27 @@ impl Default for DesktopPreferences {
             keep_awake_while_working: false,
             auto_check_provider_updates: true,
             update_channel: default_channel(),
+        }
+    }
+}
+
+impl DesktopPreferences {
+    /// Resolves the initial sidebar display mode, honoring `sidebar_mode` first
+    /// and falling back cleanly to legacy `sidebar_open` when migrating.
+    pub fn effective_sidebar_mode(&self, default_expanded: bool) -> SidebarMode {
+        if let Some(mode) = self.sidebar_mode {
+            return mode;
+        }
+        match self.sidebar_open {
+            Some(true) => SidebarMode::Expanded,
+            Some(false) => SidebarMode::Hidden,
+            None => {
+                if default_expanded {
+                    SidebarMode::Expanded
+                } else {
+                    SidebarMode::Hidden
+                }
+            }
         }
     }
 }
@@ -1269,5 +1323,28 @@ mod tests {
     fn chord_badge_formats_macos_modifiers_cleanly() {
         assert_eq!(format_chord_badge("cmd+shift+g"), "⌘⇧G");
         assert_eq!(format_chord_badge("cmd+,"), "⌘,");
+    }
+
+    #[test]
+    fn sidebar_mode_persists_and_migrates_legacy_sidebar_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            DesktopPreferences::file_path(dir.path()),
+            r#"{"sidebar_open":false}"#,
+        )
+        .unwrap();
+        let legacy = DesktopPreferences::load(dir.path());
+        assert_eq!(legacy.effective_sidebar_mode(true), SidebarMode::Hidden);
+
+        let mut rail_prefs = legacy;
+        rail_prefs.sidebar_mode = Some(SidebarMode::Rail);
+        rail_prefs.sidebar_open = Some(true);
+        rail_prefs.save(dir.path());
+
+        let reloaded = DesktopPreferences::load(dir.path());
+        assert_eq!(reloaded.effective_sidebar_mode(false), SidebarMode::Rail);
+        assert_eq!(SidebarMode::Expanded.next_cycle(), SidebarMode::Rail);
+        assert_eq!(SidebarMode::Rail.next_cycle(), SidebarMode::Hidden);
+        assert_eq!(SidebarMode::Hidden.next_cycle(), SidebarMode::Expanded);
     }
 }

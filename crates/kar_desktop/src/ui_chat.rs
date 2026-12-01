@@ -597,14 +597,22 @@ impl KarWorkbench {
                 | ChatAccessMode::ArchivedReadOnly { .. }
         );
 
+        let traffic_clear = macos_traffic_pad(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
         let rail_hidden = 1. - self.inline_sidebar_reveal;
         let tool_gap = 7.;
         let base_pad = 20.0;
-        let traffic_extra = macos_traffic_pad(window) - base_pad;
-        let left_pad = base_pad + traffic_extra * rail_hidden;
-        // Collapse the trailing gap with the tools. Removing a flex child with a fixed
-        // gap would pull every breadcrumb backwards on the last frame.
-        let collapsed_slot_w = (2. * CTRL_SM_H + TITLEBAR_BUTTON_GAP + tool_gap) * rail_hidden;
+        let in_mini_rail = self.is_sidebar_rail();
+        let (left_pad, collapsed_slot_w) = if in_mini_rail {
+            // In 72pt Mini Rail mode, traffic lights stay inside the rail and the rail itself
+            // provides `+ New Chat`, so the chat header only clears the window sidebar button.
+            ((traffic_clear - pane_left + tool_gap).max(base_pad), 0.0)
+        } else {
+            let traffic_extra = macos_traffic_pad(window) - base_pad;
+            (
+                base_pad + traffic_extra * rail_hidden,
+                (2. * CTRL_SM_H + TITLEBAR_BUTTON_GAP + tool_gap) * rail_hidden,
+            )
+        };
         // Leave room for the thread title and the panel controls when the sidebar tools move here.
         // Snap the leading edge once in window coordinates, as the rail and the
         // space vacated by its controls animate in opposite directions.

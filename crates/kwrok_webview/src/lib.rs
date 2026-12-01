@@ -4849,6 +4849,17 @@ mod native {
             active: bool,
             origin_rect: Option<LogicalRect>,
         ) {
+            self.set_fullscreen_immediate_with_origin_and_inset(active, origin_rect, 0.0);
+        }
+
+        /// Expands or exits in-window video fullscreen while preserving a `left_inset` band
+        /// (e.g. `72pt` Mini Icon Rail) uncovered on the leading edge of the window.
+        pub fn set_fullscreen_immediate_with_origin_and_inset(
+            &self,
+            active: bool,
+            origin_rect: Option<LogicalRect>,
+            left_inset: f32,
+        ) {
             #[cfg(target_os = "macos")]
             {
                 let was_fs = self.is_in_fullscreen.replace(active);
@@ -4865,11 +4876,12 @@ mod native {
                     active,
                     was_fs,
                     origin_rect,
+                    f64::from(left_inset),
                 );
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (active, origin_rect);
+                let _ = (active, origin_rect, left_inset);
             }
         }
 
@@ -7505,6 +7517,24 @@ mod native {
             });
         }
 
+        pub(crate) fn compute_fullscreen_target_ns_rect(
+            parent_bounds: NSRect,
+            left_inset: f64,
+        ) -> NSRect {
+            let inset = if left_inset.is_finite() {
+                left_inset.clamp(0.0, (parent_bounds.size.width - 1.0).max(0.0))
+            } else {
+                0.0
+            };
+            NSRect::new(
+                NSPoint::new(parent_bounds.origin.x + inset, parent_bounds.origin.y),
+                NSSize::new(
+                    (parent_bounds.size.width - inset).max(1.0),
+                    parent_bounds.size.height.max(1.0),
+                ),
+            )
+        }
+
         pub fn apply_fullscreen_immediate(
             webview: &WebView,
             edge: &KwrokEdgePassthroughView,
@@ -7513,6 +7543,7 @@ mod native {
             active: bool,
             was_fullscreen: bool,
             origin_rect: Option<LogicalRect>,
+            left_inset: f64,
         ) {
             if MainThreadMarker::new().is_none() {
                 return;
@@ -7527,8 +7558,13 @@ mod native {
             if wk.autoresizingMask() != desired_mask {
                 wk.setAutoresizingMask(desired_mask);
             }
+            let safe_inset = if left_inset.is_finite() {
+                left_inset.max(0.0)
+            } else {
+                0.0
+            };
             if let Some(win) = wk.window() {
-                set_window_traffic_lights_hidden(&win, active);
+                set_window_traffic_lights_hidden(&win, active && safe_inset < 1.0);
             }
             if active {
                 finish_pull_to_refresh_wk(&wk, pull_refresh, true);
@@ -7552,7 +7588,7 @@ mod native {
                     } else {
                         wk.frame()
                     };
-                    let target = parent.bounds();
+                    let target = compute_fullscreen_target_ns_rect(parent.bounds(), safe_inset);
                     with_ca_actions_disabled(|| {
                         wk.setFrame(target);
                     });
@@ -7885,7 +7921,11 @@ mod native {
             };
             let parent_bounds = parent.bounds();
             let clip_target = if in_fullscreen {
-                parent_bounds
+                if rect.width > 1.0 && rect.height > 1.0 {
+                    target_ns_rect(&parent, rect)
+                } else {
+                    parent_bounds
+                }
             } else {
                 target_ns_rect(&parent, rect)
             };
@@ -7919,7 +7959,8 @@ mod native {
             if let Some(win) = wk.window()
                 && (in_fullscreen || exited_fullscreen)
             {
-                set_window_traffic_lights_hidden(&win, in_fullscreen && visible);
+                let covers_traffic_lights = in_fullscreen && visible && f64::from(rect.x) < 1.0;
+                set_window_traffic_lights_hidden(&win, covers_traffic_lights);
             }
             let edge_target = edge_ns_rect(clip_target);
             let was_hidden = wk.isHidden();
@@ -8824,6 +8865,14 @@ mod native {
     }
 
     #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn verify_fullscreen_inset_rect(
+        parent_bounds: objc2_foundation::NSRect,
+        left_inset: f64,
+    ) -> objc2_foundation::NSRect {
+        macos_delegates::compute_fullscreen_target_ns_rect(parent_bounds, left_inset)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn verify_pull_rubber_band_curve() -> Result<(), String> {
         let y0 = macos_delegates::pull_rubber_band(0.0);
         let y_neg = macos_delegates::pull_rubber_band(-25.0);
@@ -9308,6 +9357,13 @@ mod native {
             _origin_rect: Option<LogicalRect>,
         ) {
         }
+        pub fn set_fullscreen_immediate_with_origin_and_inset(
+            &self,
+            _active: bool,
+            _origin_rect: Option<LogicalRect>,
+            _left_inset: f32,
+        ) {
+        }
         pub fn finish_pull_to_refresh(&self) {}
         pub fn set_overflow_probe_enabled(&self, _enabled: bool) {}
         pub fn set_telemetry_verbose(&self, _verbose: bool) {}
@@ -9673,6 +9729,28 @@ mod tests {
     #[test]
     fn fullscreen_ca_transform_maps_all_corners_and_nsvalue_abi_matches() {
         super::native::verify_fullscreen_transform_math_and_abi().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fullscreen_left_inset_preserves_mini_rail_bounds() {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        let parent = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0));
+        let full = super::native::verify_fullscreen_inset_rect(parent, 0.0);
+        assert_eq!(full.origin.x, 0.0);
+        assert_eq!(full.size.width, 1440.0);
+        assert_eq!(full.size.height, 900.0);
+
+        let rail = super::native::verify_fullscreen_inset_rect(parent, 72.0);
+        assert_eq!(rail.origin.x, 72.0);
+        assert_eq!(rail.size.width, 1368.0);
+        assert_eq!(rail.size.height, 900.0);
+
+        let clamped = super::native::verify_fullscreen_inset_rect(parent, 5000.0);
+        assert_eq!(clamped.size.width, 1.0);
+        let nan_safe = super::native::verify_fullscreen_inset_rect(parent, f64::NAN);
+        assert_eq!(nan_safe.origin.x, 0.0);
+        assert_eq!(nan_safe.size.width, 1440.0);
     }
 
     #[cfg(target_os = "macos")]

@@ -4,6 +4,32 @@ use crate::ui_primitives::{DIVIDER_HIT_WIDTH, FOLDED_GRIP_HIT_WIDTH};
 
 pub(super) const SIDEBAR_MIN: f32 = 192.;
 const SIDEBAR_MAX: f32 = 480.;
+/// Dragging the sidebar divider below this width snaps into the `72pt` Mini Icon Rail.
+pub(super) const SIDEBAR_RAIL_SNAP_MAX: f32 = 140.;
+/// Dragging the sidebar divider below this width hides the sidebar completely (`0pt`).
+pub(super) const SIDEBAR_HIDE_SNAP_MAX: f32 = 32.;
+/// Dragging right from the `72pt` Mini Icon Rail past this width expands back to full sidebar.
+pub(super) const SIDEBAR_EXPAND_FROM_RAIL_MIN: f32 = 124.;
+
+/// Pure decision function mapping a sidebar divider drag endpoint to the resulting `SidebarMode`.
+pub(super) fn classify_sidebar_drag_target(
+    started_in_rail: bool,
+    raw_width: f32,
+) -> SidebarMode {
+    if raw_width < SIDEBAR_HIDE_SNAP_MAX {
+        SidebarMode::Hidden
+    } else if started_in_rail {
+        if raw_width >= SIDEBAR_EXPAND_FROM_RAIL_MIN {
+            SidebarMode::Expanded
+        } else {
+            SidebarMode::Rail
+        }
+    } else if raw_width < SIDEBAR_RAIL_SNAP_MAX {
+        SidebarMode::Rail
+    } else {
+        SidebarMode::Expanded
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Divider {
@@ -58,6 +84,7 @@ pub(super) struct PaneDrag {
     moved: bool,
     span: Span,
     original_sidebar: f32,
+    original_sidebar_mode: SidebarMode,
     original_ratio: f32,
     original_mode: WorkspaceLayoutMode,
     document_width: Option<f32>,
@@ -122,7 +149,6 @@ impl KarWorkbench {
         settle: bool,
         cx: &mut Context<Self>,
     ) {
-        let value = value.clamp(span.min, span.max);
         let animate = |motion: &mut Slide, target| {
             if settle {
                 motion.duration(target, SHELL_SETTLE, cx);
@@ -132,18 +158,47 @@ impl KarWorkbench {
         };
         match divider {
             Divider::Sidebar => {
-                self.sidebar_width = value;
-                animate(&mut self.sidebar_anim, value);
-                if let Some(document) = document_width {
-                    let usable = (span.extent - value - SHEET_GUTTER).max(1.);
-                    let chat = chat_span(usable, (usable - document) / usable);
-                    self.split_ratio = chat.value / usable;
-                    self.layout_mode = WorkspaceLayoutMode::Split;
-                    animate(&mut self.split_anim, self.split_ratio);
-                    animate(&mut self.dock_reveal, 1.);
+                // Live magnetic snap preview when dragging below `SIDEBAR_RAIL_SNAP_MAX` into Mini Rail.
+                if !settle && value < SIDEBAR_RAIL_SNAP_MAX {
+                    let preview_w = if value < SIDEBAR_HIDE_SNAP_MAX {
+                        0.
+                    } else {
+                        SIDEBAR_RAIL_W
+                    };
+                    self.sidebar_mode = if preview_w > 0. {
+                        SidebarMode::Rail
+                    } else {
+                        SidebarMode::Hidden
+                    };
+                    self.sidebar_open = self.sidebar_mode.is_visible();
+                    self.sidebar_anim.reset(preview_w);
+                    if let Some(document) = document_width {
+                        let usable = (span.extent - preview_w - SHEET_GUTTER).max(1.);
+                        let chat = chat_span(usable, (usable - document) / usable);
+                        self.split_ratio = chat.value / usable;
+                        self.layout_mode = WorkspaceLayoutMode::Split;
+                        animate(&mut self.split_anim, self.split_ratio);
+                        animate(&mut self.dock_reveal, 1.);
+                    }
+                } else {
+                    let clamped = value.clamp(span.min, span.max);
+                    self.sidebar_mode = SidebarMode::Expanded;
+                    self.sidebar_open = true;
+                    self.sidebar_last_visible_mode = SidebarMode::Expanded;
+                    self.sidebar_width = clamped;
+                    animate(&mut self.sidebar_anim, clamped);
+                    if let Some(document) = document_width {
+                        let usable = (span.extent - clamped - SHEET_GUTTER).max(1.);
+                        let chat = chat_span(usable, (usable - document) / usable);
+                        self.split_ratio = chat.value / usable;
+                        self.layout_mode = WorkspaceLayoutMode::Split;
+                        animate(&mut self.split_anim, self.split_ratio);
+                        animate(&mut self.dock_reveal, 1.);
+                    }
                 }
             }
             Divider::Document => {
+                let value = value.clamp(span.min, span.max);
                 self.split_ratio = value / span.extent;
                 self.layout_mode = WorkspaceLayoutMode::Split;
                 animate(&mut self.split_anim, self.split_ratio);
@@ -213,33 +268,77 @@ impl KarWorkbench {
             cx.notify();
             return;
         }
-        let collapse = match drag.divider {
-            Divider::Sidebar => drag.raw < drag.span.min - (drag.span.min * 0.5).max(40.),
-            Divider::Document => {
-                drag.raw > drag.span.max + ((drag.span.extent - drag.span.max) * 0.5).max(40.)
-            }
-        };
-        if cancel || collapse {
+        if cancel {
             self.sidebar_width = drag.original_sidebar;
             self.split_ratio = drag.original_ratio;
             self.layout_mode = drag.original_mode;
-            self.sidebar_anim.duration(
-                if self.sidebar_open {
-                    self.sidebar_width
+            self.set_sidebar_mode(drag.original_sidebar_mode, cx);
+            let open = self.layout_mode != WorkspaceLayoutMode::ChatFocus;
+            self.split_anim.duration(
+                if open {
+                    self.split_target(self.layout_mode)
                 } else {
-                    0.
+                    self.split_ratio
                 },
                 SHELL_SETTLE,
                 cx,
             );
-            let open = self.layout_mode != WorkspaceLayoutMode::ChatFocus;
-            self.split_anim.duration(if open { self.split_target(self.layout_mode) } else { self.split_ratio }, SHELL_SETTLE, cx);
-            self.dock_reveal.duration(if open { 1. } else { 0. }, SHELL_SETTLE, cx);
-            if collapse && !cancel {
-                self.toggle_divider(drag.divider, cx);
+            self.dock_reveal
+                .duration(if open { 1. } else { 0. }, SHELL_SETTLE, cx);
+            cx.notify();
+            return;
+        }
+        match drag.divider {
+            Divider::Sidebar => {
+                let target_mode = classify_sidebar_drag_target(
+                    drag.original_sidebar_mode == SidebarMode::Rail,
+                    drag.raw,
+                );
+                match target_mode {
+                    SidebarMode::Rail | SidebarMode::Hidden => {
+                        self.sidebar_width = drag.original_sidebar;
+                        self.prefs.sidebar_mode = Some(target_mode);
+                        self.prefs.sidebar_open = Some(target_mode.is_visible());
+                        self.save_prefs();
+                        self.set_sidebar_mode(target_mode, cx);
+                    }
+                    SidebarMode::Expanded => {
+                        let clamped = drag.raw.clamp(drag.span.min, drag.span.max);
+                        self.sidebar_width = clamped;
+                        self.sidebar_mode = SidebarMode::Expanded;
+                        self.sidebar_open = true;
+                        self.sidebar_last_visible_mode = SidebarMode::Expanded;
+                        self.sidebar_anim.duration(clamped, SHELL_SETTLE, cx);
+                        self.prefs.sidebar_mode = Some(SidebarMode::Expanded);
+                        self.prefs.sidebar_open = Some(true);
+                        self.save_prefs();
+                        self.store_pane_sizes();
+                    }
+                }
             }
-        } else {
-            self.store_pane_sizes();
+            Divider::Document => {
+                let collapse = drag.raw
+                    > drag.span.max + ((drag.span.extent - drag.span.max) * 0.5).max(40.);
+                if collapse {
+                    self.split_ratio = drag.original_ratio;
+                    self.layout_mode = drag.original_mode;
+                    let open = self.layout_mode != WorkspaceLayoutMode::ChatFocus;
+                    self.split_anim.duration(
+                        if open {
+                            self.split_target(self.layout_mode)
+                        } else {
+                            self.split_ratio
+                        },
+                        SHELL_SETTLE,
+                        cx,
+                    );
+                    self.dock_reveal
+                        .duration(if open { 1. } else { 0. }, SHELL_SETTLE, cx);
+                    self.toggle_divider(Divider::Document, cx);
+                } else {
+                    self.store_pane_sizes();
+                }
+            }
         }
         cx.notify();
     }
@@ -380,13 +479,20 @@ impl KarWorkbench {
                         win.prevent_default();
                         cx.stop_propagation();
                         if ev.click_count >= 2 {
-                            let default = if divider == Divider::Sidebar {
-                                SIDEBAR_W
+                            if divider == Divider::Sidebar && wb.sidebar_mode == SidebarMode::Rail {
+                                wb.prefs.sidebar_mode = Some(SidebarMode::Expanded);
+                                wb.prefs.sidebar_open = Some(true);
+                                wb.save_prefs();
+                                wb.set_sidebar_mode(SidebarMode::Expanded, cx);
                             } else {
-                                span.extent * SPLIT_DEFAULT
-                            };
-                            wb.size_divider(divider, span, default, document_width, true, cx);
-                            wb.store_pane_sizes();
+                                let default = if divider == Divider::Sidebar {
+                                    SIDEBAR_W
+                                } else {
+                                    span.extent * SPLIT_DEFAULT
+                                };
+                                wb.size_divider(divider, span, default, document_width, true, cx);
+                                wb.store_pane_sizes();
+                            }
                         } else {
                             wb.pane_drag = Some(PaneDrag {
                                 divider,
@@ -395,6 +501,7 @@ impl KarWorkbench {
                                 moved: false,
                                 span,
                                 original_sidebar: wb.sidebar_width,
+                                original_sidebar_mode: wb.sidebar_mode,
                                 original_ratio: wb.split_ratio,
                                 original_mode: wb.layout_mode,
                                 document_width,
@@ -489,7 +596,9 @@ impl KarWorkbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{SHEET_GUTTER, chat_span, sidebar_max};
+    use super::{
+        SHEET_GUTTER, SidebarMode, chat_span, classify_sidebar_drag_target, sidebar_max,
+    };
 
     #[test]
     fn narrow_split_keeps_both_panes_visible_and_the_divider_movable() {
@@ -501,5 +610,18 @@ mod tests {
         let at_right_limit = chat_span(usable, 1.);
         assert!(at_left_limit.value > 0. && at_left_limit.value < initial.value);
         assert!(at_right_limit.value < usable && at_right_limit.value > resized.value);
+    }
+
+    #[test]
+    fn sidebar_drag_snaps_between_expanded_rail_and_hidden_detents() {
+        // Dragging from Expanded: >=140 stays Expanded, 32..140 snaps to Rail, <32 hides
+        assert_eq!(classify_sidebar_drag_target(false, 220.), SidebarMode::Expanded);
+        assert_eq!(classify_sidebar_drag_target(false, 139.), SidebarMode::Rail);
+        assert_eq!(classify_sidebar_drag_target(false, 72.), SidebarMode::Rail);
+        assert_eq!(classify_sidebar_drag_target(false, 31.), SidebarMode::Hidden);
+        // Dragging from Rail: >=124 expands, 32..124 stays Rail, <32 hides
+        assert_eq!(classify_sidebar_drag_target(true, 130.), SidebarMode::Expanded);
+        assert_eq!(classify_sidebar_drag_target(true, 96.), SidebarMode::Rail);
+        assert_eq!(classify_sidebar_drag_target(true, 20.), SidebarMode::Hidden);
     }
 }

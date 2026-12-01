@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use kar::{
-    FailureClass, RetryTiming, TurnFailure,
+    FailureClass, PendingRequest, RequestKind, RetryTiming, TurnFailure,
     chat::{ChatInfo, ChatTurn, Item, Role, TurnStatus},
     observe::Tool,
 };
@@ -1213,6 +1213,38 @@ impl ProviderStatusInfo {
     }
 }
 
+/// Whether a chat thread is blocked waiting on user input (either a permission
+/// approval or an agent-asked question).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatPendingAttention {
+    #[default]
+    None,
+    Permission,
+    Question,
+}
+
+impl ChatPendingAttention {
+    pub fn from_requests(requests: &[PendingRequest]) -> Self {
+        let mut has_perm = false;
+        for req in requests {
+            match req.kind {
+                RequestKind::Question => return Self::Question,
+                RequestKind::Permission => has_perm = true,
+                _ => {}
+            }
+        }
+        if has_perm {
+            Self::Permission
+        } else {
+            Self::None
+        }
+    }
+
+    pub fn needs_user(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ChatListEntry {
     pub info: ChatInfo,
@@ -1220,6 +1252,8 @@ pub struct ChatListEntry {
     pub turn_count: usize,
     pub last_status: Option<TurnStatus>,
     pub last_activity_ms: Option<u64>,
+    pub pending_attention: ChatPendingAttention,
+    pub pending_request_count: usize,
 }
 
 /// Format relative thread age in T3 Code's compact tabular style (`now`, `24m`, `2h`, `1d`).
@@ -1259,6 +1293,15 @@ impl ChatListEntry {
         turns: &[ChatTurn],
         custom_title: Option<&str>,
     ) -> Self {
+        Self::from_info_turns_and_requests(info, turns, &[], custom_title)
+    }
+
+    pub fn from_info_turns_and_requests(
+        info: ChatInfo,
+        turns: &[ChatTurn],
+        pending_requests: &[PendingRequest],
+        custom_title: Option<&str>,
+    ) -> Self {
         let title = custom_title
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1294,12 +1337,18 @@ impl ChatListEntry {
         let last_activity_ms = turns
             .last()
             .map(|t| t.finished_ms.unwrap_or(t.started_ms));
+        let actionable_count = pending_requests
+            .iter()
+            .filter(|r| matches!(r.kind, RequestKind::Permission | RequestKind::Question))
+            .count();
         Self {
             info,
             title,
             turn_count: turns.len(),
             last_status,
             last_activity_ms,
+            pending_attention: ChatPendingAttention::from_requests(pending_requests),
+            pending_request_count: actionable_count,
         }
     }
 }
@@ -1629,6 +1678,34 @@ mod tests {
         assert_eq!(
             office_mcp_summary("browser_screenshot", None),
             Some("截取内置浏览器高清画面".into())
+        );
+    }
+
+    #[test]
+    fn chat_pending_attention_prioritizes_question_and_permission_cleanly() {
+        let cid = Uuid::new_v4();
+        let mut perm: PendingRequest = serde_json::from_value(serde_json::json!({
+            "cursor": {"stream_id": cid, "after_seq": 1},
+            "id": 1,
+            "method": "request",
+            "kind": "service",
+            "session_id": null,
+            "agent_path": [],
+            "body": {}
+        }))
+        .unwrap();
+        perm.kind = RequestKind::Permission;
+        let mut question = perm.clone();
+        question.kind = RequestKind::Question;
+
+        assert_eq!(ChatPendingAttention::from_requests(&[]), ChatPendingAttention::None);
+        assert_eq!(
+            ChatPendingAttention::from_requests(&[perm.clone()]),
+            ChatPendingAttention::Permission
+        );
+        assert_eq!(
+            ChatPendingAttention::from_requests(&[perm, question]),
+            ChatPendingAttention::Question
         );
     }
 }

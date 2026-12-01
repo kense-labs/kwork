@@ -3388,6 +3388,18 @@ impl KarWorkbench {
             })
     }
 
+    /// Left margin (logical pt) preserved uncovered when a browser video enters in-window
+    /// fullscreen: `SIDEBAR_RAIL_W` (`72pt`) whenever the sidebar is locked in Mini Icon Rail
+    /// mode so the user can watch widescreen/fullscreen video while monitoring agent spinners
+    /// and `?` permission/question badges on the left; `0.0` otherwise.
+    pub(crate) fn browser_video_fullscreen_left_inset(&self) -> f32 {
+        if self.is_sidebar_rail() {
+            crate::ui_primitives::SIDEBAR_RAIL_W
+        } else {
+            0.0
+        }
+    }
+
     pub fn exit_browser_video_fullscreen(&mut self, cx: &mut Context<Self>) -> bool {
         let mut exited = false;
         for tab in &mut self.browser.tabs {
@@ -5308,7 +5320,7 @@ impl KarWorkbench {
             }
             "b" if shift => self.toggle_browser_dock_tab(cx),
             "j" if !shift => self.toggle_document_pane(cx),
-            "." if !shift => self.set_sidebar_open(!self.sidebar_open, cx),
+            "." if !shift => self.toggle_sidebar(cx),
             "k" if !shift => self.toggle_command_palette(window, cx),
             _ => {}
         }
@@ -5896,6 +5908,7 @@ impl KarWorkbench {
                         self.open_menu = None;
                         self.dismiss_browser_floating_popup();
                     }
+                    let fs_left_inset = self.browser_video_fullscreen_left_inset();
                     let mut changed = false;
                     if let Some(tab) = self.browser.tab_by_id_mut(tab_id) {
                         if tab.in_window_fullscreen != active {
@@ -5906,7 +5919,11 @@ impl KarWorkbench {
                             tab.magnification = 1.0;
                         }
                         if let Some(ref wv) = tab.webview {
-                            wv.set_fullscreen_immediate_with_origin(active, origin_rect);
+                            wv.set_fullscreen_immediate_with_origin_and_inset(
+                                active,
+                                origin_rect,
+                                fs_left_inset,
+                            );
                         }
                     }
                     changed
@@ -8078,6 +8095,7 @@ impl KarWorkbench {
             let existing_wv = active_existing_wv;
             let last_dark_canvas = active_last_dark_canvas;
             let slide_layout_width = self.browser.full_stage_slide_width;
+            let fs_left_inset = self.browser_video_fullscreen_left_inset();
 
             let win_h = f32::from(window.viewport_size().height);
             let extra_bars_h = if show_find_bar { 35. } else { 0. }
@@ -8157,10 +8175,11 @@ impl KarWorkbench {
                                     let win_full_w = f32::from(vp_size.width).max(1.0);
                                     let win_full_h = f32::from(vp_size.height).max(1.0);
                                     let rect = if in_window_fs {
+                                        let inset = fs_left_inset.clamp(0.0, (win_full_w - 1.0).max(0.0));
                                         LogicalRect {
-                                            x: 0.0,
+                                            x: inset,
                                             y: 0.0,
-                                            width: win_full_w,
+                                            width: (win_full_w - inset).max(1.0),
                                             height: win_full_h,
                                         }
                                     } else {

@@ -20,7 +20,8 @@ use crate::{
     remote_link::now_epoch_ms,
     studio_hub::{project_display_name, project_id_for_path},
     types::{
-        ChatAccessMode, ChatListEntry, localized_relative_age, runtime_display_name,
+        ChatAccessMode, ChatListEntry, ChatPendingAttention, localized_relative_age,
+        runtime_display_name,
     },
     ui_motion::{
         MenuPlacement, Tactile, close_button, icon_button_sm, menu_caption, menu_check, menu_divider, menu_hint,
@@ -156,7 +157,12 @@ impl KarWorkbench {
         s: &StudioPalette,
         window: &Window,
     ) -> Div {
-        let left = 20. + (macos_traffic_pad(window) - 20.) * (1. - self.inline_sidebar_reveal);
+        let traffic_clear = macos_traffic_pad(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP + 8.;
+        let left = if self.is_sidebar_rail() {
+            (traffic_clear - self.inline_sidebar_width).max(20.)
+        } else {
+            20. + (macos_traffic_pad(window) - 20.) * (1. - self.inline_sidebar_reveal)
+        };
         crate::ui_primitives::titlebar_row(window)
             .w_full()
             .pl(px(left))
@@ -228,9 +234,13 @@ impl KarWorkbench {
     pub(crate) fn render_sidebar(
         &mut self,
         width: f32,
+        mini_rail: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if mini_rail {
+            return self.render_sidebar_mini_rail(width, window, cx);
+        }
         let s = StudioPalette::get(cx);
         let loc = self.ui_locale;
         let now_ms = now_epoch_ms();
@@ -1225,6 +1235,456 @@ impl KarWorkbench {
             .into_any_element()
     }
 
+    /// Ultra-slim `72pt` Mini Icon Rail (`SidebarMode::Rail`):
+    /// - Clears macOS traffic lights (`14..68pt`) cleanly in its `44pt` header
+    /// - Shows ONLY centered Agent/Runtime Logos for chat threads
+    /// - Surfaces live animated spinners (`转圈圈`) on working threads and high-contrast
+    ///   `?` badges whenever any active or background thread requires Permission or asks a Question
+    /// - Remains uncovered beside widescreen Browser and in-window Video Fullscreen!
+    fn render_sidebar_mini_rail(
+        &mut self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = StudioPalette::get(cx);
+        let loc = self.ui_locale;
+        let active_chat_id = self.current_chat_id();
+        let in_conv = self.main_stage_view == MainStageView::Conversation;
+        let running_threads = self.running_thread_ids();
+        let video_fs = self.is_browser_video_fullscreen();
+        let has_running_task = self.sidebar_open && self.has_running_task();
+        let space_attention = self.agent_space.attention_count();
+        let inbox_attention_count = self.projected.pending_requests.len();
+        let any_global_attention = space_attention + inbox_attention_count;
+
+        let rail_icon_btn = |id: &'static str,
+                             icon: ProIcon,
+                             tip: &'static str,
+                             active: bool| {
+            Tactile::ghost(id, &s)
+                .size(px(36.))
+                .justify_center()
+                .radius(R_CTRL + 2.)
+                .lit(active)
+                .lit_fill(s.sidebar_selected)
+                .tip(tip)
+                .aria(tip)
+                .child(pro_icon(icon, 16., if active { s.ink } else { s.text }))
+        };
+
+        // Top 44pt header reserved cleanly for macOS traffic lights (`14..68pt`).
+        let traffic_header = crate::ui_primitives::titlebar_row(window).flex_none();
+
+        let top_controls = div()
+            .flex_none()
+            .w_full()
+            .px(px(10.))
+            .pb(px(8.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.))
+            .when(video_fs, |col| {
+                col.child(
+                    rail_icon_btn(
+                        "mini-rail-expand-fs",
+                        ProIcon::SidebarLeft,
+                        loc.pick("展开侧边栏  ⌘.", "Expand sidebar  ⌘."),
+                        false,
+                    )
+                    .on_press(cx, |this, _, cx| {
+                        this.prefs.sidebar_mode = Some(crate::prefs::SidebarMode::Expanded);
+                        this.prefs.sidebar_open = Some(true);
+                        this.save_prefs();
+                        this.set_sidebar_mode(crate::prefs::SidebarMode::Expanded, cx);
+                    }),
+                )
+            })
+            .child(
+                rail_icon_btn(
+                    "mini-rail-new-chat",
+                    ProIcon::Plus,
+                    loc.pick("新建对话  ⌘N", "New chat  ⌘N"),
+                    false,
+                )
+                .on_press(cx, |this, win, cx| {
+                    if this.is_browser_video_fullscreen() {
+                        let _ = this.exit_browser_video_fullscreen(cx);
+                    }
+                    if this.browser.full_stage {
+                        this.set_browser_full_stage(false, cx);
+                    }
+                    if let Some(root) = this.prefs.active_project_filter.clone() {
+                        this.select_project_and_new_chat(root, win, cx);
+                    } else {
+                        this.start_new_chat(win, cx);
+                    }
+                }),
+            )
+            .when(any_global_attention > 0, |col| {
+                col.child(
+                    div()
+                        .relative()
+                        .child(
+                            rail_icon_btn(
+                                "mini-rail-inbox-alert",
+                                ProIcon::Inbox,
+                                loc.pick("有待处理审批或提问 · 查看收件箱", "Pending approvals or questions · Inbox"),
+                                self.main_stage_view == MainStageView::TasksInbox && !self.settings_open,
+                            )
+                            .on_press(cx, |this, _, cx| {
+                                if this.is_browser_video_fullscreen() {
+                                    let _ = this.exit_browser_video_fullscreen(cx);
+                                }
+                                if this.browser.full_stage {
+                                    this.set_browser_full_stage(false, cx);
+                                }
+                                this.open_tasks_inbox_stage(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(2.))
+                                .right(px(2.))
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(s.pro.amber)
+                                .border_1()
+                                .border_color(s.stage),
+                        ),
+                )
+            });
+
+        // Build sorted thread list: `?` (Permission/Question) -> Running (Spinner) -> Pinned -> Recent
+        struct RailThreadRow<'a> {
+            entry: &'a ChatListEntry,
+            selected: bool,
+            running: bool,
+            attention: ChatPendingAttention,
+            unread: bool,
+            pinned: bool,
+        }
+
+        let mut rail_entries: Vec<RailThreadRow<'_>> = self
+            .chat_list
+            .iter()
+            .filter(|e| {
+                !self.settled_chats.contains(&e.info.id)
+                    && !self
+                        .deferred_delete_chat
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| *id == e.info.id)
+            })
+            .map(|entry| {
+                let cid = entry.info.id;
+                let selected = active_chat_id == Some(cid)
+                    && matches!(
+                        self.access_mode,
+                        ChatAccessMode::WriteController { .. }
+                            | ChatAccessMode::LocalReadOnlySubscriber { .. }
+                            | ChatAccessMode::ArchivedReadOnly { .. }
+                    );
+                let running = running_threads.contains(&cid);
+                let attention = if selected {
+                    ChatPendingAttention::from_requests(&self.projected.pending_requests)
+                } else {
+                    entry.pending_attention
+                };
+                let unread = !running && self.unread_completion(entry).is_some();
+                let pinned = self.project_registry.is_pinned(cid);
+                RailThreadRow {
+                    entry,
+                    selected,
+                    running,
+                    attention,
+                    unread,
+                    pinned,
+                }
+            })
+            .collect();
+
+        rail_entries.sort_by_key(|row| {
+            (
+                !row.attention.needs_user(),
+                !row.running,
+                !row.pinned,
+                std::cmp::Reverse(row.entry.last_activity_ms.unwrap_or(0)),
+            )
+        });
+
+        let mut tiles = div()
+            .id("kar-sidebar-mini-rail-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(9.));
+
+        // Helper to render one 40×40pt Logo tile with live Spinner / `?` / Unread badge.
+        let render_logo_tile = |tile_id: SharedString,
+                                runtime: &str,
+                                selected: bool,
+                                running: bool,
+                                attention: ChatPendingAttention,
+                                unread: bool,
+                                tooltip: String,
+                                window: &mut Window,
+                                cx: &mut Context<Self>,
+                                on_click: Box<dyn Fn(&mut KarWorkbench, &mut Window, &mut Context<KarWorkbench>)>| {
+            let needs_user = attention.needs_user();
+            let tile_bg = if needs_user {
+                s.pro.amber_soft
+            } else if selected {
+                s.sidebar_selected
+            } else {
+                transparent_black()
+            };
+            let tile_border = if needs_user {
+                s.pro.amber.opacity(0.75)
+            } else if selected {
+                s.line_strong
+            } else if running {
+                s.line
+            } else {
+                transparent_black()
+            };
+
+            let status_badge: Option<AnyElement> = if needs_user {
+                // High-contrast circular `?` badge for Permission approvals & Agent questions
+                let badge_bg: Hsla = if s.dark {
+                    s.pro.amber
+                } else {
+                    rgb(0xd97706).into()
+                };
+                Some(
+                    div()
+                        .absolute()
+                        .top(px(-4.))
+                        .right(px(-4.))
+                        .size(px(18.))
+                        .rounded_full()
+                        .bg(badge_bg)
+                        .border_1()
+                        .border_color(s.stage)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .line_height(px(12.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if s.dark { rgb(0x141416) } else { rgb(0xffffff) })
+                        .child("?")
+                        .into_any_element(),
+                )
+            } else if running {
+                // Smooth animated spinner badge (`转圈圈`)
+                Some(
+                    div()
+                        .absolute()
+                        .top(px(-4.))
+                        .right(px(-4.))
+                        .size(px(18.))
+                        .rounded_full()
+                        .bg(s.card)
+                        .border_1()
+                        .border_color(s.line_strong)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(crate::ui_motion::spinner(12., s.ink, window, cx))
+                        .into_any_element(),
+                )
+            } else if unread {
+                // Subtle completion dot
+                Some(
+                    div()
+                        .absolute()
+                        .top(px(-1.5))
+                        .right(px(-1.5))
+                        .size(px(9.))
+                        .rounded_full()
+                        .bg(s.pro.green)
+                        .border_1()
+                        .border_color(s.stage)
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+
+            let btn = Tactile::ghost(tile_id, &s)
+                .size(px(40.))
+                .justify_center()
+                .radius(10.)
+                .fills(tile_bg, s.sidebar_hover)
+                .border_1()
+                .border_color(tile_border)
+                .tip(tooltip.clone())
+                .aria(tooltip)
+                .child(render_runtime_mark(runtime, 22., &s, cx))
+                .on_press(cx, move |wb, win, cx| {
+                    on_click(wb, win, cx);
+                });
+
+            div()
+                .relative()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .w(px(3.))
+                            .h(px(18.))
+                            .rounded_r(px(3.))
+                            .bg(if needs_user { s.pro.amber } else { s.ink }),
+                    )
+                })
+                .child(
+                    div()
+                        .relative()
+                        .size(px(40.))
+                        .child(btn)
+                        .when_some(status_badge, |wrap, badge| wrap.child(badge)),
+                )
+        };
+
+        // Include active Demo Showcase thread tile when in `--demo-chat`
+        if matches!(self.access_mode, ChatAccessMode::DemoShowcase) {
+            let demo_rt = self
+                .projected
+                .info
+                .as_ref()
+                .map_or("claude", |i| i.runtime.as_str());
+            let demo_attention =
+                ChatPendingAttention::from_requests(&self.projected.pending_requests);
+            let demo_running = self.turn_in_progress();
+            let tip = format!(
+                "{} · {}",
+                loc.pick("演示对话", "Demo thread"),
+                match demo_attention {
+                    ChatPendingAttention::Question => loc.pick("智能体提问中 (?)", "Question pending (?)"),
+                    ChatPendingAttention::Permission => loc.pick("等待权限允许 (?)", "Permission needed (?)"),
+                    ChatPendingAttention::None if demo_running => loc.pick("运行中", "Working"),
+                    ChatPendingAttention::None => loc.pick("示例会话", "Sample"),
+                }
+            );
+            tiles = tiles.child(render_logo_tile(
+                "mini-rail-demo-chat".into(),
+                demo_rt,
+                in_conv && !self.settings_open,
+                demo_running,
+                demo_attention,
+                false,
+                tip,
+                window,
+                cx,
+                Box::new(|wb, _, cx| {
+                    if wb.is_browser_video_fullscreen() {
+                        let _ = wb.exit_browser_video_fullscreen(cx);
+                    }
+                    if wb.browser.full_stage {
+                        wb.set_browser_full_stage(false, cx);
+                    }
+                    wb.main_stage_view = MainStageView::Conversation;
+                    wb.settings_open = false;
+                    cx.notify();
+                }),
+            ));
+        }
+
+        for row in rail_entries {
+            let cid = row.entry.info.id;
+            let runtime = row.entry.runtime(self.projected.info.as_ref());
+            let title = if row.entry.turn_count == 0 && row.entry.title == "新对话" {
+                loc.pick("新对话", "New thread").to_owned()
+            } else {
+                row.entry.title.clone()
+            };
+            let proj_name = self
+                .project_registry
+                .project_for_chat(&row.entry.info.workspace, cid)
+                .map(|p| p.name.as_str())
+                .or_else(|| row.entry.info.workspace.file_name()?.to_str())
+                .map_or("Kwork", project_display_name);
+            let status_txt = match row.attention {
+                ChatPendingAttention::Question => loc.pick(" · 提问中 (?)", " · Asking question (?)"),
+                ChatPendingAttention::Permission => loc.pick(" · 需要允许 (?)", " · Approval needed (?)"),
+                ChatPendingAttention::None if row.running => loc.pick(" · 运行中", " · Working"),
+                ChatPendingAttention::None if row.unread => loc.pick(" · 有新回复", " · Unread reply"),
+                ChatPendingAttention::None => "",
+            };
+            let tip = format!("{title} · {proj_name}{status_txt}");
+            tiles = tiles.child(render_logo_tile(
+                SharedString::from(format!("mini-rail-chat-{cid}")),
+                runtime,
+                in_conv && row.selected && !self.settings_open,
+                row.running,
+                row.attention,
+                row.unread,
+                tip,
+                window,
+                cx,
+                Box::new(move |wb, win, cx| {
+                    wb.pending_delete_chat = None;
+                    wb.open_chat(cid, win, cx);
+                }),
+            ));
+        }
+
+        let settings_footer = div()
+            .flex_none()
+            .w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(s.line_soft)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                rail_icon_btn(
+                    "mini-rail-settings",
+                    ProIcon::Settings,
+                    loc.pick("设置  ⌘,", "Settings  ⌘,"),
+                    self.settings_open,
+                )
+                .on_press(cx, |this, _, cx| {
+                    if this.is_browser_video_fullscreen() {
+                        let _ = this.exit_browser_video_fullscreen(cx);
+                    }
+                    this.toggle_settings(SettingsTab::General, cx);
+                }),
+            );
+
+        div()
+            .track_focus(&self.sidebar_focus)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .overflow_hidden()
+            .border_r_1()
+            .border_color(s.line)
+            .child(sidebar_texture(&s, width, has_running_task, window))
+            .child(traffic_header)
+            .child(top_controls)
+            .child(div().w(px(36.)).h(px(1.)).bg(s.line_soft).flex_none())
+            .child(tiles)
+            .child(settings_footer)
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_thread_card(
         &self,
@@ -1250,7 +1710,12 @@ impl KarWorkbench {
                     | ChatAccessMode::ArchivedReadOnly { .. }
             );
         let unread = !running && self.unread_completion(&entry).is_some();
-        let needs_approval = selected && !self.projected.pending_requests.is_empty();
+        let active_attention = if selected {
+            ChatPendingAttention::from_requests(&self.projected.pending_requests)
+        } else {
+            entry.pending_attention
+        };
+        let needs_approval = active_attention.needs_user();
         let pinned = self.project_registry.is_pinned(chat_id);
         let has_assoc = self.client_reducer.association_for(&chat_id).is_some();
         let snoozed = self.prefs.snoozed_chats.get(&chat_id).is_some_and(|&wake| wake > now_ms);
@@ -1328,7 +1793,11 @@ impl KarWorkbench {
                 .flex().items_center().justify_center()
                 .text_size(s.font_size(FS_META)).font_features(tnum_features()).text_color(s.muted);
             if needs_approval {
-                trailing.text_color(s.pro.amber_ink).child(loc.pick("待确认", "Approval"))
+                let badge_label = match active_attention {
+                    ChatPendingAttention::Question => loc.pick("待答复 ?", "Question ?"),
+                    _ => loc.pick("待确认 ?", "Approval ?"),
+                };
+                trailing.text_color(s.pro.amber_ink).child(badge_label)
             } else if running {
                 trailing.child(crate::ui_motion::spinner(ICON, s.muted, window, cx))
             } else if unread {

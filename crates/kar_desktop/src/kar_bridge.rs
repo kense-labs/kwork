@@ -1631,12 +1631,14 @@ impl WorkerState {
                             cloned
                         }
                         _ => {
-                            let turns = read_chat_history_resilient(&store, &self.store_dir, info.id)
-                                .map(|h| h.turns)
-                                .unwrap_or_default();
-                            ChatListEntry::from_info_and_turns_with_title(
+                            let (turns, pending_requests) =
+                                read_chat_history_resilient(&store, &self.store_dir, info.id)
+                                    .map(|h| (h.turns, h.pending_requests))
+                                    .unwrap_or_default();
+                            ChatListEntry::from_info_turns_and_requests(
                                 info,
                                 &turns,
+                                &pending_requests,
                                 custom_title.as_deref(),
                             )
                         }

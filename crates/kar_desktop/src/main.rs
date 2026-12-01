@@ -253,6 +253,9 @@ fn parse_cli() -> CliOptions {
             "--open-prs" => {
                 wb.open_prs = true;
             }
+            "--sidebar-rail" => {
+                wb.start_sidebar_rail = true;
+            }
             "--github-repo" => {
                 if let Some(repo) = args.next() {
                     wb.initial_github_repo = Some(repo);

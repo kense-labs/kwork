@@ -58,6 +58,8 @@ pub(crate) const MACOS_TITLEBAR_CENTER_Y: f32 = 20.;
 // The system controls end at 72 pt; 10 more to the button slot equalizes the visible icon gaps.
 pub const MACOS_TRAFFIC_LIGHT_PAD: f32 = 82.;
 pub const SIDEBAR_W: f32 = 236.0;
+/// Ultra-slim logo-only Mini Icon Rail width; clears macOS traffic lights (`14..68pt`) with balanced breathing room.
+pub const SIDEBAR_RAIL_W: f32 = 76.0;
 pub(crate) const DIVIDER_HIT_WIDTH: f32 = 13.;
 pub(crate) const FOLDED_GRIP_HIT_WIDTH: f32 = 28.;
 pub const SHEET_GUTTER: f32 = 1.0;

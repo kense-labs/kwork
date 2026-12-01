@@ -63,6 +63,7 @@ use crate::{
     },
     kar_bridge::{ChatCreateFailure, KarBridgeEvent, KarBridgeHandle, KarCommand, LocalChatDestination, ProjectedChatState},
     office_host::{OfficeEditorView, OfficeTab, clean_doc_para_text, materialize_coedit_demo_files},
+    prefs::SidebarMode,
     remote_link::{PeerRole, QueueCopyError, RemoteAction, RemoteExtendedSnapshot, RemoteHostTelemetry, now_epoch_ms},
     schedules::{ScheduleCadence, ScheduleRegistry, ScheduleRunOutcome, ScheduledTask, workflow},
     studio_hub::{
@@ -72,8 +73,8 @@ use crate::{
     },
     studio_window_options,
     types::{
-        ChatAccessMode, ChatListEntry, FeedConnectionState, OfficeKind, PendingPromptAttempt,
-        ProviderAvailability, ProviderStatusInfo, SelectionLocator,
+        ChatAccessMode, ChatListEntry, ChatPendingAttention, FeedConnectionState, OfficeKind,
+        PendingPromptAttempt, ProviderAvailability, ProviderStatusInfo, SelectionLocator,
         SelectionTarget, runtime_display_name, strip_selection_envelope,
     },
     ui_brief::BriefWidgetCache,
@@ -82,7 +83,7 @@ use crate::{
     },
     ui_primitives::{
         CTRL_SM_H, TITLEBAR_EDGE_INSET, macos_traffic_pad, titlebar_center_y, DOC_MIN_W, FS_META, FS_READ, FS_TAG, FS_UI, ICON_SM, LH_META, LH_UI,
-        R_CTRL, R_MODAL, SHEET_GUTTER, SIDEBAR_W, StudioPalette, TERMINAL_MIN_H,
+        R_CTRL, R_MODAL, SHEET_GUTTER, SIDEBAR_RAIL_W, SIDEBAR_W, StudioPalette, TERMINAL_MIN_H,
         UiLocale, clean_display_doc_name, render_kbd, ui_font,
     },
     ui_settings::SettingsTab,
@@ -499,6 +500,7 @@ pub struct WorkbenchConfig {
     pub open_browser_tab: bool,
     pub initial_browser_url: Option<String>,
     pub open_issue_sheet: bool,
+    pub start_sidebar_rail: bool,
 }
 
 impl Default for WorkbenchConfig {
@@ -574,6 +576,7 @@ impl Default for WorkbenchConfig {
             open_browser_tab: false,
             initial_browser_url: None,
             open_issue_sheet: false,
+            start_sidebar_rail: false,
         }
     }
 }
@@ -593,6 +596,8 @@ pub struct KarWorkbench {
     restore_sidebar_after_resize: bool,
     drawer_return_focus: Option<(MainStageView, FocusHandle)>,
     pub sidebar_open: bool,
+    pub sidebar_mode: SidebarMode,
+    pub(crate) sidebar_last_visible_mode: SidebarMode,
     navigation: Vec<WorkspaceLocation>,
     navigation_index: usize,
     pub sidebar_filter: String,
@@ -627,6 +632,8 @@ pub struct KarWorkbench {
     pub(crate) browser_full_animated_target: bool,
     /// Fraction of the inline sidebar present in the layout. Overlay drawers reserve no space.
     pub(crate) inline_sidebar_reveal: f32,
+    /// Current inline sidebar width in logical points (`0`, `72`, or `sidebar_width`).
+    pub(crate) inline_sidebar_width: f32,
 
     // ── Overlays ────────────────────────────────────────────────────────────
     pub open_menu: Option<Menu>,
@@ -990,7 +997,22 @@ impl KarWorkbench {
         let default_sidebar_open = initial_width >= COMPACT_WORKSPACE_WIDTH
             && (initial_layout == WorkspaceLayoutMode::ChatFocus
                 || initial_width >= AUTO_COLLAPSE_RAIL_WIDTH);
-        let initial_sidebar_open = loaded_prefs.sidebar_open.unwrap_or(default_sidebar_open);
+        let initial_sidebar_mode = if config.start_sidebar_rail {
+            SidebarMode::Rail
+        } else {
+            loaded_prefs.effective_sidebar_mode(default_sidebar_open)
+        };
+        let initial_sidebar_open = initial_sidebar_mode.is_visible();
+        let initial_sidebar_w = match initial_sidebar_mode {
+            SidebarMode::Expanded => sidebar_width,
+            SidebarMode::Rail => SIDEBAR_RAIL_W,
+            SidebarMode::Hidden => 0.,
+        };
+        let initial_last_visible_mode = if initial_sidebar_mode == SidebarMode::Rail {
+            SidebarMode::Rail
+        } else {
+            SidebarMode::Expanded
+        };
         let initial_scenario = config
             .initial_coedit_scenario
             .unwrap_or(ScenarioKey::WordSameParagraph);
@@ -1749,6 +1771,8 @@ impl KarWorkbench {
             restore_sidebar_after_resize: false,
             drawer_return_focus: None,
             sidebar_open: initial_sidebar_open,
+            sidebar_mode: initial_sidebar_mode,
+            sidebar_last_visible_mode: initial_last_visible_mode,
             navigation_index: navigation.len() - 1,
             navigation,
             sidebar_filter: String::new(),
@@ -1776,13 +1800,14 @@ impl KarWorkbench {
             sidebar_focus: cx.focus_handle(),
             sidebar_divider_focus: cx.focus_handle().tab_stop(true),
             doc_divider_focus: cx.focus_handle().tab_stop(true),
-            sidebar_anim: Slide::new(if initial_sidebar_open { sidebar_width } else { 0. }),
+            sidebar_anim: Slide::new(initial_sidebar_w),
             sidebar_width,
             split_anim: Slide::new(split_ratio),
             dock_reveal: Slide::new(if initial_layout == WorkspaceLayoutMode::ChatFocus { 0. } else { 1. }),
             browser_full_anim: Slide::new(0.),
             browser_full_animated_target: false,
-            inline_sidebar_reveal: if initial_sidebar_open { 1.0 } else { 0.0 },
+            inline_sidebar_reveal: (initial_sidebar_w / sidebar_width.max(1.)).clamp(0., 1.),
+            inline_sidebar_width: initial_sidebar_w,
             open_menu: config.open_context_popover.then_some(Menu::ContextUsage),
             menu_cursor_anchor: None,
             folder_context_menu_target: None,
@@ -2249,9 +2274,10 @@ impl KarWorkbench {
             return;
         }
         if full {
-            let was_sidebar_open = self.sidebar_open;
-            if was_sidebar_open {
-                self.set_sidebar_open(false, cx);
+            // Preserve the ultra-slim Mini Icon Rail (`72pt`) so users can watch widescreen
+            // browser content while still monitoring live agent spinners & `?` alerts on the left.
+            if self.sidebar_mode == SidebarMode::Expanded {
+                self.set_sidebar_mode(SidebarMode::Hidden, cx);
                 self.restore_sidebar_after_browser_full = true;
             }
             if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
@@ -2266,7 +2292,7 @@ impl KarWorkbench {
             self.browser_full_anim.duration(0.0, SHELL_SETTLE, cx);
             let narrow = self.previous_window_width < AUTO_COLLAPSE_RAIL_WIDTH;
             if std::mem::take(&mut self.restore_sidebar_after_browser_full) && !narrow {
-                self.set_sidebar_open(true, cx);
+                self.set_sidebar_mode(SidebarMode::Expanded, cx);
             }
         }
         cx.notify();
@@ -2614,28 +2640,78 @@ impl KarWorkbench {
         }
     }
 
-    pub fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.sidebar_open != open {
-            if self.previous_window_width >= COMPACT_WORKSPACE_WIDTH {
-                self.restore_sidebar_after_resize = false;
-            }
-            self.restore_sidebar_after_wide = false;
-            self.restore_sidebar_after_browser_full = false;
-            self.sidebar_open = open;
-            self.sidebar_anim.duration(
-                if open { self.sidebar_width } else { 0. },
-                SHELL_SETTLE,
-                cx,
-            );
-            cx.notify();
+    pub fn is_sidebar_rail(&self) -> bool {
+        self.sidebar_mode == SidebarMode::Rail
+            && self.previous_window_width >= COMPACT_WORKSPACE_WIDTH
+    }
+
+    pub fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
+        let compact = self.previous_window_width < COMPACT_WORKSPACE_WIDTH;
+        let effective = if compact && mode == SidebarMode::Rail {
+            SidebarMode::Expanded
+        } else {
+            mode
+        };
+        if self.sidebar_mode == effective && self.sidebar_open == effective.is_visible() {
+            return;
         }
+        if !compact {
+            self.restore_sidebar_after_resize = false;
+        }
+        self.restore_sidebar_after_wide = false;
+        self.restore_sidebar_after_browser_full = false;
+        self.sidebar_mode = effective;
+        self.sidebar_open = effective.is_visible();
+        if effective != SidebarMode::Hidden {
+            self.sidebar_last_visible_mode = effective;
+        }
+        let target_w = match effective {
+            SidebarMode::Expanded => self.sidebar_width,
+            SidebarMode::Rail => SIDEBAR_RAIL_W,
+            SidebarMode::Hidden => 0.,
+        };
+        self.sidebar_anim.duration(target_w, SHELL_SETTLE, cx);
+        if self.is_browser_video_fullscreen() {
+            if effective == SidebarMode::Expanded {
+                let _ = self.exit_browser_video_fullscreen(cx);
+            } else {
+                let inset = self.browser_video_fullscreen_left_inset();
+                if let Some(tab) = self.browser.active_tab()
+                    && let Some(ref wv) = tab.webview
+                {
+                    wv.set_fullscreen_immediate_with_origin_and_inset(true, None, inset);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.set_sidebar_mode(
+            if open {
+                SidebarMode::Expanded
+            } else {
+                SidebarMode::Hidden
+            },
+            cx,
+        );
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        let next = !self.sidebar_open;
-        self.prefs.sidebar_open = Some(next);
+        let compact = self.previous_window_width < COMPACT_WORKSPACE_WIDTH;
+        let next = if compact {
+            if self.sidebar_mode.is_visible() {
+                SidebarMode::Hidden
+            } else {
+                SidebarMode::Expanded
+            }
+        } else {
+            self.sidebar_mode.next_cycle()
+        };
+        self.prefs.sidebar_mode = Some(next);
+        self.prefs.sidebar_open = Some(next.is_visible());
         self.save_prefs();
-        self.set_sidebar_open(next, cx);
+        self.set_sidebar_mode(next, cx);
     }
 
     // ── Menus, dialogs, toasts, notices ─────────────────────────────────────
@@ -3984,15 +4060,31 @@ impl KarWorkbench {
                 if self.projected.goal != proj.goal && let Some(id) = proj.chat_id {
                     self.sync_goal_form(id, proj.goal.as_ref().and_then(Option::as_ref), window, cx);
                 }
-                if let (Some(id), Some(turn)) = (proj.chat_id, proj.turns.last())
+                if let Some(id) = proj.chat_id
                     && let Some(entry) = self.chat_list.iter_mut().find(|entry| entry.info.id == id)
                 {
-                    if entry.turn_count == 0 && entry.title == "新对话" {
-                        entry.title = ChatListEntry::from_info_and_turns(entry.info.clone(), &proj.turns).title;
+                    if let Some(turn) = proj.turns.last() {
+                        if entry.turn_count == 0 && entry.title == "新对话" {
+                            entry.title =
+                                ChatListEntry::from_info_and_turns(entry.info.clone(), &proj.turns)
+                                    .title;
+                        }
+                        entry.turn_count = proj.turns.len();
+                        entry.last_status = Some(turn.status);
+                        entry.last_activity_ms = Some(turn.finished_ms.unwrap_or(turn.started_ms));
                     }
-                    entry.turn_count = proj.turns.len();
-                    entry.last_status = Some(turn.status);
-                    entry.last_activity_ms = Some(turn.finished_ms.unwrap_or(turn.started_ms));
+                    entry.pending_attention =
+                        ChatPendingAttention::from_requests(&proj.pending_requests);
+                    entry.pending_request_count = proj
+                        .pending_requests
+                        .iter()
+                        .filter(|r| {
+                            matches!(
+                                r.kind,
+                                kar::RequestKind::Permission | kar::RequestKind::Question
+                            )
+                        })
+                        .count();
                 }
                 self.projected = proj;
                 self.reconcile_plan_submission(cx);
@@ -5474,6 +5566,14 @@ impl KarWorkbench {
     }
 
     pub fn open_chat(&mut self, chat_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        // Clicking any thread logo while watching a browser video in fullscreen or full-width
+        // mode smoothly reveals the chat beside the live playing video (Split view) without pausing.
+        if self.is_browser_video_fullscreen() {
+            let _ = self.exit_browser_video_fullscreen(cx);
+        }
+        if self.browser.full_stage {
+            self.set_browser_full_stage(false, cx);
+        }
         self.opened_unread_reply = self.chat_list.iter().find(|entry| entry.info.id == chat_id)
             .and_then(|entry| self.unread_completion(entry)).map(|at| (chat_id, at));
         self.dismiss_compact_sidebar(cx);
@@ -8951,8 +9051,10 @@ impl Render for KarWorkbench {
         let crossed_split = self.layout_mode != WorkspaceLayoutMode::ChatFocus
             && window_w < AUTO_COLLAPSE_RAIL_WIDTH
             && self.previous_window_width >= AUTO_COLLAPSE_RAIL_WIDTH;
-        if self.sidebar_open && (crossed_compact || crossed_split) {
-            self.set_sidebar_open(false, cx);
+        let should_auto_collapse = (self.sidebar_open && crossed_compact)
+            || (self.sidebar_mode == SidebarMode::Expanded && crossed_split);
+        if should_auto_collapse {
+            self.set_sidebar_mode(SidebarMode::Hidden, cx);
             self.restore_sidebar_after_resize = true;
         } else if self.restore_sidebar_after_resize
             && !compact
@@ -8960,7 +9062,7 @@ impl Render for KarWorkbench {
                 || window_w >= AUTO_COLLAPSE_RAIL_WIDTH)
         {
             self.restore_sidebar_after_resize = false;
-            self.set_sidebar_open(true, cx);
+            self.set_sidebar_mode(SidebarMode::Expanded, cx);
         }
         self.previous_window_width = window_w;
         let in_conversation_stage = self.main_stage_view == MainStageView::Conversation;
@@ -9011,14 +9113,29 @@ impl Render for KarWorkbench {
             let wide = resize::sidebar_max(window_w, false);
             wide + (resize::sidebar_max(window_w, true) - wide) * dock_reveal
         };
-        let rail_width = if compact {
+        let expanded_rail_width = if compact {
             SIDEBAR_W
         } else {
             self.sidebar_width.min(sidebar_limit)
         };
-        let rail_reveal = (self.sidebar_anim.get(window, cx) / self.sidebar_width).clamp(0., 1.);
+        let sidebar_w = if compact {
+            self.sidebar_anim.get(window, cx).clamp(0., SIDEBAR_W)
+        } else {
+            self.sidebar_anim.get(window, cx).clamp(0., expanded_rail_width)
+        };
+        let render_mini_rail = !compact
+            && ((self.sidebar_mode == SidebarMode::Rail && sidebar_w <= 136.)
+                || (self.sidebar_mode == SidebarMode::Hidden
+                    && self.sidebar_last_visible_mode == SidebarMode::Rail
+                    && sidebar_w <= SIDEBAR_RAIL_W + 4.));
+        let rail_width = if render_mini_rail {
+            SIDEBAR_RAIL_W
+        } else {
+            expanded_rail_width
+        };
+        let rail_reveal = (sidebar_w / expanded_rail_width.max(1.)).clamp(0., 1.);
         self.inline_sidebar_reveal = if compact { 0. } else { rail_reveal };
-        let sidebar_w = rail_reveal * rail_width;
+        self.inline_sidebar_width = if compact { 0. } else { sidebar_w };
         if self.browser.full_stage != self.browser_full_animated_target {
             self.browser_full_animated_target = self.browser.full_stage;
             self.browser_full_anim.reset(f32::from(self.browser.full_stage));
@@ -9152,12 +9269,19 @@ impl Render for KarWorkbench {
         // Pin `WKWebView` to constant full window width during the 280ms `full_in_flight` slide so
         // WebKit performs zero mid-flight CSS reflows as `doc_left_x` glides smoothly at 120fps.
         self.browser.full_stage_slide_width = if full_in_flight && !video_fs {
-            Some(window_w.max(dock_w))
+            let target_rail = if !compact && self.sidebar_mode == SidebarMode::Rail {
+                SIDEBAR_RAIL_W
+            } else {
+                0.
+            };
+            Some((window_w - target_rail).max(dock_w))
         } else {
             None
         };
         let pinned_chat_layout_w = if full_in_flight {
-            let split_rail = if self.sidebar_open || self.restore_sidebar_after_browser_full {
+            let split_rail = if self.restore_sidebar_after_browser_full {
+                expanded_rail_width
+            } else if self.sidebar_open {
                 rail_width
             } else {
                 0.
@@ -9204,7 +9328,7 @@ impl Render for KarWorkbench {
             (term_drawer_h > 0.5).then(|| self.render_bottom_terminal_drawer(&s, window, cx));
         let doc_left_x = rail_space + if single_dock { 0. } else { chat_w + gutter_w };
         let doc_view = show_doc.then(|| self.render_office_pane(dock_w, doc_left_x, single_dock, window, cx));
-        let sidebar_view = (sidebar_w > 0.).then(|| self.render_sidebar(rail_width, window, cx));
+        let sidebar_view = (sidebar_w > 0.5).then(|| self.render_sidebar(rail_width, render_mini_rail, window, cx));
 
         // An in-flight split is narrower than its draggable minimum. Until the visible
         // boundary reaches that minimum, a drag would snap to a different width.
@@ -9216,7 +9340,11 @@ impl Render for KarWorkbench {
             && (!compact || !self.sidebar_open))
             .then(|| {
                 let span = Span {
-                    value: rail_width,
+                    value: if self.sidebar_mode == SidebarMode::Rail {
+                        SIDEBAR_RAIL_W
+                    } else {
+                        expanded_rail_width
+                    },
                     min: resize::SIDEBAR_MIN,
                     max: sidebar_limit,
                     extent: window_w,
@@ -9296,10 +9424,16 @@ impl Render for KarWorkbench {
             .top(px(toggle_top))
             .size(px(CTRL_SM_H))
             .occlude();
-        let sidebar_label = if self.sidebar_open {
-            self.ui_locale.pick("收起侧边栏  ⌘.", "Hide sidebar  ⌘.")
-        } else {
-            self.ui_locale.pick("展开侧边栏  ⌘.", "Show sidebar  ⌘.")
+        let sidebar_label = match self.sidebar_mode {
+            SidebarMode::Expanded => self
+                .ui_locale
+                .pick("缩为极简图标栏  ⌘.", "Collapse to mini icon rail  ⌘."),
+            SidebarMode::Rail => self
+                .ui_locale
+                .pick("隐藏侧边栏  ⌘.", "Hide sidebar  ⌘."),
+            SidebarMode::Hidden => self
+                .ui_locale
+                .pick("展开侧边栏  ⌘.", "Expand sidebar  ⌘."),
         };
         let sidebar_toggle = (!video_fs).then(|| {
             toggle_slot().left(px(macos_traffic_pad(window))).child(
@@ -9307,7 +9441,7 @@ impl Render for KarWorkbench {
                     .expanded(self.sidebar_open)
                     .on_press(cx, |this, window, cx| {
                         this.focus_handle.focus(window, cx);
-                        this.set_sidebar_open(!this.sidebar_open, cx);
+                        this.toggle_sidebar(cx);
                     }),
             )
         });
@@ -9582,11 +9716,15 @@ impl Render for KarWorkbench {
                             .browser
                             .active_tab()
                             .and_then(|t| t.backing_image.clone());
+                        let fs_left = self.browser_video_fullscreen_left_inset();
                         d.child(
                             div()
                                 .id("browser-video-fs-backdrop")
                                 .absolute()
-                                .inset_0()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .left(px(fs_left))
                                 .occlude()
                                 .bg(black())
                                 .map(|bd| {
