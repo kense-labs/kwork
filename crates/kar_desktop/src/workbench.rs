@@ -493,6 +493,7 @@ pub struct WorkbenchConfig {
     pub open_plugins: bool,
     pub open_issues: bool,
     pub open_prs: bool,
+    pub initial_github_repo: Option<String>,
     pub open_office_gallery: bool,
     pub open_browser_tab: bool,
     pub initial_browser_url: Option<String>,
@@ -566,6 +567,7 @@ impl Default for WorkbenchConfig {
             open_plugins: false,
             open_issues: false,
             open_prs: false,
+            initial_github_repo: None,
             open_office_gallery: false,
             open_browser_tab: false,
             initial_browser_url: None,
@@ -1691,12 +1693,23 @@ impl KarWorkbench {
         let remote_infra_ui = crate::ui_remote::RemoteInfraUiState::new(window, cx);
         let plugin_marketplace =
             crate::ui_plugins::PluginMarketplaceState::new(ui_locale, window, cx);
-        let github_work = crate::ui_github_work::GitHubWorkState::new(
+        let mut github_work = crate::ui_github_work::GitHubWorkState::new(
             &config.workspace_dir,
             ui_locale,
             window,
             cx,
         );
+        if let Some(repo) = config
+            .initial_github_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            github_work.repo_slug = repo.to_owned();
+            github_work
+                .repo_editor
+                .update(cx, |ed, cx| ed.set_value(repo, window, cx));
+        }
         let persisted_github = crate::github_auth::load_persisted_account(&config.chat_dir);
         let initial_github_avatar = crate::github_auth::load_cached_avatar(&config.chat_dir)
             .map(crate::github_auth::CachedAvatarPayload::into_gpui_image);
@@ -2062,6 +2075,12 @@ impl KarWorkbench {
             this.open_url_in_browser(&url, false, window, cx);
         } else if config.open_browser_tab && this.detected_dev_ports.is_empty() {
             this.detected_dev_ports = crate::forge_devices_voice::probe_local_dev_ports(&[]);
+        }
+
+        if config.open_issues {
+            this.refresh_github_issues_stage(cx);
+        } else if config.open_prs {
+            this.refresh_github_prs_stage(cx);
         }
 
         if let Some(url) = &config.subscribe_http {
@@ -8383,6 +8402,14 @@ impl KarWorkbench {
             .detected_workspace_repo
             .clone()
             .unwrap_or_default();
+        let default_trigger_filter = match self.automation_draft_trigger {
+            crate::schedules::AutomationTriggerKind::GitHubIssue => "label:agent-ready",
+            crate::schedules::AutomationTriggerKind::PullRequest => "opened, synchronize",
+            crate::schedules::AutomationTriggerKind::PushBranch => "branch:main",
+            crate::schedules::AutomationTriggerKind::Webhook => "event:dispatch",
+            crate::schedules::AutomationTriggerKind::Schedule
+            | crate::schedules::AutomationTriggerKind::Manual => "",
+        };
         self.automation_meta_store.upsert(
             draft_id,
             crate::schedules::AutomationMeta {
@@ -8394,6 +8421,7 @@ impl KarWorkbench {
                     timeout_minutes: self.automation_draft_timeout_min,
                 },
                 target_repo: detected_repo,
+                trigger_filter: default_trigger_filter.to_owned(),
             },
         );
         self.schedule_save_pending = true;

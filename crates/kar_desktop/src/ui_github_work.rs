@@ -204,12 +204,12 @@ impl GitHubWorkState {
     pub fn new(workspace: &Path, loc: UiLocale, window: &mut Window, cx: &mut App) -> Self {
         let detected = detect_workspace_github_repo(workspace).unwrap_or_default();
         let repo_editor = cx.new(|cx| {
-            let mut ed = Editor::new(
-                loc.pick("owner/repo（如 github/copilot-plugins）", "owner/repo (e.g. owner/project)"),
-                InputMode::Single,
-                window,
-                cx,
+            let ph = loc.pick(
+                "owner/repo（如 github/copilot-plugins）",
+                "owner/repo (e.g. github/copilot-plugins)",
             );
+            let mut ed = Editor::new(ph, InputMode::Single, window, cx);
+            ed.set_placeholder(ph);
             ed.font_size = FS_META;
             if !detected.is_empty() {
                 ed.set_value(detected.clone(), window, cx);
@@ -217,62 +217,53 @@ impl GitHubWorkState {
             ed
         });
         let issue_search_editor = cx.new(|cx| {
-            let mut ed = Editor::new(
-                loc.pick("搜索 Issue 标题、#编号、标签…", "Filter issues by title, #num, label…"),
-                InputMode::Single,
-                window,
-                cx,
+            let ph = loc.pick(
+                "搜索 Issue 标题、#编号、标签…",
+                "Filter issues by title, #num, label…",
             );
+            let mut ed = Editor::new(ph, InputMode::Single, window, cx);
+            ed.set_placeholder(ph);
             ed.font_size = FS_META;
             ed
         });
         let issue_comment_editor = cx.new(|cx| {
-            let mut ed = Editor::new(
-                loc.pick("添加评论或协作说明…", "Leave a comment…"),
-                InputMode::InlineMulti,
-                window,
-                cx,
-            );
+            let ph = loc.pick("添加评论或协作说明…", "Leave a comment…");
+            let mut ed = Editor::new(ph, InputMode::InlineMulti, window, cx);
+            ed.set_placeholder(ph);
             ed.font_size = FS_CONTROL;
             ed
         });
         let create_issue_title_editor = cx.new(|cx| {
-            let mut ed = Editor::new(
-                loc.pick("Issue 标题…", "Issue title…"),
-                InputMode::Single,
-                window,
-                cx,
-            );
+            let ph = loc.pick("Issue 标题…", "Issue title…");
+            let mut ed = Editor::new(ph, InputMode::Single, window, cx);
+            ed.set_placeholder(ph);
             ed.font_size = FS_CONTROL;
             ed
         });
         let create_issue_body_editor = cx.new(|cx| {
-            let mut ed = Editor::new(
-                loc.pick("问题描述、复现步骤与验收标准…", "Description, repro steps, acceptance criteria…"),
-                InputMode::InlineMulti,
-                window,
-                cx,
+            let ph = loc.pick(
+                "问题描述、复现步骤与验收标准…",
+                "Description, repro steps, acceptance criteria…",
             );
+            let mut ed = Editor::new(ph, InputMode::InlineMulti, window, cx);
+            ed.set_placeholder(ph);
             ed.font_size = FS_CONTROL;
             ed
         });
         let pr_search_editor = cx.new(|cx| {
-            let mut ed = Editor::new(
-                loc.pick("搜索 PR 标题、分支、作者…", "Filter PRs by title, branch, author…"),
-                InputMode::Single,
-                window,
-                cx,
+            let ph = loc.pick(
+                "搜索 PR 标题、分支、作者…",
+                "Filter PRs by title, branch, author…",
             );
+            let mut ed = Editor::new(ph, InputMode::Single, window, cx);
+            ed.set_placeholder(ph);
             ed.font_size = FS_META;
             ed
         });
         let pr_comment_editor = cx.new(|cx| {
-            let mut ed = Editor::new(
-                loc.pick("输入评审意见或评论…", "Add review comment…"),
-                InputMode::InlineMulti,
-                window,
-                cx,
-            );
+            let ph = loc.pick("输入评审意见或评论…", "Add review comment…");
+            let mut ed = Editor::new(ph, InputMode::InlineMulti, window, cx);
+            ed.set_placeholder(ph);
             ed.font_size = FS_CONTROL;
             ed
         });
@@ -899,10 +890,19 @@ impl KarWorkbench {
                 wb.github_work.issues_loading = false;
                 match res {
                     Ok(items) => {
-                        let first_num = items.first().map(|i| i.number);
+                        let filter = wb.github_work.issue_filter;
+                        let my_login = wb.signed_in_github_login().map(str::to_owned);
+                        let first_num = filter_issues(&items, filter, my_login.as_deref(), "")
+                            .first()
+                            .map(|i| i.number)
+                            .or_else(|| items.first().map(|i| i.number));
                         wb.github_work.issues = items;
                         wb.github_work.issues_error = None;
-                        if wb.github_work.selected_issue_number.is_none() {
+                        if wb.github_work.selected_issue_number.is_none()
+                            || wb.github_work.selected_issue_number.is_some_and(|sel| {
+                                !wb.github_work.issues.iter().any(|i| i.number == sel)
+                            })
+                        {
                             wb.github_work.selected_issue_number = first_num;
                         }
                         if let Some(num) = wb.github_work.selected_issue_number {
@@ -948,10 +948,18 @@ impl KarWorkbench {
                 wb.github_work.pulls_loading = false;
                 match res {
                     Ok(items) => {
-                        let first_num = items.first().map(|p| p.number);
+                        let filter = wb.github_work.pr_filter;
+                        let first_num = filter_pulls(&items, filter, "")
+                            .first()
+                            .map(|p| p.number)
+                            .or_else(|| items.first().map(|p| p.number));
                         wb.github_work.pulls = items;
                         wb.github_work.pulls_error = None;
-                        if wb.github_work.selected_pr_number.is_none() {
+                        if wb.github_work.selected_pr_number.is_none()
+                            || wb.github_work.selected_pr_number.is_some_and(|sel| {
+                                !wb.github_work.pulls.iter().any(|p| p.number == sel)
+                            })
+                        {
                             wb.github_work.selected_pr_number = first_num;
                         }
                         if let Some(num) = wb.github_work.selected_pr_number {
@@ -1059,8 +1067,10 @@ impl KarWorkbench {
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .child(
+                .child({
+                    let focus_ed = ed.clone();
                     div()
+                        .id("gh-repo-editor-wrap")
                         .w(px(210.))
                         .h(px(CTRL_SM_H))
                         .px(px(8.))
@@ -1070,8 +1080,11 @@ impl KarWorkbench {
                         .border_color(s.line_strong)
                         .flex()
                         .items_center()
-                        .child(ed.clone()),
-                )
+                        .on_click(cx.listener(move |_, _, win, cx| {
+                            focus_ed.update(cx, |e, cx| e.focus(win, cx));
+                        }))
+                        .child(div().flex_1().min_w_0().h(px(18.)).child(ed.clone()))
+                })
                 .child(
                     soft_button_sm("gh-repo-apply", loc.pick("切换", "Apply"), s).on_press(
                         cx,
@@ -1226,6 +1239,15 @@ impl KarWorkbench {
             cx,
             |wb, tab, _, cx| {
                 wb.github_work.issue_filter = tab;
+                let my_login = wb.signed_in_github_login().map(str::to_owned);
+                let first_match =
+                    filter_issues(&wb.github_work.issues, tab, my_login.as_deref(), "")
+                        .first()
+                        .map(|i| i.number);
+                if let Some(num) = first_match {
+                    wb.github_work.selected_issue_number = Some(num);
+                    wb.load_github_comments_for(num, true, cx);
+                }
                 cx.notify();
             },
         );
@@ -1259,8 +1281,10 @@ impl KarWorkbench {
                                 }),
                         ),
                 )
-                .child(
+                .child({
+                    let focus_t = t_ed.clone();
                     div()
+                        .id("gh-create-issue-title-wrap")
                         .h(px(30.))
                         .px(px(9.))
                         .rounded(px(R_CTRL))
@@ -1269,8 +1293,11 @@ impl KarWorkbench {
                         .border_color(s.line)
                         .flex()
                         .items_center()
-                        .child(t_ed.clone()),
-                )
+                        .on_click(cx.listener(move |_, _, win, cx| {
+                            focus_t.update(cx, |e, cx| e.focus(win, cx));
+                        }))
+                        .child(div().flex_1().min_w_0().h(px(20.)).child(t_ed.clone()))
+                })
                 .child(
                     div()
                         .min_h(px(64.))
@@ -1328,10 +1355,14 @@ impl KarWorkbench {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(
+            .child({
+                let search_ed = self.github_work.issue_search_editor.clone();
+                let focus_ed = search_ed.clone();
                 div()
-                    .h(px(28.))
-                    .px(px(8.))
+                    .id("gh-issue-search-box")
+                    .flex_none()
+                    .h(px(30.))
+                    .px(px(9.))
                     .rounded(px(R_CTRL))
                     .bg(s.tray)
                     .border_1()
@@ -1339,14 +1370,12 @@ impl KarWorkbench {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(pro_icon(ProIcon::Search, 12., s.faint))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.github_work.issue_search_editor.clone()),
-                    ),
-            );
+                    .on_click(cx.listener(move |_, _, win, cx| {
+                        focus_ed.update(cx, |e, cx| e.focus(win, cx));
+                    }))
+                    .child(pro_icon(ProIcon::Search, 13., s.faint))
+                    .child(div().flex_1().min_w_0().h(px(19.)).child(search_ed))
+            });
 
         if let Some(ref err) = self.github_work.issues_error {
             list_col = list_col.child(
@@ -1854,6 +1883,13 @@ impl KarWorkbench {
             cx,
             |wb, tab, _, cx| {
                 wb.github_work.pr_filter = tab;
+                let first_match = filter_pulls(&wb.github_work.pulls, tab, "")
+                    .first()
+                    .map(|p| p.number);
+                if let Some(num) = first_match {
+                    wb.github_work.selected_pr_number = Some(num);
+                    wb.load_github_comments_for(num, false, cx);
+                }
                 cx.notify();
             },
         );
@@ -1876,10 +1912,14 @@ impl KarWorkbench {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(
+            .child({
+                let search_ed = self.github_work.pr_search_editor.clone();
+                let focus_ed = search_ed.clone();
                 div()
-                    .h(px(28.))
-                    .px(px(8.))
+                    .id("gh-pr-search-box")
+                    .flex_none()
+                    .h(px(30.))
+                    .px(px(9.))
                     .rounded(px(R_CTRL))
                     .bg(s.tray)
                     .border_1()
@@ -1887,14 +1927,12 @@ impl KarWorkbench {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(pro_icon(ProIcon::Search, 12., s.faint))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.github_work.pr_search_editor.clone()),
-                    ),
-            );
+                    .on_click(cx.listener(move |_, _, win, cx| {
+                        focus_ed.update(cx, |e, cx| e.focus(win, cx));
+                    }))
+                    .child(pro_icon(ProIcon::Search, 13., s.faint))
+                    .child(div().flex_1().min_w_0().h(px(19.)).child(search_ed))
+            });
 
         if let Some(ref err) = self.github_work.pulls_error {
             list_col = list_col.child(

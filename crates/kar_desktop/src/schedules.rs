@@ -705,6 +705,8 @@ pub struct AutomationMeta {
     pub limits: AutomationWorkflowLimits,
     #[serde(default)]
     pub target_repo: String,
+    #[serde(default)]
+    pub trigger_filter: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -765,6 +767,7 @@ impl AutomationsMetaStore {
             outcome: AutomationOutcome::DiagnosticReport,
             limits: AutomationWorkflowLimits::default(),
             target_repo: String::new(),
+            trigger_filter: String::new(),
         }
     }
 
@@ -965,6 +968,7 @@ mod tests {
                     timeout_minutes: 45,
                 },
                 target_repo: "octocat/hello-world".into(),
+                trigger_filter: "label:agent-ready".into(),
             },
         );
         store.save_to(&path).unwrap();

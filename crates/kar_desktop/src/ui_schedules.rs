@@ -1416,9 +1416,16 @@ impl KarWorkbench {
         let loc = self.ui_locale;
         let auto_meta = self.automation_meta_store.get_or_infer(task);
         let meta_for_edit = auto_meta.clone();
-        let trig_lbl = match loc {
-            UiLocale::Zh => auto_meta.trigger.label_zh(),
-            UiLocale::En => auto_meta.trigger.label_en(),
+        let trig_lbl = {
+            let base = match loc {
+                UiLocale::Zh => auto_meta.trigger.label_zh(),
+                UiLocale::En => auto_meta.trigger.label_en(),
+            };
+            if auto_meta.trigger_filter.trim().is_empty() {
+                base.to_owned()
+            } else {
+                format!("{base} · {}", auto_meta.trigger_filter.trim())
+            }
         };
         let gov_lbl = match loc {
             UiLocale::Zh => auto_meta.governance.label_zh(),

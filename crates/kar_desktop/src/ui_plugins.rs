@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail};
 use gpui::{prelude::*, *};
 use kui::primitives::{
     editor::{Editor, InputMode},
-    pro_icons::{ProIcon, pro_icon},
+    pro_icons::{ProIcon, pro_icon, pro_symbol},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -783,28 +783,22 @@ pub struct PluginMarketplaceState {
 impl PluginMarketplaceState {
     pub fn new(loc: UiLocale, window: &mut Window, cx: &mut App) -> Self {
         let search_editor = cx.new(|cx| {
-            let mut ed = Editor::new(
-                loc.pick(
-                    "搜索 266+ 插件、publisher/name、MCP 或关键词…",
-                    "Search 266+ plugins, publisher/name, MCP, or keywords…",
-                ),
-                InputMode::Single,
-                window,
-                cx,
+            let ph = loc.pick(
+                "搜索 266+ 插件、publisher/name、MCP 或关键词…",
+                "Search 266+ plugins, publisher/name, MCP, or keywords…",
             );
+            let mut ed = Editor::new(ph, InputMode::Single, window, cx);
+            ed.set_placeholder(ph);
             ed.font_size = FS_CONTROL;
             ed
         });
         let custom_source_editor = cx.new(|cx| {
-            let mut ed = Editor::new(
-                loc.pick(
-                    "输入 GitHub 仓库 (owner/repo) 或本地 marketplace.json 路径…",
-                    "GitHub repo (owner/repo) or local marketplace.json path…",
-                ),
-                InputMode::Single,
-                window,
-                cx,
+            let ph = loc.pick(
+                "输入 GitHub 仓库 (owner/repo) 或本地 marketplace.json 路径…",
+                "GitHub repo (owner/repo) or local marketplace.json path…",
             );
+            let mut ed = Editor::new(ph, InputMode::Single, window, cx);
+            ed.set_placeholder(ph);
             ed.font_size = FS_CONTROL;
             ed
         });
@@ -1132,6 +1126,78 @@ fn plugin_plate_accent(slug: &str, s: &StudioPalette) -> Hsla {
     tones[hash % tones.len()]
 }
 
+/// Brand- and category-aware crisp SVG icon rendered inside Grok Build's `38×38px` icon plate.
+fn render_plugin_plate_icon(
+    plugin: &MarketplacePlugin,
+    side: f32,
+    accent: Hsla,
+) -> AnyElement {
+    let sl = plugin.slug.to_ascii_lowercase();
+    let pub_l = plugin.publisher.to_ascii_lowercase();
+    if sl.contains("github") || sl == "advanced-security" || sl == "copilot-sdk" {
+        return crate::github_auth::render_github_mark_icon(side, accent);
+    }
+    if sl == "computer-use" {
+        return pro_symbol(
+            "0 0 24 24",
+            "<rect x=\"3\" y=\"4\" width=\"18\" height=\"12\" rx=\"2.2\" stroke=\"currentColor\" stroke-width=\"1.8\" fill=\"none\"/><path d=\"M8 20h8M12 16v4\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"/><path d=\"M10 8.2l5 2.4-2.1.8-.8 2.1L10 8.2z\" fill=\"currentColor\"/>",
+            side,
+            accent,
+        );
+    }
+    if sl == "word-agent" || sl == "excel-agent" || sl == "powerpoint-agent" {
+        let letter = if sl.starts_with("word") {
+            "W"
+        } else if sl.starts_with("excel") {
+            "X"
+        } else {
+            "P"
+        };
+        return div()
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(side * 0.68))
+            .text_color(accent)
+            .child(letter)
+            .into_any_element();
+    }
+    if sl.contains("azure") || sl.contains("microsoft") || sl == "workiq" || sl.contains("fabric") || sl.contains("power-") || sl.contains("dataverse") || pub_l == "microsoft" {
+        return pro_symbol(
+            "0 0 24 24",
+            "<rect x=\"3.5\" y=\"3.5\" width=\"7.5\" height=\"7.5\" rx=\"1.2\" fill=\"currentColor\" opacity=\"0.9\"/><rect x=\"13\" y=\"3.5\" width=\"7.5\" height=\"7.5\" rx=\"1.2\" fill=\"currentColor\" opacity=\"0.72\"/><rect x=\"3.5\" y=\"13\" width=\"7.5\" height=\"7.5\" rx=\"1.2\" fill=\"currentColor\" opacity=\"0.72\"/><rect x=\"13\" y=\"13\" width=\"7.5\" height=\"7.5\" rx=\"1.2\" fill=\"currentColor\" opacity=\"0.55\"/>",
+            side,
+            accent,
+        );
+    }
+    if sl.contains("security") || sl.contains("auth") || plugin.category == PluginCategory::Security {
+        return pro_icon(ProIcon::Shield, side * 0.86, accent).into_any_element();
+    }
+    if sl.contains("postgres") || sl.contains("sql") || plugin.category == PluginCategory::Databases {
+        return pro_symbol(
+            "0 0 24 24",
+            "<ellipse cx=\"12\" cy=\"6\" rx=\"7\" ry=\"3\" stroke=\"currentColor\" stroke-width=\"1.8\" fill=\"none\"/><path d=\"M5 6v6c0 1.66 3.13 3 7 3s7-1.34 7-3V6M5 12v6c0 1.66 3.13 3 7 3s7-1.34 7-3v-6\" stroke=\"currentColor\" stroke-width=\"1.8\" fill=\"none\"/>",
+            side,
+            accent,
+        );
+    }
+    if sl.contains("playwright") || sl.contains("browser") || sl.contains("chrome") {
+        return pro_icon(ProIcon::Globe, side * 0.86, accent).into_any_element();
+    }
+    if sl.contains("terminal") || sl.contains("cli") || sl.contains("cpp") || sl.contains("rust") || plugin.category == PluginCategory::LanguagesFrameworks {
+        return pro_icon(ProIcon::Terminal, side * 0.86, accent).into_any_element();
+    }
+    if plugin.kind == PluginKind::McpServer {
+        return pro_symbol(
+            "0 0 24 24",
+            "<path d=\"M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8zM12 17v4\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" fill=\"none\"/>",
+            side,
+            accent,
+        );
+    }
+    SkillCardGlyph::from_name(&plugin.slug)
+        .render_tile(side, accent)
+        .into_any_element()
+}
+
 impl KarWorkbench {
     fn merged_marketplace_plugins(&self) -> Vec<MarketplacePlugin> {
         let mut all = builtin_marketplace_catalog().to_vec();
@@ -1351,8 +1417,10 @@ impl KarWorkbench {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(
+                        .child({
+                            let focus_ed = src_ed.clone();
                             div()
+                                .id("plugins-custom-source-input-wrap")
                                 .flex_1()
                                 .min_w_0()
                                 .h(px(30.))
@@ -1363,8 +1431,11 @@ impl KarWorkbench {
                                 .border_color(s.line)
                                 .flex()
                                 .items_center()
-                                .child(src_ed.clone()),
-                        )
+                                .on_click(cx.listener(move |_, _, win, cx| {
+                                    focus_ed.update(cx, |e, cx| e.focus(win, cx));
+                                }))
+                                .child(div().flex_1().min_w_0().h(px(20.)).child(src_ed.clone()))
+                        })
                         .child(
                             Tactile::primary("plugins-confirm-add-source", &s)
                                 .h(px(30.))
@@ -1523,10 +1594,7 @@ impl KarWorkbench {
                                                         .items_center()
                                                         .justify_center()
                                                         .flex_none()
-                                                        .child(
-                                                            SkillCardGlyph::from_name(&plugin.slug)
-                                                                .render_tile(34., accent),
-                                                        ),
+                                                        .child(render_plugin_plate_icon(&plugin, 28., accent)),
                                                 )
                                                 .child(
                                                     div()
@@ -1985,10 +2053,7 @@ impl KarWorkbench {
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(
-                                                    SkillCardGlyph::from_name(&plugin.slug)
-                                                        .render_tile(24., accent),
-                                                ),
+                                                .child(render_plugin_plate_icon(plugin, 20., accent)),
                                         )
                                         // Center metadata stack
                                         .child(

@@ -249,6 +249,11 @@ fn parse_cli() -> CliOptions {
             "--open-prs" => {
                 wb.open_prs = true;
             }
+            "--github-repo" => {
+                if let Some(repo) = args.next() {
+                    wb.initial_github_repo = Some(repo);
+                }
+            }
             "--open-office-gallery" => {
                 wb.open_office_gallery = true;
             }
@@ -849,12 +854,18 @@ fn main() {
                                 let _ = wv.eval_fire_and_forget(
                                     r#"(function() {
                                         if (window.__kwrokSetInspectMode) window.__kwrokSetInspectMode(true);
-                                        const el = document.querySelector('a, button, h1, h2, input') || document.body;
+                                        const el = document.querySelector('button, a, h1, h2, input') || document.body;
                                         if (el) {
-                                            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                                            const r = el.getBoundingClientRect();
+                                            const cx = Math.round(r.left + r.width / 2);
+                                            const cy = Math.round(r.top + r.height / 2);
+                                            const opts = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0, pointerId: 1, pointerType: 'mouse' };
+                                            el.dispatchEvent(new PointerEvent('pointermove', opts));
+                                            el.dispatchEvent(new PointerEvent('pointerdown', opts));
+                                            el.dispatchEvent(new PointerEvent('pointerup', opts));
                                             const host = document.getElementById('__kwrok_pins_host__');
                                             if (host && host.shadowRoot) {
-                                                const ta = host.shadowRoot.querySelector('textarea');
+                                                const ta = host.shadowRoot.querySelector('textarea, input[type="text"]');
                                                 if (ta) {
                                                     ta.value = '把这个按钮改成主色调圆角胶囊样式，并优化点击动效';
                                                     ta.dispatchEvent(new Event('input', { bubbles: true }));
