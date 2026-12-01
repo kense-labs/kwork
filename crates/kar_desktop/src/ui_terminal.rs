@@ -2123,11 +2123,7 @@ impl KarWorkbench {
             .id(view_id)
             .relative()
             .size_full()
-            .bg(if drawer {
-                s.surface
-            } else {
-                crate::ui_primitives::material::panel_surface(s)
-            })
+            .when(drawer, |d| d.bg(s.surface))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -2141,6 +2137,7 @@ impl KarWorkbench {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|wb, ev: &MouseDownEvent, _, cx| {
+                                wb.blur_active_browser_webview();
                                 wb.dragging_terminal = true;
                                 wb.terminal_drag_anchor =
                                     Some((f32::from(ev.position.y), wb.bottom_terminal_h));

@@ -2268,6 +2268,98 @@ impl KarWorkbench {
         }
     }
 
+    pub(crate) fn has_active_workbench_drag(&self) -> bool {
+        self.dragging_terminal
+            || self.browser.dragging_devtools
+            || self.browser.tab_drag.is_some()
+            || self.dock_tab_drag.is_some()
+    }
+
+    pub(crate) fn finish_all_workbench_drags(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        if self.dragging_terminal {
+            self.dragging_terminal = false;
+            self.terminal_drag_anchor = None;
+            self.prefs.bottom_terminal_h = self.bottom_terminal_h;
+            self.save_prefs();
+            changed = true;
+        }
+        if self.browser.dragging_devtools {
+            self.browser.dragging_devtools = false;
+            self.browser.devtools_drag_anchor = None;
+            changed = true;
+        }
+        if self.browser.tab_drag.is_some() {
+            self.finish_browser_tab_drag(cx);
+            changed = true;
+        }
+        if self.dock_tab_drag.is_some() {
+            self.finish_dock_tab_drag(cx);
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    fn capture_workbench_drag(&self, cx: &mut Context<Self>) -> AnyElement {
+        let moved = cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                this.finish_all_workbench_drags(cx);
+                return;
+            }
+            if this.dragging_terminal
+                && let Some((start_y, start_h)) = this.terminal_drag_anchor
+            {
+                let dy = start_y - f32::from(ev.position.y);
+                let max_h =
+                    (f32::from(window.viewport_size().height) - 180.).max(TERMINAL_MIN_H);
+                let next_h = (start_h + dy).clamp(TERMINAL_MIN_H, max_h);
+                this.bottom_terminal_h = next_h;
+                this.bottom_terminal_anim.reset(next_h);
+                cx.notify();
+            }
+            if this.browser.dragging_devtools
+                && let Some((start_y, start_h)) = this.browser.devtools_drag_anchor
+            {
+                let dy = start_y - f32::from(ev.position.y);
+                let max_h = (f32::from(window.viewport_size().height) - 220.)
+                    .clamp(crate::ui_browser::DEVTOOLS_MIN_H, crate::ui_browser::DEVTOOLS_MAX_H);
+                this.browser.devtools_height =
+                    (start_h + dy).clamp(crate::ui_browser::DEVTOOLS_MIN_H, max_h);
+                cx.notify();
+            }
+            if this.browser.tab_drag.is_some() {
+                this.update_browser_tab_drag(f32::from(ev.position.x), cx);
+            }
+            if this.dock_tab_drag.is_some() {
+                this.update_dock_tab_drag(f32::from(ev.position.x), cx);
+            }
+        });
+        let up = cx.listener(|this, _: &MouseUpEvent, _, cx| {
+            this.finish_all_workbench_drags(cx);
+        });
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                    if phase.capture() {
+                        moved(e, w, cx);
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                    if phase.capture() && e.button == MouseButton::Left {
+                        up(e, w, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size(px(0.))
+        .into_any_element()
+    }
+
     /// Show or hide the document pane beside the conversation.
     pub fn toggle_document_pane(&mut self, cx: &mut Context<Self>) {
         if self.browser.full_stage {
@@ -2281,13 +2373,11 @@ impl KarWorkbench {
         self.set_layout_mode(next, cx);
     }
 
-    /// Whether the active right-dock surface supports full-width widescreen mode
-    /// (`全宽浏览` / `全宽文稿` / `全宽编辑`).
+    /// Every right-dock surface (`Browser`, `Office`, `CodeFile`, `GitWorkbench`, `Files`, `Terminal`)
+    /// supports unified 120fps full-width widescreen mode (`全宽xx <-> 恢复分栏`) so switching dock
+    /// tabs never abruptly drops full-width mode or leaks the collapsed left sidebar.
     pub fn right_surface_supports_full_stage(&self) -> bool {
-        matches!(
-            self.right_surface,
-            RightPaneSurface::Browser | RightPaneSurface::Office | RightPaneSurface::CodeFile(_)
-        )
+        true
     }
 
     /// Smoothly transition the right dock (Browser, Office document, or Code editor) between
@@ -9740,6 +9830,11 @@ impl Render for KarWorkbench {
                         cx.stop_propagation();
                         return;
                     }
+                    if this.finish_all_workbench_drags(cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.composer_dictation().is_some() && !this.composer_editor.read(cx).is_composing() {
                         this.discard_voice_dictation(cx);
                         window.prevent_default();
@@ -9756,13 +9851,70 @@ impl Render for KarWorkbench {
                         cx.stop_propagation();
                         return;
                     }
+                    let any_modal_open = this.command_palette_open
+                        || this.settings_open
+                        || this.handoff_sheet_open
+                        || this.side_question_open
+                        || this.github_issue_sheet.open;
+                    if !any_modal_open
+                        && (this.browser.omnibox_editing || this.browser.start_omnibox_editing)
+                        && !this.browser.address_editor.read(cx).is_composing()
+                        && !this.browser.start_address_editor.read(cx).is_composing()
+                    {
+                        if let Some(tab) = this.browser.active_tab() {
+                            let cur = tab.url.clone();
+                            this.browser
+                                .address_editor
+                                .update(cx, |ed, cx| ed.set_value(cur, window, cx));
+                        }
+                        this.dismiss_browser_omnibox_editing(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !any_modal_open
+                        && this.browser.find_open
+                        && !this.browser.find_editor.read(cx).is_composing()
+                    {
+                        this.close_browser_find_bar(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !any_modal_open
+                        && this.chat_search_open
+                        && !this.composer_editor.read(cx).is_composing()
+                    {
+                        this.chat_search_open = false;
+                        cx.notify();
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !any_modal_open && this.github_work.repo_picker_open {
+                        this.github_work.repo_picker_open = false;
+                        cx.notify();
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if !any_modal_open
+                        && this.main_stage_view == MainStageView::AgentSpace
+                        && this.agent_space_ui.selected_issue_id.is_some()
+                        && !this.agent_space_ui.detail_title_editor.read(cx).focus.is_focused(window)
+                        && !this.agent_space_ui.detail_desc_editor.read(cx).focus.is_focused(window)
+                        && !this.agent_space_ui.comment_editor.read(cx).focus.is_focused(window)
+                        && !this.agent_space_ui.sub_issue_editor.read(cx).focus.is_focused(window)
+                        && !this.agent_space_ui.review_feedback_editor.read(cx).focus.is_focused(window)
+                    {
+                        this.select_agent_space_issue(None, window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.previous_window_width < COMPACT_WORKSPACE_WIDTH
                         && this.sidebar_open
-                        && !this.command_palette_open
-                        && !this.settings_open
-                        && !this.handoff_sheet_open
-                        && !this.side_question_open
-                        && !this.github_issue_sheet.open
+                        && !any_modal_open
                         && !this.pty_focus.is_focused(window)
                         && !this.browser.address_editor.read(cx).focus.is_focused(window)
                         && !this.browser.start_address_editor.read(cx).focus.is_focused(window)
@@ -9791,58 +9943,6 @@ impl Render for KarWorkbench {
                 }
             }))
             .on_key_down(cx.listener(Self::handle_global_key))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                if this.dragging_terminal
-                    && let Some((start_y, start_h)) = this.terminal_drag_anchor
-                {
-                    let dy = start_y - f32::from(ev.position.y);
-                    let max_h = (f32::from(window.viewport_size().height) - 180.)
-                        .max(TERMINAL_MIN_H);
-                    let next_h = (start_h + dy).clamp(TERMINAL_MIN_H, max_h);
-                    this.bottom_terminal_h = next_h;
-                    this.bottom_terminal_anim.reset(next_h);
-                    cx.notify();
-                }
-                if this.browser.dragging_devtools
-                    && let Some((start_y, start_h)) = this.browser.devtools_drag_anchor
-                {
-                    let dy = start_y - f32::from(ev.position.y);
-                    let max_h = (f32::from(window.viewport_size().height) - 220.)
-                        .clamp(crate::ui_browser::DEVTOOLS_MIN_H, crate::ui_browser::DEVTOOLS_MAX_H);
-                    this.browser.devtools_height =
-                        (start_h + dy).clamp(crate::ui_browser::DEVTOOLS_MIN_H, max_h);
-                    cx.notify();
-                }
-                if this.browser.tab_drag.is_some() {
-                    this.update_browser_tab_drag(f32::from(ev.position.x), cx);
-                }
-                if this.dock_tab_drag.is_some() {
-                    this.update_dock_tab_drag(f32::from(ev.position.x), cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.dragging_terminal {
-                        this.dragging_terminal = false;
-                        this.terminal_drag_anchor = None;
-                        this.prefs.bottom_terminal_h = this.bottom_terminal_h;
-                        this.save_prefs();
-                        cx.notify();
-                    }
-                    if this.browser.dragging_devtools {
-                        this.browser.dragging_devtools = false;
-                        this.browser.devtools_drag_anchor = None;
-                        cx.notify();
-                    }
-                    if this.browser.tab_drag.is_some() {
-                        this.finish_browser_tab_drag(cx);
-                    }
-                    if this.dock_tab_drag.is_some() {
-                        this.finish_dock_tab_drag(cx);
-                    }
-                }),
-            )
             .size_full()
             .relative()
             .bg(crate::ui_primitives::material::window_tint(&s))
@@ -9855,6 +9955,9 @@ impl Render for KarWorkbench {
             .children(right_handle)
             .child(self.render_text_selection_capture_guard(cx))
             .when(self.pane_drag.is_some(), |d| d.child(self.capture_divider_drag(cx)))
+            .when(self.has_active_workbench_drag(), |d| {
+                d.child(self.capture_workbench_drag(cx))
+            })
             .when(self.agent_space_ui.dragging_issue_id.is_some(), |d| {
                 d.child(self.capture_kanban_drag(cx))
             })

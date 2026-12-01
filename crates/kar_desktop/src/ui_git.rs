@@ -355,7 +355,6 @@ impl KarWorkbench {
             .py(px(4.))
             .border_b_1()
             .border_color(s.line_soft)
-            .bg(crate::ui_primitives::material::panel_surface(s))
             .flex_none()
             .flex()
             .flex_wrap()

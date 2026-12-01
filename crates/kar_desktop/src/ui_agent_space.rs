@@ -91,6 +91,29 @@ pub(crate) fn hit_test_kanban_column(
         .map(|(col, _)| *col)
 }
 
+/// Compute horizontal auto-scroll delta (applied to `ScrollHandle::offset().x`) when
+/// dragging a Kanban card within `56px` of the left/right viewport edge of a scrollable board.
+pub(crate) fn kanban_edge_autoscroll_delta(
+    cursor_x: f32,
+    board_left: f32,
+    board_width: f32,
+) -> f32 {
+    if board_width <= 160. {
+        return 0.;
+    }
+    let edge = 56.;
+    let right = board_left + board_width;
+    if cursor_x < board_left + edge {
+        let ratio = ((board_left + edge - cursor_x) / edge).clamp(0., 1.);
+        10. + 18. * ratio
+    } else if cursor_x > right - edge {
+        let ratio = ((cursor_x - (right - edge)) / edge).clamp(0., 1.);
+        -(10. + 18. * ratio)
+    } else {
+        0.
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AgentSpaceSubView {
     #[default]
@@ -133,6 +156,8 @@ pub struct AgentSpaceUiState {
     pub suppress_next_card_click: bool,
     pub lane_bounds: Rc<RefCell<Vec<(FocusLane, Bounds<Pixels>)>>>,
     pub col_bounds: Rc<RefCell<Vec<(IssueColumn, Bounds<Pixels>)>>>,
+    pub board_6col_scroll: ScrollHandle,
+    pub board_6col_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub expanded_agent_id: Option<String>,
     pub infra_advanced_open: bool,
     pub boot_instant: Instant,
@@ -299,6 +324,8 @@ impl AgentSpaceUiState {
             suppress_next_card_click: false,
             lane_bounds: Rc::new(RefCell::new(Vec::new())),
             col_bounds: Rc::new(RefCell::new(Vec::new())),
+            board_6col_scroll: ScrollHandle::new(),
+            board_6col_bounds: Rc::new(Cell::new(Bounds::default())),
             expanded_agent_id: None,
             infra_advanced_open: false,
             boot_instant: Instant::now(),
@@ -795,6 +822,15 @@ impl KarWorkbench {
                 for wid in woken {
                     self.dispatch_agent_space_issue(wid, cx);
                 }
+                let zh = self.ui_locale == UiLocale::Zh;
+                let lane_lbl = lane.label(zh);
+                self.notify_toast(
+                    match self.ui_locale {
+                        UiLocale::Zh => format!("已移至「{lane_lbl}」"),
+                        UiLocale::En => format!("Moved to {lane_lbl}"),
+                    },
+                    cx,
+                );
                 cx.notify();
             }
             Err(err) => self.notify_warning(err.to_string(), cx),
@@ -837,6 +873,15 @@ impl KarWorkbench {
                 for wid in woken {
                     self.dispatch_agent_space_issue(wid, cx);
                 }
+                let zh = self.ui_locale == UiLocale::Zh;
+                let col_lbl = column.label(zh);
+                self.notify_toast(
+                    match self.ui_locale {
+                        UiLocale::Zh => format!("已移至「{col_lbl}」"),
+                        UiLocale::En => format!("Moved to {col_lbl}"),
+                    },
+                    cx,
+                );
                 cx.notify();
             }
             Err(err) => self.notify_warning(err.to_string(), cx),
@@ -873,6 +918,22 @@ impl KarWorkbench {
                 self.agent_space_ui.drag_target_col = None;
             }
             BoardPresentation::Kanban6 => {
+                let board_b = self.agent_space_ui.board_6col_bounds.get();
+                let delta_x = kanban_edge_autoscroll_delta(
+                    f32::from(pos.x),
+                    f32::from(board_b.origin.x),
+                    f32::from(board_b.size.width),
+                );
+                if delta_x.abs() > 0.1 {
+                    let max_x = f32::from(self.agent_space_ui.board_6col_scroll.max_offset().x);
+                    if max_x > 1. {
+                        let cur = self.agent_space_ui.board_6col_scroll.offset();
+                        let next_x = (f32::from(cur.x) + delta_x).clamp(-max_x, 0.);
+                        self.agent_space_ui
+                            .board_6col_scroll
+                            .set_offset(point(px(next_x), cur.y));
+                    }
+                }
                 let hovered = hit_test_kanban_column(pos, &self.agent_space_ui.col_bounds.borrow());
                 self.agent_space_ui.drag_target_col = hovered.filter(|col| Some(*col) != source_col);
                 self.agent_space_ui.drag_target_lane = None;
@@ -2784,45 +2845,12 @@ impl KarWorkbench {
         .absolute()
         .inset_0();
 
-        // Top selectable + draggable body (sibling of footer row so buttons never bubble!)
+        // Top selectable body (click opens inspector; entire card surface starts drag!)
         let clickable_body = div()
             .id(SharedString::from(format!("space-focus-card-{issue_id}")))
             .flex()
             .flex_col()
             .gap(px(5.))
-            .map(|d| {
-                if self.agent_space_ui.drag_active {
-                    d.cursor_grabbing()
-                } else {
-                    d.cursor_grab()
-                }
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
-                    gpui_kit::component::GlobalState::suppress_text_selection(cx);
-                    let b = card_bounds_down.get();
-                    let grab_offset = if f32::from(b.size.width) > 40. {
-                        point(ev.position.x - b.origin.x, ev.position.y - b.origin.y)
-                    } else {
-                        point(px(124.), px(28.))
-                    };
-                    wb.agent_space_ui.dragging_issue_id = Some(issue_id);
-                    wb.agent_space_ui.drag_start_pos = Some(ev.position);
-                    wb.agent_space_ui.drag_cursor_pos = Some(ev.position);
-                    wb.agent_space_ui.drag_grab_offset = grab_offset;
-                    wb.agent_space_ui.drag_card_w = if f32::from(b.size.width) > 40. {
-                        f32::from(b.size.width)
-                    } else {
-                        256.
-                    };
-                    wb.agent_space_ui.drag_active = false;
-                    wb.agent_space_ui.drag_target_lane = None;
-                    wb.agent_space_ui.drag_target_col = None;
-                    wb.agent_space_ui.suppress_next_card_click = false;
-                    cx.notify();
-                }),
-            )
             .on_click(cx.listener(move |wb, _, win, cx| {
                 if std::mem::take(&mut wb.agent_space_ui.suppress_next_card_click) {
                     return;
@@ -2922,7 +2950,16 @@ impl KarWorkbench {
                         )
                     }),
             )
-            .when_some(action_el, |row, act| row.child(act));
+            .when_some(action_el, |row, act| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(act),
+                )
+            });
 
         div()
             .relative()
@@ -2930,6 +2967,39 @@ impl KarWorkbench {
             .pb(px(9.))
             .px(px(13.))
             .rounded(px(10.))
+            .map(|d| {
+                if self.agent_space_ui.drag_active {
+                    d.cursor_grabbing()
+                } else {
+                    d.cursor_grab()
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
+                    gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                    let b = card_bounds_down.get();
+                    let grab_offset = if f32::from(b.size.width) > 40. {
+                        point(ev.position.x - b.origin.x, ev.position.y - b.origin.y)
+                    } else {
+                        point(px(124.), px(28.))
+                    };
+                    wb.agent_space_ui.dragging_issue_id = Some(issue_id);
+                    wb.agent_space_ui.drag_start_pos = Some(ev.position);
+                    wb.agent_space_ui.drag_cursor_pos = Some(ev.position);
+                    wb.agent_space_ui.drag_grab_offset = grab_offset;
+                    wb.agent_space_ui.drag_card_w = if f32::from(b.size.width) > 40. {
+                        f32::from(b.size.width)
+                    } else {
+                        256.
+                    };
+                    wb.agent_space_ui.drag_active = false;
+                    wb.agent_space_ui.drag_target_lane = None;
+                    wb.agent_space_ui.drag_target_col = None;
+                    wb.agent_space_ui.suppress_next_card_click = false;
+                    cx.notify();
+                }),
+            )
             .bg(if is_dragging {
                 s.soft.opacity(if s.dark { 0.52 } else { 0.72 })
             } else {
@@ -2975,8 +3045,19 @@ impl KarWorkbench {
         let drag_active = self.agent_space_ui.drag_active && drag_id.is_some();
         self.agent_space_ui.col_bounds.borrow_mut().clear();
 
+        let board_6col_bounds_sink = self.agent_space_ui.board_6col_bounds.clone();
+        let board_6col_bounds_probe = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| {
+                board_6col_bounds_sink.set(bounds);
+            },
+        )
+        .absolute()
+        .inset_0();
+
         let mut board = div()
             .id("space-6col-scroll")
+            .track_scroll(&self.agent_space_ui.board_6col_scroll)
             .flex_1()
             .min_h_0()
             .w_full()
@@ -3111,7 +3192,14 @@ impl KarWorkbench {
             );
         }
 
-        div().flex_1().min_h_0().w_full().flex().child(board)
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .child(board_6col_bounds_probe)
+            .child(board)
     }
 
     fn render_kui_list_view(
@@ -6321,9 +6409,23 @@ impl KarWorkbench {
 mod kanban_drag_tests {
     use super::{
         FocusLane, IssueColumn, hit_test_kanban_column, hit_test_kanban_lane,
-        kanban_drag_exceeded_threshold,
+        kanban_drag_exceeded_threshold, kanban_edge_autoscroll_delta,
     };
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn kanban_edge_autoscroll_nudges_only_within_edge_zones() {
+        // Center of board -> zero scroll
+        assert_eq!(kanban_edge_autoscroll_delta(500., 200., 800.), 0.);
+        // Near left edge -> positive delta (scrolls left / increases offset.x toward 0)
+        let left_delta = kanban_edge_autoscroll_delta(210., 200., 800.);
+        assert!(left_delta > 10. && left_delta <= 28.);
+        // Near right edge -> negative delta (scrolls right / decreases offset.x toward -max)
+        let right_delta = kanban_edge_autoscroll_delta(990., 200., 800.);
+        assert!(right_delta < -10. && right_delta >= -28.);
+        // Too narrow board -> safe no-op
+        assert_eq!(kanban_edge_autoscroll_delta(50., 0., 120.), 0.);
+    }
 
     #[test]
     fn kanban_drag_threshold_distinguishes_click_from_drag() {

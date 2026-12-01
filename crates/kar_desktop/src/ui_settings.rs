@@ -2529,15 +2529,16 @@ impl KarWorkbench {
         }
 
         let search_input_focus = search.focus_handle(cx);
+        let search_clear_ent = search.clone();
         let compact_search = expanded.clone();
         let search_row = div()
             .h(px(32.))
             .w_full()
             .rounded(px(R_SM))
             .bg(if s.dark {
-                s.card.opacity(0.84)
+                s.card
             } else {
-                white().opacity(0.92)
+                rgb(0xffffff).into()
             })
             .border_1()
             .border_color(if search_input_focus.is_focused(window) {
@@ -2551,6 +2552,22 @@ impl KarWorkbench {
             .gap(px(7.))
             .child(pro_icon(ProIcon::Search, 14., s.muted))
             .child(div().flex_1().min_w_0().h(px(20.)).child(search.clone()))
+            .when(searching, |d| {
+                d.child(
+                    Tactile::ghost("settings-search-clear", s)
+                        .size(px(18.))
+                        .justify_center()
+                        .radius(999.)
+                        .tip(loc.pick("清空搜索  Esc", "Clear search  Esc"))
+                        .child(pro_icon(ProIcon::Close, 10.5, s.muted))
+                        .on_press(cx, move |_, win, cx| {
+                            search_clear_ent.update(cx, |ed, cx| {
+                                ed.set_value("", win, cx);
+                                ed.focus(win, cx);
+                            });
+                        }),
+                )
+            })
             .when(!searching, |d| d.child(render_kbd("/", s)));
 
         // Floating modal sits over live workspace content; keep solid elevated Grok surfaces inside

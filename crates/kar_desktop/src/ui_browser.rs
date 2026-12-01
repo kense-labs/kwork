@@ -1193,6 +1193,11 @@ pub struct BrowserHost {
     pub omnibox_user_typed: bool,
     /// Window-space bounds of `#browser-omnibox` used to anchor the floating Grok Build popover.
     pub omnibox_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Start-page hero omnibox autocomplete state (same Grok Build popover, zero layout shift).
+    pub start_omnibox_selected_idx: Option<usize>,
+    pub start_omnibox_editing: bool,
+    pub start_omnibox_user_typed: bool,
+    pub start_omnibox_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub console_open: bool,
     pub console_tall: bool,
     pub devtools_height: f32,
@@ -1904,20 +1909,91 @@ impl BrowserHost {
             |wb, ed_ent, ev: &EditEvent, win, cx| match ev {
                 EditEvent::Submitted => {
                     let raw = ed_ent.read(cx).value().trim().to_owned();
-                    if !raw.is_empty() {
+                    let chosen = if wb.browser.start_omnibox_editing && wb.browser.start_omnibox_user_typed {
+                        wb.browser.start_omnibox_selected_idx.and_then(|idx| {
+                            let list = compute_omnibox_suggestions(
+                                &raw,
+                                &wb.browser.recent_urls,
+                                &wb.browser.recent_titles,
+                                wb.ui_locale,
+                            );
+                            list.get(idx).map(|s| s.target_url.clone())
+                        })
+                    } else {
+                        None
+                    };
+                    wb.browser.start_omnibox_selected_idx = None;
+                    wb.browser.start_omnibox_editing = false;
+                    wb.browser.start_omnibox_user_typed = false;
+                    let target = chosen.unwrap_or(raw);
+                    if !target.is_empty() {
                         ed_ent.update(cx, |ed, cx| ed.set_value("", win, cx));
-                        wb.navigate_active_browser(&raw, win, cx);
+                        wb.navigate_active_browser(&target, win, cx);
                     }
                 }
                 EditEvent::Escape => {
+                    wb.browser.start_omnibox_selected_idx = None;
+                    wb.browser.start_omnibox_editing = false;
+                    wb.browser.start_omnibox_user_typed = false;
                     ed_ent.update(cx, |ed, cx| ed.set_value("", win, cx));
                     wb.focus_handle.focus(win, cx);
                     cx.notify();
                 }
-                EditEvent::Changed | EditEvent::Focused | EditEvent::Blurred => {
+                EditEvent::Changed => {
+                    let raw = ed_ent.read(cx).value().to_owned();
+                    let focused = ed_ent.read(cx).focus.is_focused(win);
+                    if wb.browser.start_omnibox_editing && focused {
+                        let has_q = !raw.trim().is_empty();
+                        wb.browser.start_omnibox_user_typed = has_q;
+                        wb.browser.start_omnibox_selected_idx = has_q.then_some(0);
+                    } else {
+                        wb.browser.start_omnibox_user_typed = false;
+                        wb.browser.start_omnibox_selected_idx = None;
+                    }
                     cx.notify();
                 }
-                EditEvent::Navigate(_) => {}
+                EditEvent::Focused => {
+                    wb.browser.start_omnibox_selected_idx = None;
+                    cx.notify();
+                }
+                EditEvent::Blurred => {
+                    wb.browser.start_omnibox_selected_idx = None;
+                    wb.browser.start_omnibox_editing = false;
+                    wb.browser.start_omnibox_user_typed = false;
+                    cx.notify();
+                }
+                EditEvent::Navigate(down) => {
+                    if !wb.browser.start_omnibox_editing {
+                        return;
+                    }
+                    let raw = ed_ent.read(cx).value().to_owned();
+                    if raw.trim().is_empty() {
+                        wb.browser.start_omnibox_selected_idx = None;
+                        wb.browser.start_omnibox_user_typed = false;
+                        cx.notify();
+                        return;
+                    }
+                    wb.browser.start_omnibox_user_typed = true;
+                    let list = compute_omnibox_suggestions(
+                        &raw,
+                        &wb.browser.recent_urls,
+                        &wb.browser.recent_titles,
+                        wb.ui_locale,
+                    );
+                    if list.is_empty() {
+                        wb.browser.start_omnibox_selected_idx = None;
+                    } else {
+                        let last = list.len() - 1;
+                        let next = match (wb.browser.start_omnibox_selected_idx, *down) {
+                            (None, true) => 0,
+                            (None, false) => last,
+                            (Some(i), true) => (i + 1).min(last),
+                            (Some(i), false) => i.saturating_sub(1),
+                        };
+                        wb.browser.start_omnibox_selected_idx = Some(next);
+                    }
+                    cx.notify();
+                }
             },
         );
 
@@ -2130,6 +2206,10 @@ impl BrowserHost {
             omnibox_editing: false,
             omnibox_user_typed: false,
             omnibox_bounds: Rc::new(Cell::new(Bounds::default())),
+            start_omnibox_selected_idx: None,
+            start_omnibox_editing: false,
+            start_omnibox_user_typed: false,
+            start_omnibox_bounds: Rc::new(Cell::new(Bounds::default())),
             console_open: false,
             console_tall: false,
             devtools_height: 204.0,
@@ -3607,7 +3687,11 @@ impl KarWorkbench {
         self.browser.flush_retired_images(window);
         if occluded && !self.browser.was_occluded {
             if let Some(tab) = self.browser.active_tab()
-                && (tab.backing_image.is_none() || tab.in_window_fullscreen)
+                && (tab.backing_image.is_none()
+                    || tab.in_window_fullscreen
+                    || tab
+                        .last_backing_refresh_at
+                        .is_none_or(|t| t.elapsed() > Duration::from_millis(450)))
                 && let Some(ref wv) = tab.webview
             {
                 let tab_id = tab.id;
@@ -3737,7 +3821,9 @@ impl KarWorkbench {
             && self.right_surface == RightPaneSurface::Browser
             && self.layout_mode != WorkspaceLayoutMode::ChatFocus
         {
-            self.browser.full_stage = false;
+            if self.browser.full_stage {
+                self.set_browser_full_stage(false, cx);
+            }
             self.hide_all_browser_webviews();
             self.set_layout_mode(WorkspaceLayoutMode::ChatFocus, cx);
         } else {
@@ -3783,7 +3869,17 @@ impl KarWorkbench {
         self.browser.omnibox_editing = false;
         self.browser.omnibox_user_typed = false;
         self.browser.omnibox_selected_idx = None;
-        if self.browser.address_editor.read(cx).focus.is_focused(window) {
+        self.browser.start_omnibox_editing = false;
+        self.browser.start_omnibox_user_typed = false;
+        self.browser.start_omnibox_selected_idx = None;
+        let addr_focused = self.browser.address_editor.read(cx).focus.is_focused(window);
+        let start_focused = self
+            .browser
+            .start_address_editor
+            .read(cx)
+            .focus
+            .is_focused(window);
+        if addr_focused || start_focused {
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
@@ -3794,6 +3890,21 @@ impl KarWorkbench {
         let fallback_url = if let Some(tab) = self.browser.active_tab() {
             if let Some(ref wv) = tab.webview {
                 wv.focus_parent();
+                // Proactively warm a fresh Retina backing snapshot while the user reads/selects
+                // the URL so opening the floating autocomplete popover never shows a stale scroll frame.
+                if tab.last_visible
+                    && !tab.url.is_empty()
+                    && !tab.page_load_failed
+                    && tab
+                        .last_backing_refresh_at
+                        .is_none_or(|t| t.elapsed() > Duration::from_millis(350))
+                {
+                    let tab_id = tab.id;
+                    let tx = self.browser.snapshot_tx.clone();
+                    wv.capture_snapshot_png_fast_backing(move |res| {
+                        let _ = tx.try_send((tab_id, SnapshotPurpose::CacheOnly, res));
+                    });
+                }
             }
             (!tab.url.is_empty()).then(|| tab.url.clone())
         } else {
@@ -3804,6 +3915,9 @@ impl KarWorkbench {
         self.browser.omnibox_editing = false;
         self.browser.omnibox_user_typed = false;
         self.browser.omnibox_selected_idx = None;
+        self.browser.start_omnibox_editing = false;
+        self.browser.start_omnibox_user_typed = false;
+        self.browser.start_omnibox_selected_idx = None;
         self.browser.address_editor.update(cx, |ed, cx| {
             if ed.value().trim().is_empty()
                 && let Some(u) = fallback_url
@@ -3838,6 +3952,17 @@ impl KarWorkbench {
         {
             wv.focus_parent();
         }
+        self.browser.omnibox_editing = false;
+        self.browser.omnibox_user_typed = false;
+        self.browser.omnibox_selected_idx = None;
+        self.browser.start_omnibox_editing = true;
+        self.browser.start_omnibox_user_typed = !self
+            .browser
+            .start_address_editor
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty();
         self.browser.start_address_editor.update(cx, |ed, cx| {
             ed.focus(window, cx);
         });
@@ -5499,8 +5624,10 @@ impl KarWorkbench {
             }
             "b" if shift => self.toggle_browser_dock_tab(cx),
             "j" if !shift => self.toggle_document_pane(cx),
-            "." if !shift => self.toggle_sidebar(cx),
+            "." | "\\" if !shift => self.toggle_sidebar(cx),
             "k" if !shift => self.toggle_command_palette(window, cx),
+            "," if !shift => self.toggle_settings(self.active_settings_tab, cx),
+            "n" if !shift => self.start_new_chat(window, cx),
             _ => {}
         }
     }
@@ -7206,6 +7333,7 @@ impl KarWorkbench {
                                 if cur_pos != wb.browser.active_idx {
                                     wb.select_browser_subtab(cur_pos, win, cx);
                                 }
+                                wb.blur_active_browser_webview();
                                 let max_x = ((wb.browser.tabs.len().saturating_sub(1)) as f32)
                                     * drag_stride;
                                 wb.browser.tab_drag = Some(BrowserTabDrag {
@@ -7510,22 +7638,32 @@ impl KarWorkbench {
             .gap(px(5.))
             .cursor_text()
             .capture_key_down(cx.listener(move |wb, ev: &KeyDownEvent, win, cx| {
-                if ev.keystroke.key == "tab"
-                    && !ev.keystroke.modifiers.shift
+                let no_mods = !ev.keystroke.modifiers.shift
                     && !ev.keystroke.modifiers.platform
                     && !ev.keystroke.modifiers.control
-                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.alt;
+                if no_mods
                     && let Some(ref suffix) = inline_ghost_for_tab
                 {
-                    let completed = format!("{addr_val_for_tab}{suffix}");
-                    wb.browser.address_editor.update(cx, |ed, cx| {
-                        ed.set_value(completed, win, cx);
-                    });
-                    wb.browser.omnibox_editing = true;
-                    wb.browser.omnibox_user_typed = true;
-                    win.prevent_default();
-                    cx.stop_propagation();
-                    cx.notify();
+                    let accept_tab = ev.keystroke.key == "tab";
+                    let accept_right = ev.keystroke.key == "right" && {
+                        let ed = wb.browser.address_editor.read(cx);
+                        let sel = ed.selection();
+                        !ed.is_composing() && sel.start == sel.end && sel.end == ed.value().len()
+                    };
+                    if accept_tab || accept_right {
+                        let completed = format!("{addr_val_for_tab}{suffix}");
+                        let end_pos = completed.len();
+                        wb.browser.address_editor.update(cx, |ed, cx| {
+                            ed.set_value(completed, win, cx);
+                            ed.set_cursor(end_pos, win, cx);
+                        });
+                        wb.browser.omnibox_editing = true;
+                        wb.browser.omnibox_user_typed = true;
+                        win.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_down(
@@ -7850,7 +7988,6 @@ impl KarWorkbench {
             .px(px(10.))
             .border_b_1()
             .border_color(s.line_soft)
-            .bg(crate::ui_primitives::material::panel_surface(s))
             .flex_none()
             .flex()
             .items_center()
@@ -8721,8 +8858,9 @@ impl KarWorkbench {
     }
 
     /// Floating Grok Build-parity omnibox autocomplete popover anchored directly below
-    /// `#browser-omnibox`. Never shifts webpage layout and NEVER opens until the user
-    /// explicitly clicks the URL bar (or presses `⌘L`) and types a non-empty query.
+    /// `#browser-omnibox` (or `#browser-hero-omnibox` on the Start Page). Never shifts webpage
+    /// layout, NEVER opens before the user explicitly clicks and types a non-empty query, and
+    /// dismisses cleanly on the first click anywhere outside the input & popover.
     pub(crate) fn render_browser_omnibox_popover(
         &self,
         s: &StudioPalette,
@@ -8736,17 +8874,54 @@ impl KarWorkbench {
         {
             return None;
         }
-        let focused = self.is_browser_address_effectively_focused(window, cx);
-        let addr_val = self.browser.address_editor.read(cx).value().trim().to_owned();
-        if !should_open_omnibox_dropdown(
+        let top_focused = self.is_browser_address_effectively_focused(window, cx);
+        let top_val = self.browser.address_editor.read(cx).value().trim().to_owned();
+        let top_open = should_open_omnibox_dropdown(
             self.browser.omnibox_editing,
-            focused,
+            top_focused,
             self.browser.omnibox_user_typed,
-            &addr_val,
+            &top_val,
             1,
-        ) {
+        );
+        let start_focused = self.browser.start_address_editor.read(cx).focus.is_focused(window);
+        let start_val = self
+            .browser
+            .start_address_editor
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let has_live_page = self
+            .browser
+            .active_tab()
+            .is_some_and(|t| !t.url.is_empty());
+        let start_open = !top_open
+            && !has_live_page
+            && should_open_omnibox_dropdown(
+                self.browser.start_omnibox_editing,
+                start_focused,
+                self.browser.start_omnibox_user_typed,
+                &start_val,
+                1,
+            );
+        if !top_open && !start_open {
             return None;
         }
+        let (addr_val, b, sel_idx, from_start_bar) = if top_open {
+            (
+                top_val,
+                self.browser.omnibox_bounds.get(),
+                self.browser.omnibox_selected_idx,
+                false,
+            )
+        } else {
+            (
+                start_val,
+                self.browser.start_omnibox_bounds.get(),
+                self.browser.start_omnibox_selected_idx,
+                true,
+            )
+        };
         let loc = self.ui_locale;
         let suggestions = compute_omnibox_suggestions(
             &addr_val,
@@ -8758,17 +8933,27 @@ impl KarWorkbench {
             return None;
         }
 
-        let b = self.browser.omnibox_bounds.get();
         let vp = window.viewport_size();
         let win_w = f32::from(vp.width);
         let win_h = f32::from(vp.height);
         let pop_w = if f32::from(b.size.width) > 40. {
-            (f32::from(b.size.width) + 16.).clamp(300., 540.).min((win_w - 16.).max(220.))
+            if from_start_bar {
+                f32::from(b.size.width).min((win_w - 16.).max(220.))
+            } else {
+                (f32::from(b.size.width) + 16.)
+                    .clamp(300., 540.)
+                    .min((win_w - 16.).max(220.))
+            }
         } else {
             420.0f32.min((win_w - 16.).max(220.))
         };
         let pop_left = if f32::from(b.size.width) > 40. {
-            (f32::from(b.origin.x) - 8.).clamp(8., (win_w - pop_w - 8.).max(8.))
+            let raw_left = if from_start_bar {
+                f32::from(b.origin.x)
+            } else {
+                f32::from(b.origin.x) - 8.
+            };
+            raw_left.clamp(8., (win_w - pop_w - 8.).max(8.))
         } else {
             ((win_w - pop_w) * 0.5).max(8.)
         };
@@ -8821,8 +9006,42 @@ impl KarWorkbench {
             },
         ];
 
-        let sel_idx = self.browser.omnibox_selected_idx;
         let query_ref = addr_val.clone();
+        let pop_bounds_cell = Rc::new(Cell::new(Bounds::new(
+            point(px(pop_left), px(pop_top)),
+            size(px(pop_w), px(320.)),
+        )));
+        let pop_bounds_writer = pop_bounds_cell.clone();
+        let pop_bounds_probe = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| {
+                pop_bounds_writer.set(bounds);
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let anchor_bounds = b;
+        let pop_bounds_reader = pop_bounds_cell;
+        let dismiss_outside = cx.listener(move |wb, _, win, cx| {
+            wb.dismiss_browser_omnibox_editing(win, cx);
+        });
+        let outside_capture = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, win, cx| {
+                    if phase.capture()
+                        && !anchor_bounds.contains(&ev.position)
+                        && !pop_bounds_reader.get().contains(&ev.position)
+                    {
+                        dismiss_outside(ev, win, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size(px(0.));
+
         let mut list = div()
             .id("browser-omnibox-suggestions")
             .absolute()
@@ -8840,7 +9059,9 @@ impl KarWorkbench {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(1.));
+            .gap(px(1.))
+            .child(pop_bounds_probe)
+            .child(outside_capture);
 
         for (idx, sug) in suggestions.into_iter().enumerate() {
             let selected = sel_idx == Some(idx);
@@ -8973,6 +9194,14 @@ impl KarWorkbench {
                             wb.browser.omnibox_selected_idx = None;
                             wb.browser.omnibox_editing = false;
                             wb.browser.omnibox_user_typed = false;
+                            wb.browser.start_omnibox_selected_idx = None;
+                            wb.browser.start_omnibox_editing = false;
+                            wb.browser.start_omnibox_user_typed = false;
+                            if from_start_bar {
+                                wb.browser
+                                    .start_address_editor
+                                    .update(cx, |ed, cx| ed.set_value("", win, cx));
+                            }
                             wb.navigate_active_browser(&target_url, win, cx);
                             cx.stop_propagation();
                         }),
@@ -9063,8 +9292,19 @@ impl KarWorkbench {
             start_focus_t,
         );
 
+        let start_bounds_sink = self.browser.start_omnibox_bounds.clone();
+        let start_bounds_probe = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| {
+                start_bounds_sink.set(bounds);
+            },
+        )
+        .absolute()
+        .inset_0();
+
         let hero_omnibox = div()
             .id("browser-hero-omnibox")
+            .relative()
             .w_full()
             .h(px(44.))
             .px(px(14.))
@@ -9088,13 +9328,14 @@ impl KarWorkbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |wb, _, win, cx| {
-                    if !start_focused {
+                    if !start_focused || !wb.browser.start_omnibox_editing {
                         wb.focus_browser_start_bar(win, cx);
                     }
                     win.prevent_default();
                     cx.stop_propagation();
                 }),
             )
+            .child(start_bounds_probe)
             .child(pro_icon(
                 ProIcon::Search,
                 14.5,
@@ -9150,11 +9391,15 @@ impl KarWorkbench {
                                 .justify_center()
                                 .tip_above(loc.pick("清空", "Clear"))
                                 .child(pro_icon(ProIcon::Close, 11., s.muted))
-                                .on_press(cx, move |_, win, cx| {
+                                .on_press(cx, move |wb, win, cx| {
+                                    wb.browser.start_omnibox_user_typed = false;
+                                    wb.browser.start_omnibox_selected_idx = None;
                                     clear_ent.update(cx, |ed, cx| {
                                         ed.set_value("", win, cx);
                                         ed.focus(win, cx);
                                     });
+                                    wb.browser.start_omnibox_editing = true;
+                                    cx.notify();
                                 }),
                         )
                         .child(
@@ -9528,6 +9773,7 @@ impl KarWorkbench {
                     } else {
                         wb.browser.devtools_height
                     };
+                    wb.blur_active_browser_webview();
                     wb.browser.devtools_height = start_h;
                     wb.browser.console_tall = false;
                     wb.browser.dragging_devtools = true;

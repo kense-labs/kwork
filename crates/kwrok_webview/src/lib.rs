@@ -1704,7 +1704,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     const intercept =
       isDigit
       || isArrowNav
-      || (!alt && ['l', 'r', '[', ']', '=', '+', '-', '_', '0', 'f', 'g', 't', 'w', 'j', '.', 'k'].includes(k))
+      || (!alt && ['l', 'r', '[', ']', '=', '+', '-', '_', '0', 'f', 'g', 't', 'w', 'j', '.', '\\', 'k', ',', 'n'].includes(k))
       || (!alt && shift && ['b', '{', '}'].includes(k));
     if (!intercept) return;
     ev.preventDefault();
@@ -2125,6 +2125,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
   let dragMoved = false;
   let dragRect = null;
   let lastPickAt = 0;
+  let lastPointerPickAt = 0;
   let lastPickEl = null;
   let activeTextEdit = null;
   let pinsHost = null;
@@ -3904,6 +3905,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     dragRect = null;
     if (marqueeEl) marqueeEl.style.display = 'none';
     if (marqueeSizeEl) marqueeSizeEl.style.display = 'none';
+    lastPointerPickAt = Date.now();
     if (wasDrag && pickedRegion) {
       finalizeRegionPick(pickedRegion);
     } else {
@@ -3922,6 +3924,16 @@ pub const BRIDGE_INIT_JS: &str = r#"
     ev.preventDefault();
     ev.stopPropagation();
     ev.stopImmediatePropagation();
+    // Support accessibility / VoiceOver / synthetic `click` events dispatched without a preceding `pointerdown`->`pointerup`.
+    if (ev.type === 'click' && (Date.now() - lastPointerPickAt) > 120) {
+      const el = resolveDeepTarget(ev) || ev.target;
+      if (el && el.nodeType === 1) {
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        const cx = ev.clientX || (r ? r.left + r.width / 2 : 0);
+        const cy = ev.clientY || (r ? r.top + r.height / 2 : 0);
+        finalizeElementPick(el, cx, cy, !!ev.shiftKey);
+      }
+    }
   };
 
   const onKeyDown = (ev) => {

@@ -451,6 +451,7 @@ impl KarWorkbench {
                             && let Some(cur_pos) =
                                 wb.dock_tab_order.iter().position(|k| k == &press_k)
                         {
+                            wb.blur_active_browser_webview();
                             let max_x = ((wb.dock_tab_order.len().saturating_sub(1)) as f32)
                                 * drag_stride;
                             wb.dock_tab_drag = Some(DockTabDrag {
@@ -800,9 +801,26 @@ impl KarWorkbench {
                                         "Expand to full-width editor",
                                     ),
                                 ),
-                                _ => (
-                                    loc.pick("全宽视图", "Full width"),
-                                    loc.pick("展开全宽视图", "Expand to full width"),
+                                RightPaneSurface::GitWorkbench => (
+                                    loc.pick("全宽变更", "Full width"),
+                                    loc.pick(
+                                        "收起对话并展开全宽变更对比",
+                                        "Expand to full-width Git diff view",
+                                    ),
+                                ),
+                                RightPaneSurface::Files => (
+                                    loc.pick("全宽文件", "Full width"),
+                                    loc.pick(
+                                        "收起对话并展开全宽文件浏览",
+                                        "Expand to full-width file explorer",
+                                    ),
+                                ),
+                                RightPaneSurface::Terminal => (
+                                    loc.pick("全宽终端", "Full width"),
+                                    loc.pick(
+                                        "收起对话并展开全宽终端",
+                                        "Expand to full-width terminal",
+                                    ),
                                 ),
                             };
                             d.child(
