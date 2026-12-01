@@ -967,6 +967,7 @@ impl KarWorkbench {
             cx.notify();
         })
         .detach();
+        cx.set_global(crate::FollowSystemAppearance(override_mode.is_none()));
         crate::apply_theme_and_typography(theme_mode, &loaded_prefs, cx);
 
         let bridge =
@@ -2419,6 +2420,10 @@ impl KarWorkbench {
 
     pub(crate) fn set_follow_system_appearance(&mut self, cx: &mut Context<Self>) {
         self.follow_system_appearance = true;
+        cx.set_global(crate::FollowSystemAppearance(true));
+        // Clear any explicit NSAppearance override first so `cx.window_appearance()`
+        // reports the true macOS system appearance immediately.
+        cx.set_window_appearance(None);
         self.theme_mode = crate::system_theme(cx.window_appearance());
         let _ = crate::client_store::write_desktop_preference(
             &self.config.chat_dir,
@@ -2426,11 +2431,13 @@ impl KarWorkbench {
             "system",
         );
         crate::apply_theme_and_typography(self.theme_mode, &self.prefs, cx);
+        self.refresh_browser_floating_popup(cx);
         cx.notify();
     }
 
     pub(crate) fn select_appearance(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.follow_system_appearance = false;
+        cx.set_global(crate::FollowSystemAppearance(false));
         self.theme_mode = mode;
         let _ = crate::client_store::write_desktop_preference(
             &self.config.chat_dir,
@@ -4474,6 +4481,7 @@ impl KarWorkbench {
                     self.code_block_cache.retain(|key, _| !key.starts_with("skill-md-"));
                     self.tool_json_viewers.get_mut().retain(|key, _| !key.starts_with("tool-schema-"));
                     self.workspace_inventory = inventory;
+                    self.plugin_marketplace.invalidate_installed_cache();
                 }
             }
             KarBridgeEvent::GlobalSearchResults { workspace, query, hits } => {
@@ -5213,6 +5221,7 @@ impl KarWorkbench {
         let runtime = self.active_or_selected_runtime_id().to_owned();
         if !self.workspace_inventory.belongs_to(workspace, &runtime) {
             self.workspace_inventory = crate::studio_hub::seed_local_workspace_inventory(workspace, &runtime);
+            self.plugin_marketplace.invalidate_installed_cache();
             self.bridge.send(KarCommand::ProbeWorkspaceInventory {
                 workspace: workspace.to_owned(),
                 runtime_id: runtime,

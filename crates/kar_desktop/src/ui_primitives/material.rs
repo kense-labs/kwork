@@ -49,86 +49,81 @@ pub(crate) fn window_tint(s: &StudioPalette) -> Hsla {
         return s.stage;
     }
     if s.dark {
-        // Grok Build liquid glass dark wash (42% black over macOS native vibrancy blur).
+        // Grok Build (`fvl.dark`): 42% dark wash over native macOS `Sidebar` vibrancy.
         black().opacity(0.42)
     } else {
-        // Grok Build liquid glass light wash (18% luminous white frost).
-        white().opacity(0.18)
+        // Grok Build (`fvl.light`): 16% luminous white wash over native macOS `Sidebar` vibrancy.
+        white().opacity(0.16)
     }
 }
 
-/// Translucent glass ground for the left sidebar (`36%` dark / `42%` light).
+/// Translucent glass ground for the left sidebar (`36%` dark `#101010` / `42%` light `#f5f5f5`,
+/// matching Grok Build `--glass-sidebar-surface-background` over `NSVisualEffectMaterial::Sidebar`).
 pub(crate) fn sidebar_surface(s: &StudioPalette) -> Hsla {
     if !native_glass() {
-        return if s.dark {
-            s.surface
-        } else {
-            s.tray.blend(s.ink.opacity(0.025))
-        };
+        return s.stage;
     }
     if s.dark {
-        s.surface.opacity(0.36)
+        s.stage.opacity(0.36)
     } else {
-        white().opacity(0.42)
+        s.stage.opacity(0.42)
     }
 }
 
-/// Leave some tonal room below white glass so cards keep a visible edge.
+/// Leave clean tonal room below cards so borders stay crisp across Light and Dark modes.
 pub(crate) fn surface_ground(s: &StudioPalette) -> Hsla {
-    if s.dark {
-        if native_glass() {
-            s.surface.opacity(0.68)
-        } else {
-            s.surface
-        }
-    } else if native_glass() {
-        s.tray.blend(s.ink.opacity(0.045)).opacity(0.76)
-    } else {
-        s.tray.blend(s.ink.opacity(0.055))
-    }
-}
-
-/// A shared frosted glass ground for navigation and right-dock panels.
-pub(crate) fn panel_surface(s: &StudioPalette) -> Hsla {
     if !native_glass() {
         return if s.dark {
             s.surface
         } else {
-            s.tray.blend(s.ink.opacity(0.025))
+            s.stage.blend(s.ink.opacity(0.03))
         };
     }
     if s.dark {
-        s.surface.opacity(0.68)
+        s.surface.opacity(0.72)
     } else {
-        s.tray.blend(s.ink.opacity(0.02)).opacity(0.80)
+        s.stage.opacity(0.78)
     }
 }
 
-/// Main reading stage with Grok Build liquid glass translucency in Dark mode (`72%`)
-/// and luminous crisp frosted ground in Light mode (`92%`) so CoreText subpixel glyphs
-/// remain razor-sharp across both themes.
+/// Shared frosted glass ground for the Right Dock and side inspectors — matches Grok Build's
+/// `--glass-editor-surface-background` (`72%` dark `#141414` / `84%` light `#fcfcfc`) so the
+/// center stage and right dock share the same crisp airy glass plane.
+pub(crate) fn panel_surface(s: &StudioPalette) -> Hsla {
+    if !native_glass() {
+        return s.surface;
+    }
+    if s.dark {
+        s.surface.opacity(0.72)
+    } else {
+        s.surface.opacity(0.84)
+    }
+}
+
+/// Main reading stage matching Grok Build's `--glass-chat-surface-background`
+/// (`72%` dark `#141414` / `84%` light `#fcfcfc`) over native `NSVisualEffectMaterial::Sidebar`.
 pub(crate) fn reading_surface(s: &StudioPalette) -> Hsla {
     if !native_glass() {
         return s.surface;
     }
     if s.dark {
-        s.surface.opacity(0.74)
+        s.surface.opacity(0.72)
     } else {
-        s.surface.opacity(0.92)
+        s.surface.opacity(0.84)
     }
 }
 
 pub(crate) fn frosted_card(s: &StudioPalette) -> Div {
-    frost(s, R_CARD, 0.055, if s.dark { 0.68 } else { 1.0 })
+    frost(s, R_CARD, 0.04, if s.dark { 0.80 } else { 1.0 })
 }
 
 pub(crate) fn frosted_composer(s: &StudioPalette) -> Div {
-    frost(s, 12., 0.075, if s.dark { 0.78 } else { 1.0 })
+    frost(s, 12., 0.055, if s.dark { 0.88 } else { 1.0 })
 }
 
 pub(crate) fn frosted_panel(s: &StudioPalette) -> Div {
-    // Menus and popovers hover over transcripts — keep dense liquid glass legibility.
-    frost(s, 10., 0.095, if s.dark { 0.92 } else { 1.0 })
+    // Menus and popovers hover over transcripts — keep dense frosted glass legibility.
+    frost(s, 10., 0.07, if s.dark { 0.94 } else { 1.0 })
         .shadow(s.popover_shadow())
 }
 
@@ -136,7 +131,7 @@ fn frost(s: &StudioPalette, radius: f32, lift: f32, density: f32) -> Div {
     let tint = if s.dark {
         s.card.blend(white().opacity(lift))
     } else {
-        s.card.blend(s.tray.opacity(0.08))
+        s.card
     };
     let opacity = if native_glass() { density } else { 1. };
     div()
@@ -144,9 +139,9 @@ fn frost(s: &StudioPalette, radius: f32, lift: f32, density: f32) -> Div {
         .bg(tint.opacity(opacity))
         .border_1()
         .border_color(if s.dark {
-            white().opacity(0.095)
+            white().opacity(0.085)
         } else {
-            black().opacity(0.09)
+            black().opacity(0.085)
         })
         .when(s.dark, |card| {
             card.shadow(vec![BoxShadow {
@@ -159,11 +154,69 @@ fn frost(s: &StudioPalette, radius: f32, lift: f32, density: f32) -> Div {
         })
         .when(!s.dark, |card| {
             card.shadow(vec![BoxShadow {
-                color: s.ink.opacity(0.05),
+                color: s.ink.opacity(0.045),
                 offset: point(px(0.), px(1.)),
-                blur_radius: px(4.),
+                blur_radius: px(3.),
                 spread_radius: px(-1.),
                 inset: false,
             }])
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        StudioPalette, native_glass, panel_surface, reading_surface, sidebar_surface, window_tint,
+    };
+    use gpui::TestAppContext;
+    use kui::ThemeMode;
+
+    #[gpui::test]
+    fn grok_build_glass_surfaces_preserve_panel_reading_parity_and_contrast_hierarchy(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::init_runtime_ui(cx);
+            for (mode, dark) in [(ThemeMode::Light, false), (ThemeMode::Dark, true)] {
+                crate::apply_unified_theme(mode, cx);
+                let s = StudioPalette::get(cx);
+                assert_eq!(s.dark, dark);
+
+                let tint = window_tint(&s);
+                let sb = sidebar_surface(&s);
+                let panel = panel_surface(&s);
+                let read = reading_surface(&s);
+
+                // Right Dock (`panel_surface`) and Center Reading Stage (`reading_surface`)
+                // share the exact same Grok Build chrome glass finish (`0.84` light / `0.72` dark).
+                assert_eq!(
+                    panel, read,
+                    "panel_surface must match reading_surface (dark={dark})"
+                );
+
+                // Sidebar glass must be more translucent than reading stage when native glass is on.
+                if native_glass() {
+                    assert!(
+                        sb.a < read.a,
+                        "sidebar alpha {} should be < reading alpha {}",
+                        sb.a,
+                        read.a
+                    );
+                    assert!(tint.a > 0.10 && tint.a < 0.60);
+                } else {
+                    assert_eq!(sb.a, 1.0);
+                    assert_eq!(read.a, 1.0);
+                }
+
+                // Elevated card must step away from stage surface in the proper tonal direction.
+                if dark {
+                    assert!(s.card.l > s.surface.l && s.surface.l > s.stage.l);
+                    assert!(s.ink.l > 0.90);
+                } else {
+                    assert!(s.card.l >= s.surface.l && s.surface.l > s.stage.l);
+                    assert!(s.ink.l < 0.15);
+                }
+            }
+        });
+    }
 }

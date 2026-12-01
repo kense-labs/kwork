@@ -1556,24 +1556,41 @@ impl KarWorkbench {
         ];
 
         let tile_bg = if s.dark {
-            s.card.blend(white().opacity(0.035)).opacity(0.62)
+            s.card.opacity(0.76)
         } else {
-            white().opacity(0.68)
+            white().opacity(0.90)
         };
         let tile_hover = if s.dark {
-            s.card.blend(white().opacity(0.085)).opacity(0.84)
+            s.card.blend(white().opacity(0.06)).opacity(0.94)
         } else {
-            white().opacity(0.92)
+            white()
         };
         let tile_border = if s.dark {
-            white().opacity(0.085)
+            white().opacity(0.09)
         } else {
-            black().opacity(0.085)
+            black().opacity(0.09)
         };
         let tile_border_hover = if s.dark {
-            white().opacity(0.18)
+            white().opacity(0.20)
         } else {
-            black().opacity(0.16)
+            black().opacity(0.18)
+        };
+        let tile_shadow = if s.dark {
+            vec![BoxShadow {
+                color: black().opacity(0.20),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(4.),
+                spread_radius: px(-1.),
+                inset: false,
+            }]
+        } else {
+            vec![BoxShadow {
+                color: black().opacity(0.045),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(3.),
+                spread_radius: px(-1.),
+                inset: false,
+            }]
         };
 
         let make_tile = |i: usize,
@@ -1594,6 +1611,7 @@ impl KarWorkbench {
             Tactile::ghost(("dock-grid-tile", i), s)
                 .fills(tile_bg, tile_hover)
                 .outlined(tile_border, tile_border_hover)
+                .shadow(tile_shadow.clone())
                 .flex_1()
                 .min_w(px(96.))
                 .h(px(84.))
@@ -1637,9 +1655,10 @@ impl KarWorkbench {
 
         // Grok Build-inspired centered 3×2 glass tile grid (falls back to 2×3 when pane is narrow).
         let cols = if pane_w < 340. { 2 } else { 3 };
+        let grid_max_w = if cols == 3 { 366. } else { 248. };
         let mut grid = div()
             .w_full()
-            .max_w(px(if cols == 3 { 366. } else { 248. }))
+            .max_w(px(grid_max_w))
             .flex()
             .flex_col()
             .gap(px(10.));
@@ -1651,14 +1670,13 @@ impl KarWorkbench {
             grid = grid.child(row);
         }
 
-        // Subtle one-line quick actions underneath for native Office documents without cluttering the grid.
-        let quick_docs = div()
-            .mt(px(4.))
+        // Tactile Office quick-action buttons matching the launcher tile glass language & width.
+        let doc_create_row = div()
+            .w_full()
             .flex()
-            .flex_wrap()
+            .when(cols == 2, |d| d.flex_wrap())
             .items_center()
-            .justify_center()
-            .gap(px(4.))
+            .gap(px(8.))
             .children(
                 [
                     (OfficeKind::Word, "DOCX"),
@@ -1669,37 +1687,79 @@ impl KarWorkbench {
                 .enumerate()
                 .map(|(i, (kind, tag))| {
                     Tactile::ghost(("dock-quick-doc", i), s)
-                        .h(px(22.))
-                        .px(px(7.))
-                        .radius(R_SM)
-                        .text_size(s.font_size(FS_TAG))
-                        .ink(s.faint, s.ink)
+                        .fills(tile_bg, tile_hover)
+                        .outlined(tile_border, tile_border_hover)
+                        .shadow(tile_shadow.clone())
+                        .flex_1()
+                        .min_w(px(if cols == 2 { 104. } else { 96. }))
+                        .h(px(36.))
+                        .px(px(10.))
+                        .radius(9.)
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(s.font_size(FS_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .ink(s.ink, s.ink)
+                        .child(render_office_chip(kind, s))
                         .child(format!("+ {tag}"))
                         .on_press(cx, move |this, win, cx| {
                             this.open_blank_office_tab(kind, win, cx);
                         })
                 }),
-            )
+            );
+
+        let file_actions_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.))
             .child(
                 Tactile::ghost("dock-quick-open-file", s)
-                    .h(px(22.))
-                    .px(px(7.))
-                    .radius(R_SM)
-                    .text_size(s.font_size(FS_TAG))
-                    .ink(s.faint, s.ink)
+                    .fills(tile_bg, tile_hover)
+                    .outlined(tile_border, tile_border_hover)
+                    .shadow(tile_shadow.clone())
+                    .flex_1()
+                    .min_w(px(108.))
+                    .h(px(36.))
+                    .px(px(10.))
+                    .radius(9.)
+                    .justify_center()
+                    .gap(px(6.))
+                    .text_size(s.font_size(FS_META))
+                    .font_weight(FontWeight::MEDIUM)
+                    .ink(s.ink, s.ink)
+                    .child(pro_icon(ProIcon::Folder, ICON_SM, s.muted))
                     .child(loc.pick("打开本地文件…", "Open file…"))
                     .on_press(cx, |this, win, cx| this.pick_documents(win, cx)),
             )
             .child(
                 Tactile::ghost("dock-quick-gallery", s)
-                    .h(px(22.))
-                    .px(px(7.))
-                    .radius(R_SM)
-                    .text_size(s.font_size(FS_TAG))
-                    .ink(s.faint, s.ink)
+                    .fills(tile_bg, tile_hover)
+                    .outlined(tile_border, tile_border_hover)
+                    .shadow(tile_shadow)
+                    .flex_1()
+                    .min_w(px(96.))
+                    .h(px(36.))
+                    .px(px(10.))
+                    .radius(9.)
+                    .justify_center()
+                    .gap(px(6.))
+                    .text_size(s.font_size(FS_META))
+                    .font_weight(FontWeight::MEDIUM)
+                    .ink(s.ink, s.ink)
+                    .child(pro_icon(ProIcon::PageDoc, ICON_SM, s.muted))
                     .child(loc.pick("文档库", "Library"))
                     .on_press(cx, |this, _, cx| this.open_office_gallery_stage(cx)),
             );
+
+        let quick_docs = div()
+            .w_full()
+            .max_w(px(grid_max_w))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(doc_create_row)
+            .child(file_actions_row);
 
         div()
             .id("office-dock-launcher-scroll")
@@ -1711,7 +1771,7 @@ impl KarWorkbench {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(14.))
+            .gap(px(10.))
             .child(grid)
             .child(quick_docs)
             .into_any_element()

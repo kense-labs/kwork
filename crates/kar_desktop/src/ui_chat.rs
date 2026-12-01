@@ -707,6 +707,9 @@ impl KarWorkbench {
 
         crate::ui_primitives::titlebar_row(window)
             .relative()
+            .when(!on_start_screen, |d| {
+                d.border_b_1().border_color(s.line_soft)
+            })
             .pl(px(title_inset))
             .pr(px(right_pad))
             .justify_between()
@@ -6102,11 +6105,15 @@ fn policy_option_label(pol: &PolicyOption, idx: usize, loc: UiLocale) -> String 
 }
 
 fn timeline_top_fade(scroll: ScrollHandle, surface: Hsla) -> impl IntoElement {
+    let glass = crate::ui_primitives::material::native_glass();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let opacity = (-f32::from(scroll.offset().y) / LH_READ).clamp(0., 1.);
-            if opacity > 0. {
+            // Over translucent native glass, stacking a full-opacity surface drop-shadow
+            // double-tints the top band darker than the rest of the pane; keep it feather-light.
+            let effective = if glass { opacity * 0.24 } else { opacity };
+            if effective > 0. {
                 // A feather in the reading surface's own color only softens the scrolling
                 // ink. A color gradient also dithers the empty pixels across the whole pane.
                 let height = bounds.size.height;
@@ -6116,7 +6123,7 @@ fn timeline_top_fade(scroll: ScrollHandle, surface: Hsla) -> impl IntoElement {
                 );
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     window.paint_drop_shadows(feather, Corners::default(), &[BoxShadow {
-                        color: surface.opacity(opacity),
+                        color: surface.opacity(effective),
                         blur_radius: height / 6.,
                         offset: Point::default(),
                         spread_radius: px(0.),

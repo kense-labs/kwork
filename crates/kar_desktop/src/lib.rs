@@ -89,6 +89,13 @@ pub const APP_NAME: &str = "Kwork";
 struct SystemCodeFont(SharedString);
 impl Global for SystemCodeFont {}
 
+/// Tracks whether the desktop shell follows macOS's system Light/Dark setting or locks
+/// AppKit's `NSAppearance` to an explicit Light/Dark choice so `NSVisualEffectView`
+/// vibrancy always matches the active UI theme.
+#[derive(Clone, Copy, Debug)]
+pub struct FollowSystemAppearance(pub bool);
+impl Global for FollowSystemAppearance {}
+
 /// Initialize shared GPUI Kit, Kantor Office editors, and KUI foundation globals.
 pub fn init_runtime_ui(cx: &mut App) {
     kantor_ui::set_embedded_host(true);
@@ -119,6 +126,7 @@ pub fn init_runtime_ui(cx: &mut App) {
         objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
     );
     cx.set_global(UiLanguage::Chinese);
+    cx.set_global(FollowSystemAppearance(true));
     apply_unified_theme(system_theme(cx.window_appearance()), cx);
 }
 
@@ -259,6 +267,28 @@ fn apply_palette_and_mode(
     let kui_theme = kui::Theme::global_mut(cx);
     kui_theme.text_size_offset = text_offset;
     kui_theme.code_typography = Some((mono, size));
+
+    // Sync AppKit's `NSAppearance` with the active theme (matching Grok Build's
+    // `nativeTheme.themeSource`), so `NSVisualEffectMaterial::Sidebar` always renders
+    // Light Aqua frost in Light mode and Dark Aqua frost in Dark mode even if macOS
+    // system appearance is set to the opposite polarity.
+    let follow_system = cx
+        .try_global::<FollowSystemAppearance>()
+        .is_some_and(|g| g.0)
+        && cx
+            .try_global::<ui_primitives::ActiveNamedTheme>()
+            .and_then(|g| g.0.as_ref())
+            .is_none();
+    if follow_system {
+        cx.set_window_appearance(None);
+    } else {
+        cx.set_window_appearance(Some(if shell.dark {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        }));
+    }
+
     cx.refresh_windows();
 }
 

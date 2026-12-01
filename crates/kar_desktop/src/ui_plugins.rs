@@ -6,7 +6,7 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use anyhow::{Context as _, Result, bail};
@@ -768,6 +768,15 @@ fn sanitize_slug(raw: &str) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
+#[derive(Clone, Debug)]
+struct InstalledPluginsCache {
+    workspace_dir: PathBuf,
+    inv_sig: (usize, usize),
+    custom_sources_len: usize,
+    installed_ids: HashSet<String>,
+    installed_slugs_union: HashSet<String>,
+}
+
 pub struct PluginMarketplaceState {
     pub tab: PluginStageTab,
     pub category: PluginCategory,
@@ -781,9 +790,20 @@ pub struct PluginMarketplaceState {
     pub custom_sources: Vec<CustomMarketplaceSource>,
     pub search_editor: Entity<Editor>,
     pub custom_source_editor: Entity<Editor>,
+    merged_catalog_cache: Option<Arc<Vec<MarketplacePlugin>>>,
+    installed_cache: Option<InstalledPluginsCache>,
 }
 
 impl PluginMarketplaceState {
+    pub(crate) fn invalidate_installed_cache(&mut self) {
+        self.installed_cache = None;
+    }
+
+    pub(crate) fn invalidate_catalog_cache(&mut self) {
+        self.merged_catalog_cache = None;
+        self.installed_cache = None;
+    }
+
     pub fn new(loc: UiLocale, window: &mut Window, cx: &mut App) -> Self {
         let search_editor = cx.new(|cx| {
             let ph = loc.pick(
@@ -818,6 +838,8 @@ impl PluginMarketplaceState {
             custom_sources: load_custom_marketplaces(),
             search_editor,
             custom_source_editor,
+            merged_catalog_cache: None,
+            installed_cache: None,
         }
     }
 }
@@ -962,6 +984,68 @@ pub fn is_plugin_installed_in_roots(
     check_pair(user_skills, user_mcp) || check_pair(project_skills, project_mcp) || in_inv
 }
 
+/// Single-pass directory scan of installed skill slugs (`<dir>/<slug>/SKILL.md`),
+/// avoiding `O(catalog_len)` per-plugin `stat()` syscalls.
+fn scan_installed_skill_slugs(root: Option<&Path>, out: &mut HashSet<String>) {
+    let Some(dir) = root else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.join("SKILL.md").is_file()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            out.insert(name.to_owned());
+        }
+    }
+}
+
+/// Single-pass installed plugin collector: reads each skills directory and MCP config
+/// at most ONCE instead of `2 * catalog_len` syscalls + `mcp_count` JSON parses.
+pub fn collect_installed_plugin_ids(
+    all_plugins: &[MarketplacePlugin],
+    user_skills: Option<&Path>,
+    user_mcp: Option<&Path>,
+    project_skills: Option<&Path>,
+    project_mcp: Option<&Path>,
+    inv: &WorkspaceInventorySnapshot,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut disk_skills: HashSet<String> = HashSet::new();
+    scan_installed_skill_slugs(user_skills, &mut disk_skills);
+    scan_installed_skill_slugs(project_skills, &mut disk_skills);
+
+    let mut disk_mcps: HashSet<String> = HashSet::new();
+    if let Some(p) = user_mcp {
+        disk_mcps.extend(read_mcp_config(p).into_iter().map(|(k, _)| k));
+    }
+    if let Some(p) = project_mcp {
+        disk_mcps.extend(read_mcp_config(p).into_iter().map(|(k, _)| k));
+    }
+
+    let inv_skills: HashSet<&str> = inv.skills.iter().map(|s| s.name.as_str()).collect();
+    let inv_mcps: HashSet<&str> = inv.mcp_servers.iter().map(|m| m.id.as_str()).collect();
+
+    let mut installed_ids = HashSet::new();
+    let mut installed_slugs_union = HashSet::new();
+    for p in all_plugins {
+        let slug = p.slug.as_str();
+        let has_skill = disk_skills.contains(slug) || inv_skills.contains(slug);
+        let has_mcp = (p.kind == PluginKind::McpServer && disk_mcps.contains(slug))
+            || inv_mcps.contains(slug);
+        if has_skill || has_mcp {
+            installed_ids.insert(p.id.clone());
+            installed_slugs_union.insert(p.slug.to_ascii_lowercase());
+        }
+    }
+    for sk in &inv.skills {
+        installed_slugs_union.insert(sk.name.to_ascii_lowercase());
+    }
+    (installed_ids, installed_slugs_union)
+}
+
 /// Grok Build `Plugins.search` normalization: lowercases, collapses punctuation/whitespace.
 fn collapse_search_token(s: &str) -> String {
     s.chars()
@@ -1049,8 +1133,48 @@ pub fn score_plugin_search(plugin: &MarketplacePlugin, raw_query: &str) -> Optio
     None
 }
 
+pub fn plugin_matches_stage_tab(p: &MarketplacePlugin, tab: PluginStageTab) -> bool {
+    match tab {
+        PluginStageTab::Mcp => p.kind == PluginKind::McpServer || p.mcp_count > 0,
+        PluginStageTab::Skills => p.skills_count > 0,
+        PluginStageTab::RulesCommands => {
+            p.hooks_count > 0
+                || p.commands_count > 0
+                || p.agents_count > 0
+                || p.keywords.iter().any(|k| {
+                    let kl = k.to_ascii_lowercase();
+                    kl.contains("instruction")
+                        || kl.contains("rule")
+                        || kl.contains("hook")
+                        || kl.contains("command")
+                })
+        }
+        _ => true,
+    }
+}
+
 pub fn filter_and_sort_plugins<'a>(
     all: &'a [MarketplacePlugin],
+    category: PluginCategory,
+    source_filter: PluginSourceFilter,
+    sort_order: PluginSortOrder,
+    query: &str,
+    installed_ids: &HashSet<&str>,
+) -> Vec<&'a MarketplacePlugin> {
+    filter_and_sort_plugins_for_tab(
+        all,
+        PluginStageTab::Explore,
+        category,
+        source_filter,
+        sort_order,
+        query,
+        installed_ids,
+    )
+}
+
+pub fn filter_and_sort_plugins_for_tab<'a>(
+    all: &'a [MarketplacePlugin],
+    tab: PluginStageTab,
     category: PluginCategory,
     source_filter: PluginSourceFilter,
     sort_order: PluginSortOrder,
@@ -1060,6 +1184,9 @@ pub fn filter_and_sort_plugins<'a>(
     let mut scored: Vec<(u32, &'a MarketplacePlugin)> = all
         .iter()
         .filter_map(|p| {
+            if !plugin_matches_stage_tab(p, tab) {
+                return None;
+            }
             let cat_ok = match category {
                 PluginCategory::All => true,
                 PluginCategory::Featured => p.featured,
@@ -1202,7 +1329,10 @@ fn render_plugin_plate_icon(
 }
 
 impl KarWorkbench {
-    fn merged_marketplace_plugins(&self) -> Vec<MarketplacePlugin> {
+    fn merged_marketplace_plugins(&mut self) -> Arc<Vec<MarketplacePlugin>> {
+        if let Some(cached) = &self.plugin_marketplace.merged_catalog_cache {
+            return cached.clone();
+        }
         let mut all = builtin_marketplace_catalog().to_vec();
         let mut seen: HashSet<String> = all.iter().map(|p| p.slug.clone()).collect();
         for src in &self.plugin_marketplace.custom_sources {
@@ -1212,7 +1342,9 @@ impl KarWorkbench {
                 }
             }
         }
-        all
+        let arc = Arc::new(all);
+        self.plugin_marketplace.merged_catalog_cache = Some(arc.clone());
+        arc
     }
 
     pub(crate) fn render_plugins_stage(
@@ -1224,37 +1356,50 @@ impl KarWorkbench {
         let loc = self.ui_locale;
         let s = StudioPalette::get(cx);
         let ws_dir = self.effective_workspace_dir();
-        let user_skills = managed_skills_root_for_scope(PluginInstallScope::User, None);
-        let user_mcp = managed_mcp_config_path_for_scope(PluginInstallScope::User, None);
-        let proj_skills = managed_skills_root_for_scope(PluginInstallScope::Project, Some(&ws_dir));
-        let proj_mcp = managed_mcp_config_path_for_scope(PluginInstallScope::Project, Some(&ws_dir));
-
         let all_plugins = self.merged_marketplace_plugins();
-        let installed_ids_owned: HashSet<String> = all_plugins
-            .iter()
-            .filter(|p| {
-                is_plugin_installed_in_roots(
-                    p,
-                    user_skills.as_deref(),
-                    user_mcp.as_deref(),
-                    proj_skills.as_deref(),
-                    proj_mcp.as_deref(),
-                    &self.workspace_inventory,
-                )
-            })
-            .map(|p| p.id.clone())
-            .collect();
+        let inv_sig = (
+            self.workspace_inventory.skills.len(),
+            self.workspace_inventory.mcp_servers.len(),
+        );
+        let custom_sources_len = self.plugin_marketplace.custom_sources.len();
+        let cache_valid = self.plugin_marketplace.installed_cache.as_ref().is_some_and(|c| {
+            c.workspace_dir == ws_dir
+                && c.inv_sig == inv_sig
+                && c.custom_sources_len == custom_sources_len
+        });
+        if !cache_valid {
+            let user_skills = managed_skills_root_for_scope(PluginInstallScope::User, None);
+            let user_mcp = managed_mcp_config_path_for_scope(PluginInstallScope::User, None);
+            let proj_skills =
+                managed_skills_root_for_scope(PluginInstallScope::Project, Some(&ws_dir));
+            let proj_mcp =
+                managed_mcp_config_path_for_scope(PluginInstallScope::Project, Some(&ws_dir));
+            let (installed_ids, installed_slugs_union) = collect_installed_plugin_ids(
+                &all_plugins,
+                user_skills.as_deref(),
+                user_mcp.as_deref(),
+                proj_skills.as_deref(),
+                proj_mcp.as_deref(),
+                &self.workspace_inventory,
+            );
+            self.plugin_marketplace.installed_cache = Some(InstalledPluginsCache {
+                workspace_dir: ws_dir.clone(),
+                inv_sig,
+                custom_sources_len,
+                installed_ids,
+                installed_slugs_union,
+            });
+        }
+        let (installed_ids_owned, installed_slugs_union) = {
+            let c = self
+                .plugin_marketplace
+                .installed_cache
+                .as_ref()
+                .expect("installed_cache populated above");
+            (c.installed_ids.clone(), c.installed_slugs_union.clone())
+        };
         let installed_id_refs: HashSet<&str> =
             installed_ids_owned.iter().map(String::as_str).collect();
-
-        let mut installed_slugs_union: HashSet<String> = all_plugins
-            .iter()
-            .filter(|p| installed_ids_owned.contains(&p.id))
-            .map(|p| p.slug.to_ascii_lowercase())
-            .collect();
-        for sk in &self.workspace_inventory.skills {
-            installed_slugs_union.insert(sk.name.to_ascii_lowercase());
-        }
         let installed_total =
             installed_slugs_union.len() + self.workspace_inventory.mcp_servers.len();
         let mcp_total = all_plugins
@@ -1972,6 +2117,7 @@ impl KarWorkbench {
                                             wb.agent_space_ui.skill_desc_input.update(cx, |f, cx| f.set_value("", window, cx));
                                             wb.agent_space_ui.skill_body_input.update(cx, |f, cx| f.set_value("", window, cx));
                                             wb.agent_space_ui.skill_drawer_open = false;
+                                            wb.plugin_marketplace.invalidate_installed_cache();
                                             cx.notify();
                                         }),
                                 ),
@@ -2453,31 +2599,10 @@ impl KarWorkbench {
                 );
             }
         } else {
-            // ── Main Grok Build Marketplace Grid View ──────────────────────
-            let tab_filtered: Vec<MarketplacePlugin> = all_plugins
-                .iter()
-                .filter(|p| match self.plugin_marketplace.tab {
-                    PluginStageTab::Mcp => p.kind == PluginKind::McpServer || p.mcp_count > 0,
-                    PluginStageTab::Skills => p.skills_count > 0,
-                    PluginStageTab::RulesCommands => {
-                        p.hooks_count > 0
-                            || p.commands_count > 0
-                            || p.agents_count > 0
-                            || p.keywords.iter().any(|k| {
-                                let kl = k.to_ascii_lowercase();
-                                kl.contains("instruction")
-                                    || kl.contains("rule")
-                                    || kl.contains("hook")
-                                    || kl.contains("command")
-                            })
-                    }
-                    _ => true,
-                })
-                .cloned()
-                .collect();
-
-            let filtered = filter_and_sort_plugins(
-                &tab_filtered,
+            // ── Main Grok Build Marketplace Grid View (zero-clone tab+category+search filter) ──
+            let filtered = filter_and_sort_plugins_for_tab(
+                &all_plugins,
+                self.plugin_marketplace.tab,
                 self.plugin_marketplace.category,
                 self.plugin_marketplace.source_filter,
                 self.plugin_marketplace.sort_order,
@@ -2849,6 +2974,7 @@ impl KarWorkbench {
         };
         match install_marketplace_plugin_to_disk(plugin, &skills_root, &mcp_cfg) {
             Ok(_) => {
+                self.plugin_marketplace.invalidate_installed_cache();
                 let rt = self.active_or_selected_runtime_id().to_owned();
                 self.bridge.send(KarCommand::ProbeWorkspaceInventory {
                     workspace: ws,
@@ -2892,6 +3018,7 @@ impl KarWorkbench {
             }
         }
         if removed_any {
+            self.plugin_marketplace.invalidate_installed_cache();
             let rt = self.active_or_selected_runtime_id().to_owned();
             self.bridge.send(KarCommand::ProbeWorkspaceInventory {
                 workspace: ws,
@@ -2936,6 +3063,7 @@ impl KarWorkbench {
                             plugins,
                         });
                     let _ = save_custom_marketplaces(&self.plugin_marketplace.custom_sources);
+                    self.plugin_marketplace.invalidate_catalog_cache();
                     self.plugin_marketplace.add_source_open = false;
                     self.plugin_marketplace
                         .custom_source_editor
@@ -3003,6 +3131,7 @@ impl KarWorkbench {
                                 plugins,
                             });
                         let _ = save_custom_marketplaces(&wb.plugin_marketplace.custom_sources);
+                        wb.plugin_marketplace.invalidate_catalog_cache();
                         wb.plugin_marketplace.source_filter = PluginSourceFilter::Custom;
                         wb.notify_toast(
                             match loc {
@@ -3049,6 +3178,7 @@ impl KarWorkbench {
                 .await;
             let _ = weak.update(cx, |wb, cx| {
                 wb.plugin_marketplace.syncing_github = false;
+                wb.plugin_marketplace.invalidate_installed_cache();
                 let rt = wb.active_or_selected_runtime_id().to_owned();
                 wb.bridge.send(KarCommand::ProbeWorkspaceInventory {
                     workspace: wb.effective_workspace_dir(),
@@ -3131,8 +3261,9 @@ fn fetch_github_marketplace_manifest(repo: &str) -> Result<Vec<MarketplacePlugin
 #[cfg(test)]
 mod tests {
     use super::{
-        PluginCategory, PluginKind, PluginSortOrder, PluginSourceFilter,
-        WorkspaceInventorySnapshot, builtin_marketplace_catalog, filter_and_sort_plugins,
+        PluginCategory, PluginKind, PluginSortOrder, PluginSourceFilter, PluginStageTab,
+        WorkspaceInventorySnapshot, builtin_marketplace_catalog, collect_installed_plugin_ids,
+        filter_and_sort_plugins, filter_and_sort_plugins_for_tab,
         install_marketplace_plugin_to_disk, is_plugin_installed_in_roots, is_valid_plugin_slug,
         parse_marketplace_manifest_json, score_plugin_search,
         uninstall_marketplace_plugin_from_disk,
@@ -3285,5 +3416,88 @@ mod tests {
         assert_eq!(parsed[0].slug, "deploy-guard");
         assert_eq!(parsed[0].kind, PluginKind::McpServer);
         assert_eq!(parsed[0].publisher, "Acme");
+    }
+
+    #[test]
+    fn single_pass_installed_collector_matches_per_plugin_check_under_adversarial_disk_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_skills = tmp.path().join("user_skills");
+        let user_mcp = tmp.path().join("user_mcp.json");
+        let proj_skills = tmp.path().join("proj_skills");
+        let proj_mcp = tmp.path().join("proj_mcp.json");
+        let missing_dir = tmp.path().join("does_not_exist");
+        let all = builtin_marketplace_catalog();
+
+        // Adversarial disk fixtures:
+        // 1. Corrupt MCP JSON in user scope (must not panic or poison project scope!)
+        std::fs::write(&user_mcp, "{not valid json!!!").unwrap();
+        // 2. Empty directory without SKILL.md (must NOT be miscounted as installed!)
+        std::fs::create_dir_all(user_skills.join("github-mcp-server")).unwrap();
+        // 3. Regular file inside skills root (must NOT panic!)
+        std::fs::write(user_skills.join(".DS_Store"), b"junk").unwrap();
+        // 4. Real installed skill in user scope + real installed MCP in project scope
+        let skill = all.iter().find(|p| p.kind == PluginKind::Skill).unwrap();
+        let mcp = all
+            .iter()
+            .find(|p| p.kind == PluginKind::McpServer && p.mcp_command.is_some())
+            .unwrap();
+        install_marketplace_plugin_to_disk(skill, &user_skills, &tmp.path().join("unused.json"))
+            .unwrap();
+        install_marketplace_plugin_to_disk(mcp, &proj_skills, &proj_mcp).unwrap();
+
+        let empty_inv = WorkspaceInventorySnapshot::default();
+        let (fast_ids, fast_slugs) = collect_installed_plugin_ids(
+            all,
+            Some(&user_skills),
+            Some(&user_mcp),
+            Some(&proj_skills),
+            Some(&proj_mcp),
+            &empty_inv,
+        );
+        let slow_ids: HashSet<String> = all
+            .iter()
+            .filter(|p| {
+                is_plugin_installed_in_roots(
+                    p,
+                    Some(&user_skills),
+                    Some(&user_mcp),
+                    Some(&proj_skills),
+                    Some(&proj_mcp),
+                    &empty_inv,
+                )
+            })
+            .map(|p| p.id.clone())
+            .collect();
+
+        assert_eq!(fast_ids, slow_ids);
+        assert!(fast_ids.contains(&skill.id));
+        assert!(fast_ids.contains(&mcp.id));
+        assert!(fast_slugs.contains(&skill.slug.to_ascii_lowercase()));
+
+        // Missing directories must return empty cleanly without panicking.
+        let (none_ids, none_slugs) = collect_installed_plugin_ids(
+            all,
+            Some(&missing_dir),
+            Some(&missing_dir.join("missing.json")),
+            None,
+            None,
+            &empty_inv,
+        );
+        assert!(none_ids.is_empty());
+        assert!(none_slugs.is_empty());
+
+        // Zero-clone tab filter across all stage tabs matches invariants.
+        let empty = HashSet::new();
+        let mcps = filter_and_sort_plugins_for_tab(
+            all,
+            PluginStageTab::Mcp,
+            PluginCategory::All,
+            PluginSourceFilter::All,
+            PluginSortOrder::Featured,
+            "",
+            &empty,
+        );
+        assert!(!mcps.is_empty());
+        assert!(mcps.iter().all(|p| p.kind == PluginKind::McpServer || p.mcp_count > 0));
     }
 }

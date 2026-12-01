@@ -847,7 +847,7 @@ fn main() {
                         if br_console {
                             wb.set_browser_console_open(true, cx);
                         }
-                        if br_inspect {
+                        if br_inspect && !br_inspect_pop {
                             wb.toggle_browser_inspect_mode(cx);
                         }
                         if br_inspect_pop {

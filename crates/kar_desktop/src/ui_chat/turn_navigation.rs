@@ -159,6 +159,9 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if self.projected.turns.len() < 2 {
+            return None;
+        }
         let first = self.projected.turns.first()?;
         let scope = self
             .projected

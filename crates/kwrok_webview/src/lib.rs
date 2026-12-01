@@ -3694,6 +3694,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     setAnnotateCursorActive(inspectActive && !interactHeld);
     if (frameRingSvg) frameRingSvg.classList.toggle('dimmed', interactHeld);
     if (interactHeld) {
+      cancelPendingMove();
       if (hoverBoxEl) hoverBoxEl.style.display = 'none';
       if (cursorPillEl) cursorPillEl.style.display = 'none';
       setHudPhase('interactive');
@@ -3719,10 +3720,21 @@ pub const BRIDGE_INIT_JS: &str = r#"
     dragRect = null;
   };
 
-  const onMove = (ev) => {
-    if (!inspectActive || interactHeld) return;
-    lastPointerX = ev.clientX;
-    lastPointerY = ev.clientY;
+  let moveRaf = 0;
+  let pendingMove = null;
+  const cancelPendingMove = () => {
+    if (moveRaf) {
+      cancelAnimationFrame(moveRaf);
+      moveRaf = 0;
+    }
+    pendingMove = null;
+  };
+
+  const flushPendingMove = () => {
+    moveRaf = 0;
+    const ev = pendingMove;
+    pendingMove = null;
+    if (!ev || !inspectActive || interactHeld) return;
     if (rulersActive && guideH && guideV) {
       guideH.style.display = 'block';
       guideH.style.top = `${Math.round(ev.clientY)}px`;
@@ -3758,6 +3770,22 @@ pub const BRIDGE_INIT_JS: &str = r#"
     }
     const el = resolveDeepTarget(ev);
     if (el) updateHover(el, ev.clientX, ev.clientY);
+  };
+
+  const onMove = (ev) => {
+    if (!inspectActive || interactHeld) return;
+    lastPointerX = ev.clientX;
+    lastPointerY = ev.clientY;
+    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : null;
+    pendingMove = {
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      target: ev.target,
+      composedPath: path ? () => path : undefined,
+    };
+    if (!moveRaf) {
+      moveRaf = requestAnimationFrame(flushPendingMove);
+    }
   };
 
   const finalizeRegionPick = (rect) => {
@@ -3847,9 +3875,27 @@ pub const BRIDGE_INIT_JS: &str = r#"
 
   const onPointerUp = (ev) => {
     if (!inspectActive || interactHeld || !dragStart) return;
+    if (pendingMove) {
+      if (moveRaf) {
+        cancelAnimationFrame(moveRaf);
+        moveRaf = 0;
+      }
+      flushPendingMove();
+    }
     ev.preventDefault();
     ev.stopPropagation();
     ev.stopImmediatePropagation();
+    const dxEnd = ev.clientX - dragStart.x;
+    const dyEnd = ev.clientY - dragStart.y;
+    if (!dragMoved && Math.hypot(dxEnd, dyEnd) >= 8) {
+      dragMoved = true;
+      dragRect = {
+        left: Math.min(dragStart.x, ev.clientX),
+        top: Math.min(dragStart.y, ev.clientY),
+        width: Math.max(4, Math.abs(dxEnd)),
+        height: Math.max(4, Math.abs(dyEnd)),
+      };
+    }
     const wasDrag = dragMoved && dragRect && dragRect.width >= 8 && dragRect.height >= 8;
     const pickedRegion = dragRect;
     const shiftKey = !!dragStart.shiftKey || !!ev.shiftKey;
@@ -3961,6 +4007,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
       window.addEventListener('resize', onOverlayResize, { passive: true });
       renderPinsNow();
     } else {
+      cancelPendingMove();
       finishInlineTextEdit(false);
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('pointermove', onMove, true);

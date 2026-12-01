@@ -40,4 +40,9 @@ in the workspace `Cargo.toml`. Changes (search for `KANTOR PATCH`):
    resolving macOS file-reference URLs via `-[NSURL filePathURL]` so Finder, Screenshots, Preview,
    Photos, and iCloud drags all deliver valid local file paths.
 
+6. Authentic macOS `NSVisualEffectMaterial::Sidebar` vibrancy (`BlurredView`):
+   uses `NSVisualEffectMaterial::Sidebar` (`BehindWindow`, `Active`) without stripping AppKit's
+   native frosted tint or `colorSaturate` vibrancy filter, delivering crisp Apple / Grok Build
+   frosted glass in both Light (`NSAppearanceNameAqua`) and Dark (`NSAppearanceNameDarkAqua`).
+
 Drop this vendor copy once upstream offers a switch for it (or stops using the selectors).

@@ -11,10 +11,10 @@ use image::{Frame, RgbaImage};
 use std::{cell::RefCell, f32::consts::TAU, rc::Rc, sync::Arc};
 use web_time::Instant;
 
-const TEX_W: usize = 160;
-const TEX_H: usize = 96;
-const PAD_X: usize = 20;
-const PAD_Y: usize = 16;
+const TEX_W: usize = 224;
+const TEX_H: usize = 120;
+const PAD_X: usize = 24;
+const PAD_Y: usize = 18;
 const GW: usize = TEX_W + 2 * PAD_X;
 const GH: usize = TEX_H + 2 * PAD_Y;
 
@@ -23,6 +23,7 @@ struct CacheKey {
     stops: [[u8; 3]; 3],
     bg: [u8; 3],
     aspect_q: u16,
+    blur_scale_q: u16,
     top_anchored: bool,
     over_backdrop: bool,
 }
@@ -81,7 +82,7 @@ impl LiveSurface {
     fn frame(&mut self, key: CacheKey, phase: f32, window: &mut Window) -> Arc<RenderImage> {
         let delta = (phase - self.last_phase).abs();
         let same_phase =
-            delta == 0. || (phase >= 0. && self.last_phase >= 0. && delta.min(1. - delta) < 0.0022);
+            delta == 0. || (phase >= 0. && self.last_phase >= 0. && delta.min(1. - delta) < 0.005);
         if self.key == Some(key)
             && same_phase
             && let Some(existing) = &self.image
@@ -374,21 +375,22 @@ fn rasterize_floor_frame(
 
     let px_per_unit_x = TEX_W as f32 / cont_w;
     let px_per_unit_y = TEX_H as f32 / cont_h;
+    let blur_scale = (key.blur_scale_q as f32 / 100.).clamp(0.15, 2.0);
     blur_planar(
         color_buf,
         color_tmp,
         GW,
         GH,
-        145.65 * px_per_unit_x,
-        145.65 * px_per_unit_y,
+        145.65 * blur_scale * px_per_unit_x,
+        145.65 * blur_scale * px_per_unit_y,
     );
     blur_planar(
         light_buf,
         light_tmp,
         GW,
         GH,
-        122.74 * px_per_unit_x,
-        122.74 * px_per_unit_y,
+        122.74 * blur_scale * px_per_unit_x,
+        122.74 * blur_scale * px_per_unit_y,
     );
 
     let bg = key.bg.map(|v| v as f32 / 255.);
@@ -466,6 +468,7 @@ pub struct GradientFloor {
     child_builder: Option<OverlayBuilder>,
     top_anchored: bool,
     over_backdrop: bool,
+    blur_scale: f32,
     surface: Option<Rc<RefCell<LiveSurface>>>,
 }
 
@@ -487,6 +490,7 @@ impl GradientFloor {
             child_builder: None,
             top_anchored: false,
             over_backdrop: false,
+            blur_scale: 1.0,
             surface: None,
         }
     }
@@ -541,6 +545,12 @@ impl GradientFloor {
     /// The soft, transparent tail leaves the backdrop visible at the far edge.
     pub fn over_backdrop(mut self) -> Self {
         self.over_backdrop = true;
+        self
+    }
+
+    /// Scale the crest Gaussian diffusion radius (`1.0` default; `< 1.0` yields a crisper ribbon).
+    pub fn with_blur_scale(mut self, scale: f32) -> Self {
+        self.blur_scale = scale.clamp(0.15, 2.0);
         self
     }
 
@@ -622,6 +632,7 @@ impl GradientFloor {
         let animate = !theme.reduced_motion && !cx.reduce_motion() && !self.paused && speed > 0.001;
         let top_anchored = self.top_anchored;
         let over_backdrop = self.over_backdrop;
+        let blur_scale_q = ((self.blur_scale.clamp(0.15, 2.0) * 100.).round() as u16).clamp(15, 200);
         let stops = self.colors.map(hsla_to_rgb8);
         let bg_rgb = hsla_to_rgb8(bg);
 
@@ -652,6 +663,7 @@ impl GradientFloor {
                             stops,
                             bg: bg_rgb,
                             aspect_q: surface.quantize_aspect(bh / bw),
+                            blur_scale_q,
                             top_anchored,
                             over_backdrop,
                         };
@@ -717,6 +729,7 @@ mod tests {
             stops: [[0xff, 0x77, 0x00], [0xff, 0x00, 0x55], [0x00, 0x73, 0xff]],
             bg: [0x11, 0x11, 0x13],
             aspect_q: 45,
+            blur_scale_q: 100,
             top_anchored: false,
             over_backdrop: false,
         };
@@ -749,6 +762,7 @@ mod tests {
                 stops: [[255, 185, 103], [254, 135, 90], [220, 91, 98]],
                 bg: [248; 3],
                 aspect_q,
+                blur_scale_q: 45,
                 top_anchored: true,
                 over_backdrop: true,
             };
@@ -782,5 +796,70 @@ mod tests {
         assert!((a.0 - 0.0).abs() < 1e-3 && (a.2 - 1.0).abs() < 1e-3);
         assert!((b.0 - p33.0).abs() < 1e-3 && (b.3 - p33.3).abs() < 1e-3);
         assert!((c.0 - p66.0).abs() < 1e-3 && (c.3 - p66.3).abs() < 1e-3);
+    }
+
+    #[test]
+    fn crisp_blur_scale_sharpens_crest_and_handles_extreme_dimensions() {
+        let mut colors = vec![[0.; 4]; GW * GH];
+        let mut colors_tmp = colors.clone();
+        let mut light = vec![[0.; 1]; GW * GH];
+        let mut light_tmp = light.clone();
+
+        let make = |blur_scale_q: u16, aspect_q: u16| {
+            let key = CacheKey {
+                stops: [[255, 185, 103], [254, 135, 90], [220, 91, 98]],
+                bg: [245; 3],
+                aspect_q,
+                blur_scale_q,
+                top_anchored: true,
+                over_backdrop: true,
+            };
+            rasterize_floor_frame(
+                key,
+                0.25,
+                &mut colors,
+                &mut colors_tmp,
+                &mut light,
+                &mut light_tmp,
+            )
+        };
+
+        // Measure vertical alpha gradient peak: sharper blur_scale (45) must have a crisper
+        // luminous ribbon edge than default mega-blur (100).
+        let max_grad = |img: &gpui::RenderImage| -> i32 {
+            let px = img.as_bytes(0).unwrap();
+            let mut best = 0i32;
+            let x = TEX_W / 2;
+            for y in 1..TEX_H {
+                let a0 = px[((y - 1) * TEX_W + x) * 4 + 3] as i32;
+                let a1 = px[(y * TEX_W + x) * 4 + 3] as i32;
+                best = best.max((a1 - a0).abs());
+            }
+            best
+        };
+
+        let crisp = make(45, 41);
+        let blurry = make(100, 41);
+        assert!(
+            max_grad(&crisp) > max_grad(&blurry),
+            "blur_scale=0.45 should produce a sharper ribbon edge ({}) than 1.0 ({})",
+            max_grad(&crisp),
+            max_grad(&blurry)
+        );
+
+        // Adversarial extremes: ultra-wide, ultra-tall, minimum & maximum blur scale
+        for aspect_q in [18, 41, 250] {
+            for blur_scale_q in [15, 45, 200] {
+                let img = make(blur_scale_q, aspect_q);
+                let bytes = img.as_bytes(0).unwrap();
+                assert_eq!(bytes.len(), TEX_W * TEX_H * 4);
+                assert!(
+                    bytes[(TEX_H - 3) * TEX_W * 4..]
+                        .chunks_exact(4)
+                        .all(|p| p[3] == 0),
+                    "bottom tail must stay transparent for aspect={aspect_q} blur={blur_scale_q}"
+                );
+            }
+        }
     }
 }

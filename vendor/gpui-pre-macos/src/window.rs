@@ -48,7 +48,6 @@ use objc2_app_kit::{
     NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
     NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
-use objc2_core_graphics::CGColor;
 use objc2_foundation::{
     NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
     NSSize, NSString, NSUInteger, NSURL,
@@ -278,10 +277,6 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(initWithFrame:),
                 blurred_view_init_with_frame as extern "C" fn(_, Sel, NSRect) -> *mut AnyObject,
-            );
-            decl.add_method(
-                sel!(updateLayer),
-                blurred_view_update_layer as extern "C" fn(_, Sel),
             );
             decl.register()
         };
@@ -4079,77 +4074,15 @@ extern "C" fn blurred_view_init_with_frame(
     unsafe {
         let view: *mut AnyObject =
             msg_send![super(this, class!(NSVisualEffectView)), initWithFrame: frame];
-        // A window-background material, whose tint and extra saturation
-        // `blurred_view_update_layer` strips, leaving only the blur. `Selection`, used before,
-        // has no `CABackdropLayer` on macOS 27, so nothing behind the window was blurred. (Setting
-        // a material also avoids the deprecated default, `AppearanceBased`.)
-        let _: () = msg_send![view, setMaterial: NSVisualEffectMaterial::UnderWindowBackground];
-        // The default, but blurring what's behind the window is this view's whole purpose.
+        // KANTOR PATCH §6: Use authentic macOS `NSVisualEffectMaterial::Sidebar` vibrancy
+        // (matching native macOS Sidebar apps and Grok Build / Cursor) without stripping
+        // AppKit's frost tint or `colorSaturate` vibrancy filter, so both Light (Aqua) and
+        // Dark (DarkAqua) modes render crisp milky/obsidian frosted glass instead of raw
+        // wallpaper bleed-through.
+        let _: () = msg_send![view, setMaterial: NSVisualEffectMaterial::Sidebar];
         let _: () = msg_send![view, setBlendingMode: NSVisualEffectBlendingMode::BehindWindow];
         let _: () = msg_send![view, setState: NSVisualEffectState::Active];
         view
-    }
-}
-
-extern "C" fn blurred_view_update_layer(this: &AnyObject, _: Sel) {
-    unsafe {
-        let _: () = msg_send![super(this, class!(NSVisualEffectView)), updateLayer];
-        let layer: *mut AnyObject = msg_send![this, layer];
-        if !layer.is_null() {
-            remove_layer_background(layer);
-        }
-    }
-}
-
-unsafe fn remove_layer_background(layer: *mut AnyObject) {
-    unsafe {
-        let _: () = msg_send![layer, setBackgroundColor: None::<&CGColor>];
-
-        let class_name: *mut AnyObject = msg_send![layer, className];
-        if msg_send![class_name, isEqualToString: ns_string("CAChameleonLayer")] {
-            // Remove the desktop tinting effect.
-            let _: () = msg_send![layer, setHidden: Bool::YES];
-            return;
-        }
-
-        let filters: *mut AnyObject = msg_send![layer, filters];
-        if !filters.is_null() {
-            // Remove the increased saturation.
-            // The effect of a `CAFilter` or `CIFilter` is determined by its name, and the
-            // `description` reflects its name and some parameters. Currently `NSVisualEffectView`
-            // uses a `CAFilter` named "colorSaturate". If one day they switch to `CIFilter`, the
-            // `description` will still contain "Saturat" ("... inputSaturation = ...").
-            let test_string: *mut AnyObject = ns_string("Saturat");
-            let count: NSUInteger = msg_send![filters, count];
-            for i in 0..count {
-                let filter: *mut AnyObject = msg_send![filters, objectAtIndex: i];
-                let description: *mut AnyObject = msg_send![filter, description];
-                let hit: Bool = msg_send![description, containsString: test_string];
-                if hit == Bool::NO {
-                    continue;
-                }
-
-                let all_indices = NSRange {
-                    location: 0,
-                    length: count,
-                };
-                let indices: *mut AnyObject = msg_send![class!(NSMutableIndexSet), indexSet];
-                let _: () = msg_send![indices, addIndexesInRange: all_indices];
-                let _: () = msg_send![indices, removeIndex:i];
-                let filtered: *mut AnyObject = msg_send![filters, objectsAtIndexes: indices];
-                let _: () = msg_send![layer, setFilters: filtered];
-                break;
-            }
-        }
-
-        let sublayers: *mut AnyObject = msg_send![layer, sublayers];
-        if !sublayers.is_null() {
-            let count: NSUInteger = msg_send![sublayers, count];
-            for i in 0..count {
-                let sublayer: *mut AnyObject = msg_send![sublayers, objectAtIndex: i];
-                remove_layer_background(sublayer);
-            }
-        }
     }
 }
 

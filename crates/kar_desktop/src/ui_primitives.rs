@@ -322,33 +322,36 @@ impl StudioPalette {
         }
         let dark = pro.dark;
         let tone = |light, night| Hsla::from(rgb(if dark { night } else { light }));
-        let ink = tone(0x18181b, 0xf5f5f5);
-        let card = tone(0xffffff, 0x0e0e0e);
-        let muted = tone(0x5f5f68, 0xa3a3a3);
-        let line = tone(0xe4e4e7, 0x18181b);
+        // Grok Build (`pfo` light / `ffo` dark) neutral surface ladder:
+        // Light: sidebar #f5f5f5 -> chrome #fcfcfc -> elevated #ffffff, ink #1c1c1c
+        // Dark:  sidebar #101010 -> chrome #141414 -> pane #191919 -> elevated #1f1f1f, ink #f5f5f5
+        let ink = tone(0x1c1c1c, 0xf5f5f5);
+        let card = tone(0xffffff, 0x1f1f1f);
+        let muted = tone(0x5f5f68, 0xa3a3a8);
+        let line = tone(0xe5e5e7, 0x262629);
         let primary = tone(0x1447e6, 0x4779e9);
         Self {
             pro,
             text_delta,
             dark,
-            stage: tone(0xfafafa, 0x050505),
-            surface: tone(0xfcfcfc, 0x09090b),
-            tray: tone(0xf4f4f5, 0x121215),
+            stage: tone(0xf5f5f5, 0x101010),
+            surface: tone(0xfcfcfc, 0x141414),
+            tray: tone(0xf4f4f5, 0x191919),
             card,
-            message_surface: tone(0xebebed, 0x212124),
-            sidebar_selected: tone(0xffffff, 0x19191d),
-            sidebar_hover: tone(0xfdfdfd, 0x131316),
-            soft: tone(0xf4f4f5, 0x18181b),
+            message_surface: tone(0xebebed, 0x242428),
+            sidebar_selected: tone(0xffffff, 0x26262a),
+            sidebar_hover: tone(0xfafafb, 0x1c1c1f),
+            soft: tone(0xf1f1f3, 0x1d1d20),
             soft_hover: ink.opacity(0.09),
             hover: ink.opacity(0.055),
             active: ink.opacity(0.10),
             line,
-            line_soft: tone(0xebebef, 0x1d1d22),
-            line_strong: tone(0xd4d4d8, 0x34343a),
+            line_soft: tone(0xededef, 0x1f1f22),
+            line_strong: tone(0xd4d4d8, 0x38383d),
             ink,
             text: tone(0x3f3f46, 0xd4d4d8),
             muted,
-            faint: tone(0x61616b, 0x8e8e96),
+            faint: tone(0x666670, 0x8e8e96),
             primary,
             on_primary: white(),
             brand_action: primary,
@@ -663,20 +666,22 @@ pub(crate) fn sidebar_texture(s: &StudioPalette, width: f32, running: bool, wind
         Arc::new(RenderImage::new([image::Frame::new(noise)]))
     });
     let stops = if s.dark {
-        [0xb56a3b, 0xf07b4b, 0xa64553]
+        [0xd47a3e, 0xf78652, 0xc75162]
     } else {
         [0xffb967, 0xfe875a, 0xdc5b62]
     };
     // Bleed the luminous top and sides past the bounds to avoid texture atlas
-    // fringe. The far edge is intrinsically transparent over the same paper grain.
+    // fringe. Use a crisp `0.45` blur scale so Kwork's signature flow-light ribbon
+    // stays sculpted, luminous, and clear over native macOS frosted glass.
     let bleed = 4.;
     let crest = GradientFloor::new("sidebar-brand-floor")
         .top_anchored()
         .over_backdrop()
+        .with_blur_scale(0.45)
         .with_height(px(96.))
         .with_radius(px(0.))
         .with_speed(5.4)
-        .with_background(rgb(if s.dark { 0x040404 } else { 0xf8f8f8 }).into())
+        .with_background(rgb(if s.dark { 0x101010 } else { 0xf5f5f5 }).into())
         .with_colors(stops.map(|color| rgb(color).into()))
         .paused(!running);
     // One clipped image keeps Metal's atlas filtering away from visible tile edges.
@@ -687,7 +692,7 @@ pub(crate) fn sidebar_texture(s: &StudioPalette, width: f32, running: bool, wind
         .bg(material::sidebar_surface(s))
         .child(
             img(grain.clone())
-                .opacity(if material::native_glass() { 0.055 } else { 0.45 })
+                .opacity(if material::native_glass() { 0.03 } else { 0.40 })
                 .absolute()
                 .left(px(-2.))
                 .top(px(-2.))
@@ -701,7 +706,7 @@ pub(crate) fn sidebar_texture(s: &StudioPalette, width: f32, running: bool, wind
                 .top(px(-bleed))
                 .left(px(-bleed))
                 .right(px(-bleed))
-                .when(s.dark, |d| d.opacity(0.43))
+                .opacity(if s.dark { 0.76 } else { 0.94 })
                 .child(crest),
         )
 }
