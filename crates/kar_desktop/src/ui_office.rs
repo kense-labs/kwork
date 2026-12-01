@@ -26,7 +26,7 @@ use crate::{
     ui_primitives::{
         CTRL_H, CTRL_SM_H, DotTone, FS_CONTROL, FS_META, FS_TAG, FS_UI, ICON_SM, ICON_XS,
         LH_META, R_CARD, R_CTRL, R_PILL, R_SM, ROW_H, StudioPalette, TITLEBAR_BUTTON_GAP,
-        TITLEBAR_EDGE_INSET, clean_display_doc_name, macos_traffic_pad, mono_font,
+        TITLEBAR_EDGE_INSET, clean_display_doc_name, mono_font,
         render_file_diff_icon, render_folder_icon, render_office_chip,
         render_sample_tag, tnum_features,
     },
@@ -72,7 +72,7 @@ impl KarWorkbench {
         let has_more = is_office_surface && active_tab.is_some() && !active_is_demo;
         let browser_full =
             self.right_surface == RightPaneSurface::Browser && self.browser.full_stage;
-        let traffic_clear = macos_traffic_pad(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
+        let traffic_clear = self.sidebar_toggle_left(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
         let left_pad = (traffic_clear - doc_left_x).max(10.);
         let right_pad = TITLEBAR_EDGE_INSET + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
 

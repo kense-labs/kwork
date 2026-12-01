@@ -157,7 +157,7 @@ impl KarWorkbench {
         s: &StudioPalette,
         window: &Window,
     ) -> Div {
-        let traffic_clear = macos_traffic_pad(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP + 8.;
+        let traffic_clear = self.sidebar_toggle_left(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP + 8.;
         let left = if self.is_sidebar_rail() {
             (traffic_clear - self.inline_sidebar_width).max(20.)
         } else {
@@ -1273,7 +1273,7 @@ impl KarWorkbench {
                 .child(pro_icon(icon, 16., if active { s.ink } else { s.text }))
         };
 
-        // Top 44pt header reserved cleanly for macOS traffic lights (`14..68pt`).
+        // Top 44pt header reserved cleanly for macOS traffic lights (`12..71.5pt`) with balanced right margin.
         let traffic_header = crate::ui_primitives::titlebar_row(window).flex_none();
 
         let top_controls = div()

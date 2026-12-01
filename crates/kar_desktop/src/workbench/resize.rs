@@ -4,11 +4,11 @@ use crate::ui_primitives::{DIVIDER_HIT_WIDTH, FOLDED_GRIP_HIT_WIDTH};
 
 pub(super) const SIDEBAR_MIN: f32 = 192.;
 const SIDEBAR_MAX: f32 = 480.;
-/// Dragging the sidebar divider below this width snaps into the `72pt` Mini Icon Rail.
+/// Dragging the sidebar divider below this width snaps into the `86pt` Mini Icon Rail.
 pub(super) const SIDEBAR_RAIL_SNAP_MAX: f32 = 140.;
 /// Dragging the sidebar divider below this width hides the sidebar completely (`0pt`).
 pub(super) const SIDEBAR_HIDE_SNAP_MAX: f32 = 32.;
-/// Dragging right from the `72pt` Mini Icon Rail past this width expands back to full sidebar.
+/// Dragging right from the `86pt` Mini Icon Rail past this width expands back to full sidebar.
 pub(super) const SIDEBAR_EXPAND_FROM_RAIL_MIN: f32 = 124.;
 
 /// Pure decision function mapping a sidebar divider drag endpoint to the resulting `SidebarMode`.

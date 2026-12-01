@@ -597,14 +597,14 @@ impl KarWorkbench {
                 | ChatAccessMode::ArchivedReadOnly { .. }
         );
 
-        let traffic_clear = macos_traffic_pad(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
+        let traffic_clear = self.sidebar_toggle_left(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
         let rail_hidden = 1. - self.inline_sidebar_reveal;
         let tool_gap = 7.;
         let base_pad = 20.0;
         let in_mini_rail = self.is_sidebar_rail();
         let (left_pad, collapsed_slot_w) = if in_mini_rail {
-            // In 72pt Mini Rail mode, traffic lights stay inside the rail and the rail itself
-            // provides `+ New Chat`, so the chat header only clears the window sidebar button.
+            // In Mini Rail mode, traffic lights stay inside the rail with generous right margin
+            // and the window sidebar button sits just past the rail divider.
             ((traffic_clear - pane_left + tool_gap).max(base_pad), 0.0)
         } else {
             let traffic_extra = macos_traffic_pad(window) - base_pad;

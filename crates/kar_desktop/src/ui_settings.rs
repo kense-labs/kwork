@@ -4,7 +4,7 @@ use crate::ui_motion::selection::{Group, SelectionStrip};
 use gpui::{prelude::*, *};
 use kui::{
     components::pro_chrome::{
-        pro_mark_selected, pro_person_avatar, pro_pill_indicator,
+        pro_mark_selected, pro_person_avatar, pro_pill_indicator, pro_presence,
         pro_selection_sensor, pro_spring_f32, pro_view_transition_fill,
     },
     primitives::{
@@ -25,11 +25,10 @@ use crate::{
         spinner, text_button,
     },
     ui_primitives::{
-        CTRL_SM_H, FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS, R_CARD, R_CTRL, R_PILL,
-        R_SM, SIDEBAR_W, StudioPalette, UiLocale, card_box, macos_traffic_pad, mono_font,
-        render_kbd, render_schedule_repeat_icon, render_skills_puzzle_icon,
-        render_usage_pulse_icon, settings_divider, settings_page_shell, settings_row_item,
-        settings_section_title, sidebar_texture, titlebar_row, tnum_features,
+        FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS, R_CARD, R_MODAL, R_PILL, R_SM,
+        StudioPalette, UiLocale, card_box, mono_font, render_kbd, render_schedule_repeat_icon,
+        render_skills_puzzle_icon, render_usage_pulse_icon, settings_divider, settings_page_shell,
+        settings_row_item, settings_section_title, tnum_features,
     },
     workbench::KarWorkbench,
 };
@@ -2068,14 +2067,7 @@ impl KarWorkbench {
             .into_any_element()
     }
 
-    fn settings_header(
-        &self,
-        tab: SettingsTab,
-        compact_rail: bool,
-        s: &StudioPalette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn settings_header(&self, tab: SettingsTab, s: &StudioPalette, cx: &mut Context<Self>) -> Div {
         let loc = self.ui_locale;
         let action: Option<AnyElement> = match tab {
             SettingsTab::General => Some(
@@ -2153,18 +2145,14 @@ impl KarWorkbench {
             _ => None,
         };
 
-        // In compact mode the 56px icon rail is narrower than macOS's traffic-light zone (82px),
-        // so push the header breadcrumb right until it clears the green traffic light cleanly.
-        let header_left_pad = if compact_rail {
-            (macos_traffic_pad(window) - 56.).max(20.)
-        } else {
-            20.
-        };
-        titlebar_row(window)
+        div()
             .w_full()
             .flex_none()
-            .pl(px(header_left_pad))
-            .pr(px(12.))
+            .h(px(48.))
+            .pl(px(20.))
+            .pr(px(10.))
+            .flex()
+            .items_center()
             .gap(px(10.))
             .border_b_1()
             .border_color(s.line_soft)
@@ -2202,14 +2190,36 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if !self.settings_open {
-            return div().into_any_element();
+            return self.render_modal(
+                "kar-unified-settings-modal",
+                false,
+                44.,
+                div().into_any_element(),
+                |this, _, cx| this.close_all_overlays(cx),
+                cx,
+            );
         }
 
         let active_tab = self.active_settings_tab;
         let loc = self.ui_locale;
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
+        let height = f32::from(viewport.height);
         let small_screen = width < 768.;
+        let inset = if width >= 1024. {
+            36.
+        } else if width >= 640. {
+            20.
+        } else {
+            0.
+        };
+        let card_h = (height - 2. * inset).clamp(1., 980.);
+        let rail_top_padding = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            let card_top = (height - card_h) * 0.5;
+            (40. - card_top).max(10.)
+        } else {
+            10.
+        };
         let expanded = window.use_keyed_state("settings-nav-expanded", cx, |_, _| false);
         let compact = small_screen && !*expanded.read(cx);
         let modal_focus = window
@@ -2436,13 +2446,13 @@ impl KarWorkbench {
         let search_input_focus = search.focus_handle(cx);
         let compact_search = expanded.clone();
         let search_row = div()
-            .h(px(30.))
+            .h(px(32.))
             .w_full()
             .rounded(px(R_SM))
             .bg(if s.dark {
-                s.card.opacity(0.68)
+                s.card.opacity(0.84)
             } else {
-                white().opacity(0.82)
+                white().opacity(0.92)
             })
             .border_1()
             .border_color(if search_input_focus.is_focused(window) {
@@ -2458,89 +2468,65 @@ impl KarWorkbench {
             .child(div().flex_1().min_w_0().h(px(20.)).child(search.clone()))
             .when(!searching, |d| d.child(render_kbd("/", s)));
 
-        let rail_w = if compact { 56. } else { SIDEBAR_W };
-        let rail_top_bar = titlebar_row(window)
-            .w_full()
-            .flex_none()
-            .pl(px(if compact { 12. } else { macos_traffic_pad(window) }))
-            .pr(px(8.))
-            .justify_end()
-            .when(!compact, |bar| {
-                bar.child(
-                    Tactile::ghost("settings-rail-back", s)
-                        .h(px(CTRL_SM_H))
-                        .px(px(8.))
-                        .radius(R_CTRL)
-                        .gap(px(4.))
-                        .text_size(s.font_size(FS_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .ink(s.muted, s.ink)
-                        .aria(loc.pick("返回工作台 · Esc", "Back to workspace · Esc"))
-                        .child(pro_icon(ProIcon::ArrowLeft, ICON_XS, s.muted))
-                        .child(loc.pick("返回", "Back"))
-                        .on_press(cx, |wb, window, cx| {
-                            wb.close_all_overlays(cx);
-                            window.focus(&wb.focus_handle, cx);
-                        }),
-                )
-            });
+        // Floating modal sits over live workspace content; keep solid elevated Grok surfaces inside
+        // the card so underlying chat text never ghosts through, while the soft scrim frames the
+        // native frosted workbench around the 36pt perimeter.
+        let rail_bg = if s.dark {
+            s.stage.blend(white().opacity(0.02))
+        } else {
+            s.stage
+        };
 
         let rail = div()
-            .relative()
             .map(|d| {
                 if small_screen && !compact {
                     d.w_full()
                 } else {
-                    d.w(px(rail_w))
+                    d.w(px(if compact { 56. } else { 244. }))
                 }
             })
             .h_full()
             .flex_none()
-            .overflow_hidden()
+            .bg(rail_bg)
+            .when(inset > 0., |d| {
+                let radius = px(R_MODAL - 1.);
+                d.rounded_l(radius)
+                    .when(small_screen && !compact, |d| d.rounded_r(radius))
+            })
             .border_r_1()
-            .border_color(s.line)
+            .border_color(s.line_soft)
+            .p(px(10.))
+            .pt(px(rail_top_padding))
             .flex()
             .flex_col()
-            .child(sidebar_texture(s, rail_w, false, window))
-            .child(rail_top_bar)
+            .gap(px(8.))
+            .when(!compact, |d| d.child(search_row))
+            .when(compact, |d| {
+                d.child(
+                    icon_button(
+                        "settings-expand-search",
+                        ProIcon::Search,
+                        loc.pick("搜索设置", "Search settings"),
+                        s,
+                    )
+                    .on_press(cx, move |_, win, cx| {
+                        compact_search.update(cx, |open, cx| {
+                            *open = true;
+                            cx.notify();
+                        });
+                        win.focus(&search_input_focus, cx);
+                    }),
+                )
+            })
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
-                    .px(px(8.))
-                    .pt(px(4.))
-                    .pb(px(10.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .when(!compact, |d| d.child(search_row))
-                    .when(compact, |d| {
-                        d.child(
-                            icon_button(
-                                "settings-expand-search",
-                                ProIcon::Search,
-                                loc.pick("搜索设置", "Search settings"),
-                                s,
-                            )
-                            .on_press(cx, move |_, win, cx| {
-                                compact_search.update(cx, |open, cx| {
-                                    *open = true;
-                                    cx.notify();
-                                });
-                                win.focus(&search_input_focus, cx);
-                            }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .id("settings-rail-scroll")
-                            .overflow_y_scroll()
-                            .child(nav_items),
-                    )
-                    .child(self.render_settings_rail_account_card(active_tab, compact, s, window, cx)),
-            );
+                    .id("settings-rail-scroll")
+                    .overflow_y_scroll()
+                    .child(nav_items),
+            )
+            .child(self.render_settings_rail_account_card(active_tab, compact, s, window, cx));
 
         let content: AnyElement = match active_tab {
             SettingsTab::General => self.render_general_settings(s, window, cx),
@@ -2630,10 +2616,17 @@ impl KarWorkbench {
         let focus_before_close = modal_focus.clone();
         let key_search = search.clone();
         let key_expand = expanded.clone();
-        // Full-window native frosted glass Settings stage matching Grok Build and the main
-        // workbench (`sidebar_texture` rail + `reading_surface` stage over `NSVisualEffectMaterial::Sidebar`),
-        // with zero unblurred chat text bleeding through from underneath.
-        div()
+        let card_bg = if s.dark {
+            s.surface.blend(white().opacity(0.025))
+        } else {
+            s.surface
+        };
+        let card_border = if s.dark {
+            white().opacity(0.12)
+        } else {
+            black().opacity(0.10)
+        };
+        let card = div()
             .id("settings-panel")
             .track_focus(&modal_focus)
             .capture_key_down(cx.listener(move |wb, ev: &KeyDownEvent, win, cx| {
@@ -2682,7 +2675,13 @@ impl KarWorkbench {
                     cx.stop_propagation();
                 }
             }))
-            .size_full()
+            .w(px((width - 2. * inset).clamp(1., 1280.)))
+            .h(px(card_h))
+            .max_w_full()
+            .when(inset > 0., |d| d.rounded(px(R_MODAL)).border_1())
+            .bg(card_bg)
+            .border_color(card_border)
+            .shadow(s.popover_shadow())
             .overflow_hidden()
             .flex()
             .flex_row()
@@ -2692,10 +2691,9 @@ impl KarWorkbench {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .bg(crate::ui_primitives::material::reading_surface(s))
                     .flex()
                     .flex_col()
-                    .child(self.settings_header(active_tab, compact, s, window, cx))
+                    .child(self.settings_header(active_tab, s, cx))
                     .when_some(sub_strip, |d, bar| d.child(bar))
                     .child(
                         div()
@@ -2709,7 +2707,45 @@ impl KarWorkbench {
                             )),
                     ),
             )
-            .into_any_element()
+            .into_any_element();
+
+        let scrim_alpha = if s.dark { 0.48 } else { 0.18 };
+        let weak = cx.weak_entity();
+        pro_presence("kar-unified-settings-modal", true, 0.15, 0.12, move |phase| {
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    deferred(
+                        div()
+                            .id("settings-backdrop")
+                            .size_full()
+                            .occlude()
+                            .bg(hsla(0., 0., 0., scrim_alpha * phase))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                if let Some(wb) = weak.upgrade() {
+                                    wb.update(cx, |wb, cx| {
+                                        wb.close_all_overlays(cx);
+                                        window.focus(&wb.focus_handle, cx);
+                                    });
+                                }
+                            })
+                            .child(
+                                div()
+                                    .opacity(phase)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .child(card),
+                            ),
+                    )
+                    .with_priority(4),
+                )
+                .into_any_element()
+        })
     }
 }
 

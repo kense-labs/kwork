@@ -2645,6 +2645,17 @@ impl KarWorkbench {
             && self.previous_window_width >= COMPACT_WORKSPACE_WIDTH
     }
 
+    /// Horizontal origin of `window-toggle-sidebar`. In Mini Icon Rail mode (`SIDEBAR_RAIL_W = 86pt`),
+    /// macOS traffic lights (`12..71.5pt`) sit comfortably inside the rail with generous margin before
+    /// the vertical divider, and the toggle button sits cleanly `10pt` to the right of that divider.
+    pub(crate) fn sidebar_toggle_left(&self, window: &Window) -> f32 {
+        if self.is_sidebar_rail() {
+            SIDEBAR_RAIL_W + 10.
+        } else {
+            macos_traffic_pad(window)
+        }
+    }
+
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         let compact = self.previous_window_width < COMPACT_WORKSPACE_WIDTH;
         let effective = if compact && mode == SidebarMode::Rail {
@@ -9436,7 +9447,7 @@ impl Render for KarWorkbench {
                 .pick("展开侧边栏  ⌘.", "Expand sidebar  ⌘."),
         };
         let sidebar_toggle = (!video_fs).then(|| {
-            toggle_slot().left(px(macos_traffic_pad(window))).child(
+            toggle_slot().left(px(self.sidebar_toggle_left(window))).child(
                 icon_button_sm("window-toggle-sidebar", ProIcon::SidebarLeft, sidebar_label, &s)
                     .expanded(self.sidebar_open)
                     .on_press(cx, |this, window, cx| {
@@ -9687,60 +9698,58 @@ impl Render for KarWorkbench {
             .flex()
             .flex_row()
             .overflow_hidden()
-            .when(self.settings_open, |d| d.child(settings_sheet))
-            .when(!self.settings_open, |d| {
-                d.when_some(inline_rail, |d, rail| d.child(rail))
-                    .child(main)
-                    .children(left_handle)
-                    .children(right_handle)
-                    .child(self.render_text_selection_capture_guard(cx))
-                    .when(self.pane_drag.is_some(), |d| d.child(self.capture_divider_drag(cx)))
-                    .when_some(drawer_rail, |d, rail| {
-                        d.child(
-                            div().absolute().inset_0().occlude().flex().child(rail).child(
-                                div()
-                                    .id("close-compact-sidebar")
-                                    .flex_1()
-                                    .h_full()
-                                    .bg(black().opacity(0.25))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.set_sidebar_open(false, cx)),
-                                    ),
+            .when_some(inline_rail, |d, rail| d.child(rail))
+            .child(main)
+            .children(left_handle)
+            .children(right_handle)
+            .child(self.render_text_selection_capture_guard(cx))
+            .when(self.pane_drag.is_some(), |d| d.child(self.capture_divider_drag(cx)))
+            .when_some(drawer_rail, |d, rail| {
+                d.child(
+                    div().absolute().inset_0().occlude().flex().child(rail).child(
+                        div()
+                            .id("close-compact-sidebar")
+                            .flex_1()
+                            .h_full()
+                            .bg(black().opacity(0.25))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.set_sidebar_open(false, cx)),
                             ),
-                        )
-                    })
-                    .children(sidebar_toggle)
-                    .children(right_toggle)
-                    .when(video_fs, |d| {
-                        let fs_backing = self
-                            .browser
-                            .active_tab()
-                            .and_then(|t| t.backing_image.clone());
-                        let fs_left = self.browser_video_fullscreen_left_inset();
-                        d.child(
-                            div()
-                                .id("browser-video-fs-backdrop")
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right_0()
-                                .left(px(fs_left))
-                                .occlude()
-                                .bg(black())
-                                .map(|bd| {
-                                    if let Some(b) = fs_backing {
-                                        bd.child(img(b).size_full().object_fit(gpui::ObjectFit::Fill))
-                                    } else {
-                                        bd
-                                    }
-                                }),
-                        )
-                    })
+                    ),
+                )
+            })
+            .children(sidebar_toggle)
+            .children(right_toggle)
+            .when(video_fs, |d| {
+                let fs_backing = self
+                    .browser
+                    .active_tab()
+                    .and_then(|t| t.backing_image.clone());
+                let fs_left = self.browser_video_fullscreen_left_inset();
+                d.child(
+                    div()
+                        .id("browser-video-fs-backdrop")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .left(px(fs_left))
+                        .occlude()
+                        .bg(black())
+                        .map(|bd| {
+                            if let Some(b) = fs_backing {
+                                bd.child(img(b).size_full().object_fit(gpui::ObjectFit::Fill))
+                            } else {
+                                bd
+                            }
+                        }),
+                )
             })
             .when_some(kantor_ui::overlay::menu_shield(window), |d, shield| {
                 d.child(shield)
             })
             .child(command_palette)
+            .child(settings_sheet)
             .child(handoff_sheet)
             .child(side_question_sheet)
             .child(issue_sheet)
