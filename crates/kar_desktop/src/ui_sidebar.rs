@@ -157,9 +157,8 @@ impl KarWorkbench {
         s: &StudioPalette,
         window: &Window,
     ) -> Div {
-        let traffic_clear = self.sidebar_toggle_left(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP + 8.;
         let left = if self.is_sidebar_rail() {
-            (traffic_clear - self.inline_sidebar_width).max(20.)
+            20.
         } else {
             20. + (macos_traffic_pad(window) - 20.) * (1. - self.inline_sidebar_reveal)
         };
@@ -168,9 +167,6 @@ impl KarWorkbench {
             .pl(px(left))
             .pr(px(12.))
             .gap(px(8.))
-            .when(!self.sidebar_open, |row| {
-                row.child(div().size(px(CTRL_SM_H)).flex_none())
-            })
             .child(
                 div()
                     .flex_1()
@@ -276,7 +272,6 @@ impl KarWorkbench {
             .pl(px(left_inset))
             .pr(px(8.))
             .gap(px(TITLEBAR_BUTTON_GAP))
-            .child(div().size(px(CTRL_SM_H)).flex_none())
             .child(
                 icon_button_sm("side-back", ProIcon::ArrowLeft, loc.pick("后退", "Go back"), &s)
                 .disabled(!self.can_navigate(false))
@@ -1256,7 +1251,6 @@ impl KarWorkbench {
         let active_chat_id = self.current_chat_id();
         let in_conv = self.main_stage_view == MainStageView::Conversation;
         let running_threads = self.running_thread_ids();
-        let video_fs = self.is_browser_video_fullscreen();
         let has_running_task = self.sidebar_open && self.has_running_task();
         let space_attention = self.agent_space.attention_count();
         let inbox_attention_count = self.projected.pending_requests.len();
@@ -1289,22 +1283,6 @@ impl KarWorkbench {
             .flex_col()
             .items_center()
             .gap(px(4.))
-            .when(video_fs, |col| {
-                col.child(
-                    rail_icon_btn(
-                        "mini-rail-expand-fs",
-                        ProIcon::SidebarLeft,
-                        loc.pick("展开侧边栏  ⌘.", "Expand sidebar  ⌘."),
-                        false,
-                    )
-                    .on_press(cx, |this, _, cx| {
-                        this.prefs.sidebar_mode = Some(crate::prefs::SidebarMode::Expanded);
-                        this.prefs.sidebar_open = Some(true);
-                        this.save_prefs();
-                        this.set_sidebar_mode(crate::prefs::SidebarMode::Expanded, cx);
-                    }),
-                )
-            })
             .child(
                 rail_icon_btn(
                     "mini-rail-new-chat",

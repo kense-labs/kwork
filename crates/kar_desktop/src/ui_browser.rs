@@ -1062,8 +1062,8 @@ pub fn compute_omnibox_suggestions(
                 } else {
                     OmniboxSuggestionKind::Domain
                 },
-                title: dom.to_owned(),
-                subtitle: name.to_owned(),
+                title: name.to_owned(),
+                subtitle: dom.to_owned(),
                 target_url: target,
                 inline_completion: inline,
             });
@@ -1081,6 +1081,82 @@ pub fn compute_omnibox_suggestions(
     });
 
     out
+}
+
+/// Pure Grok Build omnibox popover open condition:
+/// NEVER opens on unclicked URL bar, untouched active URL, or empty input.
+pub fn should_open_omnibox_dropdown(
+    editing: bool,
+    focused: bool,
+    user_typed: bool,
+    query: &str,
+    suggestion_count: usize,
+) -> bool {
+    editing && focused && user_typed && !query.trim().is_empty() && suggestion_count > 0
+}
+
+/// Split a URL into `(scheme, host_and_port, path_query_hash)` matching Grok Build's
+/// dimmed-scheme / crisp-host / dimmed-path unfocused omnibox styling.
+pub fn split_url_for_grok_display(url: &str) -> (&str, &str, &str) {
+    let trimmed = url.trim();
+    let (scheme, after_scheme) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("https://", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http://", rest)
+    } else {
+        return ("", trimmed, "");
+    };
+    let split_at = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let (host_port, tail) = after_scheme.split_at(split_at);
+    let clean_tail = if tail == "/" { "" } else { tail };
+    (scheme, host_port, clean_tail)
+}
+
+/// Split `text` into alternating `(segment, is_match)` runs for case-insensitive
+/// query-substring highlighting inside Grok Build autocomplete rows.
+pub fn split_highlight_runs(text: &str, query: &str) -> Vec<(String, bool)> {
+    let q = query.trim();
+    if q.is_empty() || text.is_empty() {
+        return vec![(text.to_owned(), false)];
+    }
+    let t_chars: Vec<char> = text.chars().collect();
+    let q_chars: Vec<char> = q
+        .chars()
+        .map(|c| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+    if q_chars.is_empty() || q_chars.len() > t_chars.len() {
+        return vec![(text.to_owned(), false)];
+    }
+    let t_lower: Vec<char> = t_chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let mut runs: Vec<(String, bool)> = Vec::new();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+    let qlen = q_chars.len();
+    while i + qlen <= t_lower.len() {
+        if t_lower[i..i + qlen] == q_chars[..] {
+            if plain_start < i {
+                runs.push((t_chars[plain_start..i].iter().collect(), false));
+            }
+            runs.push((t_chars[i..i + qlen].iter().collect(), true));
+            i += qlen;
+            plain_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if plain_start < t_chars.len() {
+        runs.push((t_chars[plain_start..].iter().collect(), false));
+    }
+    if runs.is_empty() {
+        vec![(text.to_owned(), false)]
+    } else {
+        runs
+    }
 }
 
 fn url_encode_query(input: &str) -> String {
@@ -1111,6 +1187,12 @@ pub struct BrowserHost {
     pub annotation_editor: Entity<Editor>,
     pub find_editor: Entity<Editor>,
     pub omnibox_selected_idx: Option<usize>,
+    /// True ONLY after the user explicitly clicks the URL bar or presses `⌘L`.
+    pub omnibox_editing: bool,
+    /// True ONLY after the user actually types or presses Up/Down while editing the URL bar.
+    pub omnibox_user_typed: bool,
+    /// Window-space bounds of `#browser-omnibox` used to anchor the floating Grok Build popover.
+    pub omnibox_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub console_open: bool,
     pub console_tall: bool,
     pub devtools_height: f32,
@@ -1720,21 +1802,29 @@ impl BrowserHost {
             |wb, ed_ent, ev: &EditEvent, win, cx| match ev {
                 EditEvent::Submitted => {
                     let raw = ed_ent.read(cx).value().to_owned();
-                    let chosen = wb.browser.omnibox_selected_idx.and_then(|idx| {
-                        let list = compute_omnibox_suggestions(
-                            &raw,
-                            &wb.browser.recent_urls,
-                            &wb.browser.recent_titles,
-                            wb.ui_locale,
-                        );
-                        list.get(idx).map(|s| s.target_url.clone())
-                    });
+                    let chosen = if wb.browser.omnibox_editing && wb.browser.omnibox_user_typed {
+                        wb.browser.omnibox_selected_idx.and_then(|idx| {
+                            let list = compute_omnibox_suggestions(
+                                &raw,
+                                &wb.browser.recent_urls,
+                                &wb.browser.recent_titles,
+                                wb.ui_locale,
+                            );
+                            list.get(idx).map(|s| s.target_url.clone())
+                        })
+                    } else {
+                        None
+                    };
                     wb.browser.omnibox_selected_idx = None;
+                    wb.browser.omnibox_editing = false;
+                    wb.browser.omnibox_user_typed = false;
                     let target = chosen.unwrap_or(raw);
                     wb.navigate_active_browser(&target, win, cx);
                 }
                 EditEvent::Escape => {
                     wb.browser.omnibox_selected_idx = None;
+                    wb.browser.omnibox_editing = false;
+                    wb.browser.omnibox_user_typed = false;
                     let mut live_wv = None;
                     if let Some(tab) = wb.browser.active_tab() {
                         let cur = tab.url.clone();
@@ -1751,7 +1841,16 @@ impl BrowserHost {
                 }
                 EditEvent::Changed => {
                     let raw = ed_ent.read(cx).value().to_owned();
-                    wb.browser.omnibox_selected_idx = (!raw.trim().is_empty()).then_some(0);
+                    if wb.browser.omnibox_editing
+                        && wb.is_browser_address_effectively_focused(win, cx)
+                    {
+                        let has_query = !raw.trim().is_empty();
+                        wb.browser.omnibox_user_typed = has_query;
+                        wb.browser.omnibox_selected_idx = has_query.then_some(0);
+                    } else {
+                        wb.browser.omnibox_user_typed = false;
+                        wb.browser.omnibox_selected_idx = None;
+                    }
                     cx.notify();
                 }
                 EditEvent::Focused => {
@@ -1760,10 +1859,22 @@ impl BrowserHost {
                 }
                 EditEvent::Blurred => {
                     wb.browser.omnibox_selected_idx = None;
+                    wb.browser.omnibox_editing = false;
+                    wb.browser.omnibox_user_typed = false;
                     cx.notify();
                 }
                 EditEvent::Navigate(down) => {
+                    if !wb.browser.omnibox_editing {
+                        return;
+                    }
                     let raw = ed_ent.read(cx).value().to_owned();
+                    if raw.trim().is_empty() {
+                        wb.browser.omnibox_selected_idx = None;
+                        wb.browser.omnibox_user_typed = false;
+                        cx.notify();
+                        return;
+                    }
+                    wb.browser.omnibox_user_typed = true;
                     let list = compute_omnibox_suggestions(
                         &raw,
                         &wb.browser.recent_urls,
@@ -2016,6 +2127,9 @@ impl BrowserHost {
             annotation_editor,
             find_editor,
             omnibox_selected_idx: None,
+            omnibox_editing: false,
+            omnibox_user_typed: false,
+            omnibox_bounds: Rc::new(Cell::new(Bounds::default())),
             console_open: false,
             console_tall: false,
             devtools_height: 204.0,
@@ -2220,6 +2334,14 @@ impl BrowserHost {
             kantor_mem::release_free_memory_soon(Duration::from_millis(900));
         }
         evicted
+    }
+
+    pub fn favicon_for_url(&self, url: &str) -> Option<Arc<RenderImage>> {
+        let (domain_key, _) = parse_favicon_domain_and_host(url)?;
+        match self.favicons.get(&domain_key) {
+            Some(FaviconSlot::Ready { image, .. }) => Some(image.clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn insert_favicon(&mut self, domain_key: String, slot: FaviconSlot) {
@@ -3421,7 +3543,12 @@ impl KarWorkbench {
     /// stopping any active `<video>`/`<audio>` playback, WebSockets, or background timers.
     pub fn teardown_browser_on_dock_close(&mut self) {
         self.dismiss_browser_floating_popup();
-        self.browser.full_stage = false;
+        if self.right_surface == RightPaneSurface::Browser {
+            self.browser.full_stage = false;
+        }
+        self.browser.omnibox_editing = false;
+        self.browser.omnibox_user_typed = false;
+        self.browser.omnibox_selected_idx = None;
         self.browser.find_open = false;
         let retired = &mut self.browser.retired_images;
         for tab in &mut self.browser.tabs {
@@ -3627,6 +3754,41 @@ impl KarWorkbench {
         self.browser.address_editor.read(cx).focus.is_focused(window) && !webview_owns_responder
     }
 
+    pub fn is_browser_omnibox_dropdown_open(&self, window: &Window, cx: &App) -> bool {
+        if self.right_surface != RightPaneSurface::Browser || self.is_browser_video_fullscreen() {
+            return false;
+        }
+        let focused = self.is_browser_address_effectively_focused(window, cx);
+        let val = self.browser.address_editor.read(cx).value();
+        let trimmed = val.trim();
+        if !should_open_omnibox_dropdown(
+            self.browser.omnibox_editing,
+            focused,
+            self.browser.omnibox_user_typed,
+            trimmed,
+            1,
+        ) {
+            return false;
+        }
+        !compute_omnibox_suggestions(
+            trimmed,
+            &self.browser.recent_urls,
+            &self.browser.recent_titles,
+            self.ui_locale,
+        )
+        .is_empty()
+    }
+
+    pub fn dismiss_browser_omnibox_editing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.browser.omnibox_editing = false;
+        self.browser.omnibox_user_typed = false;
+        self.browser.omnibox_selected_idx = None;
+        if self.browser.address_editor.read(cx).focus.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn focus_browser_address_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.exit_browser_video_fullscreen(cx);
         let fallback_url = if let Some(tab) = self.browser.active_tab() {
@@ -3637,6 +3799,11 @@ impl KarWorkbench {
         } else {
             None
         };
+        // Temporarily keep `omnibox_editing = false` while pre-filling so `set_value`
+        // does not mark the URL as user-typed; the dropdown stays closed until the user types.
+        self.browser.omnibox_editing = false;
+        self.browser.omnibox_user_typed = false;
+        self.browser.omnibox_selected_idx = None;
         self.browser.address_editor.update(cx, |ed, cx| {
             if ed.value().trim().is_empty()
                 && let Some(u) = fallback_url
@@ -3646,6 +3813,8 @@ impl KarWorkbench {
             ed.focus(window, cx);
             ed.select_all(window, cx);
         });
+        self.browser.omnibox_editing = true;
+        self.browser.omnibox_user_typed = false;
         cx.notify();
     }
 
@@ -4104,9 +4273,11 @@ impl KarWorkbench {
             tab.webview = None;
         }
         self.browser.flush_retired_images(window);
+        self.browser.omnibox_editing = false;
+        self.browser.omnibox_user_typed = false;
+        self.browser.omnibox_selected_idx = None;
         self.browser.address_editor.update(cx, |ed, cx| {
             ed.set_value("", window, cx);
-            ed.focus(window, cx);
         });
         cx.notify();
     }
@@ -4236,6 +4407,9 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.browser.omnibox_editing = false;
+        self.browser.omnibox_user_typed = false;
+        self.browser.omnibox_selected_idx = None;
         self.browser.record_recent(&url);
         self.browser.ensure_favicon_loaded(&url, None);
         self.browser
@@ -4363,9 +4537,11 @@ impl KarWorkbench {
         self.browser.next_id += 1;
         self.browser.tabs.push(BrowserTab::new(id));
         self.browser.active_idx = self.browser.tabs.len() - 1;
+        self.browser.omnibox_editing = false;
+        self.browser.omnibox_user_typed = false;
+        self.browser.omnibox_selected_idx = None;
         self.browser.address_editor.update(cx, |ed, cx| {
             ed.set_value("", window, cx);
-            ed.focus(window, cx);
         });
         cx.notify();
     }
@@ -4405,6 +4581,9 @@ impl KarWorkbench {
         self.browser.evict_excess_tab_backings();
         self.browser.hibernate_excess_live_webviews(MAX_LIVE_WEBVIEWS);
         self.browser.flush_retired_images(window);
+        self.browser.omnibox_editing = false;
+        self.browser.omnibox_user_typed = false;
+        self.browser.omnibox_selected_idx = None;
         self.browser
             .address_editor
             .update(cx, |ed, cx| ed.set_value(url, window, cx));
@@ -7222,9 +7401,9 @@ impl KarWorkbench {
         let omnibox_bg = pro_mix_color(
             transparent_black(),
             if s.dark {
-                s.card.blend(white().opacity(0.05)).opacity(0.86)
+                s.card.blend(white().opacity(0.05))
             } else {
-                white().opacity(0.82)
+                rgb(0xffffff).into()
             },
             addr_focus_t,
         );
@@ -7233,7 +7412,11 @@ impl KarWorkbench {
             Hsla::from(rgb(0x3a96dd)).opacity(0.68),
             addr_focus_t,
         );
-        let omnibox_suggestions = if addr_focused {
+        let omnibox_suggestions = if self.browser.omnibox_editing
+            && addr_focused
+            && self.browser.omnibox_user_typed
+            && !addr_val.is_empty()
+        {
             compute_omnibox_suggestions(
                 &addr_val,
                 &self.browser.recent_urls,
@@ -7243,7 +7426,11 @@ impl KarWorkbench {
         } else {
             Vec::new()
         };
-        let inline_ghost = if addr_focused && !addr_val.is_empty() {
+        let inline_ghost = if self.browser.omnibox_editing
+            && addr_focused
+            && self.browser.omnibox_user_typed
+            && !addr_val.is_empty()
+        {
             omnibox_suggestions
                 .first()
                 .and_then(|s| s.inline_completion.clone())
@@ -7269,10 +7456,14 @@ impl KarWorkbench {
                         .child(pro_icon(ProIcon::Close, 10.5, s.muted))
                         .on_press(cx, move |wb, win, cx| {
                             wb.blur_active_browser_webview();
+                            wb.browser.omnibox_user_typed = false;
+                            wb.browser.omnibox_selected_idx = None;
                             clear_ent.update(cx, |ed, cx| {
                                 ed.set_value("", win, cx);
                                 ed.focus(win, cx);
                             });
+                            wb.browser.omnibox_editing = true;
+                            cx.notify();
                         }),
                 )
             })
@@ -7291,8 +7482,21 @@ impl KarWorkbench {
                 )
             });
 
+        let omnibox_bounds_sink = self.browser.omnibox_bounds.clone();
+        let omnibox_bounds_probe = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| {
+                omnibox_bounds_sink.set(bounds);
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let inline_ghost_for_tab = inline_ghost.clone();
+        let addr_val_for_tab = addr_val.clone();
         let omnibox = div()
             .id("browser-omnibox")
+            .relative()
             .flex_1()
             .min_w(px(if ultra_compact_toolbar { 72. } else { 116. }))
             .h(px(26.))
@@ -7305,10 +7509,29 @@ impl KarWorkbench {
             .items_center()
             .gap(px(5.))
             .cursor_text()
+            .capture_key_down(cx.listener(move |wb, ev: &KeyDownEvent, win, cx| {
+                if ev.keystroke.key == "tab"
+                    && !ev.keystroke.modifiers.shift
+                    && !ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                    && let Some(ref suffix) = inline_ghost_for_tab
+                {
+                    let completed = format!("{addr_val_for_tab}{suffix}");
+                    wb.browser.address_editor.update(cx, |ed, cx| {
+                        ed.set_value(completed, win, cx);
+                    });
+                    wb.browser.omnibox_editing = true;
+                    wb.browser.omnibox_user_typed = true;
+                    win.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |wb, _, win, cx| {
-                    if !addr_focused {
+                    if !addr_focused || !wb.browser.omnibox_editing {
                         wb.focus_browser_address_bar(win, cx);
                     } else {
                         wb.blur_active_browser_webview();
@@ -7316,6 +7539,7 @@ impl KarWorkbench {
                     cx.stop_propagation();
                 }),
             )
+            .child(omnibox_bounds_probe)
             .when(is_local_url && !addr_focused, |d| {
                 d.child(
                     div()
@@ -7381,7 +7605,11 @@ impl KarWorkbench {
                     .when(!addr_focused, |slot| {
                         // First click on an unfocused address bar cleanly reclaims AppKit
                         // `firstResponder` from `WKWebView`, focuses `address_editor`, selects the
-                        // entire URL (like Chrome/Safari), and stops root `track_focus` bubbling!
+                        // entire URL (like Grok Build / Safari), and stops root `track_focus` bubbling!
+                        let (scheme, host, tail) = split_url_for_grok_display(&active_url);
+                        let scheme_s = scheme.to_owned();
+                        let host_s = host.to_owned();
+                        let tail_s = tail.to_owned();
                         slot.child(
                             div()
                                 .id("browser-omnibox-focus-catcher")
@@ -7403,10 +7631,36 @@ impl KarWorkbench {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
                                             .text_size(s.font_size(FS_CONTROL))
-                                            .text_color(s.ink)
-                                            .child(pretty_url_display(&active_url)),
+                                            .when(!scheme_s.is_empty(), |r| {
+                                                r.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .whitespace_nowrap()
+                                                        .text_color(s.muted.opacity(0.55))
+                                                        .child(scheme_s),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .whitespace_nowrap()
+                                                    .text_color(s.ink)
+                                                    .child(host_s),
+                                            )
+                                            .when(!tail_s.is_empty(), |r| {
+                                                r.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_color(s.muted)
+                                                        .child(tail_s),
+                                                )
+                                            }),
                                     )
                                 }),
                         )
@@ -7681,98 +7935,8 @@ impl KarWorkbench {
                 )
             });
 
-        // ── 2b. Grok Build-Style Omnibox Autocomplete Listbox ─────────────────
-        let omnibox_sel = self.browser.omnibox_selected_idx;
-        let omnibox_drawer: AnyElement = if addr_focused && !omnibox_suggestions.is_empty() {
-            let mut list = div()
-                .id("browser-omnibox-suggestions")
-                .flex_none()
-                .w_full()
-                .px(px(10.))
-                .py(px(5.))
-                .border_b_1()
-                .border_color(s.line_soft)
-                .bg(if s.dark {
-                    s.card.blend(white().opacity(0.03)).opacity(0.92)
-                } else {
-                    white().opacity(0.94)
-                })
-                .flex()
-                .flex_col()
-                .gap(px(2.));
-            for (idx, sug) in omnibox_suggestions.into_iter().enumerate() {
-                let selected = omnibox_sel == Some(idx);
-                let target_url = sug.target_url.clone();
-                let icon = match sug.kind {
-                    OmniboxSuggestionKind::History => ProIcon::Clock,
-                    OmniboxSuggestionKind::LocalDev => ProIcon::Terminal,
-                    OmniboxSuggestionKind::Domain | OmniboxSuggestionKind::DirectUrl => {
-                        ProIcon::Globe
-                    }
-                    OmniboxSuggestionKind::Search => ProIcon::Search,
-                };
-                list = list.child(
-                    div()
-                        .id(("omnibox-sug-row", idx))
-                        .h(px(28.))
-                        .px(px(8.))
-                        .rounded(px(R_SM))
-                        .bg(if selected { s.active } else { transparent_black() })
-                        .hover(|h| h.bg(s.hover))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |wb, _, win, cx| {
-                                wb.browser.omnibox_selected_idx = None;
-                                wb.navigate_active_browser(&target_url, win, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(pro_icon(
-                            icon,
-                            12.5,
-                            if selected { s.ink } else { s.muted },
-                        ))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(s.font_size(FS_CONTROL))
-                                .font_weight(if selected {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(s.ink)
-                                .child(sug.title),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(s.font_size(FS_META))
-                                .text_color(s.faint)
-                                .child(sug.subtitle),
-                        )
-                        .when(selected, |r| {
-                            r.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(s.font_size(FS_TAG))
-                                    .text_color(s.faint)
-                                    .child("↵"),
-                            )
-                        }),
-                );
-            }
-            list.into_any_element()
-        } else {
-            div().into_any_element()
-        };
+        // Note: Omnibox autocomplete now floats over the page as a Grok Build elevated popover
+        // mounted at root (`render_browser_omnibox_popover`) with zero layout shift.
 
         // ── 2c. In-Page Find Bar (`⌘F`, smooth spring disclosure) ──────────────
         let show_find_bar = self.browser.find_open && has_live_page;
@@ -8548,13 +8712,290 @@ impl KarWorkbench {
             .overflow_hidden()
             .child(subtab_strip)
             .child(toolbar)
-            .child(omnibox_drawer)
             .child(find_bar_fold)
             .child(error_strip_fold)
             .child(loading_bar)
             .child(stage_area)
             .when_some(console_drawer, |d, drawer| d.child(drawer))
             .into_any_element()
+    }
+
+    /// Floating Grok Build-parity omnibox autocomplete popover anchored directly below
+    /// `#browser-omnibox`. Never shifts webpage layout and NEVER opens until the user
+    /// explicitly clicks the URL bar (or presses `⌘L`) and types a non-empty query.
+    pub(crate) fn render_browser_omnibox_popover(
+        &self,
+        s: &StudioPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.right_surface != RightPaneSurface::Browser
+            || self.main_stage_view != MainStageView::Conversation
+            || self.layout_mode == WorkspaceLayoutMode::ChatFocus
+            || self.is_browser_video_fullscreen()
+        {
+            return None;
+        }
+        let focused = self.is_browser_address_effectively_focused(window, cx);
+        let addr_val = self.browser.address_editor.read(cx).value().trim().to_owned();
+        if !should_open_omnibox_dropdown(
+            self.browser.omnibox_editing,
+            focused,
+            self.browser.omnibox_user_typed,
+            &addr_val,
+            1,
+        ) {
+            return None;
+        }
+        let loc = self.ui_locale;
+        let suggestions = compute_omnibox_suggestions(
+            &addr_val,
+            &self.browser.recent_urls,
+            &self.browser.recent_titles,
+            loc,
+        );
+        if suggestions.is_empty() {
+            return None;
+        }
+
+        let b = self.browser.omnibox_bounds.get();
+        let vp = window.viewport_size();
+        let win_w = f32::from(vp.width);
+        let win_h = f32::from(vp.height);
+        let pop_w = if f32::from(b.size.width) > 40. {
+            (f32::from(b.size.width) + 16.).clamp(300., 540.).min((win_w - 16.).max(220.))
+        } else {
+            420.0f32.min((win_w - 16.).max(220.))
+        };
+        let pop_left = if f32::from(b.size.width) > 40. {
+            (f32::from(b.origin.x) - 8.).clamp(8., (win_w - pop_w - 8.).max(8.))
+        } else {
+            ((win_w - pop_w) * 0.5).max(8.)
+        };
+        let pop_top = if f32::from(b.size.height) > 4. {
+            (f32::from(b.origin.y) + f32::from(b.size.height) + 6.)
+                .clamp(44., (win_h - 140.).max(44.))
+        } else {
+            88.
+        };
+
+        let pop_bg: Hsla = if s.dark {
+            rgb(0x222226).into()
+        } else {
+            rgb(0xffffff).into()
+        };
+        let pop_border = if s.dark {
+            white().opacity(0.11)
+        } else {
+            black().opacity(0.10)
+        };
+        let row_sel_bg = if s.dark {
+            white().opacity(0.085)
+        } else {
+            black().opacity(0.055)
+        };
+        let row_hover_bg = if s.dark {
+            white().opacity(0.05)
+        } else {
+            black().opacity(0.035)
+        };
+        let plate_bg = if s.dark {
+            white().opacity(0.06)
+        } else {
+            black().opacity(0.045)
+        };
+        let pop_shadow = vec![
+            BoxShadow {
+                color: black().opacity(if s.dark { 0.46 } else { 0.16 }),
+                offset: point(px(0.), px(6.)),
+                blur_radius: px(20.),
+                spread_radius: px(-2.),
+                inset: false,
+            },
+            BoxShadow {
+                color: black().opacity(if s.dark { 0.28 } else { 0.06 }),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(6.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+        ];
+
+        let sel_idx = self.browser.omnibox_selected_idx;
+        let query_ref = addr_val.clone();
+        let mut list = div()
+            .id("browser-omnibox-suggestions")
+            .absolute()
+            .left(px(pop_left))
+            .top(px(pop_top))
+            .w(px(pop_w))
+            .max_h(px(320.))
+            .p(px(4.))
+            .rounded(px(10.))
+            .bg(pop_bg)
+            .border_1()
+            .border_color(pop_border)
+            .shadow(pop_shadow)
+            .occlude()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(1.));
+
+        for (idx, sug) in suggestions.into_iter().enumerate() {
+            let selected = sel_idx == Some(idx);
+            let target_url = sug.target_url.clone();
+            let is_search = sug.kind == OmniboxSuggestionKind::Search;
+            let is_local = sug.kind == OmniboxSuggestionKind::LocalDev;
+
+            if is_search && idx > 0 {
+                list = list.child(div().h(px(1.)).mx(px(6.)).my(px(3.)).bg(s.line_soft));
+            }
+
+            let icon_el: AnyElement = if is_search {
+                pro_icon(ProIcon::Search, 12.5, if selected { s.ink } else { s.muted })
+            } else if is_local {
+                pro_icon(ProIcon::Terminal, 12.5, s.pro.green)
+            } else {
+                render_site_favicon(&sug.target_url, &self.browser.favicons, 15., s)
+            };
+
+            let icon_plate = div()
+                .size(px(22.))
+                .flex_none()
+                .rounded(px(6.))
+                .bg(plate_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_el);
+
+            let row_content: AnyElement = if is_search {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .overflow_hidden()
+                    .text_size(s.font_size(13.))
+                    .line_height(px(18.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(s.muted)
+                            .child(loc.pick("搜索", "Search for")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(s.ink)
+                            .child(sug.title),
+                    )
+                    .into_any_element()
+            } else {
+                let title_runs = split_highlight_runs(&sug.title, &query_ref);
+                let url_runs = split_highlight_runs(&sug.subtitle, &query_ref);
+                let title_line = div()
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .text_size(s.font_size(13.))
+                    .line_height(px(18.))
+                    .children(title_runs.into_iter().map(|(seg, matched)| {
+                        div()
+                            .whitespace_nowrap()
+                            .font_weight(if matched {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if matched { s.ink } else { s.text })
+                            .child(seg)
+                    }));
+                let url_line = div()
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .text_size(s.font_size(11.5))
+                    .line_height(px(15.))
+                    .children(url_runs.into_iter().map(|(seg, matched)| {
+                        div()
+                            .whitespace_nowrap()
+                            .font_weight(if matched {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if matched {
+                                s.ink.opacity(0.84)
+                            } else {
+                                s.muted
+                            })
+                            .child(seg)
+                    }));
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(title_line)
+                    .child(url_line)
+                    .into_any_element()
+            };
+
+            list = list.child(
+                div()
+                    .id(("omnibox-sug-row", idx))
+                    .px(px(8.))
+                    .py(px(if is_search { 7. } else { 6. }))
+                    .rounded(px(6.))
+                    .bg(if selected {
+                        row_sel_bg
+                    } else {
+                        transparent_black()
+                    })
+                    .hover(move |h| h.bg(row_hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |wb, _, win, cx| {
+                            wb.browser.omnibox_selected_idx = None;
+                            wb.browser.omnibox_editing = false;
+                            wb.browser.omnibox_user_typed = false;
+                            wb.navigate_active_browser(&target_url, win, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(icon_plate)
+                    .child(row_content)
+                    .when(selected, |r| {
+                        r.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(plate_bg)
+                                .text_size(s.font_size(10.5))
+                                .text_color(s.muted)
+                                .child("↵"),
+                        )
+                    }),
+            );
+        }
+
+        Some(deferred(list).with_priority(7).into_any_element())
     }
 
     fn render_browser_start_page(
@@ -9764,5 +10205,44 @@ mod tests {
         let hist = compute_omnibox_suggestions("copilot", &recent, &titles, UiLocale::Zh);
         assert!(hist.iter().any(|s| s.kind == OmniboxSuggestionKind::History
             && s.target_url.contains("copilot-plugins")));
+    }
+
+    #[test]
+    fn grok_build_omnibox_popover_trigger_url_formatting_and_highlight_runs() {
+        use super::{
+            should_open_omnibox_dropdown, split_highlight_runs, split_url_for_grok_display,
+        };
+
+        // Never opens by default when URL bar wasn't clicked or before the user types
+        assert!(!should_open_omnibox_dropdown(false, false, false, "git", 3));
+        assert!(!should_open_omnibox_dropdown(false, true, true, "git", 3));
+        assert!(!should_open_omnibox_dropdown(true, true, false, "https://github.com", 3));
+        assert!(!should_open_omnibox_dropdown(true, true, true, "   ", 3));
+        assert!(!should_open_omnibox_dropdown(true, true, true, "git", 0));
+        assert!(should_open_omnibox_dropdown(true, true, true, "git", 2));
+
+        // Unfocused URL display keeps scheme dimmed, host crisp, path dimmed
+        assert_eq!(
+            split_url_for_grok_display("https://github.com/kense-labs/kwork?tab=code"),
+            ("https://", "github.com", "/kense-labs/kwork?tab=code")
+        );
+        assert_eq!(
+            split_url_for_grok_display("https://youtube.com/"),
+            ("https://", "youtube.com", "")
+        );
+        assert_eq!(
+            split_url_for_grok_display("http://localhost:5173/dashboard"),
+            ("http://", "localhost:5173", "/dashboard")
+        );
+
+        // Case-insensitive UTF-8 safe substring highlighting
+        assert_eq!(
+            split_highlight_runs("GitHub Copilot Plugins", "git"),
+            vec![("Git".to_owned(), true), ("Hub Copilot Plugins".to_owned(), false)]
+        );
+        assert_eq!(
+            split_highlight_runs("必应搜索 Bing", "bing"),
+            vec![("必应搜索 ".to_owned(), false), ("Bing".to_owned(), true)]
+        );
     }
 }

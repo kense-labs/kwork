@@ -15,6 +15,8 @@ use serde_json::Value;
 use crate::remote_link::now_epoch_ms;
 
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
+pub const KWORK_GITHUB_REPO: &str = "kense-labs/kwork";
+pub const KWORK_GITHUB_REPO_URL: &str = "https://github.com/kense-labs/kwork";
 pub const GITHUB_TOKEN_CREATE_URL: &str =
     "https://github.com/settings/tokens/new?scopes=read:user,user:email,repo&description=Kwork+Desktop";
 pub const GITHUB_DEVICE_URL: &str = "https://github.com/login/device";
@@ -22,9 +24,20 @@ pub const GITHUB_DEVICE_URL: &str = "https://github.com/login/device";
 const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 
 const SVG_GITHUB_MARK: &str = r#"<path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>"#;
+const SVG_STAR_OUTLINE: &str = r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.34L12 17.34 6.3 20.33l1.09-6.34-4.61-4.49 6.37-.93L12 2.8z"/>"#;
+const SVG_STAR_FILLED: &str = r#"<path fill="currentColor" d="M12 2.5l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.39 6.16 20.46l1.11-6.5-4.72-4.6 6.53-.95L12 2.5z"/>"#;
 
 pub fn render_github_mark_icon(side: f32, color: gpui::Hsla) -> gpui::AnyElement {
     pro_symbol("0 0 24 24", SVG_GITHUB_MARK, side, color)
+}
+
+pub fn render_star_icon(side: f32, filled: bool, color: gpui::Hsla) -> gpui::AnyElement {
+    pro_symbol(
+        "0 0 24 24",
+        if filled { SVG_STAR_FILLED } else { SVG_STAR_OUTLINE },
+        side,
+        color,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,6 +418,64 @@ pub async fn fetch_github_profile_from_api(
     Ok(profile)
 }
 
+/// Read-only check whether the authenticated GitHub user has starred `repo` (`owner/name`).
+pub async fn check_repo_starred(api_base: &str, token: &str, repo: &str) -> Option<bool> {
+    let clean_token = token.trim();
+    if clean_token.is_empty() || !repo.contains('/') {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("Kwork-Desktop/0.1")
+        .build()
+        .ok()?;
+    let base = api_base.trim_end_matches('/');
+    let resp = client
+        .get(format!("{base}/user/starred/{repo}"))
+        .header("Authorization", format!("Bearer {clean_token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .ok()?;
+    match resp.status() {
+        reqwest::StatusCode::NO_CONTENT => Some(true),
+        reqwest::StatusCode::NOT_FOUND => Some(false),
+        _ => None,
+    }
+}
+
+/// Explicitly star `repo` (`owner/name`) ONLY when directly triggered by a user click.
+pub async fn star_repo_with_user_consent(api_base: &str, token: &str, repo: &str) -> Result<()> {
+    let clean_token = token.trim();
+    if clean_token.is_empty() {
+        bail!("未找到有效的 GitHub 登录凭证");
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent("Kwork-Desktop/0.1")
+        .build()
+        .context("创建 HTTP 客户端失败")?;
+    let base = api_base.trim_end_matches('/');
+    let resp = client
+        .put(format!("{base}/user/starred/{repo}"))
+        .header("Authorization", format!("Bearer {clean_token}"))
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("Content-Length", "0")
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("无法连接 GitHub 服务：{}", e.without_url()))?;
+    match resp.status() {
+        reqwest::StatusCode::NO_CONTENT | reqwest::StatusCode::OK => Ok(()),
+        reqwest::StatusCode::UNAUTHORIZED => bail!("GitHub 凭证已过期，请重新登录"),
+        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND => {
+            bail!("当前令牌缺少 public_repo 权限，已为你打开 Kwork GitHub 页面")
+        }
+        other => bail!("GitHub 返回异常状态 ({})", other.as_u16()),
+    }
+}
+
 /// Download a GitHub user avatar over HTTPS and return validated GPUI image bytes.
 pub async fn fetch_avatar_bytes(url: &str) -> Option<CachedAvatarPayload> {
     let clean = url.trim();
@@ -574,6 +645,74 @@ Press Enter to open https://github.com/login/device in your browser... ";
             !msg.contains("bad-secret-tok"),
             "error must never leak raw token"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_user_consented_star_and_readonly_check_work() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let starred = Arc::new(AtomicBool::new(false));
+        let starred_get = starred.clone();
+        let starred_put = starred.clone();
+
+        let app = Router::new().route(
+            "/user/starred/kense-labs/kwork",
+            get(move |headers: HeaderMap| {
+                let st = starred_get.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer ok-tok" {
+                        return StatusCode::UNAUTHORIZED;
+                    }
+                    if st.load(Ordering::SeqCst) {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                }
+            })
+            .put(move |headers: HeaderMap| {
+                let st = starred_put.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer ok-tok" {
+                        st.store(true, Ordering::SeqCst);
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        // Read-only check starts unstarred and NEVER mutates state
+        assert_eq!(check_repo_starred(&base, "ok-tok", KWORK_GITHUB_REPO).await, Some(false));
+        assert!(!starred.load(Ordering::SeqCst));
+
+        // Missing scope fails gracefully
+        assert!(star_repo_with_user_consent(&base, "readonly-tok", KWORK_GITHUB_REPO).await.is_err());
+        assert!(!starred.load(Ordering::SeqCst));
+
+        // Explicit user click stars repo
+        star_repo_with_user_consent(&base, "ok-tok", KWORK_GITHUB_REPO)
+            .await
+            .expect("explicit star succeeds");
+        assert_eq!(check_repo_starred(&base, "ok-tok", KWORK_GITHUB_REPO).await, Some(true));
 
         server.abort();
     }

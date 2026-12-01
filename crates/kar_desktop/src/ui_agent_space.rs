@@ -3,7 +3,11 @@
 //! `SelectionStrip`) and KUI Pro screen craft (`kanban.rs`, `agent_inbox_board.rs`,
 //! `agent_skills.rs`, `settings_members.rs`).
 
-use std::time::Instant;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Instant,
+};
 
 use gpui::{prelude::*, *};
 use kui::{
@@ -54,6 +58,38 @@ const SVG_STATUS_ATTENTION: &str = r#"<path d="M7 2.2 12.4 11.4H1.6Z" fill="curr
 const SVG_MARK_DONE: &str = r#"<path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>"#;
 const SVG_SUB_DONE: &str = r##"<circle cx="8" cy="8" r="7" fill="currentColor"></circle><path d="M4.8 8.2l2.1 2.1 4.3-4.6" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"></path>"##;
 const SVG_COMMENT_BUBBLE: &str = r#"<path d="M21.5 12C21.5 17.2467 17.2467 21.5 12 21.5C10.3719 21.5 8.8394 21.0904 7.5 20.3687C5.63177 19.362 4.37462 20.2979 3.26592 20.4658C3.09774 20.4913 2.93024 20.4302 2.80997 20.31C2.62741 20.1274 2.59266 19.8451 2.6935 19.6074C3.12865 18.5818 3.5282 16.6382 2.98341 15C2.6698 14.057 2.5 13.0483 2.5 12C2.5 6.75329 6.75329 2.5 12 2.5C17.2467 2.5 21.5 6.75329 21.5 12Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.9"></path><path d="M12.1257 12H12.0007M8.125 12H8M16.125 12H16" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2"></path>"#;
+const SVG_QR_CODE: &str = r#"<rect x="3" y="3" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="5.5" y="5.5" width="2" height="2" rx="0.45" fill="currentColor"/><rect x="14" y="3" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="16.5" y="5.5" width="2" height="2" rx="0.45" fill="currentColor"/><rect x="3" y="14" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="5.5" y="16.5" width="2" height="2" rx="0.45" fill="currentColor"/><rect x="14" y="14" width="2.2" height="2.2" rx="0.5" fill="currentColor"/><rect x="18.8" y="14" width="2.2" height="2.2" rx="0.5" fill="currentColor"/><rect x="16.4" y="16.4" width="2.2" height="2.2" rx="0.5" fill="currentColor"/><rect x="14" y="18.8" width="2.2" height="2.2" rx="0.5" fill="currentColor"/><rect x="18.8" y="18.8" width="2.2" height="2.2" rx="0.5" fill="currentColor"/>"#;
+
+pub(crate) const KANBAN_DRAG_THRESHOLD_PX: f32 = 5.0;
+
+pub(crate) fn kanban_drag_exceeded_threshold(
+    start: Point<Pixels>,
+    current: Point<Pixels>,
+) -> bool {
+    let dx = f32::from(current.x) - f32::from(start.x);
+    let dy = f32::from(current.y) - f32::from(start.y);
+    (dx * dx + dy * dy) >= KANBAN_DRAG_THRESHOLD_PX * KANBAN_DRAG_THRESHOLD_PX
+}
+
+pub(crate) fn hit_test_kanban_lane(
+    pos: Point<Pixels>,
+    rects: &[(FocusLane, Bounds<Pixels>)],
+) -> Option<FocusLane> {
+    rects
+        .iter()
+        .find(|(_, bounds)| bounds.contains(&pos))
+        .map(|(lane, _)| *lane)
+}
+
+pub(crate) fn hit_test_kanban_column(
+    pos: Point<Pixels>,
+    rects: &[(IssueColumn, Bounds<Pixels>)],
+) -> Option<IssueColumn> {
+    rects
+        .iter()
+        .find(|(_, bounds)| bounds.contains(&pos))
+        .map(|(col, _)| *col)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AgentSpaceSubView {
@@ -87,7 +123,16 @@ pub struct AgentSpaceUiState {
     pub review_feedback_editor: Entity<Editor>,
     pub inspector_advanced_open: bool,
     pub dragging_issue_id: Option<Uuid>,
+    pub drag_start_pos: Option<Point<Pixels>>,
+    pub drag_cursor_pos: Option<Point<Pixels>>,
+    pub drag_grab_offset: Point<Pixels>,
+    pub drag_card_w: f32,
+    pub drag_active: bool,
     pub drag_target_lane: Option<FocusLane>,
+    pub drag_target_col: Option<IssueColumn>,
+    pub suppress_next_card_click: bool,
+    pub lane_bounds: Rc<RefCell<Vec<(FocusLane, Bounds<Pixels>)>>>,
+    pub col_bounds: Rc<RefCell<Vec<(IssueColumn, Bounds<Pixels>)>>>,
     pub expanded_agent_id: Option<String>,
     pub infra_advanced_open: bool,
     pub boot_instant: Instant,
@@ -244,7 +289,16 @@ impl AgentSpaceUiState {
             review_feedback_editor,
             inspector_advanced_open: false,
             dragging_issue_id: None,
+            drag_start_pos: None,
+            drag_cursor_pos: None,
+            drag_grab_offset: point(px(124.), px(28.)),
+            drag_card_w: 256.,
+            drag_active: false,
             drag_target_lane: None,
+            drag_target_col: None,
+            suppress_next_card_click: false,
+            lane_bounds: Rc::new(RefCell::new(Vec::new())),
+            col_bounds: Rc::new(RefCell::new(Vec::new())),
             expanded_agent_id: None,
             infra_advanced_open: false,
             boot_instant: Instant::now(),
@@ -747,6 +801,333 @@ impl KarWorkbench {
         }
     }
 
+    pub(crate) fn move_issue_to_column(
+        &mut self,
+        issue_id: Uuid,
+        column: IssueColumn,
+        cx: &mut Context<Self>,
+    ) {
+        let actor = self.agent_space.owner_name();
+        let done_summary = (column == IssueColumn::Done)
+            .then(|| {
+                self.agent_space
+                    .issues
+                    .iter()
+                    .find(|i| i.id == issue_id)
+                    .map(|i| format!("[已完成] {} · {} 已由 {} 确认通过。", i.key, i.title, actor))
+            })
+            .flatten();
+        let should_dispatch = column == IssueColumn::InProgress
+            && self.agent_space.issues.iter().any(|i| {
+                i.id == issue_id
+                    && matches!(
+                        i.assignee,
+                        IssueAssignee::Agent { .. } | IssueAssignee::Squad { .. }
+                    )
+            });
+        match self.agent_space.move_issue(issue_id, column, &actor) {
+            Ok(woken) => {
+                self.persist_and_sync_agent_space();
+                if let Some(msg) = done_summary {
+                    self.notify_enabled_channels(msg, false, false, true);
+                }
+                if should_dispatch {
+                    self.dispatch_agent_space_issue(issue_id, cx);
+                }
+                for wid in woken {
+                    self.dispatch_agent_space_issue(wid, cx);
+                }
+                cx.notify();
+            }
+            Err(err) => self.notify_warning(err.to_string(), cx),
+        }
+    }
+
+    pub(crate) fn update_kanban_drag(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag_id) = self.agent_space_ui.dragging_issue_id else {
+            return;
+        };
+        self.agent_space_ui.drag_cursor_pos = Some(pos);
+        if !self.agent_space_ui.drag_active {
+            let Some(start) = self.agent_space_ui.drag_start_pos else {
+                return;
+            };
+            if !kanban_drag_exceeded_threshold(start, pos) {
+                return;
+            }
+            self.agent_space_ui.drag_active = true;
+            self.agent_space_ui.suppress_next_card_click = true;
+        }
+        let source_col = self
+            .agent_space
+            .issues
+            .iter()
+            .find(|i| i.id == drag_id)
+            .map(|i| i.column);
+        match self.agent_space_ui.board_mode {
+            BoardPresentation::Focus4 => {
+                let hovered = hit_test_kanban_lane(pos, &self.agent_space_ui.lane_bounds.borrow());
+                let source_lane = source_col.map(|c| c.focus_lane());
+                self.agent_space_ui.drag_target_lane =
+                    hovered.filter(|lane| Some(*lane) != source_lane);
+                self.agent_space_ui.drag_target_col = None;
+            }
+            BoardPresentation::Kanban6 => {
+                let hovered = hit_test_kanban_column(pos, &self.agent_space_ui.col_bounds.borrow());
+                self.agent_space_ui.drag_target_col = hovered.filter(|col| Some(*col) != source_col);
+                self.agent_space_ui.drag_target_lane = None;
+            }
+            BoardPresentation::List => {
+                self.agent_space_ui.drag_target_lane = None;
+                self.agent_space_ui.drag_target_col = None;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_kanban_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.agent_space_ui.dragging_issue_id.is_none() {
+            return false;
+        }
+        self.agent_space_ui.dragging_issue_id = None;
+        self.agent_space_ui.drag_start_pos = None;
+        self.agent_space_ui.drag_cursor_pos = None;
+        self.agent_space_ui.drag_active = false;
+        self.agent_space_ui.drag_target_lane = None;
+        self.agent_space_ui.drag_target_col = None;
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn finish_kanban_drag(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag_id) = self.agent_space_ui.dragging_issue_id else {
+            return;
+        };
+        if self.agent_space_ui.drag_active {
+            self.update_kanban_drag(pos, cx);
+        }
+        let was_active = self.agent_space_ui.drag_active;
+        let target_lane = self.agent_space_ui.drag_target_lane.take();
+        let target_col = self.agent_space_ui.drag_target_col.take();
+        self.agent_space_ui.dragging_issue_id = None;
+        self.agent_space_ui.drag_start_pos = None;
+        self.agent_space_ui.drag_cursor_pos = None;
+        self.agent_space_ui.drag_active = false;
+        if was_active {
+            self.agent_space_ui.suppress_next_card_click = true;
+            if let Some(lane) = target_lane {
+                self.move_issue_to_lane(drag_id, lane, cx);
+            } else if let Some(col) = target_col {
+                self.move_issue_to_column(drag_id, col, cx);
+            } else {
+                cx.notify();
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn capture_kanban_drag(&self, cx: &mut Context<Self>) -> AnyElement {
+        let moved = cx.listener(|wb, ev: &MouseMoveEvent, _, cx| {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                wb.update_kanban_drag(ev.position, cx);
+            } else {
+                wb.cancel_kanban_drag(cx);
+            }
+        });
+        let up = cx.listener(|wb, ev: &MouseUpEvent, _, cx| {
+            wb.finish_kanban_drag(ev.position, cx);
+        });
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                    if phase.capture() {
+                        moved(e, w, cx);
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                    if phase.capture() && e.button == MouseButton::Left {
+                        up(e, w, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size(px(0.))
+        .into_any_element()
+    }
+
+    pub(crate) fn render_kanban_drag_overlay(
+        &self,
+        s: &StudioPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.agent_space_ui.drag_active
+            || self.main_stage_view != crate::workbench::MainStageView::AgentSpace
+            || self.agent_space_ui.sub_view != AgentSpaceSubView::Board
+        {
+            return None;
+        }
+        let drag_id = self.agent_space_ui.dragging_issue_id?;
+        let cursor = self.agent_space_ui.drag_cursor_pos?;
+        let issue = self.agent_space.issues.iter().find(|i| i.id == drag_id)?;
+        let loc = self.ui_locale;
+        let zh = loc == UiLocale::Zh;
+        let vp = window.viewport_size();
+        let card_w = self.agent_space_ui.drag_card_w.clamp(224., 320.);
+        let grab_x = f32::from(self.agent_space_ui.drag_grab_offset.x).clamp(24., card_w - 24.);
+        let grab_y = f32::from(self.agent_space_ui.drag_grab_offset.y).clamp(16., 76.);
+        let left = (f32::from(cursor.x) - grab_x).clamp(8., (f32::from(vp.width) - card_w - 8.).max(8.));
+        let top = (f32::from(cursor.y) - grab_y).clamp(8., (f32::from(vp.height) - 118.).max(8.));
+        let target_label = self
+            .agent_space_ui
+            .drag_target_lane
+            .map(|l| l.label(zh))
+            .or_else(|| self.agent_space_ui.drag_target_col.map(|c| c.label(zh)));
+        let assignee_name = self.friendly_assignee_label(&issue.assignee, zh);
+        let is_running = issue.column == IssueColumn::InProgress;
+        let is_human = matches!(issue.assignee, IssueAssignee::Human { .. });
+        let elapsed_ms = self.agent_space_ui.boot_instant.elapsed().as_secs_f32() * 1000.;
+        let preview = issue
+            .last_output_summary
+            .as_deref()
+            .or_else(|| (!issue.description.is_empty()).then_some(issue.description.as_str()))
+            .map(|t| t.replace('\n', " "));
+
+        let card_bg: Hsla = if s.dark {
+            rgb(0x27272c).into()
+        } else {
+            rgb(0xffffff).into()
+        };
+        let card_border = if target_label.is_some() {
+            s.pro.accent_info.opacity(if s.dark { 0.78 } else { 0.68 })
+        } else {
+            s.line_strong
+        };
+        let lift_shadow = vec![
+            BoxShadow {
+                color: black().opacity(if s.dark { 0.46 } else { 0.18 }),
+                offset: point(px(0.), px(14.)),
+                blur_radius: px(32.),
+                spread_radius: px(-2.),
+                inset: false,
+            },
+            BoxShadow {
+                color: black().opacity(if s.dark { 0.28 } else { 0.08 }),
+                offset: point(px(0.), px(3.)),
+                blur_radius: px(10.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+        ];
+
+        let ghost = div()
+            .id("space-kanban-drag-ghost")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(card_w))
+            .pt(px(11.))
+            .pb(px(10.))
+            .px(px(13.))
+            .rounded(px(12.))
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .shadow(lift_shadow)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .min_h(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.render_assignee_avatar(
+                        &issue.assignee,
+                        16.,
+                        is_running && !is_human,
+                        elapsed_ms,
+                        s,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(s.font_size(FS_CONTROL))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(s.ink)
+                            .child(issue.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(mono_font(cx))
+                            .text_size(s.font_size(FS_TAG))
+                            .text_color(s.faint)
+                            .child(issue.key.clone()),
+                    ),
+            )
+            .when_some(preview, |card, text| {
+                card.child(
+                    div()
+                        .ml(px(24.))
+                        .truncate()
+                        .text_size(s.font_size(FS_META))
+                        .text_color(s.muted)
+                        .child(text),
+                )
+            })
+            .child(
+                div()
+                    .ml(px(24.))
+                    .pt(px(2.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(s.font_size(FS_TAG))
+                            .text_color(s.faint)
+                            .child(assignee_name),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(R_PILL))
+                            .bg(if target_label.is_some() {
+                                s.pro.accent_info.opacity(if s.dark { 0.22 } else { 0.13 })
+                            } else {
+                                s.tray
+                            })
+                            .text_size(s.font_size(FS_TAG))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if target_label.is_some() {
+                                s.pro.accent_info
+                            } else {
+                                s.muted
+                            })
+                            .child(match target_label {
+                                Some(lbl) => format!("→ {lbl}"),
+                                None => loc.pick("拖至目标列", "Drop in column").to_owned(),
+                            }),
+                    ),
+            );
+
+        Some(deferred(ghost).with_priority(6).into_any_element())
+    }
+
     pub(crate) fn start_or_dispatch_space_issue(&mut self, issue_id: Uuid, cx: &mut Context<Self>) {
         let zh = self.ui_locale == UiLocale::Zh;
         let assignee = self
@@ -1174,29 +1555,67 @@ impl KarWorkbench {
                         cx.notify();
                     }),
             )
-            .child(
-                soft_button_sm(
-                    "space-invite-shortcut",
-                    if sharing_online {
-                        loc.pick("协作在线", "Live")
-                    } else {
-                        loc.pick("扫码协作", "Share")
-                    },
-                    &s,
-                )
-                .child(
-                    div()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(if sharing_online { s.pro.green } else { s.faint }),
-                )
-                .on_press(cx, |wb, _, cx| {
-                    wb.agent_space_ui.sub_view = AgentSpaceSubView::TeamChannels;
-                    wb.bridge
-                        .send(KarCommand::RemoteInfra(RemoteInfraAction::RefreshAll));
-                    cx.notify();
-                }),
-            )
+            .child({
+                let pill_bg: Hsla = if sharing_online {
+                    s.pro.green_soft
+                } else if s.dark {
+                    hsla(0., 0., 1., 0.055)
+                } else {
+                    rgb(0xffffff).into()
+                };
+                let pill_hover = if sharing_online {
+                    s.pro.green_soft.blend(s.pro.green.opacity(0.10))
+                } else if s.dark {
+                    hsla(0., 0., 1., 0.10)
+                } else {
+                    s.hover
+                };
+                let pill_border = if sharing_online {
+                    s.pro.green.opacity(if s.dark { 0.42 } else { 0.34 })
+                } else {
+                    s.line
+                };
+                let pill_border_hover = if sharing_online {
+                    s.pro.green.opacity(if s.dark { 0.56 } else { 0.48 })
+                } else {
+                    s.line_strong
+                };
+                let pill_fg = if sharing_online { s.pro.green_ink } else { s.ink };
+                Tactile::ghost("space-invite-shortcut", &s)
+                    .h(px(28.))
+                    .px(px(11.))
+                    .radius(999.)
+                    .gap(px(6.))
+                    .fills(pill_bg, pill_hover)
+                    .outlined(pill_border, pill_border_hover)
+                    .elevated(true)
+                    .child(pro_svg(
+                        "0 0 24 24",
+                        SVG_QR_CODE,
+                        13.,
+                        if sharing_online { s.pro.green } else { s.muted },
+                    ))
+                    .child(
+                        div()
+                            .text_size(s.font_size(FS_META))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pill_fg)
+                            .child(if sharing_online {
+                                loc.pick("协作在线", "Live")
+                            } else {
+                                loc.pick("扫码协作", "QR Share")
+                            }),
+                    )
+                    .when(sharing_online, |btn| {
+                        btn.child(div().size(px(6.)).rounded_full().bg(s.pro.green))
+                    })
+                    .on_press(cx, |wb, _, cx| {
+                        wb.agent_space_ui.sub_view = AgentSpaceSubView::TeamChannels;
+                        wb.bridge
+                            .send(KarCommand::RemoteInfra(RemoteInfraAction::RefreshAll));
+                        cx.notify();
+                    })
+            })
             .into_any_element();
 
         // Standard Kwork macOS titlebar — zero seams against sidebar or window chrome!
@@ -1521,30 +1940,7 @@ impl KarWorkbench {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|wb, _, _, cx| {
-                        if let (Some(drag_id), Some(target_lane)) = (
-                            wb.agent_space_ui.dragging_issue_id.take(),
-                            wb.agent_space_ui.drag_target_lane.take(),
-                        ) {
-                            wb.move_issue_to_lane(drag_id, target_lane, cx);
-                        } else if wb.agent_space_ui.dragging_issue_id.take().is_some() {
-                            wb.agent_space_ui.drag_target_lane = None;
-                            cx.notify();
-                        }
-                    }),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(|wb, _, _, cx| {
-                        if wb.agent_space_ui.dragging_issue_id.take().is_some()
-                            || wb.agent_space_ui.drag_target_lane.take().is_some()
-                        {
-                            cx.notify();
-                        }
-                    }),
-                )
+                .when(self.agent_space_ui.drag_active, |d| d.cursor_grabbing())
                 .child(
                     div()
                         .flex_none()
@@ -2070,15 +2466,8 @@ impl KarWorkbench {
         };
         let drag_id = self.agent_space_ui.dragging_issue_id;
         let drag_lane = self.agent_space_ui.drag_target_lane;
-        let drag_source_lane = drag_id.and_then(|id| {
-            self.agent_space
-                .issues
-                .iter()
-                .find(|i| i.id == id)
-                .map(|i| i.column.focus_lane())
-        });
-        let drag_active = drag_id.is_some()
-            && drag_lane.is_some_and(|target| Some(target) != drag_source_lane);
+        let drag_active = self.agent_space_ui.drag_active && drag_id.is_some();
+        self.agent_space_ui.lane_bounds.borrow_mut().clear();
 
         let mut board = div()
             .id("space-kui-board-scroll")
@@ -2098,6 +2487,15 @@ impl KarWorkbench {
                 .filter(|i| i.column.focus_lane() == lane)
                 .collect();
             let is_drop_target = drag_active && drag_lane == Some(lane);
+            let lane_bounds_sink = self.agent_space_ui.lane_bounds.clone();
+            let lane_bounds_probe = canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, _, _| {
+                    lane_bounds_sink.borrow_mut().push((lane, bounds));
+                },
+            )
+            .absolute()
+            .inset_0();
 
             let col_head = div()
                 .h(px(36.))
@@ -2155,10 +2553,14 @@ impl KarWorkbench {
             if is_drop_target {
                 cards_list = cards_list.child(
                     div()
-                        .h(px(2.))
-                        .mx(px(6.))
-                        .rounded(px(1.))
-                        .bg(s.pro.accent_info),
+                        .mx(px(4.))
+                        .my(px(2.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().size(px(6.)).rounded_full().bg(s.pro.accent_info))
+                        .child(div().flex_1().h(px(2.5)).rounded_full().bg(s.pro.accent_info))
+                        .child(div().size(px(6.)).rounded_full().bg(s.pro.accent_info)),
                 );
             }
 
@@ -2168,8 +2570,17 @@ impl KarWorkbench {
                         .px(px(10.))
                         .py(px(10.))
                         .text_size(s.font_size(FS_META))
-                        .text_color(s.faint)
-                        .child(lane.empty_hint(zh)),
+                        .text_color(if is_drop_target {
+                            s.pro.accent_info
+                        } else {
+                            s.faint
+                        })
+                        .child(if is_drop_target {
+                            self.ui_locale
+                                .pick("松开以放入此列", "Release to drop here")
+                        } else {
+                            lane.empty_hint(zh)
+                        }),
                 );
             } else {
                 for issue in lane_issues {
@@ -2187,30 +2598,26 @@ impl KarWorkbench {
             board = board.child(
                 div()
                     .id(SharedString::from(format!("space-lane-{lane:?}")))
+                    .relative()
                     .flex_1()
                     .min_w(px(if narrow { 236. } else { 244. }))
                     .min_h_0()
                     .p(px(4.))
                     .rounded(px(14.))
-                    .bg(if is_drop_target { s.soft } else { frame_bg })
+                    .bg(if is_drop_target {
+                        s.pro.accent_info.opacity(if s.dark { 0.09 } else { 0.06 })
+                    } else {
+                        frame_bg
+                    })
+                    .border_1()
+                    .border_color(if is_drop_target {
+                        s.pro.accent_info.opacity(if s.dark { 0.48 } else { 0.42 })
+                    } else {
+                        transparent_black()
+                    })
                     .flex()
                     .flex_col()
-                    .on_mouse_move(cx.listener(move |wb, _, _, cx| {
-                        let Some(active_id) = wb.agent_space_ui.dragging_issue_id else {
-                            return;
-                        };
-                        let source_lane = wb
-                            .agent_space
-                            .issues
-                            .iter()
-                            .find(|i| i.id == active_id)
-                            .map(|i| i.column.focus_lane());
-                        let next_target = (source_lane != Some(lane)).then_some(lane);
-                        if wb.agent_space_ui.drag_target_lane != next_target {
-                            wb.agent_space_ui.drag_target_lane = next_target;
-                            cx.notify();
-                        }
-                    }))
+                    .child(lane_bounds_probe)
                     .child(col_head)
                     .child(cards_list),
             );
@@ -2366,24 +2773,61 @@ impl KarWorkbench {
             format!("{assignee_name} · {age}")
         };
 
+        let card_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+        let card_bounds_down = card_bounds.clone();
+        let card_bounds_probe = canvas(
+            |bounds, _, _| bounds,
+            move |bounds, _, _, _| {
+                card_bounds.set(bounds);
+            },
+        )
+        .absolute()
+        .inset_0();
+
         // Top selectable + draggable body (sibling of footer row so buttons never bubble!)
         let clickable_body = div()
             .id(SharedString::from(format!("space-focus-card-{issue_id}")))
             .flex()
             .flex_col()
             .gap(px(5.))
-            .cursor_pointer()
+            .map(|d| {
+                if self.agent_space_ui.drag_active {
+                    d.cursor_grabbing()
+                } else {
+                    d.cursor_grab()
+                }
+            })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |wb, _, _, cx| {
+                cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
+                    gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                    let b = card_bounds_down.get();
+                    let grab_offset = if f32::from(b.size.width) > 40. {
+                        point(ev.position.x - b.origin.x, ev.position.y - b.origin.y)
+                    } else {
+                        point(px(124.), px(28.))
+                    };
                     wb.agent_space_ui.dragging_issue_id = Some(issue_id);
+                    wb.agent_space_ui.drag_start_pos = Some(ev.position);
+                    wb.agent_space_ui.drag_cursor_pos = Some(ev.position);
+                    wb.agent_space_ui.drag_grab_offset = grab_offset;
+                    wb.agent_space_ui.drag_card_w = if f32::from(b.size.width) > 40. {
+                        f32::from(b.size.width)
+                    } else {
+                        256.
+                    };
+                    wb.agent_space_ui.drag_active = false;
                     wb.agent_space_ui.drag_target_lane = None;
+                    wb.agent_space_ui.drag_target_col = None;
+                    wb.agent_space_ui.suppress_next_card_click = false;
                     cx.notify();
                 }),
             )
             .on_click(cx.listener(move |wb, _, win, cx| {
-                wb.agent_space_ui.dragging_issue_id = None;
-                wb.agent_space_ui.drag_target_lane = None;
+                if std::mem::take(&mut wb.agent_space_ui.suppress_next_card_click) {
+                    return;
+                }
+                wb.cancel_kanban_drag(cx);
                 wb.select_agent_space_issue(Some(issue_id), win, cx);
             }))
             .child(
@@ -2481,19 +2925,36 @@ impl KarWorkbench {
             .when_some(action_el, |row, act| row.child(act));
 
         div()
+            .relative()
             .pt(px(11.))
             .pb(px(9.))
             .px(px(13.))
             .rounded(px(10.))
-            .bg(s.card)
+            .bg(if is_dragging {
+                s.soft.opacity(if s.dark { 0.52 } else { 0.72 })
+            } else {
+                s.card
+            })
             .border_1()
-            .border_color(if selected { s.line_strong } else { s.line })
-            .when(is_dragging, |d| d.opacity(0.45))
-            .hover(|st| st.border_color(s.line_strong))
+            .border_color(if is_dragging {
+                s.pro.accent_info.opacity(0.45)
+            } else if selected {
+                s.line_strong
+            } else {
+                s.line
+            })
+            .when(!is_dragging, |d| d.hover(|st| st.border_color(s.line_strong)))
             .flex()
             .flex_col()
-            .child(clickable_body)
-            .child(footer_row)
+            .child(card_bounds_probe)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .when(is_dragging, |d| d.opacity(0.24))
+                    .child(clickable_body)
+                    .child(footer_row),
+            )
     }
 
     fn render_kui_6col_board(
@@ -2509,6 +2970,11 @@ impl KarWorkbench {
         } else {
             hsla(0., 0., 0., 0.022)
         };
+        let drag_id = self.agent_space_ui.dragging_issue_id;
+        let drag_col = self.agent_space_ui.drag_target_col;
+        let drag_active = self.agent_space_ui.drag_active && drag_id.is_some();
+        self.agent_space_ui.col_bounds.borrow_mut().clear();
+
         let mut board = div()
             .id("space-6col-scroll")
             .flex_1()
@@ -2524,6 +2990,16 @@ impl KarWorkbench {
         for col in IssueColumn::ALL {
             let col_issues: Vec<&SpaceIssue> =
                 issues.iter().filter(|i| i.column == col).collect();
+            let is_drop_target = drag_active && drag_col == Some(col);
+            let col_bounds_sink = self.agent_space_ui.col_bounds.clone();
+            let col_bounds_probe = canvas(
+                |bounds, _, _| bounds,
+                move |bounds, _, _, _| {
+                    col_bounds_sink.borrow_mut().push((col, bounds));
+                },
+            )
+            .absolute()
+            .inset_0();
             let mut list = div()
                 .id(SharedString::from(format!("space-6col-{col:?}")))
                 .flex_1()
@@ -2533,11 +3009,34 @@ impl KarWorkbench {
                 .flex_col()
                 .gap(px(6.))
                 .overflow_y_scroll();
+            if is_drop_target {
+                list = list.child(
+                    div()
+                        .mx(px(4.))
+                        .my(px(2.))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().size(px(6.)).rounded_full().bg(s.pro.accent_info))
+                        .child(div().flex_1().h(px(2.5)).rounded_full().bg(s.pro.accent_info))
+                        .child(div().size(px(6.)).rounded_full().bg(s.pro.accent_info)),
+                );
+            }
+            if col_issues.is_empty() && is_drop_target {
+                list = list.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(10.))
+                        .text_size(s.font_size(FS_META))
+                        .text_color(s.pro.accent_info)
+                        .child(self.ui_locale.pick("松开以放入此列", "Release to drop here")),
+                );
+            }
             for issue in &col_issues {
                 list = list.child(self.render_kui_card(
                     issue,
                     col.focus_lane(),
-                    false,
+                    drag_active && drag_id == Some(issue.id),
                     elapsed_ms,
                     s,
                     cx,
@@ -2545,14 +3044,26 @@ impl KarWorkbench {
             }
             board = board.child(
                 div()
+                    .relative()
                     .w(px(268.))
                     .flex_none()
                     .min_h_0()
                     .p(px(4.))
                     .rounded(px(14.))
-                    .bg(frame_bg)
+                    .bg(if is_drop_target {
+                        s.pro.accent_info.opacity(if s.dark { 0.09 } else { 0.06 })
+                    } else {
+                        frame_bg
+                    })
+                    .border_1()
+                    .border_color(if is_drop_target {
+                        s.pro.accent_info.opacity(if s.dark { 0.48 } else { 0.42 })
+                    } else {
+                        transparent_black()
+                    })
                     .flex()
                     .flex_col()
+                    .child(col_bounds_probe)
                     .child(
                         div()
                             .h(px(36.))
@@ -5055,43 +5566,170 @@ impl KarWorkbench {
                         ),
                 );
             } else {
+                let cta_bg: Hsla = if s.dark {
+                    rgb(0xf4f4f5).into()
+                } else {
+                    rgb(0x18181b).into()
+                };
+                let cta_hover: Hsla = if s.dark {
+                    rgb(0xffffff).into()
+                } else {
+                    rgb(0x27272a).into()
+                };
+                let cta_fg: Hsla = if s.dark {
+                    rgb(0x111113).into()
+                } else {
+                    rgb(0xffffff).into()
+                };
+                let cta_border: Hsla = if s.dark {
+                    white().opacity(0.28)
+                } else {
+                    white().opacity(0.14)
+                };
+                let cta_shadow = vec![
+                    BoxShadow {
+                        color: black().opacity(if s.dark { 0.36 } else { 0.16 }),
+                        offset: point(px(0.), px(4.)),
+                        blur_radius: px(12.),
+                        spread_radius: px(-2.),
+                        inset: false,
+                    },
+                    BoxShadow {
+                        color: black().opacity(if s.dark { 0.22 } else { 0.08 }),
+                        offset: point(px(0.), px(1.)),
+                        blur_radius: px(2.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    },
+                ];
+                let feature_tags = [
+                    loc.pick("局域网直连", "LAN Direct"),
+                    loc.pick("免装客户端", "Zero Install"),
+                    loc.pick("实时任务同步", "Live Sync"),
+                ];
                 left = left.child(
-                    div().pt(px(2.)).child(
-                        primary_button_sm("mem-start-share", loc.pick("开启扫码协作", "Enable sharing"), s)
-                            .on_press(cx, |wb, _, cx| {
-                                wb.agent_space.mode = SpaceMode::SharedTeam;
-                                wb.prefs.lan_listen_enabled = true;
-                                wb.save_prefs();
-                                wb.persist_and_sync_agent_space();
-                                wb.start_sharing_and_issue_code(cx);
-                                cx.notify();
-                            }),
-                    ),
+                    div()
+                        .pt(px(6.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(
+                            div().flex().items_center().gap(px(10.)).child(
+                                Tactile::ghost("mem-start-share", s)
+                                    .h(px(36.))
+                                    .px(px(16.))
+                                    .rounded(px(9.))
+                                    .radius(9.)
+                                    .gap(px(8.))
+                                    .fills(cta_bg, cta_hover)
+                                    .ink(cta_fg, cta_fg)
+                                    .outlined(cta_border, cta_border)
+                                    .elevated(true)
+                                    .shadow(cta_shadow)
+                                    .child(pro_svg("0 0 24 24", SVG_QR_CODE, 15., cta_fg))
+                                    .child(
+                                        div()
+                                            .text_size(s.font_size(FS_CONTROL))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cta_fg)
+                                            .child(loc.pick("开启扫码协作", "Enable QR Sharing")),
+                                    )
+                                    .child(pro_icon(
+                                        ProIcon::ArrowRight,
+                                        12.5,
+                                        cta_fg.opacity(0.72),
+                                    ))
+                                    .on_press(cx, |wb, _, cx| {
+                                        wb.agent_space.mode = SpaceMode::SharedTeam;
+                                        wb.prefs.lan_listen_enabled = true;
+                                        wb.save_prefs();
+                                        wb.persist_and_sync_agent_space();
+                                        wb.start_sharing_and_issue_code(cx);
+                                        cx.notify();
+                                    }),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(feature_tags.into_iter().map(|tag| {
+                                    div()
+                                        .px(px(8.))
+                                        .py(px(2.5))
+                                        .rounded(px(999.))
+                                        .bg(s.tray)
+                                        .border_1()
+                                        .border_color(s.line_soft)
+                                        .text_size(s.font_size(FS_TAG))
+                                        .text_color(s.muted)
+                                        .child(tag)
+                                })),
+                        ),
                 );
             }
 
-            let right_qr = listen_url.as_ref().map(|url| {
-                let payload = match &active_ticket {
-                    Some(t) => format!("{}/remote?code={}", url.trim_end_matches('/'), t.code),
-                    None => format!("{}/remote", url.trim_end_matches('/')),
-                };
-                div()
-                    .p(px(10.))
-                    .rounded(px(12.))
-                    .bg(rgb(0xffffff))
+            let right_qr = match listen_url.as_ref() {
+                Some(url) => {
+                    let payload = match &active_ticket {
+                        Some(t) => format!("{}/remote?code={}", url.trim_end_matches('/'), t.code),
+                        None => format!("{}/remote", url.trim_end_matches('/')),
+                    };
+                    div()
+                        .p(px(10.))
+                        .rounded(px(14.))
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(s.line)
+                        .shadow(vec![BoxShadow {
+                            color: black().opacity(if s.dark { 0.28 } else { 0.08 }),
+                            offset: point(px(0.), px(4.)),
+                            blur_radius: px(14.),
+                            spread_radius: px(-2.),
+                            inset: false,
+                        }])
+                        .child(render_qr_canvas(
+                            &payload,
+                            120.,
+                            rgb(0x18181b).into(),
+                            rgb(0xffffff).into(),
+                        ))
+                }
+                None => div()
+                    .w(px(108.))
+                    .h(px(108.))
+                    .rounded(px(14.))
+                    .bg(if s.dark {
+                        hsla(0., 0., 1., 0.03)
+                    } else {
+                        s.tray.opacity(0.85)
+                    })
                     .border_1()
-                    .border_color(s.line)
-                    .child(render_qr_canvas(
-                        &payload,
-                        120.,
-                        rgb(0x18181b).into(),
-                        rgb(0xffffff).into(),
+                    .border_color(s.line_soft)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .child(pro_svg(
+                        "0 0 24 24",
+                        SVG_QR_CODE,
+                        32.,
+                        s.faint.opacity(0.65),
                     ))
-            });
+                    .child(
+                        div()
+                            .text_size(s.font_size(FS_TAG))
+                            .text_color(s.faint)
+                            .child(loc.pick("扫码入口", "QR Preview")),
+                    ),
+            };
 
             div()
-                .p(px(18.))
-                .rounded(px(12.))
+                .p(px(20.))
+                .rounded(px(14.))
                 .bg(s.card)
                 .border_1()
                 .border_color(s.line)
@@ -5099,9 +5737,9 @@ impl KarWorkbench {
                 .items_center()
                 .justify_between()
                 .flex_wrap()
-                .gap(px(16.))
+                .gap(px(18.))
                 .child(left)
-                .when_some(right_qr, |card, qr| card.child(qr))
+                .child(right_qr)
         };
 
         // Tabular Members Card
@@ -5676,5 +6314,43 @@ impl KarWorkbench {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod kanban_drag_tests {
+    use super::{
+        FocusLane, IssueColumn, hit_test_kanban_column, hit_test_kanban_lane,
+        kanban_drag_exceeded_threshold,
+    };
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn kanban_drag_threshold_distinguishes_click_from_drag() {
+        let start = point(px(100.), px(200.));
+        assert!(!kanban_drag_exceeded_threshold(start, point(px(103.), px(202.))));
+        assert!(!kanban_drag_exceeded_threshold(start, point(px(100.), px(204.9))));
+        assert!(kanban_drag_exceeded_threshold(start, point(px(105.), px(200.))));
+        assert!(kanban_drag_exceeded_threshold(start, point(px(103.), px(204.))));
+    }
+
+    #[test]
+    fn kanban_hit_testing_resolves_focus4_and_kanban6_columns() {
+        let lanes = vec![
+            (FocusLane::UpNext, Bounds::new(point(px(0.), px(0.)), size(px(240.), px(600.)))),
+            (FocusLane::Active, Bounds::new(point(px(250.), px(0.)), size(px(240.), px(600.)))),
+            (FocusLane::NeedsYou, Bounds::new(point(px(500.), px(0.)), size(px(240.), px(600.)))),
+            (FocusLane::Delivered, Bounds::new(point(px(750.), px(0.)), size(px(240.), px(600.)))),
+        ];
+        assert_eq!(hit_test_kanban_lane(point(px(300.), px(120.)), &lanes), Some(FocusLane::Active));
+        assert_eq!(hit_test_kanban_lane(point(px(800.), px(500.)), &lanes), Some(FocusLane::Delivered));
+        assert_eq!(hit_test_kanban_lane(point(px(245.), px(120.)), &lanes), None);
+
+        let cols = vec![
+            (IssueColumn::Backlog, Bounds::new(point(px(0.), px(0.)), size(px(268.), px(600.)))),
+            (IssueColumn::InReview, Bounds::new(point(px(278.), px(0.)), size(px(268.), px(600.)))),
+        ];
+        assert_eq!(hit_test_kanban_column(point(px(310.), px(200.)), &cols), Some(IssueColumn::InReview));
+        assert_eq!(hit_test_kanban_column(point(px(900.), px(200.)), &cols), None);
     }
 }

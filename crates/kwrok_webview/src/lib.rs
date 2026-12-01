@@ -6050,6 +6050,15 @@ mod native {
         /// routes pointer hover, resize cursor, and drag events in that `7pt` strip directly to GPUI
         /// while keeping `WKWebView` 100% flush edge-to-edge with zero visual seam!
         const SPLIT_EDGE_PASSTHROUGH_WIDTH: f64 = 7.0;
+        const WINDOW_LEFT_EDGE_PASSTHROUGH_WIDTH: f64 = 14.0;
+
+        fn edge_passthrough_width_for_x(origin_x: f64) -> f64 {
+            if origin_x < 1.0 {
+                WINDOW_LEFT_EDGE_PASSTHROUGH_WIDTH
+            } else {
+                SPLIT_EDGE_PASSTHROUGH_WIDTH
+            }
+        }
 
         define_class!(
             #[unsafe(super(NSView))]
@@ -6078,12 +6087,10 @@ mod native {
         );
 
         fn edge_ns_rect(target: NSRect) -> NSRect {
+            let strip_w = edge_passthrough_width_for_x(target.origin.x);
             NSRect::new(
                 target.origin,
-                NSSize::new(
-                    target.size.width.min(SPLIT_EDGE_PASSTHROUGH_WIDTH),
-                    target.size.height,
-                ),
+                NSSize::new(target.size.width.min(strip_w), target.size.height),
             )
         }
 
@@ -6820,7 +6827,8 @@ mod native {
                 let loc_in_win = ev.locationInWindow();
                 let loc_in_wk = wk.convertPoint_fromView(loc_in_win, None);
                 let b = wk.bounds();
-                let inside = loc_in_wk.x >= b.origin.x + SPLIT_EDGE_PASSTHROUGH_WIDTH
+                let edge_w = edge_passthrough_width_for_x(wk.frame().origin.x);
+                let inside = loc_in_wk.x >= b.origin.x + edge_w
                     && loc_in_wk.x <= b.origin.x + b.size.width
                     && loc_in_wk.y >= b.origin.y
                     && loc_in_wk.y <= b.origin.y + b.size.height;

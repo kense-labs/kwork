@@ -97,6 +97,11 @@ struct CliOptions {
     browser_mobile: bool,
     browser_landscape: bool,
     browser_full: bool,
+    office_full: bool,
+    open_agent_space: bool,
+    open_agent_space_members: bool,
+    open_agent_space_drag: bool,
+    browser_omnibox_query: Option<String>,
     browser_vp_menu: bool,
     browser_video_fs: bool,
     browser_console: bool,
@@ -155,6 +160,11 @@ fn parse_cli() -> CliOptions {
     let mut browser_mobile = false;
     let mut browser_landscape = false;
     let mut browser_full = false;
+    let mut office_full = false;
+    let mut open_agent_space = false;
+    let mut open_agent_space_members = false;
+    let mut open_agent_space_drag = false;
+    let mut browser_omnibox_query = None;
     let mut browser_vp_menu = false;
     let mut browser_video_fs = false;
     let mut browser_console = false;
@@ -297,6 +307,24 @@ fn parse_cli() -> CliOptions {
             "--browser-full" => {
                 wb.open_browser_tab = true;
                 browser_full = true;
+            }
+            "--office-full" => {
+                office_full = true;
+            }
+            "--open-agent-space" => {
+                open_agent_space = true;
+            }
+            "--open-agent-space-members" => {
+                open_agent_space = true;
+                open_agent_space_members = true;
+            }
+            "--open-agent-space-drag" => {
+                open_agent_space = true;
+                open_agent_space_drag = true;
+            }
+            "--browser-omnibox-query" => {
+                wb.open_browser_tab = true;
+                browser_omnibox_query = args.next();
             }
             "--browser-vp-menu" => {
                 wb.open_browser_tab = true;
@@ -547,6 +575,11 @@ fn parse_cli() -> CliOptions {
         browser_mobile,
         browser_landscape,
         browser_full,
+        office_full,
+        open_agent_space,
+        open_agent_space_members,
+        open_agent_space_drag,
+        browser_omnibox_query,
         browser_vp_menu,
         browser_video_fs,
         browser_console,
@@ -664,6 +697,11 @@ fn main() {
         let br_mobile = opts.browser_mobile;
         let br_landscape = opts.browser_landscape;
         let br_full = opts.browser_full;
+        let off_full = opts.office_full;
+        let open_space = opts.open_agent_space;
+        let open_space_members = opts.open_agent_space_members;
+        let open_space_drag = opts.open_agent_space_drag;
+        let br_omnibox_q = opts.browser_omnibox_query.clone();
         let br_vp_menu = opts.browser_vp_menu;
         let br_video_fs = opts.browser_video_fs;
         let br_console = opts.browser_console;
@@ -703,6 +741,10 @@ fn main() {
             || br_vp_menu
             || br_video_fs
             || br_console
+            || off_full
+            || open_space
+            || open_space_members
+            || br_omnibox_q.is_some()
             || br_inspect
             || br_inspect_pop
             || br_pin
@@ -831,8 +873,55 @@ fn main() {
                             tab.flip_device_orientation();
                             cx.notify();
                         }
-                        if br_full {
+                        if br_full || off_full {
                             wb.set_browser_full_stage(true, cx);
+                        }
+                        if open_space {
+                            wb.main_stage_view = kar_desktop::workbench::MainStageView::AgentSpace;
+                            if wb.agent_space.issues.is_empty() {
+                                let zh = wb.ui_locale == kar_desktop::ui_primitives::UiLocale::Zh;
+                                wb.agent_space.seed_friendly_demo_showcase(zh);
+                            }
+                            if open_space_members {
+                                wb.agent_space_ui.sub_view =
+                                    kar_desktop::ui_agent_space::AgentSpaceSubView::TeamChannels;
+                            } else if open_space_drag
+                                && let Some(first) = wb.agent_space.issues.first()
+                            {
+                                let first_id = first.id;
+                                let src_lane = first.column.focus_lane();
+                                let target_lane = if src_lane == kar_desktop::agent_space::FocusLane::Active {
+                                    kar_desktop::agent_space::FocusLane::NeedsYou
+                                } else {
+                                    kar_desktop::agent_space::FocusLane::Active
+                                };
+                                wb.agent_space_ui.dragging_issue_id = Some(first_id);
+                                wb.agent_space_ui.drag_active = true;
+                                wb.agent_space_ui.drag_cursor_pos = Some(point(px(675.), px(345.)));
+                                wb.agent_space_ui.drag_grab_offset = point(px(124.), px(32.));
+                                wb.agent_space_ui.drag_card_w = 256.;
+                                wb.agent_space_ui.drag_target_lane = Some(target_lane);
+                            }
+                            cx.notify();
+                        }
+                        if let Some(ref q) = br_omnibox_q {
+                            let sample_url = "https://github.com/kense-labs/kwork".to_owned();
+                            if !wb.browser.recent_urls.contains(&sample_url) {
+                                wb.browser.recent_urls.insert(0, sample_url.clone());
+                            }
+                            wb.browser.recent_titles.insert(
+                                sample_url,
+                                "kense-labs/kwork · Native AI Agent Workbench".to_owned(),
+                            );
+                            wb.focus_browser_address_bar(window, cx);
+                            let q_owned = q.clone();
+                            wb.browser.address_editor.update(cx, |ed, cx| {
+                                ed.set_value(q_owned, window, cx);
+                            });
+                            wb.browser.omnibox_editing = true;
+                            wb.browser.omnibox_user_typed = true;
+                            wb.browser.omnibox_selected_idx = Some(0);
+                            cx.notify();
                         }
                         if br_vp_menu {
                             wb.open_menu = Some(Menu::BrowserViewport);

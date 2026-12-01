@@ -82,7 +82,7 @@ use crate::{
         DismissFn, MenuPlacement, ToastState, icon_button_sm, menu_popup, render_toast,
     },
     ui_primitives::{
-        CTRL_SM_H, TITLEBAR_EDGE_INSET, macos_traffic_pad, titlebar_center_y, DOC_MIN_W, FS_META, FS_READ, FS_TAG, FS_UI, ICON_SM, LH_META, LH_UI,
+        CTRL_SM_H, TITLEBAR_EDGE_INSET, titlebar_center_y, DOC_MIN_W, FS_META, FS_READ, FS_TAG, FS_UI, ICON_SM, LH_META, LH_UI,
         R_CTRL, R_MODAL, SHEET_GUTTER, SIDEBAR_RAIL_W, SIDEBAR_W, StudioPalette, TERMINAL_MIN_H,
         UiLocale, clean_display_doc_name, render_kbd, ui_font,
     },
@@ -893,6 +893,9 @@ pub struct KarWorkbench {
     pub github_avatar_image: Option<std::sync::Arc<gpui::Image>>,
     pub github_token_panel_open: bool,
     pub github_token_input: Entity<kui::components::password_field::PasswordField>,
+    /// Read-only status of whether the signed-in user has starred `kense-labs/kwork`.
+    pub github_kwork_starred: Option<bool>,
+    pub github_kwork_starring: bool,
 
     // ── Complete Preferences, PTY, Voice, Forge, Devices & Search ───────────
     pub prefs: crate::prefs::DesktopPreferences,
@@ -2051,6 +2054,8 @@ impl KarWorkbench {
             github_avatar_image: initial_github_avatar,
             github_token_panel_open: false,
             github_token_input,
+            github_kwork_starred: None,
+            github_kwork_starring: false,
             prefs: loaded_prefs,
             active_pty: None,
             terminal_surface,
@@ -2276,9 +2281,18 @@ impl KarWorkbench {
         self.set_layout_mode(next, cx);
     }
 
-    /// Smoothly transition Browser between Split (`false`) and Full-Width (`true`),
-    /// collapsing the Left Sidebar on enter and restoring it on exit at 120fps (`SHELL_SETTLE`)
-    /// while keeping the live `WKWebView` mounted & playing with constant layout width.
+    /// Whether the active right-dock surface supports full-width widescreen mode
+    /// (`全宽浏览` / `全宽文稿` / `全宽编辑`).
+    pub fn right_surface_supports_full_stage(&self) -> bool {
+        matches!(
+            self.right_surface,
+            RightPaneSurface::Browser | RightPaneSurface::Office | RightPaneSurface::CodeFile(_)
+        )
+    }
+
+    /// Smoothly transition the right dock (Browser, Office document, or Code editor) between
+    /// Split (`false`) and Full-Width (`true`), collapsing an Expanded Left Sidebar on enter
+    /// (preserving Mini Icon Rail `86pt`) and restoring it on exit at 120fps (`SHELL_SETTLE`).
     pub fn set_browser_full_stage(&mut self, full: bool, cx: &mut Context<Self>) {
         let _ = self.exit_browser_video_fullscreen(cx);
         if self.browser.full_stage == full && self.browser_full_animated_target == full {
@@ -2670,17 +2684,6 @@ impl KarWorkbench {
     pub fn is_sidebar_rail(&self) -> bool {
         self.sidebar_mode == SidebarMode::Rail
             && self.previous_window_width >= COMPACT_WORKSPACE_WIDTH
-    }
-
-    /// Horizontal origin of `window-toggle-sidebar`. In Mini Icon Rail mode (`SIDEBAR_RAIL_W = 86pt`),
-    /// macOS traffic lights (`12..71.5pt`) sit comfortably inside the rail with generous margin before
-    /// the vertical divider, and the toggle button sits cleanly `10pt` to the right of that divider.
-    pub(crate) fn sidebar_toggle_left(&self, window: &Window) -> f32 {
-        if self.is_sidebar_rail() {
-            SIDEBAR_RAIL_W + 10.
-        } else {
-            macos_traffic_pad(window)
-        }
     }
 
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
@@ -4978,6 +4981,11 @@ impl KarWorkbench {
                 match &status {
                     crate::github_auth::GitHubAuthStatus::SignedIn(profile) => {
                         self.github_token_panel_open = false;
+                        if self.github_kwork_starred.is_none() {
+                            self.bridge.send(KarCommand::GitHubAccount(
+                                crate::kar_bridge::GitHubAccountAction::CheckKworkStar,
+                            ));
+                        }
                         if was_authenticating {
                             let name = profile.display_name().to_owned();
                             self.notify_toast(
@@ -4989,11 +4997,15 @@ impl KarWorkbench {
                             );
                         }
                     }
-                    crate::github_auth::GitHubAuthStatus::SignedOut if was_signed_in => {
-                        self.notify_toast(
-                            self.ui_locale.pick("已退出 GitHub 账号", "Signed out of GitHub"),
-                            cx,
-                        );
+                    crate::github_auth::GitHubAuthStatus::SignedOut => {
+                        self.github_kwork_starred = None;
+                        self.github_kwork_starring = false;
+                        if was_signed_in {
+                            self.notify_toast(
+                                self.ui_locale.pick("已退出 GitHub 账号", "Signed out of GitHub"),
+                                cx,
+                            );
+                        }
                     }
                     crate::github_auth::GitHubAuthStatus::Error(msg) if was_authenticating => {
                         if !gh_cli_available {
@@ -5008,6 +5020,30 @@ impl KarWorkbench {
             KarBridgeEvent::GitHubDeviceCode(prompt) => {
                 self.github_auth_status =
                     crate::github_auth::GitHubAuthStatus::DeviceCodeReady(prompt);
+            }
+            KarBridgeEvent::GitHubKworkStarUpdated {
+                starred,
+                error,
+                user_initiated,
+            } => {
+                self.github_kwork_starring = false;
+                if error.is_none() {
+                    self.github_kwork_starred = Some(starred);
+                }
+                if user_initiated {
+                    if let Some(msg) = error {
+                        self.notify_warning(msg, cx);
+                        cx.open_url(crate::github_auth::KWORK_GITHUB_REPO_URL);
+                    } else if starred {
+                        self.notify_toast(
+                            self.ui_locale.pick(
+                                "感谢支持！已为 Kwork 点亮 Star",
+                                "Thank you for starring Kwork!",
+                            ),
+                            cx,
+                        );
+                    }
+                }
             }
         }
         cx.notify();
@@ -9198,14 +9234,15 @@ impl Render for KarWorkbench {
             self.browser_full_animated_target = self.browser.full_stage;
             self.browser_full_anim.reset(f32::from(self.browser.full_stage));
         }
-        if self.right_surface != RightPaneSurface::Browser
+        let supports_full_stage = self.right_surface_supports_full_stage();
+        if !supports_full_stage
             && (self.browser.full_stage || self.browser_full_anim.value(cx) > 0.001)
         {
             self.browser.full_stage = false;
             self.browser_full_animated_target = false;
             self.browser_full_anim.reset(0.);
         }
-        let full_t = if self.right_surface == RightPaneSurface::Browser && !compact && show_doc {
+        let full_t = if supports_full_stage && !compact && show_doc {
             self.browser_full_anim.get(window, cx).clamp(0., 1.)
         } else {
             0.
@@ -9274,6 +9311,7 @@ impl Render for KarWorkbench {
             || drawer_active
             || self.command_palette_open
             || right_menu_occludes
+            || self.is_browser_omnibox_dropdown_open(window, cx)
             || self.any_dialog_open(cx)
             || kantor_ui::overlay::menu_shield(window).is_some();
         self.sync_browser_webview_visibility(browser_mounted, browser_occluded, window);
@@ -9355,10 +9393,10 @@ impl Render for KarWorkbench {
             target_usable
         };
 
-        // Pin `WKWebView` to a constant >= visible width during ALL animated layout slides
-        // (`full_in_flight`, `sidebar_in_flight`, `dock_in_flight`) so WebKit performs zero
-        // mid-flight CSS reflows and slides via hardware CALayer clipping at 120fps.
-        self.browser.full_stage_slide_width = if layout_sliding && !video_fs {
+        // Pin `WKWebView` to a constant >= visible width during ALL animated layout slides AND
+        // active divider drags (`full_in_flight`, `sidebar_in_flight`, `dock_in_flight`, `pane_drag`)
+        // so WebKit performs zero mid-flight CSS reflows and slides via hardware CALayer clipping at 120fps.
+        self.browser.full_stage_slide_width = if (layout_sliding || self.pane_drag.is_some()) && !video_fs {
             let pinned_w = if full_in_flight {
                 let target_rail = if !compact && self.sidebar_mode == SidebarMode::Rail {
                     SIDEBAR_RAIL_W
@@ -9454,20 +9492,21 @@ impl Render for KarWorkbench {
             (dock_reveal - f32::from(!dock_closed)).abs() * (dock_w + SHEET_GUTTER) <= 1.);
         let left_handle = (!video_fs
             && dividers_ready
-            && !full_settled
             && (!compact || !self.sidebar_open))
             .then(|| {
                 let span = Span {
-                    value: if self.sidebar_mode == SidebarMode::Rail {
-                        SIDEBAR_RAIL_W
-                    } else {
-                        expanded_rail_width
+                    value: match self.sidebar_mode {
+                        SidebarMode::Hidden => 0.,
+                        SidebarMode::Rail => SIDEBAR_RAIL_W,
+                        SidebarMode::Expanded => expanded_rail_width,
                     },
                     min: resize::SIDEBAR_MIN,
                     max: sidebar_limit,
                     extent: window_w,
                 };
-                let document_width = (show_doc && self.layout_mode != WorkspaceLayoutMode::ChatFocus)
+                let document_width = (!full_settled
+                    && show_doc
+                    && self.layout_mode != WorkspaceLayoutMode::ChatFocus)
                     .then_some(dock_w);
                 let x = if self.sidebar_open { sidebar_w } else { 0. };
                 self.workspace_divider(
@@ -9555,34 +9594,14 @@ impl Render for KarWorkbench {
                 )
             });
 
-        // Anchor the controls to the window so resizing and moving panes cannot move the targets.
+        // Anchor the right dock toggle to the window so resizing and moving panes cannot shift it.
+        // The left sidebar is controlled directly via dragging its divider / left edge (or `⌘.`).
         let toggle_top = titlebar_center_y(window) - CTRL_SM_H / 2.;
         let toggle_slot = || div()
             .absolute()
             .top(px(toggle_top))
             .size(px(CTRL_SM_H))
             .occlude();
-        let sidebar_label = match self.sidebar_mode {
-            SidebarMode::Expanded => self
-                .ui_locale
-                .pick("缩为极简图标栏  ⌘.", "Collapse to mini icon rail  ⌘."),
-            SidebarMode::Rail => self
-                .ui_locale
-                .pick("隐藏侧边栏  ⌘.", "Hide sidebar  ⌘."),
-            SidebarMode::Hidden => self
-                .ui_locale
-                .pick("展开侧边栏  ⌘.", "Expand sidebar  ⌘."),
-        };
-        let sidebar_toggle = (!video_fs).then(|| {
-            toggle_slot().left(px(self.sidebar_toggle_left(window))).child(
-                icon_button_sm("window-toggle-sidebar", ProIcon::SidebarLeft, sidebar_label, &s)
-                    .expanded(self.sidebar_open)
-                    .on_press(cx, |this, window, cx| {
-                        this.focus_handle.focus(window, cx);
-                        this.toggle_sidebar(cx);
-                    }),
-            )
-        });
         let right_toggle = (in_conversation_stage && !video_fs).then(|| {
             let review = review_rail_open;
             let open = !dock_closed || review;
@@ -9716,6 +9735,11 @@ impl Render for KarWorkbench {
                     }
                 }
                 if ev.keystroke.key == "escape" && !this.any_dialog_open(cx) {
+                    if this.cancel_kanban_drag(cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.composer_dictation().is_some() && !this.composer_editor.read(cx).is_composing() {
                         this.discard_voice_dictation(cx);
                         window.prevent_default();
@@ -9831,6 +9855,15 @@ impl Render for KarWorkbench {
             .children(right_handle)
             .child(self.render_text_selection_capture_guard(cx))
             .when(self.pane_drag.is_some(), |d| d.child(self.capture_divider_drag(cx)))
+            .when(self.agent_space_ui.dragging_issue_id.is_some(), |d| {
+                d.child(self.capture_kanban_drag(cx))
+            })
+            .when_some(self.render_kanban_drag_overlay(&s, window, cx), |d, ghost| {
+                d.child(ghost)
+            })
+            .when_some(self.render_browser_omnibox_popover(&s, window, cx), |d, pop| {
+                d.child(pop)
+            })
             .when_some(drawer_rail, |d, rail| {
                 d.child(
                     div().absolute().inset_0().occlude().flex().child(rail).child(
@@ -9845,7 +9878,6 @@ impl Render for KarWorkbench {
                     ),
                 )
             })
-            .children(sidebar_toggle)
             .children(right_toggle)
             .when(video_fs, |d| {
                 let fs_backing = self

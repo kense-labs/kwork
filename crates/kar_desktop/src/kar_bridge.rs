@@ -477,6 +477,10 @@ pub enum GitHubAccountAction {
     SignOut,
     /// Toggle syncing GitHub display identity into Agent Space preferences.
     SetSyncToAgentSpace(bool),
+    /// Read-only check whether the signed-in user has starred `kense-labs/kwork`.
+    CheckKworkStar,
+    /// Explicit user-clicked action to star `kense-labs/kwork` on GitHub.
+    StarKworkRepo,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -735,6 +739,11 @@ pub enum KarBridgeEvent {
         avatar: Option<crate::github_auth::CachedAvatarPayload>,
     },
     GitHubDeviceCode(crate::github_auth::GitHubDevicePrompt),
+    GitHubKworkStarUpdated {
+        starred: bool,
+        error: Option<String>,
+        user_initiated: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -6549,11 +6558,11 @@ fn spawn_github_account_action(
 ) {
     tokio::spawn(async move {
         use crate::github_auth::{
-            GITHUB_API_BASE, GitHubAuthSource, GitHubAuthStatus, PersistedGitHubAccount,
-            fetch_avatar_bytes, fetch_github_profile_from_api, load_cached_avatar,
-            load_persisted_account, parse_gh_device_prompt, probe_gh_cli_installed,
-            read_gh_cli_token, save_cached_avatar, save_persisted_account,
-            sign_out_persisted_account,
+            GITHUB_API_BASE, GitHubAuthSource, GitHubAuthStatus, KWORK_GITHUB_REPO,
+            PersistedGitHubAccount, check_repo_starred, fetch_avatar_bytes,
+            fetch_github_profile_from_api, load_cached_avatar, load_persisted_account,
+            parse_gh_device_prompt, probe_gh_cli_installed, read_gh_cli_token, save_cached_avatar,
+            save_persisted_account, sign_out_persisted_account, star_repo_with_user_consent,
         };
 
         let gh_available = tokio::task::spawn_blocking(probe_gh_cli_installed)
@@ -6960,6 +6969,75 @@ fn spawn_github_account_action(
                             gh_cli_available: true,
                             sync_to_agent_space: persisted.sync_to_agent_space,
                             avatar: None,
+                        });
+                    }
+                }
+            }
+            GitHubAccountAction::CheckKworkStar => {
+                let persisted = load_persisted_account(&store_dir);
+                let token = if let Some(tok) = persisted.token {
+                    Some(tok)
+                } else if gh_available {
+                    tokio::task::spawn_blocking(read_gh_cli_token)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                if let Some(tok) = token
+                    && let Some(starred) =
+                        check_repo_starred(GITHUB_API_BASE, &tok, KWORK_GITHUB_REPO).await
+                {
+                    let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubKworkStarUpdated {
+                        starred,
+                        error: None,
+                        user_initiated: false,
+                    });
+                }
+            }
+            GitHubAccountAction::StarKworkRepo => {
+                let persisted = load_persisted_account(&store_dir);
+                let token = if let Some(tok) = persisted.token {
+                    Some(tok)
+                } else if gh_available {
+                    tokio::task::spawn_blocking(read_gh_cli_token)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                match token {
+                    Some(tok) => {
+                        match star_repo_with_user_consent(GITHUB_API_BASE, &tok, KWORK_GITHUB_REPO)
+                            .await
+                        {
+                            Ok(()) => {
+                                let _ = evt_tx.send_blocking(
+                                    KarBridgeEvent::GitHubKworkStarUpdated {
+                                        starred: true,
+                                        error: None,
+                                        user_initiated: true,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                let _ = evt_tx.send_blocking(
+                                    KarBridgeEvent::GitHubKworkStarUpdated {
+                                        starred: false,
+                                        error: Some(err.to_string()),
+                                        user_initiated: true,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubKworkStarUpdated {
+                            starred: false,
+                            error: Some("未找到可用的 GitHub 登录凭证，已为你打开 Kwork 页面".into()),
+                            user_initiated: true,
                         });
                     }
                 }

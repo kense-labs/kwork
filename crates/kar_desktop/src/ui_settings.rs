@@ -25,7 +25,7 @@ use crate::{
         spinner, text_button,
     },
     ui_primitives::{
-        FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS, R_CARD, R_MODAL, R_PILL, R_SM,
+        FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS, R_CARD, R_CTRL, R_MODAL, R_PILL, R_SM,
         StudioPalette, UiLocale, card_box, mono_font, render_kbd, render_schedule_repeat_icon,
         render_skills_puzzle_icon, render_usage_pulse_icon, settings_divider, settings_page_shell,
         settings_row_item, settings_section_title, tnum_features,
@@ -1526,7 +1526,92 @@ impl KarWorkbench {
                                 div()
                                     .flex()
                                     .items_center()
+                                    .flex_wrap()
                                     .gap(px(8.))
+                                    .child({
+                                        let starred = self.github_kwork_starred == Some(true);
+                                        let starring = self.github_kwork_starring;
+                                        let star_color = if starred {
+                                            s.pro.amber
+                                        } else {
+                                            s.pro.amber_ink
+                                        };
+                                        let fill = if starred {
+                                            s.pro.amber_soft
+                                        } else {
+                                            s.tray
+                                        };
+                                        let hover_fill = if starred {
+                                            s.pro.amber_soft.blend(s.pro.amber.opacity(0.10))
+                                        } else {
+                                            s.hover
+                                        };
+                                        let border = if starred {
+                                            s.pro.amber.opacity(if s.dark { 0.42 } else { 0.36 })
+                                        } else {
+                                            s.line
+                                        };
+                                        let border_hover = if starred {
+                                            s.pro.amber.opacity(if s.dark { 0.58 } else { 0.52 })
+                                        } else {
+                                            s.line_strong
+                                        };
+                                        Tactile::ghost("account-star-kwork-repo", s)
+                                            .h(px(30.))
+                                            .px(px(11.))
+                                            .radius(R_CTRL)
+                                            .gap(px(6.))
+                                            .fills(fill, hover_fill)
+                                            .outlined(border, border_hover)
+                                            .elevated(true)
+                                            .disabled(starring)
+                                            .tip(if starred {
+                                                loc.pick(
+                                                    "在 GitHub 查看 kense-labs/kwork",
+                                                    "View kense-labs/kwork on GitHub",
+                                                )
+                                            } else {
+                                                loc.pick(
+                                                    "为你喜欢的 Kwork 项目点亮一颗 Star（仅在你点击时执行）",
+                                                    "Star kense-labs/kwork on GitHub (only when you click)",
+                                                )
+                                            })
+                                            .child(crate::github_auth::render_star_icon(
+                                                13.5,
+                                                starred,
+                                                star_color,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(s.font_size(FS_META))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if starred {
+                                                        s.pro.amber_ink
+                                                    } else {
+                                                        s.ink
+                                                    })
+                                                    .child(if starring {
+                                                        loc.pick("点亮中...", "Starring...")
+                                                    } else if starred {
+                                                        loc.pick("已 Star Kwork", "Starred Kwork")
+                                                    } else {
+                                                        loc.pick("给 Kwork 点 Star", "Star Kwork")
+                                                    }),
+                                            )
+                                            .on_press(cx, move |wb, _, cx| {
+                                                if starred {
+                                                    cx.open_url(
+                                                        crate::github_auth::KWORK_GITHUB_REPO_URL,
+                                                    );
+                                                } else if !wb.github_kwork_starring {
+                                                    wb.github_kwork_starring = true;
+                                                    wb.bridge.send(KarCommand::GitHubAccount(
+                                                        GitHubAccountAction::StarKworkRepo,
+                                                    ));
+                                                    cx.notify();
+                                                }
+                                            })
+                                    })
                                     .child(
                                         outline_button(
                                             "account-open-github-profile",

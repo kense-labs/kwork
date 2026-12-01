@@ -1,6 +1,6 @@
 //! Pointer and keyboard interaction for the two horizontal workspace dividers.
 use super::*;
-use crate::ui_primitives::{DIVIDER_HIT_WIDTH, FOLDED_GRIP_HIT_WIDTH};
+use crate::ui_primitives::{DIVIDER_HIT_WIDTH, FOLDED_GRIP_HIT_WIDTH, HEADER_H};
 
 pub(super) const SIDEBAR_MIN: f32 = 192.;
 const SIDEBAR_MAX: f32 = 480.;
@@ -158,8 +158,16 @@ impl KarWorkbench {
         };
         match divider {
             Divider::Sidebar => {
-                // Live magnetic snap preview when dragging below `SIDEBAR_RAIL_SNAP_MAX` into Mini Rail.
-                if !settle && value < SIDEBAR_RAIL_SNAP_MAX {
+                // Live magnetic snap preview when dragging below the snap threshold into Mini Rail / Hidden.
+                let rail_snap_threshold = if self
+                    .pane_drag
+                    .is_some_and(|d| d.original_sidebar_mode == SidebarMode::Rail)
+                {
+                    SIDEBAR_EXPAND_FROM_RAIL_MIN
+                } else {
+                    SIDEBAR_RAIL_SNAP_MAX
+                };
+                if !settle && value < rail_snap_threshold {
                     let preview_w = if value < SIDEBAR_HIDE_SNAP_MAX {
                         0.
                     } else {
@@ -265,7 +273,14 @@ impl KarWorkbench {
             return;
         };
         if !drag.moved {
-            cx.notify();
+            if !cancel
+                && drag.divider == Divider::Sidebar
+                && drag.original_sidebar_mode == SidebarMode::Hidden
+            {
+                self.toggle_divider(Divider::Sidebar, cx);
+            } else {
+                cx.notify();
+            }
             return;
         }
         if cancel {
@@ -371,15 +386,29 @@ impl KarWorkbench {
         };
         let keyboard_focus = focus.is_focused(window) && window.last_input_was_keyboard();
         let active = keyboard_focus || self.pane_drag.is_some_and(|d| d.divider == divider);
-        let hint = if collapsed {
+        let width = f32::from(window.viewport_size().width);
+        let collapsed_sidebar_edge =
+            collapsed && divider == Divider::Sidebar && width >= COMPACT_WORKSPACE_WIDTH;
+        let hint = if collapsed_sidebar_edge {
+            loc.pick("拖动或点击左边缘展开侧边栏", "Drag or click left edge to expand sidebar")
+        } else if collapsed {
             expand_label
         } else {
             loc.pick("拖动或用左右键调整，Shift 加速，Enter 折叠，双击复位",
                 "Drag or use arrow keys to resize. Shift moves faster. Enter collapses the pane. Double-click to reset.")
         };
-        let width = f32::from(window.viewport_size().width);
-        let hit = if collapsed { FOLDED_GRIP_HIT_WIDTH } else { DIVIDER_HIT_WIDTH };
-        let left = (boundary - hit / 2.).clamp(0., (width - hit).max(0.));
+        let hit = if collapsed_sidebar_edge {
+            14.
+        } else if collapsed {
+            FOLDED_GRIP_HIT_WIDTH
+        } else {
+            DIVIDER_HIT_WIDTH
+        };
+        let left = if collapsed_sidebar_edge {
+            0.
+        } else {
+            (boundary - hit / 2.).clamp(0., (width - hit).max(0.))
+        };
         let highlight = if s.dark { white() } else { s.ink };
         let motion = window.use_keyed_state((id, 0usize), cx, |_, _| Slide::new(0.));
         let strength = if active {
@@ -427,7 +456,7 @@ impl KarWorkbench {
             .left(px(left))
             .w(px(hit))
             .map(|d| {
-                if collapsed {
+                if collapsed && !collapsed_sidebar_edge {
                     d.cursor_pointer()
                 } else {
                     d.cursor_col_resize()
@@ -455,7 +484,7 @@ impl KarWorkbench {
                 });
                 cx.notify();
             }))
-            .when(collapsed, |d| {
+            .when(collapsed && !collapsed_sidebar_edge, |d| {
                 d.on_mouse_down(MouseButton::Left, |_, _, cx| {
                     gpui_kit::component::GlobalState::suppress_text_selection(cx);
                 })
@@ -469,7 +498,7 @@ impl KarWorkbench {
                     cx.stop_propagation();
                 }))
             })
-            .when(!collapsed, |d| {
+            .when(!collapsed || collapsed_sidebar_edge, |d| {
                 d.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |wb, ev: &MouseDownEvent, win, cx| {
@@ -478,7 +507,7 @@ impl KarWorkbench {
                         key_focus.focus(win, cx);
                         win.prevent_default();
                         cx.stop_propagation();
-                        if ev.click_count >= 2 {
+                        if ev.click_count >= 2 && !collapsed {
                             if divider == Divider::Sidebar && wb.sidebar_mode == SidebarMode::Rail {
                                 wb.prefs.sidebar_mode = Some(SidebarMode::Expanded);
                                 wb.prefs.sidebar_open = Some(true);
@@ -563,7 +592,17 @@ impl KarWorkbench {
                 win.prevent_default();
                 cx.stop_propagation();
             }));
-        if collapsed {
+        if collapsed_sidebar_edge {
+            let grip_ink = s
+                .surface
+                .blend(s.muted.opacity(0.86))
+                .blend(highlight.opacity(strength));
+            control = control
+                .top(px(HEADER_H))
+                .bottom_0()
+                .justify_start()
+                .child(folded_grip(divider, strength, grip_ink));
+        } else if collapsed {
             let grip_ink = s
                 .surface
                 .blend(s.muted.opacity(0.86))

@@ -597,20 +597,19 @@ impl KarWorkbench {
                 | ChatAccessMode::ArchivedReadOnly { .. }
         );
 
-        let traffic_clear = self.sidebar_toggle_left(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
         let rail_hidden = 1. - self.inline_sidebar_reveal;
         let tool_gap = 7.;
         let base_pad = 20.0;
         let in_mini_rail = self.is_sidebar_rail();
         let (left_pad, collapsed_slot_w) = if in_mini_rail {
-            // In Mini Rail mode, traffic lights stay inside the rail with generous right margin
-            // and the window sidebar button sits just past the rail divider.
-            ((traffic_clear - pane_left + tool_gap).max(base_pad), 0.0)
+            // In Mini Rail mode (`86pt`), macOS traffic lights stay comfortably inside the rail,
+            // so the thread title aligns cleanly with standard leading padding right past the divider.
+            (base_pad, 0.0)
         } else {
             let traffic_extra = macos_traffic_pad(window) - base_pad;
             (
                 base_pad + traffic_extra * rail_hidden,
-                (2. * CTRL_SM_H + TITLEBAR_BUTTON_GAP + tool_gap) * rail_hidden,
+                (CTRL_SM_H + tool_gap) * rail_hidden,
             )
         };
         // Leave room for the thread title and the panel controls when the sidebar tools move here.
@@ -631,7 +630,7 @@ impl KarWorkbench {
             .expanded(self.bottom_terminal_open)
             .on_press(cx, |this, _, cx| this.toggle_bottom_terminal(cx));
         if self.thread_details_open && !self.thread_details_margin_available {
-            let left = left_pad + (CTRL_SM_H + TITLEBAR_BUTTON_GAP) * rail_hidden;
+            let left = left_pad;
             let controls_w = pane_w - left - right_pad - 2. * (CTRL_SM_H + TITLEBAR_BUTTON_GAP);
             return crate::ui_primitives::titlebar_row(window)
                 .pl(px(left))
@@ -893,8 +892,6 @@ impl KarWorkbench {
                         .opacity(rail_hidden)
                         .flex()
                         .items_center()
-                        .gap(px(TITLEBAR_BUTTON_GAP))
-                        .child(div().size(px(CTRL_SM_H)).flex_none())
                         .child(
                             icon_button_sm("chat-new", ProIcon::NewChat,
                                 loc.pick("新建对话  ⌘N", "New thread  ⌘N"), s)

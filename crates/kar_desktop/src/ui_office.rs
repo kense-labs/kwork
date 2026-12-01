@@ -26,7 +26,7 @@ use crate::{
     ui_primitives::{
         CTRL_H, CTRL_SM_H, DotTone, FS_CONTROL, FS_META, FS_TAG, FS_UI, ICON_SM, ICON_XS,
         LH_META, R_CARD, R_CTRL, R_PILL, R_SM, ROW_H, StudioPalette, TITLEBAR_BUTTON_GAP,
-        TITLEBAR_EDGE_INSET, clean_display_doc_name, mono_font,
+        TITLEBAR_EDGE_INSET, clean_display_doc_name, macos_traffic_pad, mono_font,
         render_file_diff_icon, render_folder_icon, render_office_chip,
         render_sample_tag, tnum_features,
     },
@@ -70,16 +70,15 @@ impl KarWorkbench {
         let loc = self.ui_locale;
         self.sync_dock_tab_order();
         let has_more = is_office_surface && active_tab.is_some() && !active_is_demo;
-        let browser_full =
-            self.right_surface == RightPaneSurface::Browser && self.browser.full_stage;
-        let traffic_clear = self.sidebar_toggle_left(window) + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
-        let left_pad = (traffic_clear - doc_left_x).max(10.);
+        let supports_full_stage = self.right_surface_supports_full_stage();
+        let dock_full = supports_full_stage && self.browser.full_stage;
+        let left_pad = (macos_traffic_pad(window) - doc_left_x).max(10.);
         let right_pad = TITLEBAR_EDGE_INSET + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
 
         let mut right_ctrl_w = 34.0; // `+` button & gap
-        if self.right_surface == RightPaneSurface::Browser && (!single_dock || browser_full) {
+        if supports_full_stage && (!single_dock || dock_full) {
             right_ctrl_w += 94.0;
-        } else if self.right_surface != RightPaneSurface::Browser && !single_dock && !browser_full {
+        } else if !supports_full_stage && !single_dock && !dock_full {
             right_ctrl_w += 34.0;
         }
         if active_dirty && !active_is_demo {
@@ -635,7 +634,7 @@ impl KarWorkbench {
                 .on_press(cx, |this, _, cx| this.toggle_menu(Menu::DocMore, cx)),
             self.render_office_more_menu(&s, cx),
         );
-        let header_content = if single_dock && !browser_full && self.thread_details_open {
+        let header_content = if single_dock && !dock_full && self.thread_details_open {
             // Leave the document's Save and More actions in their usual slots.
             let mut controls_w = pane_w - left_pad - right_pad - CTRL_SM_H - 8.;
             if has_more {
@@ -769,20 +768,46 @@ impl KarWorkbench {
                             },
                         )
                     })
-                    .when(single_dock && !browser_full, |d| {
+                    .when(single_dock && !dock_full, |d| {
                         d.child(self.thread_details_toggle(&s, cx))
                     })
                     .when(
-                        self.right_surface == RightPaneSurface::Browser
-                            && (!single_dock || browser_full),
+                        supports_full_stage && (!single_dock || dock_full),
                         |d| {
                             const SVG_FULLSTAGE_EXPAND: &str = r#"<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
                             const SVG_FULLSTAGE_SPLIT: &str = r#"<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>"#;
-                            let fg = if browser_full { s.pro.accent_info } else { s.text };
-                            let ic = if browser_full { s.pro.accent_info } else { s.muted };
+                            let fg = if dock_full { s.pro.accent_info } else { s.text };
+                            let ic = if dock_full { s.pro.accent_info } else { s.muted };
+                            let (enter_label, enter_tip) = match self.right_surface {
+                                RightPaneSurface::Browser => (
+                                    loc.pick("全宽浏览", "Full width"),
+                                    loc.pick(
+                                        "收起对话并展开全宽浏览",
+                                        "Expand to full-width browsing",
+                                    ),
+                                ),
+                                RightPaneSurface::Office => (
+                                    loc.pick("全宽文稿", "Full width"),
+                                    loc.pick(
+                                        "收起对话并展开全宽文稿",
+                                        "Expand to full-width document view",
+                                    ),
+                                ),
+                                RightPaneSurface::CodeFile(_) => (
+                                    loc.pick("全宽编辑", "Full width"),
+                                    loc.pick(
+                                        "收起对话并展开全宽编辑",
+                                        "Expand to full-width editor",
+                                    ),
+                                ),
+                                _ => (
+                                    loc.pick("全宽视图", "Full width"),
+                                    loc.pick("展开全宽视图", "Expand to full width"),
+                                ),
+                            };
                             d.child(
                                 Tactile::ghost(
-                                    if browser_full {
+                                    if dock_full {
                                         "browser-restore-split-header"
                                     } else {
                                         "browser-full-stage-header"
@@ -794,21 +819,18 @@ impl KarWorkbench {
                                 .justify_center()
                                 .radius(R_CTRL)
                                 .gap(px(5.))
-                                .lit(browser_full)
-                                .tip(if browser_full {
+                                .lit(dock_full)
+                                .tip(if dock_full {
                                     loc.pick(
                                         "恢复左侧边栏与对话并排分栏",
                                         "Restore sidebar & split view",
                                     )
                                 } else {
-                                    loc.pick(
-                                        "收起侧边栏并展开全宽浏览",
-                                        "Collapse sidebars for full-width browsing",
-                                    )
+                                    enter_tip
                                 })
                                 .child(pro_symbol(
                                     "0 0 24 24",
-                                    if browser_full {
+                                    if dock_full {
                                         SVG_FULLSTAGE_SPLIT
                                     } else {
                                         SVG_FULLSTAGE_EXPAND
@@ -821,10 +843,10 @@ impl KarWorkbench {
                                         .text_size(s.font_size(FS_META))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(fg)
-                                        .child(if browser_full {
+                                        .child(if dock_full {
                                             loc.pick("恢复分栏", "Split view")
                                         } else {
-                                            loc.pick("全宽浏览", "Full width")
+                                            enter_label
                                         }),
                                 )
                                 .on_press(cx, |this, _, cx| {
@@ -834,9 +856,7 @@ impl KarWorkbench {
                         },
                     )
                     .when(
-                        self.right_surface != RightPaneSurface::Browser
-                            && !single_dock
-                            && !browser_full,
+                        !supports_full_stage && !single_dock && !dock_full,
                         |d| {
                             d.child(
                                 icon_button_sm(
