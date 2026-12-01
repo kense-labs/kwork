@@ -629,10 +629,9 @@ pub(super) fn chevron(
         .into_any_element()
 }
 
-/// Semantic icon, one line of status, and a disclosure affordance flush with the reply.
+/// Antigravity-style clean single-line status with uniform typography and hover chevron.
 pub(super) fn activity_line(
     id: SharedString,
-    icon: ProIcon,
     label: String,
     state: Phase,
     open: bool,
@@ -648,7 +647,7 @@ pub(super) fn activity_line(
     };
     let text: AnyElement = if active {
         let text: SharedString = label.clone().into();
-        let shimmer = shimmer(format!("{id}-shimmer").into(), text, FS_UI, window, cx);
+        let shimmer = shimmer(format!("{id}-shimmer").into(), text, FS_CONTROL, window, cx);
         div()
             .min_w_0()
             .overflow_hidden()
@@ -666,27 +665,24 @@ pub(super) fn activity_line(
         .min_w_0()
         .flex()
         .items_center()
-        .gap(px(8.))
-        .child(div().flex_none().child(pro_icon(icon, ICON_SM, tone)))
+        .gap(px(5.))
         .child(text)
         .child(
             div()
                 .flex_none()
-                .when(
-                    !open && !window.last_input_was_keyboard() && !window.last_input_was_touch(),
-                    |d| d.opacity(0.).group_hover(id.clone(), |h| h.opacity(1.)),
-                )
+                .opacity(if open { 0.85 } else { 0.45 })
+                .group_hover(id.clone(), |h| h.opacity(0.95))
                 .child(chevron(format!("{id}-chevron").into(), open, s.faint, window, cx)),
         );
     Tactile::inline(id, s)
         .aria(label)
         .expanded(open)
-        .ml(px(-6.))
-        .px(px(6.))
+        .ml(px(-5.))
+        .px(px(5.))
         .max_w_full()
         .h(px(CTRL_SM_H))
-        .text_size(s.font_size(FS_UI))
-        .line_height(s.line_height(LH_UI))
+        .text_size(s.font_size(FS_CONTROL))
+        .line_height(s.line_height(LH_CONTROL))
         .ink(tone, s.ink)
         .child(body)
 }
@@ -733,53 +729,6 @@ pub(super) fn branch_header(
             })
         });
     (header.into_any_element(), fold)
-}
-
-fn file_ext_badge(filename: &str, s: &StudioPalette) -> AnyElement {
-    let ext = filename
-        .rsplit('.')
-        .next()
-        .filter(|e| *e != filename)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let badge: Option<(&'static str, Hsla)> = match ext.as_str() {
-        "rs" => Some(("R", s.pro.orange)),
-        "ts" | "tsx" => Some(("TS", s.pro.blue)),
-        "js" | "jsx" | "mjs" => Some(("JS", s.pro.amber)),
-        "py" => Some(("PY", s.pro.teal)),
-        "go" => Some(("GO", s.pro.cyan)),
-        "toml" | "yaml" | "yml" | "json" => Some(("{}", s.muted)),
-        "md" | "mdx" | "txt" => Some(("M", s.muted)),
-        "sh" | "zsh" | "bash" => Some(("$", s.pro.green)),
-        "html" | "css" | "scss" => Some(("<>", s.pro.purple)),
-        _ => None,
-    };
-    if let Some((glyph, tone)) = badge {
-        div()
-            .flex_none()
-            .min_w(px(16.))
-            .h(px(16.))
-            .px(px(3.))
-            .rounded(px(4.))
-            .bg(tone.opacity(if s.dark { 0.16 } else { 0.12 }))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(9.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(tone)
-            .child(glyph)
-            .into_any_element()
-    } else {
-        div()
-            .flex_none()
-            .size(px(15.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(pro_icon(ProIcon::PageDoc, 12.5, s.muted))
-            .into_any_element()
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -848,7 +797,6 @@ fn compact_tool_row(
         let base = file_basename(f).to_owned();
         row = row
             .child(div().flex_none().text_color(verb_color).child(verb))
-            .child(file_ext_badge(&base, s))
             .child(
                 div()
                     .min_w_0()
@@ -861,7 +809,6 @@ fn compact_tool_row(
                     div()
                         .flex_none()
                         .font_features(tnum_features())
-                        .text_size(s.font_size(FS_META))
                         .text_color(s.faint)
                         .child(range),
                 )
@@ -905,7 +852,7 @@ fn compact_tool_row(
         .ml(px(-5.))
         .px(px(5.))
         .max_w_full()
-        .h(px(26.))
+        .h(px(CTRL_SM_H))
         .text_size(s.font_size(FS_CONTROL))
         .line_height(s.line_height(LH_CONTROL))
         .ink(verb_color, s.ink)

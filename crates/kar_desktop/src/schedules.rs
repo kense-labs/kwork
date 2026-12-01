@@ -572,6 +572,214 @@ impl ScheduleRegistry {
     }
 }
 
+// ── GitHub Copilot Automation Logic Metadata (`automations_meta.json`) ────────────────
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationTriggerKind {
+    #[default]
+    Schedule,
+    GitHubIssue,
+    PullRequest,
+    PushBranch,
+    Webhook,
+    Manual,
+}
+
+impl AutomationTriggerKind {
+    pub const ALL: [Self; 6] = [
+        Self::Schedule,
+        Self::GitHubIssue,
+        Self::PullRequest,
+        Self::PushBranch,
+        Self::Webhook,
+        Self::Manual,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Schedule => "定时计划",
+            Self::GitHubIssue => "Issue 事件",
+            Self::PullRequest => "PR 事件",
+            Self::PushBranch => "Push 分支",
+            Self::Webhook => "Webhook",
+            Self::Manual => "手动触发",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Schedule => "Schedule",
+            Self::GitHubIssue => "GitHub Issue",
+            Self::PullRequest => "Pull Request",
+            Self::PushBranch => "Push",
+            Self::Webhook => "Webhook",
+            Self::Manual => "Manual",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationGovernance {
+    #[default]
+    Autopilot,
+    ApprovalRequired,
+}
+
+impl AutomationGovernance {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Autopilot => "Autopilot 全自动",
+            Self::ApprovalRequired => "需人工审批",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Autopilot => "Autopilot",
+            Self::ApprovalRequired => "Approval Required",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutomationOutcome {
+    #[default]
+    DiagnosticReport,
+    DraftPullRequest,
+    IssuePrComment,
+    RunTests,
+}
+
+impl AutomationOutcome {
+    pub const ALL: [Self; 4] = [
+        Self::DraftPullRequest,
+        Self::IssuePrComment,
+        Self::DiagnosticReport,
+        Self::RunTests,
+    ];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::DraftPullRequest => "创建草稿 PR",
+            Self::IssuePrComment => "评论 Issue / PR",
+            Self::DiagnosticReport => "输出诊断简报",
+            Self::RunTests => "运行测试并汇报",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::DraftPullRequest => "Draft PR",
+            Self::IssuePrComment => "Comment",
+            Self::DiagnosticReport => "Report",
+            Self::RunTests => "Test Suite",
+        }
+    }
+}
+
+/// Resource limits inspired by GitHub Copilot SDK `WorkflowLimits`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationWorkflowLimits {
+    pub max_subagents: u32,
+    pub timeout_minutes: u32,
+}
+
+impl Default for AutomationWorkflowLimits {
+    fn default() -> Self {
+        Self {
+            max_subagents: 3,
+            timeout_minutes: 30,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationMeta {
+    pub trigger: AutomationTriggerKind,
+    pub governance: AutomationGovernance,
+    pub outcome: AutomationOutcome,
+    #[serde(default)]
+    pub limits: AutomationWorkflowLimits,
+    #[serde(default)]
+    pub target_repo: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AutomationsMetaStore {
+    #[serde(default)]
+    pub by_task_id: std::collections::BTreeMap<String, AutomationMeta>,
+}
+
+impl AutomationsMetaStore {
+    pub fn default_path() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|h| PathBuf::from(h).join(".kwork").join("automations_meta.json"))
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn load_default() -> Self {
+        Self::default_path()
+            .map(|p| Self::load_from(&p))
+            .unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, body)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn save_default(&self) {
+        if let Some(path) = Self::default_path() {
+            let _ = self.save_to(&path);
+        }
+    }
+
+    pub fn get_or_infer(&self, task: &ScheduledTask) -> AutomationMeta {
+        if let Some(meta) = self.by_task_id.get(&task.id) {
+            return meta.clone();
+        }
+        let trigger = match &task.cadence {
+            ScheduleCadence::Webhook { .. } => AutomationTriggerKind::Webhook,
+            ScheduleCadence::ManualOnly => AutomationTriggerKind::Manual,
+            _ => AutomationTriggerKind::Schedule,
+        };
+        AutomationMeta {
+            trigger,
+            governance: AutomationGovernance::Autopilot,
+            outcome: AutomationOutcome::DiagnosticReport,
+            limits: AutomationWorkflowLimits::default(),
+            target_repo: String::new(),
+        }
+    }
+
+    pub fn upsert(&mut self, task_id: String, meta: AutomationMeta) {
+        self.by_task_id.insert(task_id, meta);
+        self.save_default();
+    }
+
+    pub fn remove(&mut self, task_id: &str) {
+        if self.by_task_id.remove(task_id).is_some() {
+            self.save_default();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,5 +947,39 @@ mod tests {
         );
         assert!(!reg.tasks[0].enabled);
         assert_eq!(fs::read(path).unwrap(), b"{unfinished");
+    }
+
+    #[test]
+    fn copilot_automation_meta_store_round_trips_and_recovers_from_corrupt_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automations_meta.json");
+        let mut store = AutomationsMetaStore::default();
+        store.by_task_id.insert(
+            "wf-1".into(),
+            AutomationMeta {
+                trigger: AutomationTriggerKind::GitHubIssue,
+                governance: AutomationGovernance::ApprovalRequired,
+                outcome: AutomationOutcome::DraftPullRequest,
+                limits: AutomationWorkflowLimits {
+                    max_subagents: 5,
+                    timeout_minutes: 45,
+                },
+                target_repo: "octocat/hello-world".into(),
+            },
+        );
+        store.save_to(&path).unwrap();
+        let loaded = AutomationsMetaStore::load_from(&path);
+        let meta = loaded.by_task_id.get("wf-1").unwrap();
+        assert_eq!(meta.trigger, AutomationTriggerKind::GitHubIssue);
+        assert_eq!(meta.governance, AutomationGovernance::ApprovalRequired);
+        assert_eq!(meta.outcome, AutomationOutcome::DraftPullRequest);
+        assert_eq!(meta.limits.max_subagents, 5);
+        assert_eq!(meta.limits.timeout_minutes, 45);
+        assert_eq!(meta.target_repo, "octocat/hello-world");
+
+        // Corrupt JSON gracefully returns empty default without panicking
+        fs::write(&path, b"{not valid json").unwrap();
+        let recovered = AutomationsMetaStore::load_from(&path);
+        assert!(recovered.by_task_id.is_empty());
     }
 }

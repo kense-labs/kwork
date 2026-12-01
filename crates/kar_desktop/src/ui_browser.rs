@@ -7,7 +7,7 @@
 //! - Sub-4ms Retina Snapshot Compositing for Zero Z-Order Bleed under GPUI Overlays
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -41,7 +41,7 @@ use crate::{
     },
     ui_primitives::{
         CTRL_H, CTRL_SM_H, FS_CONTROL, FS_META, FS_SECTION, FS_TAG, FS_TITLE, FS_UI, ICON_SM,
-        R_CARD, R_CTRL, R_PILL, R_SM, StudioPalette, card_box, mono_font, tnum_features,
+        R_CARD, R_CTRL, R_PILL, R_SM, StudioPalette, UiLocale, card_box, mono_font, tnum_features,
     },
     workbench::{KarWorkbench, MainStageView, Menu, RightPaneSurface, WorkspaceLayoutMode},
 };
@@ -647,6 +647,7 @@ impl BrowserTab {
                     "tag": a.tag_name,
                     "component": a.component_name,
                     "note": a.note,
+                    "bounds": a.bounds_summary,
                 })
             })
             .collect();
@@ -881,6 +882,224 @@ pub struct ClosedBrowserTab {
     pub viewport: BrowserViewportPreset,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OmniboxSuggestionKind {
+    History,
+    LocalDev,
+    Domain,
+    DirectUrl,
+    Search,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmniboxSuggestion {
+    pub kind: OmniboxSuggestionKind,
+    pub title: String,
+    pub subtitle: String,
+    pub target_url: String,
+    /// Inline ghost completion suffix when `query` is a case-insensitive prefix of `domain`.
+    pub inline_completion: Option<String>,
+}
+
+const POPULAR_OMNIBOX_DOMAINS: &[(&str, &str)] = &[
+    ("youtube.com", "YouTube"),
+    ("github.com", "GitHub"),
+    ("google.com", "Google"),
+    ("bilibili.com", "哔哩哔哩 Bilibili"),
+    ("cn.bing.com", "必应 Bing"),
+    ("baidu.com", "百度 Baidu"),
+    ("docs.rs", "Docs.rs"),
+    ("developer.mozilla.org", "MDN Web Docs"),
+    ("vercel.com", "Vercel"),
+    ("figma.com", "Figma"),
+    ("linear.app", "Linear"),
+    ("npmjs.com", "npm"),
+    ("stackoverflow.com", "Stack Overflow"),
+    ("zhihu.com", "知乎 Zhihu"),
+    ("x.com", "X"),
+    ("claude.ai", "Claude"),
+    ("chatgpt.com", "ChatGPT"),
+    ("localhost:3000", "Local Dev :3000"),
+    ("localhost:5173", "Vite Dev :5173"),
+    ("localhost:8080", "Local Server :8080"),
+];
+
+pub fn compute_omnibox_suggestions(
+    raw_query: &str,
+    recent_urls: &[String],
+    recent_titles: &HashMap<String, String>,
+    loc: UiLocale,
+) -> Vec<OmniboxSuggestion> {
+    let q = raw_query.trim();
+    let ql = q.to_ascii_lowercase();
+    let mut out: Vec<OmniboxSuggestion> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+
+    let mut push_unique = |item: OmniboxSuggestion| {
+        if out.len() >= 6 {
+            return;
+        }
+        let key = item.target_url.to_ascii_lowercase();
+        if seen_urls.insert(key) {
+            out.push(item);
+        }
+    };
+
+    if ql.is_empty() {
+        for u in recent_urls.iter().take(4) {
+            let pretty = pretty_url_display(u);
+            let title = recent_titles
+                .get(u)
+                .filter(|t| !t.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| pretty.clone());
+            push_unique(OmniboxSuggestion {
+                kind: OmniboxSuggestionKind::History,
+                title,
+                subtitle: pretty,
+                target_url: u.clone(),
+                inline_completion: None,
+            });
+        }
+        for &(dom, name) in &[
+            ("localhost:3000", "Local Dev :3000"),
+            ("localhost:5173", "Vite Dev :5173"),
+            ("github.com", "GitHub"),
+            ("youtube.com", "YouTube"),
+        ] {
+            let target = if dom.starts_with("localhost") {
+                format!("http://{dom}")
+            } else {
+                format!("https://{dom}")
+            };
+            push_unique(OmniboxSuggestion {
+                kind: if dom.starts_with("localhost") {
+                    OmniboxSuggestionKind::LocalDev
+                } else {
+                    OmniboxSuggestionKind::Domain
+                },
+                title: name.to_owned(),
+                subtitle: dom.to_owned(),
+                target_url: target,
+                inline_completion: None,
+            });
+        }
+        return out;
+    }
+
+    // 1. Bare numeric port shortcut (e.g. "3000" or ":5173" -> http://localhost:3000)
+    let stripped_port = ql.trim_start_matches(':');
+    if !stripped_port.is_empty()
+        && stripped_port.len() <= 5
+        && stripped_port.chars().all(|c| c.is_ascii_digit())
+        && let Ok(port) = stripped_port.parse::<u16>()
+        && port > 0
+    {
+        push_unique(OmniboxSuggestion {
+            kind: OmniboxSuggestionKind::LocalDev,
+            title: format!("localhost:{port}"),
+            subtitle: format!("http://localhost:{port}"),
+            target_url: format!("http://localhost:{port}"),
+            inline_completion: None,
+        });
+    }
+
+    // 2. Direct URL/domain match if input already looks like a host/URL
+    let looks_like_url = !q.contains(' ')
+        && (ql.starts_with("http://")
+            || ql.starts_with("https://")
+            || ql.starts_with("localhost")
+            || ql.starts_with("127.0.0.1")
+            || (ql.contains('.') && !ql.starts_with('.') && !ql.ends_with('.')));
+    if looks_like_url && let Some(normalized) = normalize_omnibox_input(q, None) {
+        push_unique(OmniboxSuggestion {
+            kind: OmniboxSuggestionKind::DirectUrl,
+            title: pretty_url_display(&normalized),
+            subtitle: loc.pick("前往网址", "Open URL").to_owned(),
+            target_url: normalized,
+            inline_completion: None,
+        });
+    }
+
+    // 3. Visited history matching URL or page title
+    for u in recent_urls {
+        let ul = u.to_ascii_lowercase();
+        let pretty = pretty_url_display(u);
+        let pl = pretty.to_ascii_lowercase();
+        let title = recent_titles
+            .get(u)
+            .filter(|t| !t.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| pretty.clone());
+        let tl = title.to_ascii_lowercase();
+        if ul.contains(&ql) || pl.contains(&ql) || tl.contains(&ql) {
+            let inline = pl.strip_prefix(&ql).filter(|s| !s.is_empty()).map(str::to_owned);
+            push_unique(OmniboxSuggestion {
+                kind: OmniboxSuggestionKind::History,
+                title,
+                subtitle: pretty,
+                target_url: u.clone(),
+                inline_completion: inline,
+            });
+        }
+    }
+
+    // 4. Curated domain prefix & substring completions
+    for &(dom, name) in POPULAR_OMNIBOX_DOMAINS {
+        let dl = dom.to_ascii_lowercase();
+        let nl = name.to_ascii_lowercase();
+        if dl.starts_with(&ql) || nl.starts_with(&ql) || dl.contains(&ql) || nl.contains(&ql) {
+            let is_local = dom.starts_with("localhost");
+            let target = if is_local {
+                format!("http://{dom}")
+            } else {
+                format!("https://{dom}")
+            };
+            let inline = dl.strip_prefix(&ql).filter(|s| !s.is_empty()).map(str::to_owned);
+            push_unique(OmniboxSuggestion {
+                kind: if is_local {
+                    OmniboxSuggestionKind::LocalDev
+                } else {
+                    OmniboxSuggestionKind::Domain
+                },
+                title: dom.to_owned(),
+                subtitle: name.to_owned(),
+                target_url: target,
+                inline_completion: inline,
+            });
+        }
+    }
+
+    // 5. Web search fallback (Grok Build style: always available cleanly at the bottom)
+    let search_url = format!("https://cn.bing.com/search?q={}", url_encode_query(q));
+    push_unique(OmniboxSuggestion {
+        kind: OmniboxSuggestionKind::Search,
+        title: q.to_owned(),
+        subtitle: loc.pick("网页搜索", "Search the web").to_owned(),
+        target_url: search_url,
+        inline_completion: None,
+    });
+
+    out
+}
+
+fn url_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
 pub struct BrowserHost {
     pub tabs: Vec<BrowserTab>,
     pub active_idx: usize,
@@ -891,6 +1110,7 @@ pub struct BrowserHost {
     pub eval_editor: Entity<Editor>,
     pub annotation_editor: Entity<Editor>,
     pub find_editor: Entity<Editor>,
+    pub omnibox_selected_idx: Option<usize>,
     pub console_open: bool,
     pub console_tall: bool,
     pub devtools_height: f32,
@@ -1500,9 +1720,21 @@ impl BrowserHost {
             |wb, ed_ent, ev: &EditEvent, win, cx| match ev {
                 EditEvent::Submitted => {
                     let raw = ed_ent.read(cx).value().to_owned();
-                    wb.navigate_active_browser(&raw, win, cx);
+                    let chosen = wb.browser.omnibox_selected_idx.and_then(|idx| {
+                        let list = compute_omnibox_suggestions(
+                            &raw,
+                            &wb.browser.recent_urls,
+                            &wb.browser.recent_titles,
+                            wb.ui_locale,
+                        );
+                        list.get(idx).map(|s| s.target_url.clone())
+                    });
+                    wb.browser.omnibox_selected_idx = None;
+                    let target = chosen.unwrap_or(raw);
+                    wb.navigate_active_browser(&target, win, cx);
                 }
                 EditEvent::Escape => {
+                    wb.browser.omnibox_selected_idx = None;
                     let mut live_wv = None;
                     if let Some(tab) = wb.browser.active_tab() {
                         let cur = tab.url.clone();
@@ -1517,10 +1749,41 @@ impl BrowserHost {
                     }
                     cx.notify();
                 }
-                EditEvent::Changed | EditEvent::Focused | EditEvent::Blurred => {
+                EditEvent::Changed => {
+                    let raw = ed_ent.read(cx).value().to_owned();
+                    wb.browser.omnibox_selected_idx = (!raw.trim().is_empty()).then_some(0);
                     cx.notify();
                 }
-                EditEvent::Navigate(_) => {}
+                EditEvent::Focused => {
+                    wb.browser.omnibox_selected_idx = None;
+                    cx.notify();
+                }
+                EditEvent::Blurred => {
+                    wb.browser.omnibox_selected_idx = None;
+                    cx.notify();
+                }
+                EditEvent::Navigate(down) => {
+                    let raw = ed_ent.read(cx).value().to_owned();
+                    let list = compute_omnibox_suggestions(
+                        &raw,
+                        &wb.browser.recent_urls,
+                        &wb.browser.recent_titles,
+                        wb.ui_locale,
+                    );
+                    if list.is_empty() {
+                        wb.browser.omnibox_selected_idx = None;
+                    } else {
+                        let last = list.len() - 1;
+                        let next = match (wb.browser.omnibox_selected_idx, *down) {
+                            (None, true) => 0,
+                            (None, false) => last,
+                            (Some(i), true) => (i + 1).min(last),
+                            (Some(i), false) => i.saturating_sub(1),
+                        };
+                        wb.browser.omnibox_selected_idx = Some(next);
+                    }
+                    cx.notify();
+                }
             },
         );
 
@@ -1752,6 +2015,7 @@ impl BrowserHost {
             eval_editor,
             annotation_editor,
             find_editor,
+            omnibox_selected_idx: None,
             console_open: false,
             console_tall: false,
             devtools_height: 204.0,
@@ -6174,6 +6438,30 @@ impl KarWorkbench {
             })
             .into_any_element(),
             menu_icon_item(
+                "browser-more-home",
+                ProIcon::Home,
+                loc.pick("返回起始页", "Start page"),
+                s,
+            )
+            .disabled(!has_live_page)
+            .on_press(cx, |wb, win, cx| {
+                wb.open_menu = None;
+                wb.reset_active_browser_to_home(win, cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
+                "browser-more-screenshot",
+                ProIcon::Paperclip,
+                loc.pick("截图添加到对话", "Attach page screenshot"),
+                s,
+            )
+            .disabled(!has_live_page)
+            .on_press(cx, |wb, _, cx| {
+                wb.open_menu = None;
+                wb.capture_browser_to_chat(cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
                 "browser-more-find",
                 ProIcon::Search,
                 loc.pick("页内查找文本…", "Find in page…"),
@@ -6460,7 +6748,7 @@ impl KarWorkbench {
         let active_existing_wv = active_tab_ref.webview.clone();
         let active_last_dark_canvas = active_tab_ref.last_dark_canvas;
         let has_live_page = !active_url.is_empty();
-        let compact_toolbar = pane_w < 680.;
+        let _compact_toolbar = pane_w < 680.;
         let ultra_compact_toolbar = pane_w < 460.;
 
         // ── 1. Safari-Grade Interactive Tab Strip (Crowded Favicon Tiles, Active Expansion, Live Drag & Spring Glide) ─
@@ -6909,15 +7197,36 @@ impl KarWorkbench {
         let show_go_btn = addr_focused && !addr_val.is_empty() && addr_val != active_url;
 
         let omnibox_bg = pro_mix_color(
-            if s.dark { s.soft } else { s.tray },
-            s.card,
+            transparent_black(),
+            if s.dark {
+                s.card.blend(white().opacity(0.05)).opacity(0.86)
+            } else {
+                white().opacity(0.82)
+            },
             addr_focus_t,
         );
         let omnibox_border = pro_mix_color(
-            s.line_soft,
-            s.pro.accent_info.opacity(0.85),
+            transparent_black(),
+            Hsla::from(rgb(0x3a96dd)).opacity(0.68),
             addr_focus_t,
         );
+        let omnibox_suggestions = if addr_focused {
+            compute_omnibox_suggestions(
+                &addr_val,
+                &self.browser.recent_urls,
+                &self.browser.recent_titles,
+                loc,
+            )
+        } else {
+            Vec::new()
+        };
+        let inline_ghost = if addr_focused && !addr_val.is_empty() {
+            omnibox_suggestions
+                .first()
+                .and_then(|s| s.inline_completion.clone())
+        } else {
+            None
+        };
 
         let omnibox_actions = div()
             .flex_none()
@@ -6957,35 +7266,21 @@ impl KarWorkbench {
                             wb.navigate_active_browser(&raw, win, cx);
                         }),
                 )
-            })
-            .when(has_live_page && !show_go_btn && !addr_focused, |bar| {
-                let copy_url = active_url.clone();
-                bar.child(
-                    Tactile::ghost("browser-copy-url", s)
-                        .size(px(20.))
-                        .justify_center()
-                        .tip_above(loc.pick("复制网址", "Copy URL"))
-                        .child(pro_icon(ProIcon::Copy, 11.5, s.muted))
-                        .on_press(cx, move |wb, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                            wb.notify_toast(loc.pick("已复制网址", "URL copied"), cx);
-                        }),
-                )
             });
 
         let omnibox = div()
             .id("browser-omnibox")
             .flex_1()
-            .min_w(px(if ultra_compact_toolbar { 72. } else { 108. }))
-            .h(px(30.))
-            .px(px(10.))
+            .min_w(px(if ultra_compact_toolbar { 72. } else { 116. }))
+            .h(px(26.))
+            .px(px(if addr_focused { 8. } else { 6. }))
             .rounded(px(R_CTRL))
             .bg(omnibox_bg)
             .border_1()
             .border_color(omnibox_border)
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(5.))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -6998,43 +7293,37 @@ impl KarWorkbench {
                     cx.stop_propagation();
                 }),
             )
-            .when(is_local_url, |d| {
+            .when(is_local_url && !addr_focused, |d| {
                 d.child(
                     div()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(s.pro.green_soft)
-                        .font_family(mono_font(cx))
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(s.pro.green_ink)
-                        .child("LOCAL"),
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(s.pro.green),
                 )
             })
-            .when(!is_local_url && is_file, |d| {
+            .when(!is_local_url && is_file && !addr_focused, |d| {
                 d.child(
                     div()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
+                        .px(px(4.))
+                        .py(px(0.5))
+                        .rounded(px(3.))
                         .bg(s.pro.accent_info.opacity(0.14))
                         .font_family(mono_font(cx))
-                        .text_size(px(9.5))
+                        .text_size(px(9.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(s.pro.accent_info)
                         .child("FILE"),
                 )
             })
-            .when(!is_local_url && !is_file && !has_live_page, |d| {
-                d.child(pro_icon(ProIcon::Search, 12.5, s.muted))
+            .when(!is_local_url && !is_file && !has_live_page && !addr_focused, |d| {
+                d.child(pro_icon(ProIcon::Search, 12., s.muted))
             })
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_w_0()
-                    .h(px(20.))
+                    .h(px(19.))
                     .overflow_hidden()
                     .child(
                         div()
@@ -7042,6 +7331,30 @@ impl KarWorkbench {
                             .when(!addr_focused && has_live_page, |d| d.opacity(0.))
                             .child(self.browser.address_editor.clone()),
                     )
+                    .when_some(inline_ghost.clone(), |slot, suffix| {
+                        let typed = addr_val.clone();
+                        slot.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .text_size(s.font_size(FS_CONTROL))
+                                .child(
+                                    div()
+                                        .opacity(0.)
+                                        .whitespace_nowrap()
+                                        .child(typed),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(s.faint)
+                                        .whitespace_nowrap()
+                                        .child(suffix),
+                                ),
+                        )
+                    })
                     .when(!addr_focused, |slot| {
                         // First click on an unfocused address bar cleanly reclaims AppKit
                         // `firstResponder` from `WKWebView`, focuses `address_editor`, selects the
@@ -7078,33 +7391,35 @@ impl KarWorkbench {
             )
             .child(omnibox_actions);
 
+        let annotate_blue = Hsla::from(rgb(0x3a96dd));
         let ann_count = annotations.len();
         let inspect_active_or_has_pins = inspect_on || ann_count > 0;
         let inspect_color = if inspect_active_or_has_pins {
-            s.pro.accent_info
+            annotate_blue
         } else {
             s.text
         };
+        let show_annotate_label = pane_w >= 340.;
         let inspect_btn = Tactile::ghost("browser-inspect-btn", s)
             .h(px(CTRL_SM_H))
-            .px(px(if compact_toolbar { 6. } else { 8. }))
+            .px(px(if show_annotate_label { 8. } else { 6. }))
             .radius(R_CTRL)
-            .gap(px(4.))
+            .gap(px(5.))
             .lit(inspect_on)
             .disabled(!has_live_page)
-            .tip_above(loc.pick("点选批注网页元素", "Inspect & annotate elements"))
+            .tip_above(loc.pick("点选批注网页元素", "Annotate elements or regions"))
             .child(pro_symbol(
                 "0 0 24 24",
-                SVG_CROSSHAIR_PICKER,
+                "<path d=\"M4 7a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v4.5M10.5 20H7a3 3 0 0 1-3-3V7\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" fill=\"none\"/><path d=\"M13.5 13.5l7 2.8-3.1 1.1-1.1 3.1-2.8-7z\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linejoin=\"round\" fill=\"none\"/>",
                 14.,
                 inspect_color,
             ))
-            .when(!compact_toolbar, |b| {
+            .when(show_annotate_label, |b| {
                 b.child(
                     div()
                         .text_size(s.font_size(FS_META))
                         .text_color(inspect_color)
-                        .child(loc.pick("点选批注", "Annotate")),
+                        .child(loc.pick("批注", "Annotate")),
                 )
             })
             .when(ann_count > 0, |b| {
@@ -7113,27 +7428,18 @@ impl KarWorkbench {
                         .px(px(4.5))
                         .py(px(0.5))
                         .rounded(px(R_PILL))
-                        .bg(s.pro.accent_info.opacity(0.14))
+                        .bg(annotate_blue.opacity(0.16))
                         .font_features(tnum_features())
                         .text_size(px(10.))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(s.pro.accent_info)
+                        .text_color(annotate_blue)
                         .child(ann_count.to_string()),
                 )
             })
             .on_press(cx, |wb, _, cx| wb.toggle_browser_inspect_mode(cx));
 
-        let shot_btn = Tactile::ghost("browser-capture-shot-btn", s)
-            .size(px(CTRL_SM_H))
-            .justify_center()
-            .radius(R_CTRL)
-            .disabled(!has_live_page)
-            .tip_above(loc.pick("截图添加到对话", "Attach page screenshot"))
-            .child(pro_symbol("0 0 24 24", SVG_CAMERA_SHOT, 14., s.text))
-            .on_press(cx, |wb, _, cx| wb.capture_browser_to_chat(cx));
-
         let vp_svg = match viewport {
-            BrowserViewportPreset::Fluid => SVG_DEVICE_FLUID,
+            BrowserViewportPreset::Fluid => SVG_DEVICE_MOBILE,
             BrowserViewportPreset::Desktop1440 => SVG_DEVICE_DESKTOP,
             BrowserViewportPreset::Tablet => SVG_DEVICE_TABLET,
             BrowserViewportPreset::Mobile => SVG_DEVICE_MOBILE,
@@ -7141,7 +7447,7 @@ impl KarWorkbench {
         let vp_custom =
             viewport != BrowserViewportPreset::Fluid || (effective_zoom - 1.0).abs() > 0.01;
         let vp_color = if vp_custom {
-            s.pro.accent_info
+            annotate_blue
         } else {
             s.text
         };
@@ -7173,17 +7479,17 @@ impl KarWorkbench {
                 .child(
                     Tactile::ghost("browser-viewport-btn", s)
                         .h(px(CTRL_SM_H))
-                        .px(px(6.5))
+                        .px(px(if vp_custom { 6. } else { 5. }))
                         .radius(R_CTRL)
                         .gap(px(4.))
                         .lit(self.open_menu == Some(Menu::BrowserViewport) || vp_custom)
-                        .tip_above(loc.pick("视口与缩放", "Viewport & Zoom"))
+                        .tip_above(loc.pick("设备视口与缩放", "Device viewport & zoom"))
                         .child(pro_symbol("0 0 24 24", vp_svg, 13.5, vp_color))
-                        .when(!ultra_compact_toolbar && (!compact_toolbar || vp_custom), |b| {
+                        .when(vp_custom && !ultra_compact_toolbar, |b| {
                             b.child(
                                 div()
                                     .font_features(tnum_features())
-                                    .text_size(px(11.))
+                                    .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(vp_color)
                                     .child(vp_label),
@@ -7195,6 +7501,24 @@ impl KarWorkbench {
                 ),
             vp_popup_inline,
         );
+
+        let console_open = self.browser.console_open;
+        let console_color = if console_open {
+            annotate_blue
+        } else {
+            s.text
+        };
+        let console_btn = Tactile::ghost("browser-console-toggle-btn", s)
+            .size(px(CTRL_SM_H))
+            .justify_center()
+            .radius(R_CTRL)
+            .lit(console_open)
+            .tip_above(loc.pick("开发者控制台", "DevTools Console"))
+            .child(pro_icon(ProIcon::Terminal, 13.5, console_color))
+            .on_press(cx, |wb, _, cx| {
+                let next = !wb.browser.console_open;
+                wb.set_browser_console_open(next, cx);
+            });
 
         let more_popup_inline = if self.menu_uses_browser_floating_popup(Menu::BrowserMore) {
             div().into_any_element()
@@ -7245,15 +7569,15 @@ impl KarWorkbench {
         let toolbar = div()
             .id("browser-toolbar-row")
             .relative()
-            .h(px(40.))
-            .px(px(8.))
+            .h(px(36.))
+            .px(px(10.))
             .border_b_1()
             .border_color(s.line_soft)
-            .bg(s.surface)
+            .bg(crate::ui_primitives::material::panel_surface(s))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(3.))
             .child(
                 icon_button_sm(
                     "browser-back",
@@ -7308,22 +7632,18 @@ impl KarWorkbench {
                 .on_press(cx, |wb, win, cx| wb.reload_active_browser(win, cx))
                 .into_any_element()
             })
-            .when(has_live_page && !ultra_compact_toolbar, |bar| {
-                bar.child(
-                    icon_button_sm(
-                        "browser-home",
-                        ProIcon::Home,
-                        loc.pick("起始页", "Start page"),
-                        s,
-                    )
-                    .tip_above(loc.pick("起始页", "Start page"))
-                    .on_press(cx, |wb, win, cx| wb.reset_active_browser_to_home(win, cx)),
-                )
-            })
             .child(omnibox)
             .child(inspect_btn)
-            .child(shot_btn)
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .mx(px(3.))
+                    .bg(s.line_soft)
+                    .flex_none(),
+            )
             .child(viewport_menu)
+            .child(console_btn)
             .child(more_menu)
             .when(show_progress_hairline, |bar| {
                 bar.child(
@@ -7334,9 +7654,102 @@ impl KarWorkbench {
                         .h(px(2.))
                         .w(relative(progress_frac))
                         .rounded_r(px(1.))
-                        .bg(s.pro.accent_info.opacity(0.92)),
+                        .bg(annotate_blue.opacity(0.92)),
                 )
             });
+
+        // ── 2b. Grok Build-Style Omnibox Autocomplete Listbox ─────────────────
+        let omnibox_sel = self.browser.omnibox_selected_idx;
+        let omnibox_drawer: AnyElement = if addr_focused && !omnibox_suggestions.is_empty() {
+            let mut list = div()
+                .id("browser-omnibox-suggestions")
+                .flex_none()
+                .w_full()
+                .px(px(10.))
+                .py(px(5.))
+                .border_b_1()
+                .border_color(s.line_soft)
+                .bg(if s.dark {
+                    s.card.blend(white().opacity(0.03)).opacity(0.92)
+                } else {
+                    white().opacity(0.94)
+                })
+                .flex()
+                .flex_col()
+                .gap(px(2.));
+            for (idx, sug) in omnibox_suggestions.into_iter().enumerate() {
+                let selected = omnibox_sel == Some(idx);
+                let target_url = sug.target_url.clone();
+                let icon = match sug.kind {
+                    OmniboxSuggestionKind::History => ProIcon::Clock,
+                    OmniboxSuggestionKind::LocalDev => ProIcon::Terminal,
+                    OmniboxSuggestionKind::Domain | OmniboxSuggestionKind::DirectUrl => {
+                        ProIcon::Globe
+                    }
+                    OmniboxSuggestionKind::Search => ProIcon::Search,
+                };
+                list = list.child(
+                    div()
+                        .id(("omnibox-sug-row", idx))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .rounded(px(R_SM))
+                        .bg(if selected { s.active } else { transparent_black() })
+                        .hover(|h| h.bg(s.hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |wb, _, win, cx| {
+                                wb.browser.omnibox_selected_idx = None;
+                                wb.navigate_active_browser(&target_url, win, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(pro_icon(
+                            icon,
+                            12.5,
+                            if selected { s.ink } else { s.muted },
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(s.font_size(FS_CONTROL))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(s.ink)
+                                .child(sug.title),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(s.font_size(FS_META))
+                                .text_color(s.faint)
+                                .child(sug.subtitle),
+                        )
+                        .when(selected, |r| {
+                            r.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(10.5))
+                                    .text_color(s.faint)
+                                    .child("↵"),
+                            )
+                        }),
+                );
+            }
+            list.into_any_element()
+        } else {
+            div().into_any_element()
+        };
 
         // ── 2c. In-Page Find Bar (`⌘F`, smooth spring disclosure) ──────────────
         let show_find_bar = self.browser.find_open && has_live_page;
@@ -8110,6 +8523,7 @@ impl KarWorkbench {
             .overflow_hidden()
             .child(subtab_strip)
             .child(toolbar)
+            .child(omnibox_drawer)
             .child(find_bar_fold)
             .child(error_strip_fold)
             .child(loading_bar)
@@ -9295,5 +9709,35 @@ mod tests {
             crowded.slot_x(9, active_i) + crowded.slot_w(9, active_i),
             crowded.total_w
         );
+    }
+
+    #[test]
+    fn grok_build_omnibox_suggestions_complete_domains_ports_history_and_search() {
+        use super::{OmniboxSuggestionKind, compute_omnibox_suggestions};
+        use crate::ui_primitives::UiLocale;
+        use std::collections::HashMap;
+
+        let recent = vec!["https://github.com/github/copilot-plugins".to_owned()];
+        let mut titles = HashMap::new();
+        titles.insert(
+            "https://github.com/github/copilot-plugins".to_owned(),
+            "GitHub Copilot Plugins".to_owned(),
+        );
+
+        // Prefix completion for popular domain (`you` -> `youtube.com` with ghost `tube.com`)
+        let yt = compute_omnibox_suggestions("you", &recent, &titles, UiLocale::Zh);
+        assert!(yt.iter().any(|s| s.target_url == "https://youtube.com"
+            && s.inline_completion.as_deref() == Some("tube.com")));
+        assert!(yt.iter().any(|s| s.kind == OmniboxSuggestionKind::Search));
+
+        // Numeric port shortcut (`5173` -> `http://localhost:5173`)
+        let port = compute_omnibox_suggestions("5173", &recent, &titles, UiLocale::En);
+        assert_eq!(port[0].kind, OmniboxSuggestionKind::LocalDev);
+        assert_eq!(port[0].target_url, "http://localhost:5173");
+
+        // Visited history match
+        let hist = compute_omnibox_suggestions("copilot", &recent, &titles, UiLocale::Zh);
+        assert!(hist.iter().any(|s| s.kind == OmniboxSuggestionKind::History
+            && s.target_url.contains("copilot-plugins")));
     }
 }

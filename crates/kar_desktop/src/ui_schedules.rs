@@ -11,19 +11,32 @@ use uuid::Uuid;
 
 use crate::{
     remote_link::now_epoch_ms,
-    schedules::{ScheduleCadence, ScheduleRunOutcome, ScheduleToneChoice, ScheduledTask},
+    schedules::{
+        AutomationGovernance, AutomationOutcome, AutomationTriggerKind, ScheduleCadence,
+        ScheduleRunOutcome, ScheduleToneChoice, ScheduledTask,
+    },
     types::OfficeKind,
     ui_motion::{
         Tactile, icon_button_sm, primary_button, soft_button, soft_button_sm,
         text_button_sm,
     },
     ui_primitives::{
-        FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_XS, LH_META, R_CARD, R_PILL, R_SM, StudioPalette,
-        card_box, clean_display_doc_name, mono_font, render_office_chip,
-        render_provider_color_tile, settings_page_shell, sub_card_box, tnum_features,
+        CTRL_SM_H, FS_CONTROL, FS_META, FS_TAG, FS_UI, ICON_XS, LH_META, R_CARD,
+        R_CTRL, R_PILL, R_SM, StudioPalette, UiLocale, card_box, clean_display_doc_name, mono_font,
+        render_office_chip, render_provider_color_tile, settings_page_shell, sub_card_box,
+        tnum_features,
     },
     workbench::KarWorkbench,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutomationStageTab {
+    #[default]
+    All,
+    Active,
+    Runs,
+    Templates,
+}
 
 fn resolve_tone(tone: ScheduleToneChoice, s: &StudioPalette) -> Hsla {
     match tone {
@@ -62,56 +75,107 @@ struct AutomationPreset {
     prompt_zh: &'static str,
     prompt_en: &'static str,
     cadence: ScheduleCadence,
+    trigger: AutomationTriggerKind,
+    governance: AutomationGovernance,
+    outcome: AutomationOutcome,
+    max_subagents: u32,
+    timeout_min: u32,
 }
 
 const AUTOMATION_PRESETS: &[AutomationPreset] = &[
     AutomationPreset {
+        id: "preset-issue-to-draft-pr",
+        title_zh: "Issue 自动实现并创建草稿 PR",
+        title_en: "Issue to Draft PR Agent",
+        cadence_label_zh: "Issue 事件 · Autopilot",
+        cadence_label_en: "GitHub Issue · Autopilot",
+        prompt_zh: "监听带 `agent-ready` 标签的新 Issue：分析需求与验收标准，定位受影响模块，编写修复代码与回归测试，验证全部测试通过后提交草稿 Pull Request 并附验证说明。",
+        prompt_en: "When an issue is labeled `agent-ready`, analyze acceptance criteria, implement the fix with regression tests, verify CI checks, and open a Draft Pull Request.",
+        cadence: ScheduleCadence::ManualOnly,
+        trigger: AutomationTriggerKind::GitHubIssue,
+        governance: AutomationGovernance::Autopilot,
+        outcome: AutomationOutcome::DraftPullRequest,
+        max_subagents: 3,
+        timeout_min: 30,
+    },
+    AutomationPreset {
+        id: "preset-pr-review-ci-fix",
+        title_zh: "PR 多轮代码审查与 CI 自动修复",
+        title_en: "PR Review & CI Auto-Heal",
+        cadence_label_zh: "PR 事件 · 需审批",
+        cadence_label_en: "Pull Request · Approval",
+        prompt_zh: "审查当前 Pull Request 的变更差异、安全隐患与缺失测试，自动定位失败的 CI 检查日志并提出最小可验证补丁，等待人工确认后推送更新。",
+        prompt_en: "Review incoming PR diffs for bugs, regressions, and security issues, diagnose failing CI runs, and propose minimal verified fixes.",
+        cadence: ScheduleCadence::ManualOnly,
+        trigger: AutomationTriggerKind::PullRequest,
+        governance: AutomationGovernance::ApprovalRequired,
+        outcome: AutomationOutcome::IssuePrComment,
+        max_subagents: 3,
+        timeout_min: 20,
+    },
+    AutomationPreset {
         id: "preset-daily-audit",
-        title_zh: "每日代码巡检",
-        title_en: "Daily Code Audit",
-        cadence_label_zh: "每个工作日 09:00",
-        cadence_label_en: "Weekdays 09:00",
-        prompt_zh: "检查最近 24 小时的 Git 提交与待处理变更，运行 lint/测试并输出一份简明的风险与待办清单。",
-        prompt_en: "Inspect commits from the last 24h, run lint/tests, and summarize regressions or follow-up items.",
+        title_zh: "每日代码与安全巡检",
+        title_en: "Daily Code & Security Audit",
+        cadence_label_zh: "工作日 09:00 · Autopilot",
+        cadence_label_en: "Weekdays 09:00 · Autopilot",
+        prompt_zh: "检查最近 24 小时的 Git 提交与待处理变更，运行 lint/测试与密钥泄漏审计，输出一份按优先级排序的风险与待办简报。",
+        prompt_en: "Inspect commits from the last 24h, run lint/tests and secret audits, and summarize regressions or follow-up items by priority.",
         cadence: ScheduleCadence::CustomTime {
             hour: 9,
             minute: 0,
             weekdays_mask: 0b001_1111,
         },
+        trigger: AutomationTriggerKind::Schedule,
+        governance: AutomationGovernance::Autopilot,
+        outcome: AutomationOutcome::DiagnosticReport,
+        max_subagents: 2,
+        timeout_min: 15,
     },
     AutomationPreset {
         id: "preset-pr-triage",
-        title_zh: "PR 与 Issue 晨报",
-        title_en: "PR & Issue Triage",
-        cadence_label_zh: "每日 09:00",
-        cadence_label_en: "Daily 09:00",
-        prompt_zh: "汇总当前仓库未合并的 Pull Request、失败的 CI 检查以及高优先级 Issue，按紧急程度排序。",
-        prompt_en: "Summarize open pull requests, failing CI checks, and high-priority issues ordered by urgency.",
+        title_zh: "PR 与 Issue 晨报分诊",
+        title_en: "Morning PR & Issue Triage",
+        cadence_label_zh: "每日 09:00 · Autopilot",
+        cadence_label_en: "Daily 09:00 · Autopilot",
+        prompt_zh: "汇总当前仓库未合并的 Pull Request、阻塞审查项与高优先级 Issue，为每条 Issue 给出建议负责模块与拆分方案。",
+        prompt_en: "Summarize open pull requests, blocked reviews, and high-priority issues with suggested owners and implementation plans.",
         cadence: ScheduleCadence::DailyNineAm,
+        trigger: AutomationTriggerKind::Schedule,
+        governance: AutomationGovernance::Autopilot,
+        outcome: AutomationOutcome::DiagnosticReport,
+        max_subagents: 2,
+        timeout_min: 15,
     },
     AutomationPreset {
         id: "preset-deps-check",
-        title_zh: "每周依赖与安全检查",
-        title_en: "Weekly Dependency Check",
-        cadence_label_zh: "每周一 09:00",
-        cadence_label_en: "Mondays 09:00",
-        prompt_zh: "扫描工作区依赖版本与潜在安全告警，梳理可平滑升级的依赖包并说明影响范围。",
-        prompt_en: "Audit workspace dependencies for outdated or vulnerable crates/packages and outline safe upgrades.",
+        title_zh: "每周依赖漏洞与版本升级",
+        title_en: "Weekly Dependency & CVE Upgrade",
+        cadence_label_zh: "每周一 09:00 · 需审批",
+        cadence_label_en: "Mondays 09:00 · Approval",
+        prompt_zh: "扫描工作区 Cargo/npm/Python 依赖安全通告与可升级版本，验证构建与测试通过后生成升级草案 PR。",
+        prompt_en: "Audit workspace dependencies for advisories and safe upgrades, verify build/test health, and prepare an upgrade Draft PR.",
         cadence: ScheduleCadence::WeeklyMonday,
+        trigger: AutomationTriggerKind::Schedule,
+        governance: AutomationGovernance::ApprovalRequired,
+        outcome: AutomationOutcome::DraftPullRequest,
+        max_subagents: 3,
+        timeout_min: 30,
     },
     AutomationPreset {
-        id: "preset-daily-brief",
-        title_zh: "项目进度日报",
-        title_en: "Project Daily Digest",
-        cadence_label_zh: "每个工作日 18:00",
-        cadence_label_en: "Weekdays 18:00",
-        prompt_zh: "根据今日完成的提交、关闭的任务与仍在进行中的分支，生成一份可直接分享给团队的进度简报。",
-        prompt_en: "Draft a concise team digest of today's merged commits, completed tasks, and active work in progress.",
-        cadence: ScheduleCadence::CustomTime {
-            hour: 18,
-            minute: 0,
-            weekdays_mask: 0b001_1111,
-        },
+        id: "preset-push-regression",
+        title_zh: "Push 后端到端回归守护",
+        title_en: "Post-Push E2E Regression Guard",
+        cadence_label_zh: "Push 分支 · Autopilot",
+        cadence_label_en: "Push · Autopilot",
+        prompt_zh: "每次主分支有新提交时自动运行核心单元测试、Clippy 与回归检查，若出现失败立即定位引入提交并生成修复建议。",
+        prompt_en: "On new commits to main, run core unit tests, linter checks, and regression suites, pinpointing any offending commit immediately.",
+        cadence: ScheduleCadence::ManualOnly,
+        trigger: AutomationTriggerKind::PushBranch,
+        governance: AutomationGovernance::Autopilot,
+        outcome: AutomationOutcome::RunTests,
+        max_subagents: 2,
+        timeout_min: 20,
     },
 ];
 
@@ -129,7 +193,7 @@ impl KarWorkbench {
         }
 
         let new_btn = Tactile::primary("automations-stage-new", &s)
-            .h(px(28.))
+            .h(px(CTRL_SM_H))
             .px(px(10.))
             .gap(px(5.))
             .text_size(s.font_size(FS_META))
@@ -137,7 +201,7 @@ impl KarWorkbench {
             .aria(if self.schedule_creator_open {
                 loc.pick("收起编辑器", "Close editor")
             } else {
-                loc.pick("新建任务", "New task")
+                loc.pick("新建自动化", "New automation")
             })
             .disabled(self.schedule_save_pending)
             .when(!self.schedule_creator_open, |b| {
@@ -146,7 +210,7 @@ impl KarWorkbench {
             .child(if self.schedule_creator_open {
                 loc.pick("收起编辑器", "Close editor")
             } else {
-                loc.pick("新建任务", "New task")
+                loc.pick("新建自动化", "New Automation")
             })
             .on_press(cx, |wb, window, cx| wb.toggle_schedule_form(window, cx))
             .into_any_element();
@@ -161,224 +225,469 @@ impl KarWorkbench {
         let tasks = self.schedule_registry.tasks.clone();
         let enabled_cnt = tasks.iter().filter(|t| t.enabled).count();
         let total_runs: usize = tasks.iter().map(|t| t.history.len()).sum();
+        let active_tab = self.automation_stage_tab;
         let creator_el = self
             .schedule_creator_open
             .then(|| self.render_schedule_creator(&s, window, cx).into_any_element());
         let rhythm_card = self.render_24h_rhythm_card(&tasks, &s, cx);
 
-        let mut page = crate::ui_primitives::workspace_page()
-            .px(px(if avail_w < 600. { 16. } else { 28. }))
-            .pt(px(16.))
-            .pb(px(32.))
-            .gap(px(16.));
+        let stage_tabs = SelectionStrip::options(
+            "automations-stage-tabs",
+            loc.pick("自动化视图", "Automation views"),
+            Group::Tabs,
+            [
+                (
+                    AutomationStageTab::All,
+                    format!("{}  {}", loc.pick("全部自动化", "All"), tasks.len()),
+                ),
+                (
+                    AutomationStageTab::Active,
+                    format!("{}  {enabled_cnt}", loc.pick("运行中", "Active")),
+                ),
+                (
+                    AutomationStageTab::Runs,
+                    format!("{}  {total_runs}", loc.pick("运行记录", "Run History")),
+                ),
+                (
+                    AutomationStageTab::Templates,
+                    format!(
+                        "{}  {}",
+                        loc.pick("模板库", "Templates"),
+                        AUTOMATION_PRESETS.len()
+                    ),
+                ),
+            ],
+            active_tab,
+            &s,
+            cx,
+            |wb, tab, _, cx| {
+                wb.automation_stage_tab = tab;
+                cx.notify();
+            },
+        );
 
-        // Crisp monochrome overview metrics bar
-        let stat_card = |label: &str, value: String, hint: &str| {
-            card_box(&s)
-                .flex_1()
-                .min_w(px(150.))
-                .px(px(14.))
-                .py(px(12.))
-                .rounded(px(R_CARD))
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .text_size(s.font_size(FS_META))
-                        .text_color(s.muted)
-                        .child(label.to_owned()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .font_features(tnum_features())
-                                .text_size(s.font_size(FS_TITLE))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(s.ink)
-                                .child(value),
-                        )
-                        .child(
-                            div()
-                                .text_size(s.font_size(FS_TAG))
-                                .text_color(s.faint)
-                                .truncate()
-                                .child(hint.to_owned()),
-                        ),
-                )
-        };
+        let mut page = crate::ui_primitives::workspace_page()
+            .max_w(px(1020.))
+            .px(px(if avail_w < 600. { 14. } else { 22. }))
+            .pt(px(14.))
+            .pb(px(28.))
+            .gap(px(14.));
+
+        // Top tabs + compact inline telemetry
+        let repo_label = self
+            .github_issue_sheet
+            .detected_workspace_repo
+            .clone()
+            .unwrap_or_else(|| {
+                self.effective_workspace_dir()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("workspace")
+                    .to_owned()
+            });
         page = page.child(
             div()
                 .w_full()
                 .flex()
                 .flex_wrap()
+                .items_center()
+                .justify_between()
                 .gap(px(10.))
-                .child(stat_card(
-                    loc.pick("已启用任务", "Active"),
-                    enabled_cnt.to_string(),
-                    loc.pick("按计划自动触发", "Scheduled"),
-                ))
-                .child(stat_card(
-                    loc.pick("全部任务", "Total tasks"),
-                    tasks.len().to_string(),
-                    loc.pick("定时 / Webhook", "Cron & Webhook"),
-                ))
-                .child(stat_card(
-                    loc.pick("累计执行", "Total runs"),
-                    total_runs.to_string(),
-                    loc.pick("每次自动归档对话", "Logged threads"),
-                )),
+                .child(stage_tabs)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(R_PILL))
+                                .bg(s.tray)
+                                .border_1()
+                                .border_color(s.line_soft)
+                                .font_family(mono_font(cx))
+                                .text_size(s.font_size(FS_TAG))
+                                .text_color(s.muted)
+                                .child(repo_label),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(R_PILL))
+                                .bg(s.pro.green_soft)
+                                .font_features(tnum_features())
+                                .text_size(s.font_size(FS_TAG))
+                                .text_color(s.pro.green_ink)
+                                .child(match loc {
+                                    UiLocale::Zh => format!("{enabled_cnt} 项已启用"),
+                                    UiLocale::En => format!("{enabled_cnt} active"),
+                                }),
+                        ),
+                ),
         );
 
         if let Some(form) = creator_el {
             page = page.child(form);
         }
 
-        page = page.child(rhythm_card);
+        // Helper to render the 6 Copilot Automation Templates grid
+        let render_templates_grid = |cx: &mut Context<Self>| {
+            let cols = if avail_w < 700. { 1 } else { 2 };
+            let mut section = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(crate::ui_primitives::section_heading(
+                    loc.pick("Copilot 自动化工作流模板", "Copilot Automation Templates"),
+                    Some(AUTOMATION_PRESETS.len()),
+                    &s,
+                ));
+            for chunk in AUTOMATION_PRESETS.chunks(cols) {
+                let mut row = div().w_full().flex().gap(px(8.));
+                for preset in chunk {
+                    let title = loc.pick(preset.title_zh, preset.title_en).to_owned();
+                    let cadence_lbl = loc.pick(preset.cadence_label_zh, preset.cadence_label_en);
+                    let prompt = loc.pick(preset.prompt_zh, preset.prompt_en).to_owned();
+                    let outcome_lbl = match loc {
+                        UiLocale::Zh => preset.outcome.label_zh(),
+                        UiLocale::En => preset.outcome.label_en(),
+                    };
+                    let cadence = preset.cadence.clone();
+                    let trig = preset.trigger;
+                    let gov = preset.governance;
+                    let outc = preset.outcome;
+                    let max_sa = preset.max_subagents;
+                    let t_min = preset.timeout_min;
+                    let title_for_click = title.clone();
+                    let prompt_for_click = prompt.clone();
+                    row = row.child(
+                        card_box(&s)
+                            .id(preset.id)
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(12.))
+                            .rounded(px(R_CARD))
+                            .cursor_pointer()
+                            .hover(|st| st.bg(s.hover).border_color(s.line_strong))
+                            .on_click(cx.listener(move |wb, _, window, cx| {
+                                wb.editing_schedule_id = None;
+                                wb.automation_stage_tab = AutomationStageTab::All;
+                                wb.schedule_creator_open = true;
+                                wb.schedule_draft_cadence = cadence.clone();
+                                wb.automation_draft_trigger = trig;
+                                wb.automation_draft_governance = gov;
+                                wb.automation_draft_outcome = outc;
+                                wb.automation_draft_max_subagents = max_sa;
+                                wb.automation_draft_timeout_min = t_min;
+                                wb.schedule_title_input.update(cx, |inp, cx| {
+                                    inp.set_value(title_for_click.clone(), window, cx);
+                                });
+                                wb.schedule_prompt_input.update(cx, |inp, cx| {
+                                    inp.set_value(prompt_for_click.clone(), window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(s.font_size(FS_CONTROL))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(s.ink)
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(R_PILL))
+                                            .bg(s.tray)
+                                            .text_size(s.font_size(FS_TAG))
+                                            .text_color(s.muted)
+                                            .child(cadence_lbl),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .line_clamp(2)
+                                    .text_size(s.font_size(FS_META))
+                                    .line_height(s.line_height(LH_META))
+                                    .text_color(s.muted)
+                                    .child(prompt),
+                            )
+                            .child(
+                                div()
+                                    .pt(px(2.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(s.font_size(FS_TAG))
+                                    .text_color(s.faint)
+                                    .child(format!(
+                                        "{outcome_lbl} · ≤{max_sa} subagents · {t_min}m"
+                                    ))
+                                    .child(loc.pick("使用模板 →", "Use →")),
+                            ),
+                    );
+                }
+                if chunk.len() < cols {
+                    row = row.child(div().flex_1());
+                }
+                section = section.child(row);
+            }
+            section
+        };
 
-        // Quick-start automation presets row (always handy to spin up a workflow in 1 click)
-        let cols = if avail_w < 720. { 1 } else { 2 };
-        let mut presets_section = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(crate::ui_primitives::section_heading(
-                loc.pick("快捷自动化模板", "Quick-start templates"),
-                Some(AUTOMATION_PRESETS.len()),
-                &s,
-            ));
-        for chunk in AUTOMATION_PRESETS.chunks(cols) {
-            let mut row = div().w_full().flex().gap(px(10.));
-            for preset in chunk {
-                let title = loc.pick(preset.title_zh, preset.title_en).to_owned();
-                let cadence_lbl = loc.pick(preset.cadence_label_zh, preset.cadence_label_en);
-                let prompt = loc.pick(preset.prompt_zh, preset.prompt_en).to_owned();
-                let cadence = preset.cadence.clone();
-                let title_for_click = title.clone();
-                let prompt_for_click = prompt.clone();
-                row = row.child(
-                    card_box(&s)
-                        .id(preset.id)
-                        .flex_1()
-                        .min_w_0()
-                        .p(px(12.))
-                        .rounded(px(R_CARD))
-                        .cursor_pointer()
-                        .hover(|st| st.bg(s.hover).border_color(s.line_strong))
-                        .on_click(cx.listener(move |wb, _, window, cx| {
-                            wb.editing_schedule_id = None;
-                            wb.schedule_creator_open = true;
-                            wb.schedule_draft_cadence = cadence.clone();
-                            wb.schedule_title_input.update(cx, |inp, cx| {
-                                inp.set_value(title_for_click.clone(), window, cx);
-                            });
-                            wb.schedule_prompt_input.update(cx, |inp, cx| {
-                                inp.set_value(prompt_for_click.clone(), window, cx);
-                            });
-                            cx.notify();
-                        }))
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.))
-                        .child(
-                            div()
+        match active_tab {
+            AutomationStageTab::Templates => {
+                page = page.child(render_templates_grid(cx));
+            }
+            AutomationStageTab::Runs => {
+                // Unified reverse-chronological Run History across all automations
+                let mut all_runs: Vec<(
+                    String,
+                    String,
+                    crate::schedules::ScheduleRunReceipt,
+                    crate::schedules::AutomationMeta,
+                )> = Vec::new();
+                for t in &tasks {
+                    let meta = self.automation_meta_store.get_or_infer(t);
+                    for rec in &t.history {
+                        all_runs.push((t.id.clone(), t.title.clone(), rec.clone(), meta.clone()));
+                    }
+                }
+                all_runs.sort_by_key(|a| std::cmp::Reverse(a.2.triggered_ms));
+                if all_runs.is_empty() {
+                    page = page.child(
+                        card_box(&s)
+                            .w_full()
+                            .py(px(32.))
+                            .px(px(18.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(s.font_size(FS_UI))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(s.ink)
+                                    .child(loc.pick("暂无自动化运行记录", "No automation runs yet")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(s.font_size(FS_META))
+                                    .text_color(s.muted)
+                                    .child(loc.pick(
+                                        "触发任意自动化任务后，完整的执行阶段与关联对话线程将自动归档在此。",
+                                        "Triggered automation runs and their linked conversation threads will appear here.",
+                                    )),
+                            ),
+                    );
+                } else {
+                    let mut run_list = div().w_full().flex().flex_col().gap(px(7.));
+                    for (ix, (_tid, title, rec, meta)) in all_runs.into_iter().take(40).enumerate() {
+                        let (badge_txt, badge_bg, badge_fg) = match rec.outcome {
+                            ScheduleRunOutcome::Completed => (
+                                loc.pick("已完成", "Completed"),
+                                s.pro.green_soft,
+                                s.pro.green_ink,
+                            ),
+                            ScheduleRunOutcome::Admitted => (
+                                loc.pick("运行中", "Running"),
+                                s.pro.accent_info.opacity(0.14),
+                                s.pro.accent_info,
+                            ),
+                            ScheduleRunOutcome::Failed => (
+                                loc.pick("失败", "Failed"),
+                                s.pro.red_soft,
+                                s.pro.red_ink,
+                            ),
+                            ScheduleRunOutcome::OutcomeUnknown => (
+                                loc.pick("结果未知", "Unknown"),
+                                s.pro.amber_soft,
+                                s.pro.amber_ink,
+                            ),
+                        };
+                        let ts_label = chrono::Local
+                            .timestamp_millis_opt(rec.triggered_ms as i64)
+                            .single()
+                            .map(|dt| dt.format("%m-%d %H:%M").to_string())
+                            .unwrap_or_default();
+                        let trig_lbl = match loc {
+                            UiLocale::Zh => meta.trigger.label_zh(),
+                            UiLocale::En => meta.trigger.label_en(),
+                        };
+                        let outcome_lbl = match loc {
+                            UiLocale::Zh => meta.outcome.label_zh(),
+                            UiLocale::En => meta.outcome.label_en(),
+                        };
+                        let mode_lbl = if rec.manual {
+                            loc.pick("手动触发", "Manual run")
+                        } else {
+                            loc.pick("自动触发", "Automated run")
+                        };
+                        let chat_link = rec.chat_id;
+                        run_list = run_list.child(
+                            card_box(&s)
+                                .id(("automation-run-row", ix))
+                                .w_full()
+                                .px(px(12.))
+                                .py(px(9.))
+                                .rounded(px(R_CARD))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.))
+                                .gap(px(10.))
                                 .child(
                                     div()
-                                        .text_size(s.font_size(FS_UI))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(s.ink)
-                                        .truncate()
-                                        .child(title),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .px(px(6.))
+                                                        .py(px(1.))
+                                                        .rounded(px(R_PILL))
+                                                        .bg(badge_bg)
+                                                        .text_size(s.font_size(FS_TAG))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(badge_fg)
+                                                        .child(badge_txt),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(s.font_size(FS_CONTROL))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(s.ink)
+                                                        .truncate()
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(s.font_size(FS_TAG))
+                                                        .text_color(s.faint)
+                                                        .child(format!("{trig_lbl} · {outcome_lbl}")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(s.font_size(FS_META))
+                                                .text_color(s.muted)
+                                                .child(format!("{ts_label} · {mode_lbl}")),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(1.5))
-                                        .rounded(px(R_PILL))
-                                        .bg(s.tray)
-                                        .text_size(s.font_size(FS_TAG))
-                                        .text_color(s.muted)
-                                        .child(cadence_lbl),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .line_clamp(2)
-                                .text_size(s.font_size(FS_META))
-                                .line_height(s.line_height(LH_META))
-                                .text_color(s.muted)
-                                .child(prompt),
-                        ),
-                );
+                                .when_some(chat_link, |row, cid| {
+                                    row.child(
+                                        soft_button_sm(
+                                            SharedString::from(format!("run-open-chat-{ix}")),
+                                            loc.pick("打开线程 ↗", "Open thread ↗"),
+                                            &s,
+                                        )
+                                        .on_press(cx, move |wb, window, cx| {
+                                            wb.main_stage_view =
+                                                crate::workbench::MainStageView::Conversation;
+                                            wb.open_chat(cid, window, cx);
+                                        }),
+                                    )
+                                }),
+                        );
+                    }
+                    page = page.child(run_list);
+                }
             }
-            if chunk.len() < cols {
-                row = row.child(div().flex_1());
-            }
-            presets_section = presets_section.child(row);
-        }
+            AutomationStageTab::All | AutomationStageTab::Active => {
+                let visible_tasks: Vec<ScheduledTask> = tasks
+                    .iter()
+                    .filter(|t| active_tab == AutomationStageTab::All || t.enabled)
+                    .cloned()
+                    .collect();
 
-        // Scheduled task list
-        let mut list = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(crate::ui_primitives::section_heading(
-                loc.pick("已配置的自动化任务", "Configured tasks"),
-                Some(tasks.len()),
-                &s,
-            ));
-        for warning in &self.schedule_registry.migration_warnings {
-            list = list.child(
-                div()
-                    .text_size(s.font_size(FS_META))
-                    .text_color(s.muted)
-                    .child(warning.clone()),
-            );
-        }
-        if let Some(error) = &self.schedule_error {
-            list = list.child(
-                div()
-                    .text_size(s.font_size(FS_META))
-                    .text_color(s.pro.red_ink)
-                    .child(error.clone()),
-            );
-        }
-        if tasks.is_empty() && !self.schedule_loaded && self.schedule_error.is_none() {
-            list = list.child(
-                div()
-                    .text_size(s.font_size(FS_META))
-                    .text_color(s.muted)
-                    .child(loc.pick("正在读取工作区任务…", "Loading workspace schedules…")),
-            );
-        } else if tasks.is_empty() && self.schedule_error.is_none() {
-            list = list.child(
-                card_box(&s)
+                page = page.child(rhythm_card);
+
+                let mut list = div()
                     .w_full()
-                    .p(px(18.))
-                    .text_size(s.font_size(FS_UI))
-                    .text_color(s.muted)
-                    .child(loc.pick(
-                        "还没有配置自动化任务。可以直接点击下方模板，或点击右上角「新建任务」创建。",
-                        "No automated tasks yet. Pick a template below or click New task to get started.",
-                    )),
-            );
-        } else {
-            for task in &tasks {
-                list = list.child(self.render_schedule_card(task, &s, cx));
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(crate::ui_primitives::section_heading(
+                        if active_tab == AutomationStageTab::Active {
+                            loc.pick("运行中的自动化工作流", "Active Automations")
+                        } else {
+                            loc.pick("已配置的自动化工作流", "Configured Automations")
+                        },
+                        Some(visible_tasks.len()),
+                        &s,
+                    ));
+                for warning in &self.schedule_registry.migration_warnings {
+                    list = list.child(
+                        div()
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.muted)
+                            .child(warning.clone()),
+                    );
+                }
+                if let Some(error) = &self.schedule_error {
+                    list = list.child(
+                        div()
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.pro.red_ink)
+                            .child(error.clone()),
+                    );
+                }
+                if visible_tasks.is_empty() && !self.schedule_loaded && self.schedule_error.is_none()
+                {
+                    list = list.child(
+                        div()
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.muted)
+                            .child(loc.pick("正在读取工作区自动化…", "Loading workspace automations…")),
+                    );
+                } else if visible_tasks.is_empty() && self.schedule_error.is_none() {
+                    list = list.child(
+                        card_box(&s)
+                            .w_full()
+                            .p(px(16.))
+                            .text_size(s.font_size(FS_CONTROL))
+                            .text_color(s.muted)
+                            .child(loc.pick(
+                                "还没有配置自动化工作流。可直接从下方 Copilot 模板一键创建，或点击右上角「新建自动化」。",
+                                "No automations configured yet. Pick a Copilot workflow template below or click New Automation.",
+                            )),
+                    );
+                } else {
+                    for task in &visible_tasks {
+                        list = list.child(self.render_schedule_card(task, &s, cx));
+                    }
+                }
+
+                page = page.child(list);
+                if active_tab == AutomationStageTab::All {
+                    page = page.child(render_templates_grid(cx));
+                }
             }
         }
-
-        page = page.child(list).child(presets_section);
 
         div()
             .size_full()
@@ -821,25 +1130,222 @@ impl KarWorkbench {
 
         let is_editing = self.editing_schedule_id.is_some();
 
+        // Copilot Automation Trigger / Governance / Outcome / Limits controls
+        let mut trigger_pills = div().flex().flex_wrap().items_center().gap(px(5.));
+        for trig in AutomationTriggerKind::ALL {
+            let active = self.automation_draft_trigger == trig;
+            let lbl = match loc {
+                UiLocale::Zh => trig.label_zh(),
+                UiLocale::En => trig.label_en(),
+            };
+            trigger_pills = trigger_pills.child(
+                Tactile::soft(SharedString::from(format!("auto-trig-{trig:?}")), s)
+                    .h(px(24.))
+                    .px(px(9.))
+                    .radius(R_PILL)
+                    .lit(active)
+                    .text_size(s.font_size(FS_TAG))
+                    .ink(if active { s.ink } else { s.muted }, s.ink)
+                    .child(lbl)
+                    .on_press(cx, move |wb, _, cx| {
+                        wb.automation_draft_trigger = trig;
+                        if trig == AutomationTriggerKind::Webhook
+                            && !matches!(wb.schedule_draft_cadence, ScheduleCadence::Webhook { .. })
+                        {
+                            wb.schedule_draft_cadence = ScheduleCadence::Webhook {
+                                secret: format!("kw_{}", Uuid::new_v4().simple()),
+                            };
+                        } else if trig == AutomationTriggerKind::Manual {
+                            wb.schedule_draft_cadence = ScheduleCadence::ManualOnly;
+                        }
+                        cx.notify();
+                    }),
+            );
+        }
+
+        let gov_strip = SelectionStrip::options(
+            "auto-governance-mode",
+            loc.pick("执行治理策略", "Execution governance"),
+            Group::Choices,
+            [
+                (
+                    AutomationGovernance::Autopilot,
+                    match loc {
+                        UiLocale::Zh => AutomationGovernance::Autopilot.label_zh(),
+                        UiLocale::En => AutomationGovernance::Autopilot.label_en(),
+                    },
+                ),
+                (
+                    AutomationGovernance::ApprovalRequired,
+                    match loc {
+                        UiLocale::Zh => AutomationGovernance::ApprovalRequired.label_zh(),
+                        UiLocale::En => AutomationGovernance::ApprovalRequired.label_en(),
+                    },
+                ),
+            ],
+            self.automation_draft_governance,
+            s,
+            cx,
+            |wb, gov, _, cx| {
+                wb.automation_draft_governance = gov;
+                cx.notify();
+            },
+        );
+
+        let mut outcome_pills = div().flex().flex_wrap().items_center().gap(px(5.));
+        for outc in AutomationOutcome::ALL {
+            let active = self.automation_draft_outcome == outc;
+            let lbl = match loc {
+                UiLocale::Zh => outc.label_zh(),
+                UiLocale::En => outc.label_en(),
+            };
+            outcome_pills = outcome_pills.child(
+                Tactile::soft(SharedString::from(format!("auto-out-{outc:?}")), s)
+                    .h(px(24.))
+                    .px(px(9.))
+                    .radius(R_PILL)
+                    .lit(active)
+                    .text_size(s.font_size(FS_TAG))
+                    .ink(if active { s.ink } else { s.muted }, s.ink)
+                    .child(lbl)
+                    .on_press(cx, move |wb, _, cx| {
+                        wb.automation_draft_outcome = outc;
+                        cx.notify();
+                    }),
+            );
+        }
+
+        let limits_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(s.font_size(FS_TAG))
+                            .text_color(s.muted)
+                            .child(loc.pick("并发子智能体上限：", "Max subagents:")),
+                    )
+                    .children([1u32, 3, 5].into_iter().map(|n| {
+                        let active = self.automation_draft_max_subagents == n;
+                        Tactile::ghost(SharedString::from(format!("auto-sa-{n}")), s)
+                            .h(px(22.))
+                            .px(px(7.))
+                            .radius(R_SM)
+                            .lit(active)
+                            .text_size(s.font_size(FS_TAG))
+                            .ink(if active { s.ink } else { s.faint }, s.ink)
+                            .child(format!("{n}"))
+                            .on_press(cx, move |wb, _, cx| {
+                                wb.automation_draft_max_subagents = n;
+                                cx.notify();
+                            })
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(s.font_size(FS_TAG))
+                            .text_color(s.muted)
+                            .child(loc.pick("单次超时：", "Timeout:")),
+                    )
+                    .children([15u32, 30, 60].into_iter().map(|m| {
+                        let active = self.automation_draft_timeout_min == m;
+                        Tactile::ghost(SharedString::from(format!("auto-tm-{m}")), s)
+                            .h(px(22.))
+                            .px(px(7.))
+                            .radius(R_SM)
+                            .lit(active)
+                            .text_size(s.font_size(FS_TAG))
+                            .ink(if active { s.ink } else { s.faint }, s.ink)
+                            .child(format!("{m}m"))
+                            .on_press(cx, move |wb, _, cx| {
+                                wb.automation_draft_timeout_min = m;
+                                cx.notify();
+                            })
+                    })),
+            );
+
         card_box(s)
             .w_full()
-            .p(px(16.))
+            .p(px(14.))
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(10.))
             .child(
                 div()
                     .text_size(s.font_size(FS_UI))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(s.ink)
                     .child(if is_editing {
-                        loc.pick("编辑定时任务", "Edit scheduled task")
+                        loc.pick("编辑自动化工作流", "Edit automation workflow")
                     } else {
-                        loc.pick("新建自动化定时任务", "New scheduled task")
+                        loc.pick("新建 Copilot 自动化工作流", "New Copilot Automation")
                     }),
             )
             .child(self.schedule_title_input.clone())
             .child(self.schedule_prompt_input.clone())
+            .child(
+                sub_card_box(s)
+                    .p(px(10.))
+                    .rounded(px(R_CTRL))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(s.font_size(FS_TAG))
+                                            .text_color(s.muted)
+                                            .child(loc.pick("触发方式", "Trigger")),
+                                    )
+                                    .child(trigger_pills),
+                            )
+                            .child(gov_strip),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(s.font_size(FS_TAG))
+                                            .text_color(s.muted)
+                                            .child(loc.pick("交付产物", "Outcome")),
+                                    )
+                                    .child(outcome_pills),
+                            )
+                            .child(limits_bar),
+                    ),
+            )
             .child(mode_strip)
             .when_some(extra_cadence, |d, el| d.child(el))
             .child(
@@ -907,6 +1413,21 @@ impl KarWorkbench {
         let enabled = task.enabled;
         let tone_color = resolve_tone(task.tone, s);
         let history_open = self.expanded_schedule_history.contains(&tid);
+        let loc = self.ui_locale;
+        let auto_meta = self.automation_meta_store.get_or_infer(task);
+        let meta_for_edit = auto_meta.clone();
+        let trig_lbl = match loc {
+            UiLocale::Zh => auto_meta.trigger.label_zh(),
+            UiLocale::En => auto_meta.trigger.label_en(),
+        };
+        let gov_lbl = match loc {
+            UiLocale::Zh => auto_meta.governance.label_zh(),
+            UiLocale::En => auto_meta.governance.label_en(),
+        };
+        let out_lbl = match loc {
+            UiLocale::Zh => auto_meta.outcome.label_zh(),
+            UiLocale::En => auto_meta.outcome.label_en(),
+        };
 
         let associated_chats = self
             .client_reducer
@@ -994,7 +1515,37 @@ impl KarWorkbench {
                                             .bg(s.tray)
                                             .text_size(s.font_size(FS_TAG))
                                             .text_color(s.muted)
-                                            .child(task.cadence.label()),
+                                            .child(format!("{trig_lbl} · {}", task.cadence.label())),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(R_PILL))
+                                            .bg(match auto_meta.governance {
+                                                AutomationGovernance::Autopilot => s.pro.green_soft,
+                                                AutomationGovernance::ApprovalRequired => s.pro.amber_soft,
+                                            })
+                                            .text_size(s.font_size(FS_TAG))
+                                            .text_color(match auto_meta.governance {
+                                                AutomationGovernance::Autopilot => s.pro.green_ink,
+                                                AutomationGovernance::ApprovalRequired => s.pro.amber_ink,
+                                            })
+                                            .child(gov_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(R_PILL))
+                                            .bg(s.tray)
+                                            .text_size(s.font_size(FS_TAG))
+                                            .text_color(s.faint)
+                                            .child(format!(
+                                                "{out_lbl} · ≤{} · {}m",
+                                                auto_meta.limits.max_subagents,
+                                                auto_meta.limits.timeout_minutes
+                                            )),
                                     ),
                             )
                             .child(
@@ -1026,6 +1577,11 @@ impl KarWorkbench {
                             this.schedule_bind_active_doc = false;
                             this.schedule_creator_open = true;
                             this.schedule_draft_cadence = task_for_edit.cadence.clone();
+                            this.automation_draft_trigger = meta_for_edit.trigger;
+                            this.automation_draft_governance = meta_for_edit.governance;
+                            this.automation_draft_outcome = meta_for_edit.outcome;
+                            this.automation_draft_max_subagents = meta_for_edit.limits.max_subagents;
+                            this.automation_draft_timeout_min = meta_for_edit.limits.timeout_minutes;
                             this.schedule_title_input.update(cx, |i, cx| {
                                 i.set_value(task_for_edit.title.clone(), window, cx)
                             });

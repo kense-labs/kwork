@@ -1104,6 +1104,66 @@ impl KarWorkbench {
                 )
                 .on_press(cx, |this, _, cx| this.open_plugins_stage(cx)),
             )
+            .child(
+                nav_row(
+                    "side-nav-issues",
+                    ProIcon::Tasks,
+                    "Issues",
+                    self.main_stage_view == MainStageView::Issues && !self.settings_open,
+                )
+                .when(
+                    self.github_work
+                        .issues
+                        .iter()
+                        .any(|i| i.state == "open"),
+                    |row| {
+                        let cnt = self
+                            .github_work
+                            .issues
+                            .iter()
+                            .filter(|i| i.state == "open")
+                            .count();
+                        row.child(
+                            div()
+                                .text_size(s.font_size(FS_META))
+                                .font_features(tnum_features())
+                                .text_color(s.muted)
+                                .child(cnt.to_string()),
+                        )
+                    },
+                )
+                .on_press(cx, |this, _, cx| this.open_issues_stage(cx)),
+            )
+            .child(
+                nav_row(
+                    "side-nav-prs",
+                    ProIcon::GitBranch,
+                    "Pull Requests",
+                    self.main_stage_view == MainStageView::PullRequests && !self.settings_open,
+                )
+                .when(
+                    self.github_work
+                        .pulls
+                        .iter()
+                        .any(|p| p.state == "open"),
+                    |row| {
+                        let cnt = self
+                            .github_work
+                            .pulls
+                            .iter()
+                            .filter(|p| p.state == "open")
+                            .count();
+                        row.child(
+                            div()
+                                .text_size(s.font_size(FS_META))
+                                .font_features(tnum_features())
+                                .text_color(s.muted)
+                                .child(cnt.to_string()),
+                        )
+                    },
+                )
+                .on_press(cx, |this, _, cx| this.open_prs_stage(cx)),
+            )
             .child(more);
         let settings_footer = div()
             .flex_none()

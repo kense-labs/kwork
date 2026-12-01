@@ -1905,7 +1905,7 @@ impl KarWorkbench {
         // that GPUI paints so wrapped CJK drafts remain visible while editing.
         let thread_w = self.prefs.chat_width_mode.width_for_pane(pane_w);
         let card_width = (pane_w - 2. * chat_lane_gutter(pane_w, window)).min(thread_w);
-        let input_width = (card_width - 34.).max(60.);
+        let input_width = (card_width - 26.).max(60.);
         let lines = if visible_draft.is_empty() {
             2
         } else if visible_draft.len() > 4096 {
@@ -2421,8 +2421,8 @@ impl KarWorkbench {
                 this.handle_dropped_paths(paths.paths(), window, cx);
             }))
             .w_full()
-            .pt(px(16.))
-            .pb(px(8.))
+            .pt(px(11.))
+            .pb(px(6.))
             .flex()
             .flex_col()
             .child(pinned_fold)
@@ -2431,7 +2431,7 @@ impl KarWorkbench {
                 div()
                     .w_full()
                     .h(px(field_h))
-                    .px(px(16.))
+                    .px(px(12.))
                     .cursor_text()
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         gpui_kit::component::GlobalState::suppress_text_selection(cx);
@@ -2442,12 +2442,12 @@ impl KarWorkbench {
             .child(
                 div()
                     .w_full()
-                    .mt(px(8.))
-                    .px(px(8.))
+                    .mt(px(6.))
+                    .px(px(6.))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .child(left)
                     .child(right),
             );
@@ -4367,9 +4367,9 @@ impl KarWorkbench {
             let has_later_stream_item = has_later_visible_turn_item(&turn.items, ix, source);
             match item {
                 Item::Message { role: role @ (KarRole::User | KarRole::Reasoning), text, complete, .. } => {
-                    let (icon, fallback_label) = match role {
-                        KarRole::User => (ProIcon::Users, loc.pick("子任务指令", "Delegated task")),
-                        _ => (ProIcon::Sparkles, loc.pick("思考过程", "Thinking")),
+                    let fallback_label = match role {
+                        KarRole::User => loc.pick("子任务指令", "Delegated task"),
+                        _ => loc.pick("思考过程", "Thinking"),
                     };
                     let (label, body) = if *role == KarRole::Reasoning {
                         if let Some((heading, rest)) = activity::reasoning_summary(text) {
@@ -4395,7 +4395,6 @@ impl KarWorkbench {
                         self.render_step_text(
                             (turn_id, ix),
                             body,
-                            icon,
                             &label,
                             step_active,
                             !turn_has_tools,
@@ -4617,7 +4616,7 @@ impl KarWorkbench {
                     .child(activity::shimmer(
                         SharedString::from(format!("turn-work-shimmer-{turn_id}")),
                         headline.label.clone().into(),
-                        FS_UI,
+                        FS_CONTROL,
                         window,
                         cx,
                     ))
@@ -4642,7 +4641,8 @@ impl KarWorkbench {
                 .h(px(CTRL_SM_H))
                 .gap(px(5.))
                 .font_features(tnum_features())
-                .text_size(s.font_size(FS_UI))
+                .text_size(s.font_size(FS_CONTROL))
+                .line_height(s.line_height(LH_CONTROL))
                 .ink(s.muted, s.ink)
                 .child(headline_el)
                 .when(has_work, |btn| {
@@ -4662,39 +4662,6 @@ impl KarWorkbench {
                 });
             process = process.child(toggle);
             if has_work && work_fold.mounted() {
-                let footer_caption: Option<AnyElement> = if headline.active && turn.started_ms > 0 {
-                    Some(
-                        div()
-                            .w_full()
-                            .pt(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(s.font_size(FS_META))
-                            .text_color(s.muted)
-                            .child(loc.pick("正在思考", "Thinking"))
-                            .child(message_time::live_clock(turn_id, turn.started_ms, window, cx))
-                            .into_any_element(),
-                    )
-                } else if let Some(end) = ended.filter(|_| turn.started_ms > 0) {
-                    let dur = activity::compact_duration(end - turn.started_ms, loc);
-                    let text = match loc {
-                        UiLocale::Zh => format!("已思考 {dur}"),
-                        UiLocale::En => format!("Thinking for {dur}"),
-                    };
-                    Some(
-                        div()
-                            .w_full()
-                            .pt(px(6.))
-                            .font_features(tnum_features())
-                            .text_size(s.font_size(FS_META))
-                            .text_color(s.muted)
-                            .child(text)
-                            .into_any_element(),
-                    )
-                } else {
-                    None
-                };
                 let content = div()
                     .id(SharedString::from(format!("turn-work-scroll-{turn_id}")))
                     .w_full()
@@ -4704,13 +4671,12 @@ impl KarWorkbench {
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .pl(px(14.))
                     .pr(px(8.))
-                    .pt(px(5.))
+                    .pt(px(4.))
                     .pb(px(4.))
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .children(work_rows)
-                    .when_some(footer_caption, |d, cap| d.child(cap));
+                    .children(work_rows);
                 process = process.child(work_fold.wrap(0., content));
             }
             parts = parts.child(process);
@@ -5106,11 +5072,11 @@ impl KarWorkbench {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn render_step_text(
         &self,
         key: (Uuid, usize),
         text: &str,
-        icon: ProIcon,
         label: &str,
         active: bool,
         default_open: bool,
@@ -5125,7 +5091,7 @@ impl KarWorkbench {
             source: SharedString::from(text.to_owned()),
             active,
             font_size: s.font_size(FS_CONTROL),
-            line_height: s.line_height(LH_UI),
+            line_height: s.line_height(LH_CONTROL),
             color: s.muted,
         }
         .into_any_element();
@@ -5134,7 +5100,7 @@ impl KarWorkbench {
             .map(|line| ((line.chars().count().max(1) as f32) / 40.).ceil())
             .sum::<f32>()
             .max(1.);
-        let estimate = 32. + visual_lines * (LH_UI + 2.);
+        let estimate = 28. + visual_lines * (LH_CONTROL + 2.);
         div()
             .w_full()
             .min_w_0()
@@ -5144,7 +5110,6 @@ impl KarWorkbench {
             .child(
                 activity::activity_line(
                     SharedString::from(format!("think-{}-{}", key.0, key.1)),
-                    icon,
                     label.to_owned(),
                     if active { activity::Phase::Running } else { activity::Phase::Ended },
                     open,
@@ -6559,7 +6524,7 @@ impl HomeProjectMenu {
     }
 }
 
-const MODEL_ROW_H: f32 = 32.;
+const MODEL_ROW_H: f32 = CTRL_H;
 const MODEL_LIST_PAD: f32 = 5.;
 
 fn model_cursor_band(

@@ -40,6 +40,7 @@ pub mod ui_chat;
 pub mod ui_files_gallery;
 pub mod ui_git;
 pub mod ui_github_issue;
+pub mod ui_github_work;
 pub mod ui_handoff_logs;
 pub mod ui_inbox_tasks;
 pub mod ui_motion;

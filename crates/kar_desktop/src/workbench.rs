@@ -178,6 +178,8 @@ pub enum MainStageView {
     TasksInbox,
     Automations,
     Plugins,
+    Issues,
+    PullRequests,
     OfficeGallery,
 }
 
@@ -190,6 +192,8 @@ enum WorkspaceLocation {
     Inbox,
     Automations,
     Plugins,
+    Issues,
+    PullRequests,
     Documents,
     Demo,
 }
@@ -487,6 +491,8 @@ pub struct WorkbenchConfig {
     pub open_tasks_inbox: bool,
     pub open_automations: bool,
     pub open_plugins: bool,
+    pub open_issues: bool,
+    pub open_prs: bool,
     pub open_office_gallery: bool,
     pub open_browser_tab: bool,
     pub initial_browser_url: Option<String>,
@@ -558,6 +564,8 @@ impl Default for WorkbenchConfig {
             open_tasks_inbox: false,
             open_automations: false,
             open_plugins: false,
+            open_issues: false,
+            open_prs: false,
             open_office_gallery: false,
             open_browser_tab: false,
             initial_browser_url: None,
@@ -776,6 +784,13 @@ pub struct KarWorkbench {
     pub(crate) schedule_draft_cadence: ScheduleCadence,
     pub(crate) schedule_bind_active_doc: bool,
     pub(crate) expanded_schedule_history: BTreeSet<String>,
+    pub(crate) automation_stage_tab: crate::ui_schedules::AutomationStageTab,
+    pub(crate) automation_meta_store: crate::schedules::AutomationsMetaStore,
+    pub(crate) automation_draft_trigger: crate::schedules::AutomationTriggerKind,
+    pub(crate) automation_draft_governance: crate::schedules::AutomationGovernance,
+    pub(crate) automation_draft_outcome: crate::schedules::AutomationOutcome,
+    pub(crate) automation_draft_max_subagents: u32,
+    pub(crate) automation_draft_timeout_min: u32,
 
     // ── Unified Settings, Projects, Worktrees, Right Dock & Terminal ────────
     overlay_return_focus: Option<FocusHandle>,
@@ -852,6 +867,7 @@ pub struct KarWorkbench {
     pub usage_period_days: u32,
     pub selected_skill_inspector: Option<String>,
     pub plugin_marketplace: crate::ui_plugins::PluginMarketplaceState,
+    pub github_work: crate::ui_github_work::GitHubWorkState,
 
     // ── GitHub Account Sign-In & Profile State ──────────────────────────────
     pub github_auth_status: crate::github_auth::GitHubAuthStatus,
@@ -909,6 +925,7 @@ impl KarWorkbench {
         config.resume_last_chat &= config.subscribe_http.is_none()
             && !config.start_demo_chat && !config.start_brief_demo && !config.start_coedit_demo
             && !config.open_tasks_inbox && !config.open_automations && !config.open_plugins
+            && !config.open_issues && !config.open_prs
             && !config.open_office_gallery
             && !config.open_browser_tab && config.initial_browser_url.is_none()
             && config.open_files.is_empty() && config.initial_terminal_cmd.is_none();
@@ -1662,6 +1679,10 @@ impl KarWorkbench {
             navigation.push(WorkspaceLocation::Automations);
         } else if config.open_plugins {
             navigation.push(WorkspaceLocation::Plugins);
+        } else if config.open_issues {
+            navigation.push(WorkspaceLocation::Issues);
+        } else if config.open_prs {
+            navigation.push(WorkspaceLocation::PullRequests);
         } else if config.open_office_gallery {
             navigation.push(WorkspaceLocation::Documents);
         }
@@ -1670,6 +1691,12 @@ impl KarWorkbench {
         let remote_infra_ui = crate::ui_remote::RemoteInfraUiState::new(window, cx);
         let plugin_marketplace =
             crate::ui_plugins::PluginMarketplaceState::new(ui_locale, window, cx);
+        let github_work = crate::ui_github_work::GitHubWorkState::new(
+            &config.workspace_dir,
+            ui_locale,
+            window,
+            cx,
+        );
         let persisted_github = crate::github_auth::load_persisted_account(&config.chat_dir);
         let initial_github_avatar = crate::github_auth::load_cached_avatar(&config.chat_dir)
             .map(crate::github_auth::CachedAvatarPayload::into_gpui_image);
@@ -1868,6 +1895,13 @@ impl KarWorkbench {
             schedule_draft_cadence: ScheduleCadence::DailyNineAm,
             schedule_bind_active_doc: false,
             expanded_schedule_history: BTreeSet::new(),
+            automation_stage_tab: crate::ui_schedules::AutomationStageTab::All,
+            automation_meta_store: crate::schedules::AutomationsMetaStore::load_default(),
+            automation_draft_trigger: crate::schedules::AutomationTriggerKind::Schedule,
+            automation_draft_governance: crate::schedules::AutomationGovernance::Autopilot,
+            automation_draft_outcome: crate::schedules::AutomationOutcome::DiagnosticReport,
+            automation_draft_max_subagents: 3,
+            automation_draft_timeout_min: 30,
             overlay_return_focus: None,
             settings_open: initial_settings_open,
             active_settings_tab: initial_settings_tab,
@@ -1946,6 +1980,10 @@ impl KarWorkbench {
                 MainStageView::Automations
             } else if config.open_plugins {
                 MainStageView::Plugins
+            } else if config.open_issues {
+                MainStageView::Issues
+            } else if config.open_prs {
+                MainStageView::PullRequests
             } else if config.open_office_gallery {
                 MainStageView::OfficeGallery
             } else {
@@ -1956,6 +1994,7 @@ impl KarWorkbench {
             usage_period_days: 28,
             selected_skill_inspector: None,
             plugin_marketplace,
+            github_work,
             github_auth_status: initial_github_status,
             github_gh_cli_available: false,
             github_sync_agent_space: persisted_github.sync_to_agent_space,
@@ -5265,6 +5304,8 @@ impl KarWorkbench {
             WorkspaceLocation::Inbox => self.open_tasks_inbox_stage(cx),
             WorkspaceLocation::Automations => self.open_automations_stage(cx),
             WorkspaceLocation::Plugins => self.open_plugins_stage(cx),
+            WorkspaceLocation::Issues => self.open_issues_stage(cx),
+            WorkspaceLocation::PullRequests => self.open_prs_stage(cx),
             WorkspaceLocation::Documents => self.open_office_gallery_stage(cx),
             WorkspaceLocation::Demo => self.open_sample_chat(window, cx),
         }
@@ -5317,6 +5358,24 @@ impl KarWorkbench {
             workspace: self.effective_workspace_dir(),
             runtime_id: rt,
         });
+        cx.notify();
+    }
+
+    pub fn open_issues_stage(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_compact_sidebar(cx);
+        self.record_location(WorkspaceLocation::Issues);
+        self.close_all_overlays(cx);
+        self.main_stage_view = MainStageView::Issues;
+        self.refresh_github_issues_stage(cx);
+        cx.notify();
+    }
+
+    pub fn open_prs_stage(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_compact_sidebar(cx);
+        self.record_location(WorkspaceLocation::PullRequests);
+        self.close_all_overlays(cx);
+        self.main_stage_view = MainStageView::PullRequests;
+        self.refresh_github_prs_stage(cx);
         cx.notify();
     }
 
@@ -8302,8 +8361,12 @@ impl KarWorkbench {
             return;
         }
         let expected=self.editing_schedule_revision;
+        let draft_id = self
+            .editing_schedule_id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
         let draft = ScheduledTask {
-            id: self.editing_schedule_id.clone().unwrap_or_else(||Uuid::new_v4().to_string()),
+            id: draft_id.clone(),
             revision: expected.unwrap_or_default(), title, prompt,
             workspace: Some(self.effective_workspace_dir()), cadence:self.schedule_draft_cadence.clone(),
             enabled:existing.is_none_or(|t|t.enabled),
@@ -8315,6 +8378,24 @@ impl KarWorkbench {
             tone:existing.map_or(crate::schedules::ScheduleToneChoice::Blue,|t|t.tone),
             next_due_ms:None, history:Vec::new(), engine_read_only:false,
         };
+        let detected_repo = self
+            .github_issue_sheet
+            .detected_workspace_repo
+            .clone()
+            .unwrap_or_default();
+        self.automation_meta_store.upsert(
+            draft_id,
+            crate::schedules::AutomationMeta {
+                trigger: self.automation_draft_trigger,
+                governance: self.automation_draft_governance,
+                outcome: self.automation_draft_outcome,
+                limits: crate::schedules::AutomationWorkflowLimits {
+                    max_subagents: self.automation_draft_max_subagents,
+                    timeout_minutes: self.automation_draft_timeout_min,
+                },
+                target_repo: detected_repo,
+            },
+        );
         self.schedule_save_pending = true;
         self.bridge.send(KarCommand::Workflows {workspace:self.effective_workspace_dir(), action:workflow::Action::Save{task:draft,expected},report_errors:true});
         cx.notify();
@@ -8343,6 +8424,7 @@ impl KarWorkbench {
 
     pub fn remove_schedule_task(&mut self, task_id:&str, _cx:&mut Context<Self>) {
         if self.ensure_schedule_workspace() {return;}
+        self.automation_meta_store.remove(task_id);
         if let Ok(id)=task_id.parse() {
             self.bridge.send(KarCommand::Workflows {workspace:self.effective_workspace_dir(), action:workflow::Action::Remove{id},report_errors:true});
         }
@@ -9066,6 +9148,12 @@ impl Render for KarWorkbench {
             }
             MainStageView::Plugins => {
                 ("stage-plugins", self.render_plugins_stage(usable, window, cx), false)
+            }
+            MainStageView::Issues => {
+                ("stage-issues", self.render_issues_stage(usable, window, cx), false)
+            }
+            MainStageView::PullRequests => {
+                ("stage-prs", self.render_prs_stage(usable, window, cx), false)
             }
             MainStageView::OfficeGallery => {
                 ("stage-office-gallery", self.render_office_gallery_screen(usable, window, cx), false)

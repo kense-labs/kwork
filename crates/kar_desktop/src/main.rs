@@ -243,6 +243,12 @@ fn parse_cli() -> CliOptions {
             "--open-plugins" => {
                 wb.open_plugins = true;
             }
+            "--open-issues" => {
+                wb.open_issues = true;
+            }
+            "--open-prs" => {
+                wb.open_prs = true;
+            }
             "--open-office-gallery" => {
                 wb.open_office_gallery = true;
             }

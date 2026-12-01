@@ -49,57 +49,92 @@ pub(crate) fn window_tint(s: &StudioPalette) -> Hsla {
         return s.stage;
     }
     if s.dark {
-        s.stage.blend(white().opacity(0.055)).opacity(0.84)
+        // Grok Build liquid glass dark wash (42% black over macOS native vibrancy blur).
+        black().opacity(0.42)
     } else {
-        s.stage.opacity(0.90)
+        // Grok Build liquid glass light wash (18% luminous white frost).
+        white().opacity(0.18)
+    }
+}
+
+/// Translucent glass ground for the left sidebar (`36%` dark / `42%` light).
+pub(crate) fn sidebar_surface(s: &StudioPalette) -> Hsla {
+    if !native_glass() {
+        return if s.dark {
+            s.surface
+        } else {
+            s.tray.blend(s.ink.opacity(0.025))
+        };
+    }
+    if s.dark {
+        s.surface.opacity(0.36)
+    } else {
+        white().opacity(0.42)
     }
 }
 
 /// Leave some tonal room below white glass so cards keep a visible edge.
 pub(crate) fn surface_ground(s: &StudioPalette) -> Hsla {
     if s.dark {
-        s.surface
+        if native_glass() {
+            s.surface.opacity(0.68)
+        } else {
+            s.surface
+        }
+    } else if native_glass() {
+        s.tray.blend(s.ink.opacity(0.045)).opacity(0.76)
     } else {
         s.tray.blend(s.ink.opacity(0.055))
     }
 }
 
-/// A shared ground for navigation and inspectors, including named light themes.
+/// A shared frosted glass ground for navigation and right-dock panels.
 pub(crate) fn panel_surface(s: &StudioPalette) -> Hsla {
+    if !native_glass() {
+        return if s.dark {
+            s.surface
+        } else {
+            s.tray.blend(s.ink.opacity(0.025))
+        };
+    }
     if s.dark {
-        s.surface
+        s.surface.opacity(0.68)
     } else {
-        s.tray.blend(s.ink.opacity(0.025))
+        s.tray.blend(s.ink.opacity(0.02)).opacity(0.80)
     }
 }
 
-/// The titlebar and the fade over scrolling ink must resolve to the same color.
-/// Flatten the window tints here so a desktop behind the window cannot reveal a seam.
+/// Main reading stage with Grok Build liquid glass translucency in Dark mode (`72%`)
+/// and luminous crisp frosted ground in Light mode (`92%`) so CoreText subpixel glyphs
+/// remain razor-sharp across both themes.
 pub(crate) fn reading_surface(s: &StudioPalette) -> Hsla {
-    if s.dark && native_glass() {
-        black().blend(window_tint(s)).blend(s.surface.opacity(0.56))
+    if !native_glass() {
+        return s.surface;
+    }
+    if s.dark {
+        s.surface.opacity(0.74)
     } else {
-        s.surface
+        s.surface.opacity(0.92)
     }
 }
 
 pub(crate) fn frosted_card(s: &StudioPalette) -> Div {
-    frost(s, R_CARD, 0.063, if s.dark { 0.76 } else { 0.84 })
+    frost(s, R_CARD, 0.055, if s.dark { 0.68 } else { 1.0 })
 }
 
 pub(crate) fn frosted_composer(s: &StudioPalette) -> Div {
-    frost(s, 16., 0.092, 0.87)
+    frost(s, 12., 0.075, if s.dark { 0.78 } else { 1.0 })
 }
 
 pub(crate) fn frosted_panel(s: &StudioPalette) -> Div {
-    // Menus can cover glyphs. Keep their coat dense enough to read over a transcript.
-    frost(s, 14., 0.108, if s.dark { 0.98 } else { 0.99 })
+    // Menus and popovers hover over transcripts — keep dense liquid glass legibility.
+    frost(s, 10., 0.095, if s.dark { 0.92 } else { 1.0 })
         .shadow(s.popover_shadow())
 }
 
 fn frost(s: &StudioPalette, radius: f32, lift: f32, density: f32) -> Div {
     let tint = if s.dark {
-        s.card.blend(s.ink.opacity(lift))
+        s.card.blend(white().opacity(lift))
     } else {
         s.card.blend(s.tray.opacity(0.08))
     };
@@ -108,13 +143,26 @@ fn frost(s: &StudioPalette, radius: f32, lift: f32, density: f32) -> Div {
         .rounded(px(radius))
         .bg(tint.opacity(opacity))
         .border_1()
-        .border_color(s.ink.opacity(if s.dark { 0.11 } else { 0.105 }))
+        .border_color(if s.dark {
+            white().opacity(0.095)
+        } else {
+            black().opacity(0.09)
+        })
+        .when(s.dark, |card| {
+            card.shadow(vec![BoxShadow {
+                color: black().opacity(0.24),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(10.),
+                spread_radius: px(-3.),
+                inset: false,
+            }])
+        })
         .when(!s.dark, |card| {
             card.shadow(vec![BoxShadow {
-                color: s.ink.opacity(0.055),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(6.),
-                spread_radius: px(-2.),
+                color: s.ink.opacity(0.05),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(4.),
+                spread_radius: px(-1.),
                 inset: false,
             }])
         })

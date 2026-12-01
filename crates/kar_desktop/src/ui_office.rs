@@ -24,10 +24,10 @@ use crate::{
         text_button_sm,
     },
     ui_primitives::{
-        CTRL_H, CTRL_SM_H, DotTone, FS_CONTROL, FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS,
-        LH_META, LH_UI, R_CARD, R_CTRL, R_PILL, R_SM, ROW_H, StudioPalette, TITLEBAR_BUTTON_GAP,
+        CTRL_H, CTRL_SM_H, DotTone, FS_CONTROL, FS_META, FS_TAG, FS_UI, ICON_SM, ICON_XS,
+        LH_META, R_CARD, R_CTRL, R_PILL, R_SM, ROW_H, StudioPalette, TITLEBAR_BUTTON_GAP,
         TITLEBAR_EDGE_INSET, clean_display_doc_name, macos_traffic_pad, mono_font,
-        render_doc_outline_icon, render_file_diff_icon, render_folder_icon, render_office_chip,
+        render_file_diff_icon, render_folder_icon, render_office_chip,
         render_sample_tag, tnum_features,
     },
     workbench::{
@@ -1511,195 +1511,193 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loc = self.ui_locale;
-        let doc_cards = [
+
+        #[derive(Clone, Copy)]
+        enum DockLauncherAction {
+            Files,
+            Changes,
+            PullRequests,
+            Terminal,
+            Browser,
+            Canvas,
+        }
+
+        let tiles: [(DockLauncherAction, Option<ProIcon>, &str); 6] = [
             (
-                OfficeKind::Word,
-                loc.pick("文本文档", "Document"),
-                "DOCX",
+                DockLauncherAction::Files,
+                Some(ProIcon::PageDoc),
+                loc.pick("文件", "File"),
             ),
             (
-                OfficeKind::Excel,
-                loc.pick("电子表格", "Spreadsheet"),
-                "XLSX",
+                DockLauncherAction::Changes,
+                None,
+                loc.pick("变更", "Changes"),
             ),
             (
-                OfficeKind::Ppt,
-                loc.pick("演示文稿", "Presentation"),
-                "PPTX",
+                DockLauncherAction::PullRequests,
+                Some(ProIcon::GitBranch),
+                "Pull Requests",
             ),
             (
-                OfficeKind::Markdown,
-                loc.pick("Markdown", "Markdown"),
-                "MD",
+                DockLauncherAction::Terminal,
+                Some(ProIcon::Terminal),
+                loc.pick("终端", "Terminal"),
+            ),
+            (
+                DockLauncherAction::Browser,
+                Some(ProIcon::Globe),
+                loc.pick("浏览器", "Browser"),
+            ),
+            (
+                DockLauncherAction::Canvas,
+                Some(ProIcon::Sparkles),
+                loc.pick("画布", "Canvas"),
             ),
         ];
 
-        let make_card = |i: usize,
-                         kind: OfficeKind,
-                         title: &'static str,
-                         tag: &'static str,
+        let tile_bg = if s.dark {
+            s.card.blend(white().opacity(0.035)).opacity(0.62)
+        } else {
+            white().opacity(0.68)
+        };
+        let tile_hover = if s.dark {
+            s.card.blend(white().opacity(0.085)).opacity(0.84)
+        } else {
+            white().opacity(0.92)
+        };
+        let tile_border = if s.dark {
+            white().opacity(0.085)
+        } else {
+            black().opacity(0.085)
+        };
+        let tile_border_hover = if s.dark {
+            white().opacity(0.18)
+        } else {
+            black().opacity(0.16)
+        };
+
+        let make_tile = |i: usize,
+                         action: DockLauncherAction,
+                         icon: Option<ProIcon>,
+                         label: &'static str,
                          cx: &mut Context<Self>| {
-            Tactile::soft(("dock-new-office", i), s)
-                .fills(s.card, s.hover)
-                .flex_1()
-                .min_w_0()
-                .h(px(68.))
-                .px(px(10.))
-                .py(px(10.))
-                .radius(R_CARD)
-                .gap(px(8.))
-                .flex_col()
-                .items_start()
-                .justify_center()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(4.))
-                        .child(render_doc_outline_icon(kind, 16., s.ink))
-                        .child(
-                            div()
-                                .font_family(mono_font(cx))
-                                .text_size(px(9.5))
-                                .text_color(s.faint)
-                                .child(tag),
-                        ),
+            let glyph: AnyElement = match icon {
+                Some(ic) => pro_icon(ic, 16., s.muted).into_any_element(),
+                None => pro_symbol(
+                    "0 0 24 24",
+                    "<path d=\"M12 4v10M7 9h10M7 19h10\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>",
+                    16.,
+                    s.muted,
                 )
+                .into_any_element(),
+            };
+            Tactile::ghost(("dock-grid-tile", i), s)
+                .fills(tile_bg, tile_hover)
+                .outlined(tile_border, tile_border_hover)
+                .flex_1()
+                .min_w(px(96.))
+                .h(px(84.))
+                .px(px(10.))
+                .py(px(12.))
+                .radius(10.)
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(9.))
+                .child(glyph)
                 .child(
                     div()
-                        .w_full()
-                        .min_w_0()
+                        .max_w_full()
                         .truncate()
                         .text_size(s.font_size(FS_META))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(s.ink)
-                        .child(title),
+                        .child(label),
                 )
-                .on_press(cx, move |this, win, cx| {
-                    this.open_blank_office_tab(kind, win, cx);
+                .on_press(cx, move |this, win, cx| match action {
+                    DockLauncherAction::Files => this.open_surface(&RightPaneSurface::Files, cx),
+                    DockLauncherAction::Changes => {
+                        this.open_surface(&RightPaneSurface::GitWorkbench, cx)
+                    }
+                    DockLauncherAction::PullRequests => {
+                        this.git_sub_mode = crate::workbench::GitSubMode::PullRequests;
+                        this.open_surface(&RightPaneSurface::GitWorkbench, cx);
+                    }
+                    DockLauncherAction::Terminal => {
+                        this.open_surface(&RightPaneSurface::Terminal, cx)
+                    }
+                    DockLauncherAction::Browser => {
+                        this.open_surface(&RightPaneSurface::Browser, cx)
+                    }
+                    DockLauncherAction::Canvas => {
+                        this.open_blank_office_tab(OfficeKind::Markdown, win, cx);
+                    }
                 })
         };
 
-        // Keep the original 1×4 vertical card row unchanged across normal & narrowed split widths
-        // (`DOC_MIN_W = 380.0` down to `330.0`), and fall back to a symmetric 2×2 grid of the
-        // exact same vertical cards only on extreme ultra-narrow sub-330px panes.
-        let blank_row = if pane_w < 330. {
-            let mut top = div().w_full().flex().gap(px(8.));
-            for (i, (kind, title, tag)) in doc_cards[..2].iter().copied().enumerate() {
-                top = top.child(make_card(i, kind, title, tag, cx));
+        // Grok Build-inspired centered 3×2 glass tile grid (falls back to 2×3 when pane is narrow).
+        let cols = if pane_w < 340. { 2 } else { 3 };
+        let mut grid = div()
+            .w_full()
+            .max_w(px(if cols == 3 { 366. } else { 248. }))
+            .flex()
+            .flex_col()
+            .gap(px(10.));
+        for (row_idx, chunk) in tiles.chunks(cols).enumerate() {
+            let mut row = div().w_full().flex().items_center().gap(px(10.));
+            for (offset, (action, icon, label)) in chunk.iter().copied().enumerate() {
+                row = row.child(make_tile(row_idx * cols + offset, action, icon, label, cx));
             }
-            let mut bottom = div().w_full().flex().gap(px(8.));
-            for (offset, (kind, title, tag)) in doc_cards[2..].iter().copied().enumerate() {
-                bottom = bottom.child(make_card(2 + offset, kind, title, tag, cx));
-            }
-            div().w_full().flex().flex_col().gap(px(8.)).child(top).child(bottom)
-        } else {
-            let mut row = div().w_full().flex().gap(px(7.));
-            for (i, (kind, title, tag)) in doc_cards.into_iter().enumerate() {
-                row = row.child(make_card(i, kind, title, tag, cx));
-            }
-            row
-        };
-
-        let mut surface_list = div().w_full().flex().flex_col().gap(px(4.));
-        for (i, (surface, icon, label, hint)) in [
-            (
-                RightPaneSurface::Browser,
-                ProIcon::Globe,
-                loc.pick("浏览器", "Browser"),
-                "⌘⇧B",
-            ),
-            (
-                RightPaneSurface::Terminal,
-                ProIcon::Terminal,
-                loc.pick("终端", "Terminal"),
-                "⌘J",
-            ),
-            (
-                RightPaneSurface::Files,
-                ProIcon::Folder,
-                loc.pick("文件", "Files"),
-                "",
-            ),
-            (
-                RightPaneSurface::GitWorkbench,
-                ProIcon::GitBranch,
-                loc.pick("Git 变更", "Git Changes"),
-                "",
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            surface_list = surface_list.child(
-                Tactile::ghost(("dock-launch-surface", i), s)
-                    .w_full()
-                    .h(px(36.))
-                    .px(px(10.))
-                    .radius(R_CTRL)
-                    .gap(px(10.))
-                    .child(pro_icon(icon, ICON_SM, s.muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(s.font_size(FS_UI))
-                            .text_color(s.ink)
-                            .child(label),
-                    )
-                    .when(!hint.is_empty(), |r| {
-                        r.child(
-                            div()
-                                .font_family(mono_font(cx))
-                                .text_size(px(FS_TAG))
-                                .text_color(s.faint)
-                                .child(hint),
-                        )
-                    })
-                    .on_press(cx, move |this, _, cx| this.open_surface(&surface, cx)),
-            );
+            grid = grid.child(row);
         }
 
-        surface_list = surface_list
+        // Subtle one-line quick actions underneath for native Office documents without cluttering the grid.
+        let quick_docs = div()
+            .mt(px(4.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .children(
+                [
+                    (OfficeKind::Word, "DOCX"),
+                    (OfficeKind::Excel, "XLSX"),
+                    (OfficeKind::Ppt, "PPTX"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (kind, tag))| {
+                    Tactile::ghost(("dock-quick-doc", i), s)
+                        .h(px(22.))
+                        .px(px(7.))
+                        .radius(R_SM)
+                        .text_size(s.font_size(FS_TAG))
+                        .ink(s.faint, s.ink)
+                        .child(format!("+ {tag}"))
+                        .on_press(cx, move |this, win, cx| {
+                            this.open_blank_office_tab(kind, win, cx);
+                        })
+                }),
+            )
             .child(
-                Tactile::ghost("dock-launch-open-file", s)
-                    .w_full()
-                    .h(px(36.))
-                    .px(px(10.))
-                    .radius(R_CTRL)
-                    .gap(px(10.))
-                    .child(pro_icon(ProIcon::PageDoc, ICON_SM, s.muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(s.font_size(FS_UI))
-                            .text_color(s.ink)
-                            .child(loc.pick("打开本地文档或 PDF…", "Open local document or PDF…")),
-                    )
+                Tactile::ghost("dock-quick-open-file", s)
+                    .h(px(22.))
+                    .px(px(7.))
+                    .radius(R_SM)
+                    .text_size(s.font_size(FS_TAG))
+                    .ink(s.faint, s.ink)
+                    .child(loc.pick("打开本地文件…", "Open file…"))
                     .on_press(cx, |this, win, cx| this.pick_documents(win, cx)),
             )
             .child(
-                Tactile::ghost("dock-launch-gallery", s)
-                    .w_full()
-                    .h(px(36.))
-                    .px(px(10.))
-                    .radius(R_CTRL)
-                    .gap(px(10.))
-                    .child(pro_icon(ProIcon::ArrowRight, ICON_SM, s.muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(s.font_size(FS_UI))
-                            .text_color(s.text)
-                            .child(loc.pick("浏览全部文档与精选示例", "Browse document library & samples")),
-                    )
+                Tactile::ghost("dock-quick-gallery", s)
+                    .h(px(22.))
+                    .px(px(7.))
+                    .radius(R_SM)
+                    .text_size(s.font_size(FS_TAG))
+                    .ink(s.faint, s.ink)
+                    .child(loc.pick("文档库", "Library"))
                     .on_press(cx, |this, _, cx| this.open_office_gallery_stage(cx)),
             );
 
@@ -1707,46 +1705,15 @@ impl KarWorkbench {
             .id("office-dock-launcher-scroll")
             .size_full()
             .overflow_y_scroll()
-            .px(px(16.))
-            .py(px(28.))
+            .px(px(20.))
+            .py(px(24.))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(400.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(18.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(s.font_size(FS_TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(s.ink)
-                                    .child(loc.pick("并排工作台", "Side-by-Side Stage")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(s.font_size(FS_META))
-                                    .line_height(s.line_height(LH_UI))
-                                    .text_color(s.muted)
-                                    .child(loc.pick(
-                                        "新建原生办公文档，或打开浏览器与对话并排协同。",
-                                        "Create a native document or open Browser & Terminal beside chat.",
-                                    )),
-                            ),
-                    )
-                    .child(blank_row)
-                    .child(div().h(px(1.)).w_full().bg(s.line_soft))
-                    .child(surface_list),
-            )
+            .gap(px(14.))
+            .child(grid)
+            .child(quick_docs)
             .into_any_element()
     }
 

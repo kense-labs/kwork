@@ -50,23 +50,23 @@ impl UiLocale {
 
 // ── Desktop workspace geometry in logical pixels ─
 
-pub const HEADER_H: f32 = 52.0;
-pub const TITLEBAR_EDGE_INSET: f32 = 14.0;
-pub const TITLEBAR_BUTTON_GAP: f32 = 4.0;
-// Keep a 6 pt top inset above the 28 pt toolbar buttons.
+pub const HEADER_H: f32 = 44.0;
+pub const TITLEBAR_EDGE_INSET: f32 = 12.0;
+pub const TITLEBAR_BUTTON_GAP: f32 = 3.0;
+// Keep macOS traffic lights centered cleanly inside the compact 44 pt header.
 pub(crate) const MACOS_TITLEBAR_CENTER_Y: f32 = 20.;
-// The system controls end at 72 pt; 12 more to the button slot equalizes the visible icon gaps.
-pub const MACOS_TRAFFIC_LIGHT_PAD: f32 = 84.;
-pub const SIDEBAR_W: f32 = 257.0;
+// The system controls end at 72 pt; 10 more to the button slot equalizes the visible icon gaps.
+pub const MACOS_TRAFFIC_LIGHT_PAD: f32 = 82.;
+pub const SIDEBAR_W: f32 = 236.0;
 pub(crate) const DIVIDER_HIT_WIDTH: f32 = 13.;
 pub(crate) const FOLDED_GRIP_HIT_WIDTH: f32 = 28.;
 pub const SHEET_GUTTER: f32 = 1.0;
-pub const DOC_MIN_W: f32 = 380.0;
-pub const THREAD_W: f32 = 736.0;
-pub const THREAD_PAD: f32 = 24.0;
-pub const DETAILS_CARD_W: f32 = 276.0;
-pub const TERMINAL_DEFAULT_H: f32 = 280.0;
-pub const TERMINAL_MIN_H: f32 = 176.0;
+pub const DOC_MIN_W: f32 = 360.0;
+pub const THREAD_W: f32 = 720.0;
+pub const THREAD_PAD: f32 = 20.0;
+pub const DETAILS_CARD_W: f32 = 252.0;
+pub const TERMINAL_DEFAULT_H: f32 = 264.0;
+pub const TERMINAL_MIN_H: f32 = 168.0;
 
 /// Fullscreen-aware left padding for macOS window controls.
 pub fn macos_traffic_pad(window: &Window) -> f32 {
@@ -112,37 +112,37 @@ pub(crate) fn titlebar_row(window: &Window) -> Div {
 }
 
 
-pub const FS_TAG: f32 = 11.0;
-pub const FS_META: f32 = 12.0;
-pub const FS_CONTROL: f32 = 13.0;
-pub const FS_UI: f32 = 14.0;
-pub const FS_READ: f32 = 15.0;
-pub const FS_SECTION: f32 = 16.0;
-pub const FS_TITLE: f32 = 18.0;
-pub const FS_METRIC: f32 = 20.0;
-pub const FS_HERO: f32 = 22.0;
+pub const FS_TAG: f32 = 10.5;
+pub const FS_META: f32 = 11.5;
+pub const FS_CONTROL: f32 = 12.5;
+pub const FS_UI: f32 = 13.0;
+pub const FS_READ: f32 = 13.5;
+pub const FS_SECTION: f32 = 14.5;
+pub const FS_TITLE: f32 = 16.5;
+pub const FS_METRIC: f32 = 18.5;
+pub const FS_HERO: f32 = 20.0;
 
-pub const LH_META: f32 = 16.0;
-pub const LH_CONTROL: f32 = 18.0;
-pub const LH_UI: f32 = 20.0;
-pub const LH_METRIC: f32 = 26.0;
-pub const LH_READ: f32 = 22.5;
+pub const LH_META: f32 = 15.0;
+pub const LH_CONTROL: f32 = 17.0;
+pub const LH_UI: f32 = 18.5;
+pub const LH_METRIC: f32 = 24.0;
+pub const LH_READ: f32 = 20.5;
 
 
-pub const CTRL_H: f32 = 32.0;
-pub const CTRL_SM_H: f32 = 28.0;
-pub const CTRL_XS_H: f32 = 24.0;
-pub const ROW_H: f32 = 36.0;
-pub const ICON: f32 = 16.0;
-pub const ICON_SM: f32 = 14.0;
-pub const ICON_XS: f32 = 12.0;
+pub const CTRL_H: f32 = 28.0;
+pub const CTRL_SM_H: f32 = 24.0;
+pub const CTRL_XS_H: f32 = 20.0;
+pub const ROW_H: f32 = 30.0;
+pub const ICON: f32 = 14.5;
+pub const ICON_SM: f32 = 13.0;
+pub const ICON_XS: f32 = 11.0;
 
 pub const R_XS: f32 = 4.0;
-pub const R_SM: f32 = 6.0;
-pub const R_CTRL: f32 = 8.0;
-pub const R_CARD: f32 = 12.0;
-pub const R_HERO: f32 = 12.0;
-pub const R_MODAL: f32 = 16.0;
+pub const R_SM: f32 = 5.0;
+pub const R_CTRL: f32 = 6.0;
+pub const R_CARD: f32 = 8.0;
+pub const R_HERO: f32 = 10.0;
+pub const R_MODAL: f32 = 12.0;
 pub const R_PILL: f32 = 999.0;
 
 /// Global optional named `kantor_theme::Palette` override (`None` = signature Kwrok Monochrome).
@@ -681,17 +681,10 @@ pub(crate) fn sidebar_texture(s: &StudioPalette, width: f32, running: bool, wind
         .absolute()
         .inset_0()
         .overflow_hidden()
-        .when(!s.dark, |layer| {
-            let ground = material::panel_surface(s);
-            layer.bg(if material::native_glass() {
-                ground.opacity(0.86)
-            } else {
-                ground
-            })
-        })
+        .bg(material::sidebar_surface(s))
         .child(
             img(grain.clone())
-                .opacity(if material::native_glass() { 0.14 } else { 0.50 })
+                .opacity(if material::native_glass() { 0.055 } else { 0.45 })
                 .absolute()
                 .left(px(-2.))
                 .top(px(-2.))
@@ -1150,22 +1143,22 @@ pub(crate) fn workspace_page() -> Div {
         .w_full()
         .max_w(px(960.))
         .mx_auto()
-        .p(px(28.))
+        .p(px(20.))
         .flex()
         .flex_col()
-        .gap(px(24.))
+        .gap(px(16.))
 }
 
-/// Unified container shell shared across all Settings tabs (`max_w = 880`, `p = 24`, `gap = 20`).
+/// Unified container shell shared across all Settings tabs (`max_w = 840`, `p = 18`, `gap = 16`).
 pub fn settings_page_shell() -> Div {
     div()
         .w_full()
-        .max_w(px(880.))
+        .max_w(px(840.))
         .mx_auto()
-        .p(px(24.))
+        .p(px(18.))
         .flex()
         .flex_col()
-        .gap(px(20.))
+        .gap(px(16.))
 }
 
 /// Content cards share their finish across the conversation and settings.
@@ -1185,8 +1178,8 @@ pub fn sub_card_box(s: &StudioPalette) -> Div {
 /// Section title above a `card_box` inside Settings or Workspace panels.
 pub fn settings_section_title(label: impl Into<SharedString>, s: &StudioPalette) -> Div {
     div()
-        .px(px(4.))
-        .pb(px(8.))
+        .px(px(3.))
+        .pb(px(6.))
         .text_color(s.ink)
         .text_size(s.font_size(FS_SECTION))
         .font_weight(FontWeight::SEMIBOLD)
@@ -1195,7 +1188,7 @@ pub fn settings_section_title(label: impl Into<SharedString>, s: &StudioPalette)
 
 /// Hairline separator between rows inside a `card_box`.
 pub fn settings_divider(s: &StudioPalette) -> Div {
-    div().mx(px(16.)).h(px(1.)).bg(s.line_soft)
+    div().mx(px(14.)).h(px(1.)).bg(s.line_soft)
 }
 
 /// Standard 2-column (or responsive stacked) setting row inside a `card_box`.
@@ -1207,15 +1200,15 @@ pub fn settings_row_item(
     s: &StudioPalette,
 ) -> Div {
     div()
-        .min_h(px(64.))
-        .px(px(16.))
-        .py(px(12.))
+        .min_h(px(50.))
+        .px(px(14.))
+        .py(px(9.))
         .flex()
         .map(|d| {
             if stacked {
-                d.flex_col().items_start().gap(px(8.))
+                d.flex_col().items_start().gap(px(6.))
             } else {
-                d.flex_wrap().items_center().justify_between().gap(px(12.))
+                d.flex_wrap().items_center().justify_between().gap(px(10.))
             }
         })
         .child(
@@ -1229,7 +1222,7 @@ pub fn settings_row_item(
                 })
                 .flex()
                 .flex_col()
-                .gap(px(3.))
+                .gap(px(2.))
                 .child(
                     div()
                         .text_size(s.font_size(FS_UI))
@@ -1240,7 +1233,7 @@ pub fn settings_row_item(
                 .child(
                     div()
                         .text_size(s.font_size(FS_META))
-                        .line_height(s.line_height(17.))
+                        .line_height(s.line_height(15.5))
                         .text_color(s.muted)
                         .child(description.into()),
                 ),

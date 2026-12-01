@@ -2084,22 +2084,49 @@ pub const BRIDGE_INIT_JS: &str = r#"
     return parts.join(' > ') || el.tagName.toLowerCase();
   };
 
-  // 3. Codex-Exact Shadow-DOM Visual Element Picker + Inline Floating Comment Popover + Multi-Pin
+  // 3. Grok Build-Parity Shadow-DOM Visual Annotate Engine
+  // Exact #3a96dd speech-pin cursor, hover glide, cursor-following pill, drag marquee regions,
+  // translucent selection tag pill, ArrowUp/ArrowDown DOM walk, floating dark-glass Note Pill
+  // with Batch edits toggle, 22x22 teardrop numbered pins, hover preview cards, offscreen
+  // directional pills, X-Ray outlines, and 16px pixel rulers + cursor crosshairs.
   let hostZoom = 1.0;
   let inspectActive = false;
+  let batchMode = false;
+  let xrayActive = false;
+  let rulersActive = false;
   let overlayHost = null;
   let overlayRoot = null;
-  let boxEl = null;
-  let badgeEl = null;
+  let hoverBoxEl = null;
+  let cursorPillEl = null;
+  let marqueeEl = null;
+  let marqueeSizeEl = null;
   let hudEl = null;
+  let xrayBtnEl = null;
+  let rulersBtnEl = null;
+  let rulersLayerEl = null;
+  let guideH = null;
+  let guideV = null;
   let hoveredEl = null;
+  let lastPointerX = -999;
+  let lastPointerY = -999;
+  let dragStart = null;
+  let dragMoved = false;
+  let dragRect = null;
   let pinsHost = null;
   let pinsRoot = null;
   let popoverEl = null;
   let activePopoverPin = null;
+  let activeSelectedEl = null;
   let activePins = [];
   let pinsRaf = 0;
   let screenshotCleanMode = false;
+  let xrayStyleEl = null;
+  let cursorStyleEl = null;
+
+  const ANNOTATE_BLUE_RGB = '58,150,221';
+  const ANNOTATE_BLUE = '#3a96dd';
+  const CURSOR_SVG_URL = 'url(\'data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2722%27 height=%2722%27 viewBox=%270 0 22 22%27%3E%3Cpath transform=%27translate(3 19.5) scale(0.05333 -0.05333)%27 d=%27M155 293Q192 293 224 274.5Q256 256 274.5 224Q293 192 293 154.5Q293 117 274.5 85.5Q256 54 224 35Q192 16 155 16L28 16Q23 16 19.5 19.5Q16 23 16 28L16 155Q16 192 35 224Q54 256 85.5 274.5Q117 293 155 293Z%27 fill=%27none%27 stroke=%27rgba(0,0,0,0.22)%27 stroke-width=%2780%27 stroke-linejoin=%27round%27/%3E%3Cpath transform=%27translate(3 19) scale(0.05333 -0.05333)%27 d=%27M155 293Q192 293 224 274.5Q256 256 274.5 224Q293 192 293 154.5Q293 117 274.5 85.5Q256 54 224 35Q192 16 155 16L28 16Q23 16 19.5 19.5Q16 23 16 28L16 155Q16 192 35 224Q54 256 85.5 274.5Q117 293 155 293Z%27 fill=%27white%27 stroke=%27white%27 stroke-width=%2756%27 stroke-linejoin=%27round%27/%3E%3Cpath transform=%27translate(3 19) scale(0.05333 -0.05333)%27 d=%27M155 293Q192 293 224 274.5Q256 256 274.5 224Q293 192 293 154.5Q293 117 274.5 85.5Q256 54 224 35Q192 16 155 16L28 16Q23 16 19.5 19.5Q16 23 16 28L16 155Q16 192 35 224Q54 256 85.5 274.5Q117 293 155 293Z%27 fill=%27rgb(58,150,221)%27/%3E%3C/svg%3E\') 4 18, crosshair';
+  const REGION_PREFIX = '__kwrok_region__:';
 
   const uiInverseScale = () => {
     const z = Number(hostZoom) || 1.0;
@@ -2107,8 +2134,134 @@ pub const BRIDGE_INIT_JS: &str = r#"
   };
 
   const stopHostBubble = (el) => {
-    for (const evt of ['mousedown', 'mouseup', 'click', 'dblclick', 'pointerdown', 'pointerup', 'keydown', 'keyup', 'keypress', 'input']) {
+    for (const evt of ['mousedown', 'mouseup', 'click', 'dblclick', 'pointerdown', 'pointerup', 'pointermove', 'mousemove', 'keydown', 'keyup', 'keypress', 'input']) {
       el.addEventListener(evt, (e) => { e.stopPropagation(); }, false);
+    }
+  };
+
+  const parseRegionSelector = (sel) => {
+    if (typeof sel !== 'string' || !sel.startsWith(REGION_PREFIX)) return null;
+    const nums = sel.slice(REGION_PREFIX.length).split(',').map(Number);
+    if (nums.length !== 4 || nums.some((n) => !Number.isFinite(n))) return null;
+    return { docX: nums[0], docY: nums[1], width: Math.max(4, nums[2]), height: Math.max(4, nums[3]) };
+  };
+
+  const rectForPin = (pin) => {
+    const reg = parseRegionSelector(pin.selector);
+    if (reg) {
+      const left = reg.docX - (window.scrollX || 0);
+      const top = reg.docY - (window.scrollY || 0);
+      return { left, top, right: left + reg.width, bottom: top + reg.height, width: reg.width, height: reg.height, isRegion: true, el: null, docRect: reg };
+    }
+    let el = null;
+    try { el = document.querySelector(pin.selector); } catch (_) {}
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return null;
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height, isRegion: false, el, docRect: null };
+  };
+
+  const promoteSemanticTarget = (el) => {
+    if (!el || el.nodeType !== 1) return el;
+    const inlineTags = new Set(['SPAN', 'SVG', 'PATH', 'G', 'CIRCLE', 'RECT', 'LINE', 'POLYLINE', 'POLYGON', 'USE', 'B', 'I', 'EM', 'STRONG', 'SMALL', 'MARK', 'ICON']);
+    const interactiveTags = new Set(['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA', 'LABEL', 'SUMMARY']);
+    let cur = el;
+    for (let step = 0; step < 5 && cur && cur !== document.body && cur !== document.documentElement; step += 1) {
+      if (interactiveTags.has(cur.tagName)) return cur;
+      const role = cur.getAttribute ? cur.getAttribute('role') : null;
+      if (role === 'button' || role === 'link' || role === 'tab' || role === 'menuitem') return cur;
+      if (!inlineTags.has(cur.tagName)) return cur;
+      cur = cur.parentElement;
+    }
+    return el;
+  };
+
+  const setXrayMode = (on) => {
+    xrayActive = !!on;
+    if (xrayActive) {
+      if (!xrayStyleEl) {
+        xrayStyleEl = document.createElement('style');
+        xrayStyleEl.id = '__kwrok_xray_css__';
+        xrayStyleEl.textContent = '* { outline: 1px solid rgb(58 150 221 / 0.72) !important; outline-offset: -1px !important; }';
+        (document.head || document.documentElement).appendChild(xrayStyleEl);
+      }
+    } else if (xrayStyleEl && xrayStyleEl.parentNode) {
+      xrayStyleEl.parentNode.removeChild(xrayStyleEl);
+      xrayStyleEl = null;
+    }
+    if (xrayBtnEl) xrayBtnEl.classList.toggle('active', xrayActive);
+  };
+
+  const setRulersMode = (on) => {
+    rulersActive = !!on;
+    if (rulersLayerEl) {
+      rulersLayerEl.style.display = rulersActive ? 'block' : 'none';
+    }
+    if (rulersBtnEl) rulersBtnEl.classList.toggle('active', rulersActive);
+  };
+
+  const setAnnotateCursorActive = (on) => {
+    if (on) {
+      if (!cursorStyleEl) {
+        cursorStyleEl = document.createElement('style');
+        cursorStyleEl.id = '__kwrok_annotate_cursor_css__';
+        cursorStyleEl.textContent = `html.__kwrok_annotating__, html.__kwrok_annotating__ * { cursor: ${CURSOR_SVG_URL} !important; }`;
+        (document.head || document.documentElement).appendChild(cursorStyleEl);
+      }
+      if (document.documentElement) document.documentElement.classList.add('__kwrok_annotating__');
+    } else {
+      if (document.documentElement) document.documentElement.classList.remove('__kwrok_annotating__');
+      if (cursorStyleEl && cursorStyleEl.parentNode) {
+        cursorStyleEl.parentNode.removeChild(cursorStyleEl);
+        cursorStyleEl = null;
+      }
+    }
+  };
+
+  const renderPillSegments = (pillEl, target, rect) => {
+    pillEl.textContent = '';
+    const comp = componentNameFor(target);
+    const tag = target.tagName.toLowerCase();
+    const tid = target.getAttribute ? target.getAttribute('id') : '';
+    const classes = safeClassesOf(target).slice(0, 2);
+    const ident = (tid ? ('#' + tid) : '') + (classes.length ? ('.' + classes.join('.')) : '');
+
+    const addSeg = (txt, opacity) => {
+      if (!txt) return;
+      const sp = document.createElement('span');
+      sp.className = 'segment';
+      sp.style.opacity = String(opacity);
+      sp.textContent = txt;
+      pillEl.appendChild(sp);
+    };
+    if (comp) {
+      addSeg(comp, 1.0);
+      addSeg('·', 0.55);
+    }
+    addSeg(tag, ident ? 0.75 : 1.0);
+    if (ident) addSeg(ident, 1.0);
+    if (rect) {
+      addSeg(`${Math.round(rect.width)}×${Math.round(rect.height)}`, 0.72);
+    }
+  };
+
+  const buildRulerNumbers = (container, horizontal) => {
+    container.textContent = '';
+    const span = horizontal ? (window.innerWidth || 1280) : (window.innerHeight || 800);
+    const count = Math.floor(span / 100);
+    for (let i = 1; i <= count; i += 1) {
+      const pxVal = i * 100;
+      const lbl = document.createElement('span');
+      lbl.className = 'ruler-num';
+      lbl.textContent = String(pxVal);
+      if (horizontal) {
+        lbl.style.left = `${pxVal + 3}px`;
+        lbl.style.top = '1px';
+      } else {
+        lbl.style.top = `${pxVal + 3}px`;
+        lbl.style.left = '2px';
+      }
+      container.appendChild(lbl);
     }
   };
 
@@ -2121,57 +2274,233 @@ pub const BRIDGE_INIT_JS: &str = r#"
     overlayHost.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
     overlayRoot = overlayHost.attachShadow ? overlayHost.attachShadow({ mode: 'open' }) : overlayHost;
 
-    boxEl = document.createElement('div');
-    boxEl.style.cssText = 'position:fixed;border:2px solid #2563eb;background:rgba(37,99,235,0.09);border-radius:6px;box-sizing:border-box;pointer-events:none;transition:left 32ms ease-out,top 32ms ease-out,width 32ms ease-out,height 32ms ease-out;display:none;box-shadow:0 0 0 1px rgba(255,255,255,0.65),0 4px 16px rgba(37,99,235,0.16);';
+    const style = document.createElement('style');
+    style.textContent = `
+      :host { all: initial; font-family: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+      .box { position: fixed; box-sizing: border-box; pointer-events: none; border-radius: 0; }
+      .hover {
+        border: 2px solid rgba(${ANNOTATE_BLUE_RGB},0.5);
+        background: rgba(${ANNOTATE_BLUE_RGB},0.02);
+        display: none;
+        transition: left 45ms cubic-bezier(.25,.1,.35,1), top 45ms cubic-bezier(.25,.1,.35,1), width 45ms cubic-bezier(.25,.1,.35,1), height 45ms cubic-bezier(.25,.1,.35,1);
+      }
+      .pill {
+        position: fixed; display: none; box-sizing: border-box; pointer-events: none; color: #fff;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px;
+      }
+      .pill.cursor {
+        padding: 6px 12px; border-radius: 8px; font: 500 13px system-ui, -apple-system, sans-serif;
+        background: rgba(${ANNOTATE_BLUE_RGB},0.9); box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+      }
+      .pill .segment + .segment { margin-left: 4px; }
+      .marquee {
+        position: fixed; display: none; box-sizing: border-box;
+        border: 2px dashed ${ANNOTATE_BLUE}; background: rgba(${ANNOTATE_BLUE_RGB},0.06);
+        pointer-events: none;
+      }
+      .marquee-size {
+        position: fixed; display: none; padding: 2px 8px; border-radius: 6px;
+        background: rgba(${ANNOTATE_BLUE_RGB},0.88); color: #fff;
+        font: 500 11px/16px system-ui, -apple-system, sans-serif; font-variant-numeric: tabular-nums;
+        pointer-events: none; white-space: nowrap;
+      }
+      .hud {
+        position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+        padding: 5px 8px 5px 11px; border-radius: 999px;
+        background: rgba(20,20,23,0.88); backdrop-filter: blur(18px) saturate(1.35);
+        -webkit-backdrop-filter: blur(18px) saturate(1.35);
+        color: rgba(255,255,255,0.92); font: 500 12px/1.3 system-ui, -apple-system, "PingFang SC", sans-serif;
+        display: flex; align-items: center; gap: 6px;
+        box-shadow: 0 10px 28px rgba(0,0,0,0.32), 0 0 0 1px rgba(255,255,255,0.12);
+        pointer-events: auto; white-space: nowrap; transform-origin: top center;
+        animation: hud-in 160ms cubic-bezier(0.22,1,0.36,1);
+      }
+      @keyframes hud-in { from { opacity: 0; transform: translateX(-50%) translateY(-6px) scale(0.96); } to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); } }
+      .hud-pin {
+        width: 14px; height: 14px; border-radius: 7px 7px 7px 1.5px;
+        background: ${ANNOTATE_BLUE}; flex: none; box-shadow: 0 0 0 1.5px rgba(255,255,255,0.85);
+      }
+      .hud-sep { width: 1px; height: 13px; background: rgba(255,255,255,0.14); margin: 0 2px; }
+      .hud-btn {
+        all: unset; box-sizing: border-box; padding: 2px 7px; border-radius: 999px;
+        font: 500 11px/16px system-ui, -apple-system, sans-serif;
+        color: rgba(255,255,255,0.74); cursor: pointer; transition: background 110ms ease, color 110ms ease;
+      }
+      .hud-btn:hover { background: rgba(255,255,255,0.10); color: #fff; }
+      .hud-btn.active { background: rgba(${ANNOTATE_BLUE_RGB},0.28); color: #93d0ff; box-shadow: inset 0 0 0 1px rgba(${ANNOTATE_BLUE_RGB},0.55); }
+      .hud-kbd {
+        padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.10);
+        color: rgba(255,255,255,0.68); font: 500 10.5px/1.35 ui-monospace, SFMono-Regular, monospace;
+      }
+      .hud-close {
+        all: unset; width: 20px; height: 20px; border-radius: 999px;
+        display: flex; align-items: center; justify-content: center;
+        color: rgba(255,255,255,0.68); font-size: 14px; cursor: pointer;
+      }
+      .hud-close:hover { background: rgba(255,255,255,0.12); color: #fff; }
+      .rulers { position: fixed; inset: 0; pointer-events: none; display: none; }
+      .ruler-top {
+        position: fixed; top: 0; left: 16px; right: 0; height: 16px;
+        background-color: rgba(20,20,23,0.78); backdrop-filter: blur(8px);
+        background-image:
+          repeating-linear-gradient(to right, rgba(255,255,255,0.22) 0 1px, transparent 1px 5px),
+          repeating-linear-gradient(to right, rgba(255,255,255,0.45) 0 1px, transparent 1px 50px),
+          repeating-linear-gradient(to right, rgba(255,255,255,0.75) 0 1px, transparent 1px 100px);
+        background-size: 100% 4px, 100% 8px, 100% 16px;
+        background-position: bottom; background-repeat: no-repeat;
+        border-bottom: 1px solid rgba(255,255,255,0.12);
+      }
+      .ruler-left {
+        position: fixed; top: 16px; left: 0; bottom: 0; width: 16px;
+        background-color: rgba(20,20,23,0.78); backdrop-filter: blur(8px);
+        background-image:
+          repeating-linear-gradient(to bottom, rgba(255,255,255,0.22) 0 1px, transparent 1px 5px),
+          repeating-linear-gradient(to bottom, rgba(255,255,255,0.45) 0 1px, transparent 1px 50px),
+          repeating-linear-gradient(to bottom, rgba(255,255,255,0.75) 0 1px, transparent 1px 100px);
+        background-size: 4px 100%, 8px 100%, 16px 100%;
+        background-position: right; background-repeat: no-repeat;
+        border-right: 1px solid rgba(255,255,255,0.12);
+      }
+      .ruler-corner {
+        position: fixed; top: 0; left: 0; width: 16px; height: 16px;
+        background: rgba(20,20,23,0.88); border-right: 1px solid rgba(255,255,255,0.12);
+        border-bottom: 1px solid rgba(255,255,255,0.12);
+      }
+      .ruler-num {
+        position: absolute; font: 500 9px/1 ui-monospace, SFMono-Regular, monospace;
+        color: rgba(255,255,255,0.62); font-variant-numeric: tabular-nums;
+      }
+      .guide-h { position: fixed; left: 0; right: 0; height: 1px; background: rgba(${ANNOTATE_BLUE_RGB},0.55); display: none; }
+      .guide-v { position: fixed; top: 0; bottom: 0; width: 1px; background: rgba(${ANNOTATE_BLUE_RGB},0.55); display: none; }
+      @media (prefers-reduced-motion: reduce) { .hover, .hud { animation: none; transition: none; } }
+    `;
+    overlayRoot.appendChild(style);
 
-    badgeEl = document.createElement('div');
-    badgeEl.style.cssText = 'position:fixed;padding:4px 9px;border-radius:7px;background:rgba(15,23,42,0.94);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);color:#f8fafc;font:600 11px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;pointer-events:none;white-space:nowrap;box-shadow:0 8px 20px rgba(0,0,0,0.28);border:1px solid rgba(255,255,255,0.14);display:none;transform-origin:top left;';
+    hoverBoxEl = document.createElement('div');
+    hoverBoxEl.className = 'box hover';
+
+    cursorPillEl = document.createElement('div');
+    cursorPillEl.className = 'pill cursor';
+
+    marqueeEl = document.createElement('div');
+    marqueeEl.className = 'marquee';
+
+    marqueeSizeEl = document.createElement('div');
+    marqueeSizeEl.className = 'marquee-size';
+
+    rulersLayerEl = document.createElement('div');
+    rulersLayerEl.className = 'rulers';
+    const rTop = document.createElement('div');
+    rTop.className = 'ruler-top';
+    const rLeft = document.createElement('div');
+    rLeft.className = 'ruler-left';
+    const rCorner = document.createElement('div');
+    rCorner.className = 'ruler-corner';
+    guideH = document.createElement('div');
+    guideH.className = 'guide-h';
+    guideV = document.createElement('div');
+    guideV.className = 'guide-v';
+    buildRulerNumbers(rTop, true);
+    buildRulerNumbers(rLeft, false);
+    rulersLayerEl.appendChild(rTop);
+    rulersLayerEl.appendChild(rLeft);
+    rulersLayerEl.appendChild(rCorner);
+    rulersLayerEl.appendChild(guideH);
+    rulersLayerEl.appendChild(guideV);
+    rulersLayerEl.style.display = rulersActive ? 'block' : 'none';
 
     hudEl = document.createElement('div');
-    hudEl.style.cssText = 'position:fixed;top:12px;left:50%;transform:translateX(-50%);padding:6px 12px;border-radius:999px;background:rgba(15,23,42,0.92);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#f8fafc;font:500 12px/1.3 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;display:flex;align-items:center;gap:8px;box-shadow:0 8px 24px rgba(0,0,0,0.24);border:1px solid rgba(255,255,255,0.14);pointer-events:auto;white-space:nowrap;transform-origin:top center;';
+    hudEl.className = 'hud';
     stopHostBubble(hudEl);
-    const dot = document.createElement('span');
-    dot.style.cssText = 'width:7px;height:7px;border-radius:999px;background:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,0.28);flex:none;';
+    const pinDot = document.createElement('span');
+    pinDot.className = 'hud-pin';
     const txt = document.createElement('span');
-    txt.textContent = '点选页面元素添加批注';
+    txt.textContent = '点选元素 · 拖拽框选区域';
+    const sep1 = document.createElement('span');
+    sep1.className = 'hud-sep';
+
+    xrayBtnEl = document.createElement('button');
+    xrayBtnEl.type = 'button';
+    xrayBtnEl.className = 'hud-btn' + (xrayActive ? ' active' : '');
+    xrayBtnEl.textContent = 'X-Ray';
+    xrayBtnEl.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setXrayMode(!xrayActive);
+    });
+
+    rulersBtnEl = document.createElement('button');
+    rulersBtnEl.type = 'button';
+    rulersBtnEl.className = 'hud-btn' + (rulersActive ? ' active' : '');
+    rulersBtnEl.textContent = '标尺';
+    rulersBtnEl.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setRulersMode(!rulersActive);
+    });
+
+    const sep2 = document.createElement('span');
+    sep2.className = 'hud-sep';
     const escHint = document.createElement('span');
-    escHint.style.cssText = 'padding:1px 6px;border-radius:5px;background:rgba(255,255,255,0.12);color:rgba(248,250,252,0.78);font:500 10.5px/1.35 ui-monospace,SFMono-Regular,monospace;';
-    escHint.textContent = 'Esc 退出';
+    escHint.className = 'hud-kbd';
+    escHint.textContent = 'Esc';
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
+    closeBtn.className = 'hud-close';
     closeBtn.textContent = '×';
-    closeBtn.style.cssText = 'border:none;background:transparent;color:rgba(248,250,252,0.75);font:600 15px/1 sans-serif;cursor:pointer;padding:0 2px;margin-left:2px;';
     closeBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
       setInspectMode(false);
       post({ kind: 'inspect_cancelled' });
     });
-    hudEl.appendChild(dot);
+
+    hudEl.appendChild(pinDot);
     hudEl.appendChild(txt);
+    hudEl.appendChild(sep1);
+    hudEl.appendChild(xrayBtnEl);
+    hudEl.appendChild(rulersBtnEl);
+    hudEl.appendChild(sep2);
     hudEl.appendChild(escHint);
     hudEl.appendChild(closeBtn);
 
-    overlayRoot.appendChild(boxEl);
-    overlayRoot.appendChild(badgeEl);
+    overlayRoot.appendChild(rulersLayerEl);
+    overlayRoot.appendChild(hoverBoxEl);
+    overlayRoot.appendChild(marqueeEl);
+    overlayRoot.appendChild(marqueeSizeEl);
+    overlayRoot.appendChild(cursorPillEl);
     overlayRoot.appendChild(hudEl);
     mountRoot.appendChild(overlayHost);
   };
 
   const teardownOverlay = () => {
     hoveredEl = null;
+    dragStart = null;
+    dragMoved = false;
+    dragRect = null;
+    setXrayMode(false);
+    setRulersMode(false);
+    setAnnotateCursorActive(false);
     if (overlayHost && overlayHost.parentNode) {
       overlayHost.parentNode.removeChild(overlayHost);
     }
     overlayHost = null;
     overlayRoot = null;
-    boxEl = null;
-    badgeEl = null;
+    hoverBoxEl = null;
+    cursorPillEl = null;
+    marqueeEl = null;
+    marqueeSizeEl = null;
     hudEl = null;
-    if (document.documentElement) {
-      document.documentElement.style.cursor = '';
-    }
+    xrayBtnEl = null;
+    rulersBtnEl = null;
+    rulersLayerEl = null;
+    guideH = null;
+    guideV = null;
   };
+
+  let pinsStyleEl = null;
+  let pinsLayerEl = null;
+  let hoverCardEl = null;
 
   const ensurePinsRoot = () => {
     const mountRoot = document.documentElement || document.body;
@@ -2181,13 +2510,214 @@ pub const BRIDGE_INIT_JS: &str = r#"
       pinsHost.id = '__kwrok_pins_host__';
       pinsHost.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;';
       pinsRoot = pinsHost.attachShadow ? pinsHost.attachShadow({ mode: 'open' }) : pinsHost;
+
+      pinsStyleEl = document.createElement('style');
+      pinsStyleEl.textContent = `
+        :host { all: initial; font-family: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; }
+        .box {
+          position: fixed; box-sizing: border-box;
+          border: 1px solid rgba(${ANNOTATE_BLUE_RGB},0.45); border-radius: 2px;
+          background: rgba(${ANNOTATE_BLUE_RGB},0.08); opacity: 0.7;
+          pointer-events: none; animation: box-in 120ms ease-out;
+        }
+        .box.active-sel {
+          border: 2px solid ${ANNOTATE_BLUE}; background: rgba(${ANNOTATE_BLUE_RGB},0.06);
+          opacity: 1; border-radius: 0;
+        }
+        .box.region { border-style: dashed; border-color: rgb(${ANNOTATE_BLUE_RGB}); }
+        @keyframes box-in { from { opacity: 0; } to { opacity: 0.7; } }
+        .pill-sel {
+          position: fixed; box-sizing: border-box; pointer-events: none; color: #fff;
+          padding: 2px 8px; border-radius: 6px;
+          font: 500 11px/16px system-ui, -apple-system, sans-serif;
+          background: rgba(${ANNOTATE_BLUE_RGB},0.75);
+          backdrop-filter: blur(8px) saturate(1.4); -webkit-backdrop-filter: blur(8px) saturate(1.4);
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 300px;
+        }
+        .badge, .offscreen-pill {
+          all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: center;
+          background: rgb(${ANNOTATE_BLUE_RGB}); color: #fff;
+          font-family: system-ui, -apple-system, sans-serif; font-weight: 600; line-height: 1;
+          font-variant-numeric: tabular-nums;
+          box-shadow: 0 0 0 2px #fff, 0 1px 2px rgba(0,0,0,0.22);
+          cursor: pointer; pointer-events: auto; user-select: none;
+        }
+        .badge {
+          position: fixed; width: 22px; height: 22px;
+          border-radius: 11px 11px 11px 2px; font-size: 12px;
+          animation: badge-pop 170ms cubic-bezier(0.22,1,0.36,1);
+          transition: transform 90ms ease;
+        }
+        .badge:hover { transform: scale(1.08); }
+        .badge:active, .offscreen-pill:active { transform: scale(0.95); }
+        @keyframes badge-pop {
+          0% { opacity: 0; transform: scale(0.5); }
+          65% { opacity: 1; transform: scale(1.1); }
+          100% { opacity: 1; transform: scale(1); }
+        }
+        .card {
+          position: fixed; box-sizing: border-box; width: 240px; display: none;
+          flex-direction: column; gap: 3px; padding: 8px 10px; border-radius: 8px;
+          border: 1px solid rgba(0,0,0,0.1); background: #fff; color: #242424;
+          box-shadow: 0 8px 24px -6px rgba(0,0,0,0.16);
+          font: 400 13px/18px system-ui, -apple-system, "PingFang SC", sans-serif;
+          overflow-wrap: anywhere; pointer-events: none; z-index: 5;
+        }
+        .card .meta { color: rgba(0,0,0,0.5); font-size: 11px; line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .card .note-text { color: #1f2328; font-size: 12.5px; line-height: 17px; }
+        .pill-anchor { position: fixed; display: flex; pointer-events: none; z-index: 4; }
+        .offscreen-pill {
+          gap: 3px; height: 20px; min-width: 40px; padding: 0 7px 0 5px;
+          border-radius: 999px; font-size: 11px;
+          animation: pill-in 120ms ease-out; transition: transform 120ms ease-out;
+        }
+        @keyframes pill-in { from { opacity: 0; transform: scale(0.9); } }
+        .note-pill {
+          position: fixed; width: 326px; box-sizing: border-box;
+          padding: 8px 9px 7px 11px; border-radius: 14px;
+          background: rgba(24,24,27,0.92); backdrop-filter: blur(22px) saturate(1.45);
+          -webkit-backdrop-filter: blur(22px) saturate(1.45);
+          color: #f4f4f5; border: 1px solid rgba(255,255,255,0.14);
+          box-shadow: 0 14px 36px rgba(0,0,0,0.38), 0 2px 8px rgba(0,0,0,0.22);
+          pointer-events: auto; display: flex; flex-direction: column; gap: 6px;
+          transform-origin: top left;
+          animation: note-in 180ms cubic-bezier(0.22,1,0.36,1);
+        }
+        .note-pill.closing {
+          animation: note-out 150ms cubic-bezier(0.4,0,1,1) forwards;
+          pointer-events: none;
+        }
+        @keyframes note-in {
+          from { opacity: 0; transform: scale(0.94) translateY(6px); }
+          to { opacity: 1; transform: scale(1) translateY(0); }
+        }
+        @keyframes note-out {
+          from { opacity: 1; transform: translateY(0) scale(1); }
+          to { opacity: 0; transform: translateY(-10px) scale(0.96); }
+        }
+        .note-main { display: flex; align-items: flex-end; gap: 7px; }
+        .note-ta {
+          flex: 1; min-width: 0; min-height: 24px; max-height: 96px; resize: none;
+          border: none; outline: none; background: transparent; color: #fafafa;
+          font: 400 13px/18px system-ui, -apple-system, "PingFang SC", sans-serif;
+          padding: 3px 0; margin: 0; box-sizing: border-box;
+        }
+        .note-ta::placeholder { color: rgba(255,255,255,0.44); }
+        .note-submit {
+          all: unset; flex: none; width: 26px; height: 26px; border-radius: 999px;
+          background: ${ANNOTATE_BLUE}; color: #fff;
+          display: flex; align-items: center; justify-content: center;
+          cursor: pointer; transition: transform 90ms ease, filter 110ms ease;
+          box-shadow: 0 2px 8px rgba(${ANNOTATE_BLUE_RGB},0.42);
+        }
+        .note-submit:hover { filter: brightness(1.08); }
+        .note-submit:active { transform: scale(0.92); }
+        .note-foot {
+          display: flex; align-items: center; justify-content: space-between; gap: 8px;
+          padding-top: 5px; border-top: 1px solid rgba(255,255,255,0.08);
+          font: 500 11px/15px system-ui, -apple-system, "PingFang SC", sans-serif;
+          color: rgba(255,255,255,0.56);
+        }
+        .batch-toggle {
+          all: unset; display: inline-flex; align-items: center; gap: 6px;
+          cursor: pointer; color: rgba(255,255,255,0.68); user-select: none;
+        }
+        .batch-toggle:hover { color: #fff; }
+        .switch-track {
+          width: 24px; height: 14px; border-radius: 999px; padding: 2px; box-sizing: border-box;
+          background: rgba(255,255,255,0.18); display: flex; align-items: center;
+          transition: background 140ms ease;
+        }
+        .switch-track.on { background: ${ANNOTATE_BLUE}; }
+        .switch-thumb {
+          width: 10px; height: 10px; border-radius: 999px; background: #fff;
+          transition: transform 140ms cubic-bezier(0.22,1,0.36,1);
+        }
+        .switch-track.on .switch-thumb { transform: translateX(10px); }
+        .note-right-acts { display: flex; align-items: center; gap: 6px; }
+        .note-micro-btn {
+          all: unset; padding: 1px 6px; border-radius: 5px; cursor: pointer;
+          color: rgba(255,255,255,0.62); font-size: 11px;
+        }
+        .note-micro-btn:hover { background: rgba(255,255,255,0.10); color: #fff; }
+        .batch-dock {
+          position: fixed; right: 14px; bottom: 14px; padding: 5px 7px 5px 11px;
+          border-radius: 999px; background: rgba(24,24,27,0.92);
+          backdrop-filter: blur(18px) saturate(1.4); -webkit-backdrop-filter: blur(18px) saturate(1.4);
+          color: #f4f4f5; font: 500 12px/1.3 system-ui, -apple-system, "PingFang SC", sans-serif;
+          display: flex; align-items: center; gap: 6px;
+          box-shadow: 0 10px 28px rgba(0,0,0,0.34), 0 0 0 1px rgba(255,255,255,0.14);
+          pointer-events: auto; transform-origin: bottom right;
+          animation: note-in 160ms cubic-bezier(0.22,1,0.36,1);
+        }
+        .dock-btn {
+          all: unset; padding: 3px 9px; border-radius: 999px; cursor: pointer;
+          font: 500 11.5px/16px system-ui, -apple-system, sans-serif;
+          color: rgba(255,255,255,0.82); background: rgba(255,255,255,0.09);
+        }
+        .dock-btn:hover { background: rgba(255,255,255,0.16); color: #fff; }
+        .dock-send {
+          all: unset; padding: 3px 10px; border-radius: 999px; cursor: pointer;
+          font: 600 11.5px/16px system-ui, -apple-system, sans-serif;
+          background: ${ANNOTATE_BLUE}; color: #fff;
+        }
+        .dock-send:hover { filter: brightness(1.08); }
+        .dock-clear {
+          all: unset; width: 20px; height: 20px; border-radius: 999px; cursor: pointer;
+          display: flex; align-items: center; justify-content: center;
+          color: rgba(255,255,255,0.58); font-size: 14px;
+        }
+        .dock-clear:hover { background: rgba(255,255,255,0.12); color: #fff; }
+        @media (prefers-reduced-motion: reduce) {
+          .box, .badge, .offscreen-pill, .note-pill, .batch-dock { animation: none; }
+        }
+      `;
+      pinsLayerEl = document.createElement('div');
+      hoverCardEl = document.createElement('div');
+      hoverCardEl.className = 'card';
+
+      pinsRoot.appendChild(pinsStyleEl);
+      pinsRoot.appendChild(pinsLayerEl);
+      pinsRoot.appendChild(hoverCardEl);
       mountRoot.appendChild(pinsHost);
     }
     return pinsRoot;
   };
 
+  const hideHoverCard = () => {
+    if (hoverCardEl) hoverCardEl.style.display = 'none';
+  };
+
+  const showHoverCardForPin = (pin, badgeLeft, badgeTop) => {
+    if (!hoverCardEl || popoverEl) return;
+    hoverCardEl.textContent = '';
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const isReg = !!parseRegionSelector(pin.selector);
+    meta.textContent = isReg
+      ? `#${pin.index} · 框选区域 ${pin.tag || ''}`
+      : `#${pin.index} · ${pin.component ? pin.component + ' · ' : ''}${pin.tag || pin.selector}`;
+    const body = document.createElement('div');
+    body.className = 'note-text';
+    body.textContent = (pin.note && pin.note.trim()) ? pin.note.trim() : '点击气泡编辑批注…';
+    hoverCardEl.appendChild(meta);
+    hoverCardEl.appendChild(body);
+    hoverCardEl.style.display = 'flex';
+    const vw = window.innerWidth || 800;
+    const vh = window.innerHeight || 600;
+    const cardW = 240;
+    const cardH = Math.max(54, hoverCardEl.offsetHeight || 64);
+    let left = badgeLeft + 28;
+    if (left + cardW > vw - 8) left = Math.max(8, badgeLeft - cardW - 8);
+    let top = badgeTop;
+    if (top + cardH > vh - 8) top = Math.max(8, vh - cardH - 8);
+    hoverCardEl.style.left = `${Math.round(left)}px`;
+    hoverCardEl.style.top = `${Math.round(top)}px`;
+  };
+
   const closePopover = () => {
     activePopoverPin = null;
+    activeSelectedEl = null;
     if (popoverEl && popoverEl.parentNode) {
       popoverEl.parentNode.removeChild(popoverEl);
     }
@@ -2196,95 +2726,137 @@ pub const BRIDGE_INIT_JS: &str = r#"
   };
 
   const positionPopoverNearRect = (card, r, inv) => {
-    const cardW = 316;
-    const cardH = 138;
+    const cardW = 326;
+    const cardH = Math.max(76, card.offsetHeight || 82);
     const vw = window.innerWidth || 800;
     const vh = window.innerHeight || 600;
     const effW = cardW * inv;
     const effH = cardH * inv;
-    let top = r.bottom + 8 * inv;
-    if (top + effH > vh - 10 && r.top - effH - 8 * inv >= 8) {
-      top = r.top - effH - 8 * inv;
+    let top = r.bottom + 10 * inv;
+    if (top + effH > vh - 10 && r.top - effH - 10 * inv >= 10) {
+      top = r.top - effH - 10 * inv;
     } else if (top + effH > vh - 10) {
-      top = Math.max(8, vh - effH - 10);
+      top = Math.max(10, vh - effH - 10);
     }
-    const left = Math.max(8, Math.min(vw - effW - 8, r.left));
+    const left = Math.max(10, Math.min(vw - effW - 10, r.left));
     card.style.left = `${Math.round(left)}px`;
     card.style.top = `${Math.round(top)}px`;
-    card.style.transformOrigin = 'top left';
-    card.style.transform = `scale(${inv})`;
+    card.style.transform = inv !== 1.0 ? `scale(${inv})` : '';
   };
 
-  const openCodexCommentPopover = (pinInfo) => {
+  const buildElementPayload = (el) => {
+    const r = el.getBoundingClientRect();
+    const cs = window.getComputedStyle(el);
+    const stylePairs = [
+      ['display', cs.display],
+      ['position', cs.position],
+      ['color', cs.color],
+      ['background', cs.backgroundColor],
+      ['font', `${cs.fontWeight} ${cs.fontSize}/${cs.lineHeight}`],
+      ['padding', cs.padding],
+      ['margin', cs.margin],
+      ['radius', cs.borderRadius],
+      ['gap', cs.gap]
+    ].filter(([, v]) => v && v !== 'none' && v !== 'normal' && v !== '0px' && v !== 'rgba(0, 0, 0, 0)')
+     .map(([k, v]) => `${k}: ${v}`)
+     .join('; ');
+    const rawText = el.innerText || el.textContent || el.value || (el.getAttribute && el.getAttribute('aria-label')) || '';
+    const text = clampStr(String(rawText).replace(/\s+/g, ' ').trim(), 280);
+    const clone = el.cloneNode(true);
+    const html = clampStr(clone.outerHTML || '', 640);
+    const tid = el.getAttribute ? el.getAttribute('id') : '';
+    const classes = safeClassesOf(el).slice(0, 2);
+    const tagLabel = el.tagName.toLowerCase()
+      + (tid ? '#' + tid : '')
+      + (classes.length ? '.' + classes.join('.') : '');
+    const selector = cssSelectorFor(el);
+    const compName = componentNameFor(el);
+    return {
+      selector,
+      tag_name: tagLabel,
+      component_name: compName,
+      text_excerpt: text,
+      html_snippet: html,
+      bounds_summary: `x=${Math.round(r.left)}, y=${Math.round(r.top)}, w=${Math.round(r.width)}px, h=${Math.round(r.height)}px`,
+      computed_styles: clampStr(stylePairs, 420)
+    };
+  };
+
+  const openGrokNotePill = (pinInfo, targetEl) => {
     const root = ensurePinsRoot();
     if (!root || screenshotCleanMode) return;
+    hideHoverCard();
     closePopover();
     activePopoverPin = pinInfo;
-    let targetEl = null;
-    try { targetEl = document.querySelector(pinInfo.selector); } catch (_) {}
-    const r = targetEl ? targetEl.getBoundingClientRect() : { left: 24, top: 64, right: 200, bottom: 96, width: 176, height: 32 };
+    activeSelectedEl = targetEl || null;
+    const pinRect = rectForPin(pinInfo) || { left: 24, top: 64, right: 200, bottom: 96, width: 176, height: 32 };
     const inv = uiInverseScale();
 
-    const card = document.createElement('div');
-    card.style.cssText = 'position:fixed;width:316px;padding:10px 11px;border-radius:12px;background:rgba(255,255,255,0.98);color:#0f172a;border:1px solid rgba(15,23,42,0.12);box-shadow:0 16px 40px rgba(15,23,42,0.22),0 2px 8px rgba(15,23,42,0.08);font:400 12px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;pointer-events:auto;box-sizing:border-box;display:flex;flex-direction:column;gap:8px;backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);';
-    stopHostBubble(card);
+    const pill = document.createElement('div');
+    pill.className = 'note-pill';
+    stopHostBubble(pill);
 
-    const header = document.createElement('div');
-    header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;';
-    const leftMeta = document.createElement('div');
-    leftMeta.style.cssText = 'display:flex;align-items:center;gap:6px;min-width:0;flex:1;';
-    const numBadge = document.createElement('span');
-    numBadge.textContent = `#${pinInfo.index || 1}`;
-    numBadge.style.cssText = 'padding:1px 6px;border-radius:999px;background:#2563eb;color:#ffffff;font:700 10.5px/1.4 -apple-system,sans-serif;flex:none;white-space:nowrap;';
-    const tagTxt = document.createElement('span');
-    tagTxt.textContent = pinInfo.component ? `${pinInfo.component} · <${pinInfo.tag || 'el'}>` : `<${pinInfo.tag || 'element'}>`;
-    tagTxt.style.cssText = 'font:600 11px/1.35 ui-monospace,SFMono-Regular,Menlo,monospace;color:#334155;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-    leftMeta.appendChild(numBadge);
-    leftMeta.appendChild(tagTxt);
-
-    const rightActs = document.createElement('div');
-    rightActs.style.cssText = 'display:flex;align-items:center;gap:4px;flex:none;';
-    const pickMoreBtn = document.createElement('button');
-    pickMoreBtn.type = 'button';
-    pickMoreBtn.textContent = '+ 点选';
-    pickMoreBtn.title = '保留当前标注并继续点选页面其他元素';
-    pickMoreBtn.style.cssText = 'border:1px solid rgba(15,23,42,0.10);background:#f8fafc;color:#475569;border-radius:6px;padding:2px 7px;font:500 11px/1.35 -apple-system,sans-serif;cursor:pointer;white-space:nowrap;flex-shrink:0;';
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.textContent = '×';
-    delBtn.title = '移除此标注 (Esc)';
-    delBtn.style.cssText = 'border:none;background:transparent;color:#64748b;font:600 15px/1 sans-serif;cursor:pointer;padding:0 3px;flex-shrink:0;';
-    rightActs.appendChild(pickMoreBtn);
-    rightActs.appendChild(delBtn);
-    header.appendChild(leftMeta);
-    header.appendChild(rightActs);
+    const mainRow = document.createElement('div');
+    mainRow.className = 'note-main';
 
     const ta = document.createElement('textarea');
-    ta.rows = 2;
+    ta.className = 'note-ta';
+    ta.rows = 1;
     ta.value = pinInfo.note || '';
-    ta.placeholder = '描述修改要求，按 Enter 直接交给 AI 修改…';
-    ta.style.cssText = 'width:100%;min-height:48px;max-height:110px;resize:none;box-sizing:border-box;padding:7px 9px;border-radius:8px;border:1px solid rgba(37,99,235,0.35);background:#f8fafc;color:#0f172a;font:400 12px/1.45 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;outline:none;';
+    ta.placeholder = batchMode ? '输入批注，按 Enter 加入列表…' : '描述想修改的地方…';
+    const autoGrow = () => {
+      ta.style.height = 'auto';
+      ta.style.height = `${Math.min(96, Math.max(24, ta.scrollHeight))}px`;
+      const curR = rectForPin(pinInfo) || pinRect;
+      positionPopoverNearRect(pill, curR, uiInverseScale());
+    };
 
-    const footer = document.createElement('div');
-    footer.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;';
-    const hint = document.createElement('span');
-    hint.textContent = '↵ 发送 · ⇧↵ 换行';
-    hint.style.cssText = 'font:400 10.5px/1.3 -apple-system,sans-serif;color:#94a3b8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+    const submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'note-submit';
+    const updateSubmitGlyph = () => {
+      submitBtn.title = batchMode ? '添加并继续点选 (↵)' : '立即发送修改 (↵)';
+      submitBtn.innerHTML = batchMode
+        ? '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>'
+        : '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 12.5V3.5M4.2 7.2L8 3.4l3.8 3.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    };
+    updateSubmitGlyph();
 
-    const btnGroup = document.createElement('div');
-    btnGroup.style.cssText = 'display:flex;align-items:center;gap:5px;flex:none;flex-shrink:0;';
-    const attachBtn = document.createElement('button');
-    attachBtn.type = 'button';
-    attachBtn.textContent = '加入对话';
-    attachBtn.style.cssText = 'border:1px solid rgba(15,23,42,0.12);background:#ffffff;color:#334155;border-radius:7px;padding:4px 9px;font:500 11.5px/1.3 -apple-system,sans-serif;cursor:pointer;white-space:nowrap;flex-shrink:0;';
-    const sendBtn = document.createElement('button');
-    sendBtn.type = 'button';
-    sendBtn.textContent = '发送修改 ↵';
-    sendBtn.style.cssText = 'border:none;background:#0f172a;color:#ffffff;border-radius:7px;padding:4px 10px;font:600 11.5px/1.3 -apple-system,sans-serif;cursor:pointer;white-space:nowrap;flex-shrink:0;';
-    btnGroup.appendChild(attachBtn);
-    btnGroup.appendChild(sendBtn);
-    footer.appendChild(hint);
-    footer.appendChild(btnGroup);
+    mainRow.appendChild(ta);
+    mainRow.appendChild(submitBtn);
+
+    const foot = document.createElement('div');
+    foot.className = 'note-foot';
+
+    const batchBtn = document.createElement('button');
+    batchBtn.type = 'button';
+    batchBtn.className = 'batch-toggle';
+    const track = document.createElement('span');
+    track.className = 'switch-track' + (batchMode ? ' on' : '');
+    const thumb = document.createElement('span');
+    thumb.className = 'switch-thumb';
+    track.appendChild(thumb);
+    const batchLbl = document.createElement('span');
+    batchLbl.textContent = '批量批注';
+    batchBtn.appendChild(track);
+    batchBtn.appendChild(batchLbl);
+
+    const rightActs = document.createElement('div');
+    rightActs.className = 'note-right-acts';
+    if (activeSelectedEl) {
+      const walkHint = document.createElement('span');
+      walkHint.textContent = '↑↓ 层级';
+      walkHint.style.opacity = '0.6';
+      rightActs.appendChild(walkHint);
+    }
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'note-micro-btn';
+    delBtn.textContent = '移除';
+    rightActs.appendChild(delBtn);
+
+    foot.appendChild(batchBtn);
+    foot.appendChild(rightActs);
 
     const syncNote = () => {
       const val = ta.value || '';
@@ -2295,46 +2867,105 @@ pub const BRIDGE_INIT_JS: &str = r#"
       post({ kind: 'annotation_note_updated', selector: pinInfo.selector, note: val });
     };
 
-    const dispatchNow = (submitImmediately) => {
-      const val = ta.value || '';
-      pinInfo.note = val;
-      screenshotCleanMode = true;
-      closePopover();
-      renderPinsNow();
-      requestAnimationFrame(() => {
-        post({
-          kind: 'annotation_dispatch',
-          submit_immediately: !!submitImmediately,
-          selector: pinInfo.selector,
-          note: val
-        });
+    const commitOrDispatch = () => {
+      syncNote();
+      if (batchMode) {
+        pill.classList.add('closing');
         setTimeout(() => {
-          screenshotCleanMode = false;
-          renderPinsNow();
-        }, 320);
-      });
+          closePopover();
+          post({ kind: 'annotation_pick_more' });
+          setInspectMode(true);
+        }, 140);
+        return;
+      }
+      const val = ta.value || '';
+      pill.classList.add('closing');
+      setTimeout(() => {
+        screenshotCleanMode = true;
+        closePopover();
+        renderPinsNow();
+        requestAnimationFrame(() => {
+          post({
+            kind: 'annotation_dispatch',
+            submit_immediately: true,
+            selector: pinInfo.selector,
+            note: val
+          });
+          setTimeout(() => {
+            screenshotCleanMode = false;
+            renderPinsNow();
+          }, 320);
+        });
+      }, 145);
     };
 
-    ta.addEventListener('input', syncNote);
+    const walkDomTarget = (dir) => {
+      if (!activeSelectedEl || activeSelectedEl.nodeType !== 1) return;
+      let next = null;
+      if (dir < 0) {
+        if (activeSelectedEl.parentElement && activeSelectedEl.parentElement !== document.documentElement) {
+          next = activeSelectedEl.parentElement;
+        }
+      } else {
+        for (const ch of activeSelectedEl.children) {
+          if (ch.nodeType === 1 && !isInternalNode(ch)) {
+            const cr = ch.getBoundingClientRect();
+            if (cr.width > 0 || cr.height > 0) {
+              next = ch;
+              break;
+            }
+          }
+        }
+      }
+      if (!next) return;
+      const oldSel = pinInfo.selector;
+      const noteKeep = ta.value || '';
+      const payload = buildElementPayload(next);
+      activeSelectedEl = next;
+      pinInfo.selector = payload.selector;
+      pinInfo.tag = payload.tag_name;
+      pinInfo.component = payload.component_name;
+      post({ kind: 'annotation_removed', selector: oldSel });
+      post({
+        kind: 'element_picked',
+        url: safeWellFormed(location.href || ''),
+        title: safeWellFormed(document.title || ''),
+        ...payload
+      });
+      if (noteKeep) {
+        post({ kind: 'annotation_note_updated', selector: payload.selector, note: noteKeep });
+      }
+      renderPinsNow();
+    };
+
+    batchBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      batchMode = !batchMode;
+      track.classList.toggle('on', batchMode);
+      ta.placeholder = batchMode ? '输入批注，按 Enter 加入列表…' : '描述想修改的地方…';
+      updateSubmitGlyph();
+      ta.focus({ preventScroll: true });
+    });
+
+    ta.addEventListener('input', () => {
+      autoGrow();
+      syncNote();
+    });
     ta.addEventListener('keydown', (e) => {
       e.stopPropagation();
       if (e.isComposing) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        dispatchNow(true);
+        commitOrDispatch();
       } else if (e.key === 'Escape') {
         e.preventDefault();
         closePopover();
         renderPinsNow();
+      } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && ta.value.length === 0 && activeSelectedEl) {
+        e.preventDefault();
+        walkDomTarget(e.key === 'ArrowUp' ? -1 : 1);
       }
-    });
-    pickMoreBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      syncNote();
-      closePopover();
-      post({ kind: 'annotation_pick_more' });
-      setInspectMode(true);
     });
     delBtn.addEventListener('click', (e) => {
       e.preventDefault();
@@ -2343,25 +2974,21 @@ pub const BRIDGE_INIT_JS: &str = r#"
       closePopover();
       post({ kind: 'annotation_removed', selector: sel });
     });
-    attachBtn.addEventListener('click', (e) => {
+    submitBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      dispatchNow(false);
-    });
-    sendBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      dispatchNow(true);
+      commitOrDispatch();
     });
 
-    card.appendChild(header);
-    card.appendChild(ta);
-    card.appendChild(footer);
-    positionPopoverNearRect(card, r, inv);
-    popoverEl = card;
-    root.appendChild(card);
+    pill.appendChild(mainRow);
+    pill.appendChild(foot);
+    popoverEl = pill;
+    root.appendChild(pill);
+    positionPopoverNearRect(pill, pinRect, inv);
     syncPinListeners();
+    renderPinsNow();
     requestAnimationFrame(() => {
+      autoGrow();
       try {
         if (typeof document.hasFocus !== 'function' || document.hasFocus()) {
           ta.focus({ preventScroll: true });
@@ -2378,62 +3005,149 @@ pub const BRIDGE_INIT_JS: &str = r#"
       if (pinsHost && pinsHost.parentNode) pinsHost.parentNode.removeChild(pinsHost);
       pinsHost = null;
       pinsRoot = null;
+      pinsStyleEl = null;
+      pinsLayerEl = null;
+      hoverCardEl = null;
       return;
     }
     const root = ensurePinsRoot();
-    if (!root) return;
-    for (const child of _ArrayFrom(root.childNodes)) {
-      if (child !== popoverEl) root.removeChild(child);
-    }
+    if (!root || !pinsLayerEl) return;
+    pinsLayerEl.textContent = '';
     const inv = uiInverseScale();
+    const vw = window.innerWidth || 800;
+    const vh = window.innerHeight || 600;
+    const placedBadges = [];
+
     for (const pin of activePins) {
-      let el = null;
-      try { el = document.querySelector(pin.selector); } catch (_) {}
-      if (!el) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 && r.height === 0) continue;
-      const ring = document.createElement('div');
-      const bw = Math.max(1.5, 2 * inv);
-      ring.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${Math.max(r.width, 4)}px;height:${Math.max(r.height, 4)}px;border:${bw}px solid #2563eb;background:rgba(37,99,235,0.06);border-radius:6px;box-sizing:border-box;pointer-events:none;`;
-      const chip = document.createElement('button');
-      chip.type = 'button';
-      chip.textContent = pin.note ? `${pin.index} · ${clampStr(pin.note, 20)}` : String(pin.index);
-      const topPos = Math.max(4, r.top - 12 * inv);
-      const leftPos = Math.max(4, Math.min(window.innerWidth - 40 * inv, r.left - 4 * inv));
-      chip.style.cssText = `position:fixed;left:${leftPos}px;top:${topPos}px;padding:2px 8px;border-radius:999px;background:#2563eb;color:#ffffff;font:700 11px/1.35 -apple-system,BlinkMacSystemFont,sans-serif;box-shadow:0 4px 12px rgba(37,99,235,0.38);border:1.5px solid #ffffff;white-space:nowrap;pointer-events:auto;cursor:pointer;transform-origin:top left;transform:scale(${inv});`;
-      stopHostBubble(chip);
-      chip.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        openCodexCommentPopover({
-          index: pin.index,
-          selector: pin.selector,
-          tag: pin.tag || 'element',
-          component: pin.component || '',
-          note: pin.note || ''
+      const r = rectForPin(pin);
+      if (!r) continue;
+      const isEditingThis = !!(activePopoverPin && activePopoverPin.selector === pin.selector);
+
+      // Offscreen detection
+      let edge = null;
+      if (r.bottom < 0) edge = 'top';
+      else if (r.top > vh) edge = 'bottom';
+      else if (r.right < 0) edge = 'left';
+      else if (r.left > vw) edge = 'right';
+
+      if (edge && !isEditingThis && !screenshotCleanMode) {
+        const anchor = document.createElement('div');
+        anchor.className = 'pill-anchor';
+        const arrow = edge === 'top' ? '↑' : edge === 'bottom' ? '↓' : edge === 'left' ? '←' : '→';
+        if (edge === 'top') {
+          anchor.style.left = `${Math.max(36, Math.min(vw - 36, r.left + r.width / 2))}px`;
+          anchor.style.top = '8px';
+          anchor.style.transform = 'translate(-50%, 0)';
+        } else if (edge === 'bottom') {
+          anchor.style.left = `${Math.max(36, Math.min(vw - 36, r.left + r.width / 2))}px`;
+          anchor.style.top = `${vh - 8}px`;
+          anchor.style.transform = 'translate(-50%, -100%)';
+        } else if (edge === 'left') {
+          anchor.style.left = '8px';
+          anchor.style.top = `${Math.max(28, Math.min(vh - 28, r.top + r.height / 2))}px`;
+          anchor.style.transform = 'translate(0, -50%)';
+        } else {
+          anchor.style.left = `${vw - 8}px`;
+          anchor.style.top = `${Math.max(28, Math.min(vh - 28, r.top + r.height / 2))}px`;
+          anchor.style.transform = 'translate(-100%, -50%)';
+        }
+        const offPill = document.createElement('button');
+        offPill.type = 'button';
+        offPill.className = 'offscreen-pill';
+        offPill.textContent = `${arrow} ${pin.index}`;
+        stopHostBubble(offPill);
+        offPill.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (r.el && typeof r.el.scrollIntoView === 'function') {
+            r.el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+          } else if (r.docRect) {
+            window.scrollTo({
+              left: Math.max(0, r.docRect.docX - vw / 3),
+              top: Math.max(0, r.docRect.docY - vh / 3),
+              behavior: 'smooth'
+            });
+          }
         });
-      });
-      root.appendChild(ring);
-      root.appendChild(chip);
+        anchor.appendChild(offPill);
+        pinsLayerEl.appendChild(anchor);
+        continue;
+      }
+
+      const ring = document.createElement('div');
+      ring.className = 'box' + (r.isRegion ? ' region' : '') + (isEditingThis ? ' active-sel' : '');
+      ring.style.left = `${r.left}px`;
+      ring.style.top = `${r.top}px`;
+      ring.style.width = `${Math.max(r.width, 4)}px`;
+      ring.style.height = `${Math.max(r.height, 4)}px`;
+      pinsLayerEl.appendChild(ring);
+
+      if (isEditingThis) {
+        const selPill = document.createElement('div');
+        selPill.className = 'pill-sel';
+        selPill.textContent = r.isRegion
+          ? `region · ${Math.round(r.width)}×${Math.round(r.height)}`
+          : (pin.component ? `${pin.component} · ${pin.tag || 'el'}` : (pin.tag || 'element'));
+        const pillTop = r.top >= 24 ? (r.top - 22) : Math.max(4, r.top + 4);
+        const pillLeft = Math.max(4, Math.min(vw - 140, r.left));
+        selPill.style.left = `${pillLeft}px`;
+        selPill.style.top = `${pillTop}px`;
+        pinsLayerEl.appendChild(selPill);
+      } else {
+        // Exact Grok Build 22x22 teardrop badge placed top-right (r.right + 4, r.top) with collision clearance
+        const size = 22;
+        let bLeft = r.right + 4;
+        if (bLeft + size > vw - 6) bLeft = Math.max(6, r.left - size - 4);
+        let bTop = Math.max(6, Math.min(vh - size - 6, r.top));
+        for (const prev of placedBadges) {
+          if (Math.abs(prev.left - bLeft) < size + 4 && Math.abs(prev.top - bTop) < size + 4) {
+            bTop = Math.min(vh - size - 6, prev.top + size + 4);
+          }
+        }
+        placedBadges.push({ left: bLeft, top: bTop });
+
+        const badge = document.createElement('button');
+        badge.type = 'button';
+        badge.className = 'badge';
+        badge.textContent = String(pin.index);
+        badge.style.left = `${Math.round(bLeft)}px`;
+        badge.style.top = `${Math.round(bTop)}px`;
+        stopHostBubble(badge);
+        badge.addEventListener('mouseenter', () => showHoverCardForPin(pin, bLeft, bTop));
+        badge.addEventListener('mouseleave', hideHoverCard);
+        badge.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          hideHoverCard();
+          openGrokNotePill({
+            index: pin.index,
+            selector: pin.selector,
+            tag: pin.tag || 'element',
+            component: pin.component || '',
+            note: pin.note || ''
+          }, r.el);
+        });
+        pinsLayerEl.appendChild(badge);
+      }
     }
 
     if (popoverEl && activePopoverPin) {
-      let anchorEl = null;
-      try { anchorEl = document.querySelector(activePopoverPin.selector); } catch (_) {}
-      if (anchorEl) {
-        positionPopoverNearRect(popoverEl, anchorEl.getBoundingClientRect(), inv);
+      const anchorRect = rectForPin(activePopoverPin);
+      if (anchorRect) {
+        positionPopoverNearRect(popoverEl, anchorRect, inv);
       }
     } else if (activePins.length > 0 && !inspectActive && !screenshotCleanMode) {
       const dock = document.createElement('div');
-      dock.style.cssText = `position:fixed;right:14px;bottom:14px;padding:6px 10px;border-radius:999px;background:rgba(15,23,42,0.94);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);color:#f8fafc;font:500 11.5px/1.3 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;display:flex;align-items:center;gap:6px;box-shadow:0 10px 28px rgba(0,0,0,0.28);border:1px solid rgba(255,255,255,0.14);pointer-events:auto;transform-origin:bottom right;transform:scale(${inv});`;
+      dock.className = 'batch-dock';
+      if (inv !== 1.0) dock.style.transform = `scale(${inv})`;
       stopHostBubble(dock);
       const lbl = document.createElement('span');
-      lbl.textContent = `已标注 ${activePins.length} 处`;
-      lbl.style.cssText = 'padding:0 4px;font-weight:600;';
+      lbl.textContent = `${activePins.length} 条批注`;
+      lbl.style.fontWeight = '600';
       const addMore = document.createElement('button');
       addMore.type = 'button';
+      addMore.className = 'dock-btn';
       addMore.textContent = '+ 继续点选';
-      addMore.style.cssText = 'border:1px solid rgba(255,255,255,0.18);background:rgba(255,255,255,0.08);color:#f8fafc;border-radius:999px;padding:3px 8px;font:500 11px/1.3 -apple-system,sans-serif;cursor:pointer;';
       addMore.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -2442,8 +3156,8 @@ pub const BRIDGE_INIT_JS: &str = r#"
       });
       const sendAll = document.createElement('button');
       sendAll.type = 'button';
-      sendAll.textContent = '发送修改 ↵';
-      sendAll.style.cssText = 'border:none;background:#3b82f6;color:#ffffff;border-radius:999px;padding:3px 10px;font:600 11px/1.3 -apple-system,sans-serif;cursor:pointer;';
+      sendAll.className = 'dock-send';
+      sendAll.textContent = '发送 ↑';
       sendAll.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -2459,9 +3173,9 @@ pub const BRIDGE_INIT_JS: &str = r#"
       });
       const clr = document.createElement('button');
       clr.type = 'button';
+      clr.className = 'dock-clear';
       clr.textContent = '×';
-      clr.title = '清空全部标注';
-      clr.style.cssText = 'border:none;background:transparent;color:rgba(248,250,252,0.72);font:600 14px/1 sans-serif;cursor:pointer;padding:0 3px;';
+      clr.title = '清空全部批注';
       clr.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -2474,7 +3188,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
       dock.appendChild(addMore);
       dock.appendChild(sendAll);
       dock.appendChild(clr);
-      root.appendChild(dock);
+      pinsLayerEl.appendChild(dock);
     }
   };
 
@@ -2515,7 +3229,7 @@ pub const BRIDGE_INIT_JS: &str = r#"
     const n = Number(z);
     if (Number.isFinite(n) && n > 0.1) {
       hostZoom = n;
-      if (hoveredEl && inspectActive) updateHover(hoveredEl);
+      if (hoveredEl && inspectActive) updateHover(hoveredEl, lastPointerX, lastPointerY);
       if (hudEl) {
         const inv = uiInverseScale();
         hudEl.style.transform = `translateX(-50%) scale(${inv})`;
@@ -2532,38 +3246,37 @@ pub const BRIDGE_INIT_JS: &str = r#"
       || (pinsHost && pinsHost.contains(node));
   };
 
-  const updateHover = (target) => {
+  const updateHover = (target, pxX, pxY) => {
     if (!inspectActive || !target || target.nodeType !== 1 || isInternalNode(target)) return;
     hoveredEl = target;
     ensureOverlay();
-    if (!boxEl || !badgeEl) return;
+    if (!hoverBoxEl || !cursorPillEl) return;
     const inv = uiInverseScale();
     if (hudEl) {
       hudEl.style.transform = `translateX(-50%) scale(${inv})`;
     }
     const r = target.getBoundingClientRect();
-    boxEl.style.display = 'block';
-    boxEl.style.borderWidth = `${Math.max(1.5, 2 * inv)}px`;
-    boxEl.style.left = r.left + 'px';
-    boxEl.style.top = r.top + 'px';
-    boxEl.style.width = Math.max(r.width, 2) + 'px';
-    boxEl.style.height = Math.max(r.height, 2) + 'px';
+    hoverBoxEl.style.display = 'block';
+    hoverBoxEl.style.left = `${r.left}px`;
+    hoverBoxEl.style.top = `${r.top}px`;
+    hoverBoxEl.style.width = `${Math.max(r.width, 2)}px`;
+    hoverBoxEl.style.height = `${Math.max(r.height, 2)}px`;
 
-    const comp = componentNameFor(target);
-    const tag = target.tagName.toLowerCase();
-    const tid = target.getAttribute ? target.getAttribute('id') : '';
-    const idPart = tid ? ('#' + tid) : '';
-    const classes = safeClassesOf(target).slice(0, 2);
-    const clsPart = classes.length ? ('.' + classes.join('.')) : '';
-    const prefix = comp ? `${comp} · ` : '';
-    badgeEl.textContent = `${prefix}${tag}${idPart}${clsPart}  ${Math.round(r.width)}×${Math.round(r.height)}`;
-    badgeEl.style.display = 'block';
-    badgeEl.style.transform = `scale(${inv})`;
-    const badgeH = 26 * inv;
-    const badgeTop = r.top >= badgeH + 4 ? (r.top - badgeH) : Math.min(window.innerHeight - badgeH, r.bottom + 6 * inv);
-    const badgeLeft = Math.max(6, Math.min(window.innerWidth - 240 * inv, r.left));
-    badgeEl.style.top = badgeTop + 'px';
-    badgeEl.style.left = badgeLeft + 'px';
+    renderPillSegments(cursorPillEl, target, r);
+    cursorPillEl.style.display = 'block';
+    const vw = window.innerWidth || 800;
+    const vh = window.innerHeight || 600;
+    const pillW = Math.min(340, cursorPillEl.offsetWidth || 160);
+    const useX = Number.isFinite(pxX) && pxX >= 0 ? pxX : r.left;
+    const useY = Number.isFinite(pxY) && pxY >= 0 ? pxY : r.top;
+    if (useX + 12 + pillW > vw - 4) {
+      cursorPillEl.style.left = 'auto';
+      cursorPillEl.style.right = '4px';
+    } else {
+      cursorPillEl.style.right = 'auto';
+      cursorPillEl.style.left = `${Math.round(useX + 12)}px`;
+    }
+    cursorPillEl.style.top = `${Math.round(Math.min(useY + 20, vh - 32))}px`;
   };
 
   const resolveDeepTarget = (ev) => {
@@ -2574,20 +3287,138 @@ pub const BRIDGE_INIT_JS: &str = r#"
       }
       for (const n of path) {
         if (n && n.nodeType === 1 && !isInternalNode(n)) {
-          return n;
+          return ev.altKey ? n : promoteSemanticTarget(n);
         }
       }
     }
-    return document.elementFromPoint(ev.clientX, ev.clientY);
+    const raw = document.elementFromPoint(ev.clientX, ev.clientY);
+    return ev.altKey ? raw : promoteSemanticTarget(raw);
+  };
+
+  const onPointerDown = (ev) => {
+    if (!inspectActive || ev.button !== 0) return;
+    if (typeof ev.composedPath === 'function') {
+      const path = ev.composedPath();
+      if (path.includes(overlayHost) || path.includes(pinsHost)) return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    dragStart = { x: ev.clientX, y: ev.clientY };
+    dragMoved = false;
+    dragRect = null;
   };
 
   const onMove = (ev) => {
     if (!inspectActive) return;
+    lastPointerX = ev.clientX;
+    lastPointerY = ev.clientY;
+    if (rulersActive && guideH && guideV) {
+      guideH.style.display = 'block';
+      guideH.style.top = `${Math.round(ev.clientY)}px`;
+      guideV.style.display = 'block';
+      guideV.style.left = `${Math.round(ev.clientX)}px`;
+    }
+    if (dragStart) {
+      const dx = ev.clientX - dragStart.x;
+      const dy = ev.clientY - dragStart.y;
+      if (!dragMoved && Math.hypot(dx, dy) >= 8) {
+        dragMoved = true;
+        if (hoverBoxEl) hoverBoxEl.style.display = 'none';
+        if (cursorPillEl) cursorPillEl.style.display = 'none';
+      }
+      if (dragMoved && marqueeEl && marqueeSizeEl) {
+        const left = Math.min(dragStart.x, ev.clientX);
+        const top = Math.min(dragStart.y, ev.clientY);
+        const width = Math.max(4, Math.abs(dx));
+        const height = Math.max(4, Math.abs(dy));
+        dragRect = { left, top, width, height };
+        marqueeEl.style.display = 'block';
+        marqueeEl.style.left = `${left}px`;
+        marqueeEl.style.top = `${top}px`;
+        marqueeEl.style.width = `${width}px`;
+        marqueeEl.style.height = `${height}px`;
+        marqueeSizeEl.style.display = 'block';
+        marqueeSizeEl.textContent = `${Math.round(width)}×${Math.round(height)}`;
+        marqueeSizeEl.style.left = `${Math.min((window.innerWidth || 800) - 80, left + width + 6)}px`;
+        marqueeSizeEl.style.top = `${Math.max(6, top)}px`;
+      }
+      return;
+    }
     const el = resolveDeepTarget(ev);
-    if (el) updateHover(el);
+    if (el) updateHover(el, ev.clientX, ev.clientY);
   };
 
-  const onClick = (ev) => {
+  const finalizeRegionPick = (rect) => {
+    const docX = Math.round(rect.left + (window.scrollX || 0));
+    const docY = Math.round(rect.top + (window.scrollY || 0));
+    const w = Math.round(rect.width);
+    const h = Math.round(rect.height);
+    const selector = `${REGION_PREFIX}${docX},${docY},${w},${h}`;
+    const nextIdx = activePins.length + 1;
+    setInspectMode(false);
+    post({
+      kind: 'element_picked',
+      url: safeWellFormed(location.href || ''),
+      title: safeWellFormed(document.title || ''),
+      selector,
+      tag_name: `region ${w}×${h}`,
+      component_name: '',
+      text_excerpt: `页面框选区域 (${w}×${h}px @ ${docX},${docY})`,
+      html_snippet: '',
+      bounds_summary: `x=${Math.round(rect.left)}, y=${Math.round(rect.top)}, w=${w}px, h=${h}px (page ${docX},${docY})`,
+      computed_styles: 'selection: marquee-region'
+    });
+    openGrokNotePill({
+      index: nextIdx,
+      selector,
+      tag: `region ${w}×${h}`,
+      component: '',
+      note: ''
+    }, null);
+  };
+
+  const finalizeElementPick = (el) => {
+    setInspectMode(false);
+    if (!el || el.nodeType !== 1) return;
+    const payload = buildElementPayload(el);
+    const existingPin = activePins.find((p) => p.selector === payload.selector);
+    const nextIdx = existingPin ? existingPin.index : (activePins.length + 1);
+    post({
+      kind: 'element_picked',
+      url: safeWellFormed(location.href || ''),
+      title: safeWellFormed(document.title || ''),
+      ...payload
+    });
+    openGrokNotePill({
+      index: nextIdx,
+      selector: payload.selector,
+      tag: payload.tag_name,
+      component: payload.component_name,
+      note: existingPin ? (existingPin.note || '') : ''
+    }, el);
+  };
+
+  const onPointerUp = (ev) => {
+    if (!inspectActive || !dragStart) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.stopImmediatePropagation();
+    const wasDrag = dragMoved && dragRect && dragRect.width >= 8 && dragRect.height >= 8;
+    const pickedRegion = dragRect;
+    dragStart = null;
+    dragMoved = false;
+    dragRect = null;
+    if (marqueeEl) marqueeEl.style.display = 'none';
+    if (marqueeSizeEl) marqueeSizeEl.style.display = 'none';
+    if (wasDrag && pickedRegion) {
+      finalizeRegionPick(pickedRegion);
+    } else {
+      const el = hoveredEl || resolveDeepTarget(ev) || ev.target;
+      finalizeElementPick(el);
+    }
+  };
+
+  const onClickSuppress = (ev) => {
     if (!inspectActive) return;
     if (typeof ev.composedPath === 'function') {
       const path = ev.composedPath();
@@ -2596,60 +3427,6 @@ pub const BRIDGE_INIT_JS: &str = r#"
     ev.preventDefault();
     ev.stopPropagation();
     ev.stopImmediatePropagation();
-    const el = hoveredEl || resolveDeepTarget(ev) || ev.target;
-    setInspectMode(false);
-    if (!el || el.nodeType !== 1) return;
-
-    const r = el.getBoundingClientRect();
-    const cs = window.getComputedStyle(el);
-    const stylePairs = [
-      ['display', cs.display],
-      ['position', cs.position],
-      ['color', cs.color],
-      ['background', cs.backgroundColor],
-      ['font', `${cs.fontWeight} ${cs.fontSize}/${cs.lineHeight}`],
-      ['padding', cs.padding],
-      ['margin', cs.margin],
-      ['radius', cs.borderRadius],
-      ['gap', cs.gap]
-    ].filter(([, v]) => v && v !== 'none' && v !== 'normal' && v !== '0px' && v !== 'rgba(0, 0, 0, 0)')
-     .map(([k, v]) => `${k}: ${v}`)
-     .join('; ');
-
-    const rawText = el.innerText || el.textContent || el.value || (el.getAttribute && el.getAttribute('aria-label')) || '';
-    const text = clampStr(String(rawText).replace(/\s+/g, ' ').trim(), 280);
-    const clone = el.cloneNode(true);
-    const html = clampStr(clone.outerHTML || '', 640);
-    const tid = el.getAttribute ? el.getAttribute('id') : '';
-    const classes = safeClassesOf(el).slice(0, 2);
-    const tagLabel = el.tagName.toLowerCase()
-      + (tid ? '#' + tid : '')
-      + (classes.length ? '.' + classes.join('.') : '');
-    const selector = cssSelectorFor(el);
-    const compName = componentNameFor(el);
-    const existingPin = activePins.find((p) => p.selector === selector);
-    const nextIdx = existingPin ? existingPin.index : (activePins.length + 1);
-
-    post({
-      kind: 'element_picked',
-      url: safeWellFormed(location.href || ''),
-      title: safeWellFormed(document.title || ''),
-      selector,
-      tag_name: tagLabel,
-      component_name: compName,
-      text_excerpt: text,
-      html_snippet: html,
-      bounds_summary: `x=${Math.round(r.left)}, y=${Math.round(r.top)}, w=${Math.round(r.width)}px, h=${Math.round(r.height)}px`,
-      computed_styles: clampStr(stylePairs, 420)
-    });
-
-    openCodexCommentPopover({
-      index: nextIdx,
-      selector,
-      tag: tagLabel,
-      component: compName,
-      note: existingPin ? (existingPin.note || '') : ''
-    });
   };
 
   const onKeyDown = (ev) => {
@@ -2666,19 +3443,24 @@ pub const BRIDGE_INIT_JS: &str = r#"
     inspectActive = !!active;
     if (inspectActive) {
       closePopover();
+      hideHoverCard();
       ensureOverlay();
       if (hudEl) {
         const inv = uiInverseScale();
         hudEl.style.transform = `translateX(-50%) scale(${inv})`;
       }
-      if (document.documentElement) document.documentElement.style.cursor = 'crosshair';
-      window.addEventListener('mousemove', onMove, true);
-      window.addEventListener('click', onClick, true);
+      setAnnotateCursorActive(true);
+      window.addEventListener('pointerdown', onPointerDown, true);
+      window.addEventListener('pointermove', onMove, true);
+      window.addEventListener('pointerup', onPointerUp, true);
+      window.addEventListener('click', onClickSuppress, true);
       window.addEventListener('keydown', onKeyDown, true);
       renderPinsNow();
     } else {
-      window.removeEventListener('mousemove', onMove, true);
-      window.removeEventListener('click', onClick, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('click', onClickSuppress, true);
       window.removeEventListener('keydown', onKeyDown, true);
       teardownOverlay();
       renderPinsNow();

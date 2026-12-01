@@ -1622,6 +1622,16 @@ impl KarWorkbench {
                                 }),
                             )
                             .child(
+                                crate::ui_motion::soft_button_sm(
+                                    "git-pr-open-full-stage",
+                                    loc.pick("全屏工作台 ↗", "Full View ↗"),
+                                    s,
+                                )
+                                .on_press(cx, |wb, _, cx| {
+                                    wb.open_prs_stage(cx);
+                                }),
+                            )
+                            .child(
                                 crate::ui_motion::primary_button_sm(
                                     "git-pr-toggle-create",
                                     if self.forge_create_pr_open {
@@ -1878,6 +1888,16 @@ impl KarWorkbench {
                                     wb.bridge.send(KarCommand::RefreshForgeData {
                                         workspace: ws_refresh.clone(),
                                     });
+                                }),
+                            )
+                            .child(
+                                crate::ui_motion::soft_button_sm(
+                                    "git-issues-open-full-stage",
+                                    loc.pick("全屏工作台 ↗", "Full View ↗"),
+                                    s,
+                                )
+                                .on_press(cx, |wb, _, cx| {
+                                    wb.open_issues_stage(cx);
                                 }),
                             )
                             .child(
