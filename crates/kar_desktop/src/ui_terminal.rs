@@ -1395,7 +1395,7 @@ impl KarWorkbench {
                             let Some(alive_pty) = pty_ptr.upgrade() else {
                                 break;
                             };
-                            let keep = weak
+                            let open = weak
                                 .update(cx, |wb, cx| {
                                     let is_current = wb
                                         .active_pty
@@ -1405,10 +1405,9 @@ impl KarWorkbench {
                                         surface.update(cx, |s, cx| s.notify_pty_output(cx));
                                         cx.notify();
                                     }
-                                    is_current
                                 })
-                                .unwrap_or(false);
-                            if !keep {
+                                .is_ok();
+                            if !open {
                                 break;
                             }
                         }
@@ -1521,10 +1520,10 @@ impl KarWorkbench {
             .file_name()
             .and_then(|p| p.to_str())
             .unwrap_or_else(|| cwd.to_str().unwrap_or("."));
-        let view_id = if drawer {
-            "terminal-drawer"
-        } else {
-            "terminal-panel"
+        let view_id = match (drawer, self.ide_active()) {
+            (true, true) => "ide-terminal-drawer",
+            (true, false) => "terminal-drawer",
+            (false, _) => "terminal-panel",
         };
 
         // Default to interactive PTY shell unless user explicitly switches to `命令流` (Tasks).

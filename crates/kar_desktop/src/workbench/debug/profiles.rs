@@ -134,7 +134,7 @@ impl KarWorkbench {
         if key.0 != self.effective_workspace_dir()
             || self.debugger.inventory.as_ref() != Some(key)
             || self.debugger.loading.contains(key)
-            || !self.debugger.visible
+            || !self.debugger_visible()
         {
             return;
         }

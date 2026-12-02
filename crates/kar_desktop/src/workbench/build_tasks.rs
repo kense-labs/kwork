@@ -317,9 +317,12 @@ impl KarWorkbench {
     }
 
     pub(super) fn show_build_terminal(&mut self, cx: &mut Context<Self>) {
-        self.ide_surface.problems.visible = false;
         self.hide_test_explorer();
-        self.windows_build_form = None;
+        if self.ide_active() {
+            self.ide_surface.problems.visible = false;
+        } else {
+            self.windows_build_form = None;
+        }
         self.show_terminal_instead_of_debugger();
         self.main_stage_view = MainStageView::Conversation;
         self.set_bottom_terminal_open(true, cx);

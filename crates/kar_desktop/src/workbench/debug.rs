@@ -35,6 +35,7 @@ use crate::{
     dotnet_project::{DotnetInventory, DotnetTarget},
     kar_bridge::KarCommand,
     launch_profiles::{ResolvedLaunch, TargetId, relative_target},
+    prefs::DesktopMode,
     ui_motion::{Tactile, icon_button_sm, soft_button_sm},
     ui_primitives::{FS_META, FS_UI, StudioPalette, mono_font},
 };
@@ -147,16 +148,26 @@ enum Execution {
     Building {
         id: Uuid,
         workspace: PathBuf,
+        mode: DesktopMode,
         after: AfterBuild,
         cancelled: bool,
     },
     Adapter {
         id: Uuid,
         workspace: PathBuf,
+        mode: DesktopMode,
         control: Option<DebugControl>,
         running: bool,
         stopping: bool,
     },
+}
+
+impl Execution {
+    fn mode(&self) -> DesktopMode {
+        match self {
+            Self::Building { mode, .. } | Self::Adapter { mode, .. } => *mode,
+        }
+    }
 }
 
 type ProjectKey = (PathBuf, ProjectSystem);
@@ -168,7 +179,7 @@ struct DebugEvaluation {
 
 #[derive(Default)]
 pub(super) struct DebugWorkbench {
-    visible: bool,
+    visible_in: Option<DesktopMode>,
     inventory: Option<ProjectKey>,
     loading: BTreeSet<ProjectKey>,
     targets: Vec<LaunchTarget>,
@@ -192,10 +203,13 @@ pub(super) struct DebugWorkbench {
 
 impl KarWorkbench {
     fn open_debugger(&mut self, cx: &mut Context<Self>) {
-        self.ide_surface.problems.visible = false;
         self.hide_test_explorer();
-        self.windows_build_form = None;
-        self.debugger.visible = true;
+        if self.ide_active() {
+            self.ide_surface.problems.visible = false;
+        } else {
+            self.windows_build_form = None;
+        }
+        self.debugger.visible_in = Some(self.desktop_mode);
         self.main_stage_view = MainStageView::Conversation;
         self.set_bottom_terminal_open(true, cx);
         cx.notify();
@@ -259,6 +273,16 @@ impl KarWorkbench {
 
     pub(super) fn debug_or_continue(&mut self, cx: &mut Context<Self>) {
         if self.debugger.execution.is_some() {
+            if !self.debugger_controls_available() {
+                self.notify_toast(
+                    self.ui_locale.pick(
+                        "请在启动调试的模式中继续操作。",
+                        "Return to the mode that started this debug session.",
+                    ),
+                    cx,
+                );
+                return;
+            }
             self.open_debugger(cx);
             if self.debugger.paused.is_some() {
                 self.send_debug_action(DebugAction::Continue, cx);
@@ -396,7 +420,7 @@ impl KarWorkbench {
             return;
         }
         let intent = self.debugger.next.take();
-        if key.0 != self.effective_workspace_dir() {
+        if key.0 != self.effective_workspace_dir() || !self.debugger_visible() {
             return;
         }
         let targets = match result {
@@ -606,6 +630,7 @@ impl KarWorkbench {
         self.debugger.execution = Some(Execution::Building {
             id,
             workspace: root,
+            mode: self.desktop_mode,
             after,
             cancelled: false,
         });
@@ -651,6 +676,7 @@ impl KarWorkbench {
         }
         let Some(Execution::Building {
             workspace,
+            mode,
             after,
             cancelled,
             ..
@@ -663,7 +689,7 @@ impl KarWorkbench {
             self.debugger.message = Some(loc.pick("已取消构建。", "Build cancelled.").into());
         } else if exit_code != 0 {
             self.debugger.message = Some(loc.pick("构建失败。", "The build failed.").into());
-            if workspace == self.effective_workspace_dir() {
+            if mode == self.desktop_mode && workspace == self.effective_workspace_dir() {
                 self.show_build_terminal(cx);
             }
         } else {
@@ -681,7 +707,11 @@ impl KarWorkbench {
                         Some(("ctest".into(), args)),
                         cx,
                     );
-                    self.reveal_build_task = true;
+                    if mode == self.desktop_mode {
+                        self.reveal_build_task = true;
+                    } else {
+                        self.ide_surface.inactive_task_reveal = true;
+                    }
                 }
                 AfterBuild::Launch(PendingProgram {
                     program: Some(program),
@@ -694,6 +724,7 @@ impl KarWorkbench {
                         self.start_debug_adapter(
                             id,
                             workspace,
+                            mode,
                             DebugTarget::new(program, adapter).with_launch(launch),
                         );
                     } else {
@@ -745,12 +776,19 @@ impl KarWorkbench {
         self.start_debug_adapter(
             Uuid::new_v4(),
             root,
+            self.desktop_mode,
             DebugTarget::new(program, DebugAdapter::Klang).with_launch(launch),
         );
         self.open_debugger(cx);
     }
 
-    fn start_debug_adapter(&mut self, id: Uuid, workspace: PathBuf, target: DebugTarget) {
+    fn start_debug_adapter(
+        &mut self,
+        id: Uuid,
+        workspace: PathBuf,
+        mode: DesktopMode,
+        target: DebugTarget,
+    ) {
         let breakpoints = self
             .debugger
             .breakpoints
@@ -761,6 +799,7 @@ impl KarWorkbench {
         self.debugger.execution = Some(Execution::Adapter {
             id,
             workspace: workspace.clone(),
+            mode,
             control: None,
             running: false,
             stopping: false,
@@ -799,11 +838,15 @@ impl KarWorkbench {
         let Some(Execution::Adapter {
             control: Some(control),
             stopping: false,
+            mode,
             ..
         }) = &self.debugger.execution
         else {
             return false;
         };
+        if *mode != self.desktop_mode {
+            return false;
+        }
         if control.send(action) {
             return true;
         }
@@ -919,6 +962,7 @@ impl KarWorkbench {
         let Some(Execution::Adapter {
             id: current,
             workspace,
+            mode,
             running,
             ..
         }) = self.debugger.execution.as_mut()
@@ -929,6 +973,7 @@ impl KarWorkbench {
             return;
         }
         let root = workspace.clone();
+        let mode = *mode;
         match update {
             DebugUpdate::Running => {
                 *running = true;
@@ -947,7 +992,7 @@ impl KarWorkbench {
                     .and_then(|frame| debugger_location(&root, frame));
                 self.debugger.paused = Some(paused);
                 self.ensure_debug_evaluation_input(window, cx);
-                if root == self.effective_workspace_dir() {
+                if mode == self.desktop_mode && root == self.effective_workspace_dir() {
                     self.open_debugger(cx);
                     if let Some(location) = location {
                         self.open_source_at(location, window, cx);
@@ -1128,19 +1173,20 @@ impl KarWorkbench {
         shift: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        let controls = self.debugger_controls_available();
         match (key, shift) {
             ("f5", false) => self.debug_or_continue(cx),
-            ("f5", true) if self.debugger.execution.is_some() => self.stop_debugger(cx),
+            ("f5", true) if controls && self.debugger.execution.is_some() => self.stop_debugger(cx),
             ("f9", false) if self.active_source_path().is_some() => {
                 self.toggle_source_breakpoint(cx)
             }
-            ("f10", false) if self.debugger.paused.is_some() => {
+            ("f10", false) if controls && self.debugger.paused.is_some() => {
                 self.send_debug_action(DebugAction::Next, cx)
             }
-            ("f11", false) if self.debugger.paused.is_some() => {
+            ("f11", false) if controls && self.debugger.paused.is_some() => {
                 self.send_debug_action(DebugAction::StepIn, cx)
             }
-            ("f11", true) if self.debugger.paused.is_some() => {
+            ("f11", true) if controls && self.debugger.paused.is_some() => {
                 self.send_debug_action(DebugAction::StepOut, cx)
             }
             _ => return false,
@@ -1149,11 +1195,20 @@ impl KarWorkbench {
     }
 
     pub(crate) fn debugger_visible(&self) -> bool {
-        self.debugger.visible
+        self.debugger.visible_in == Some(self.desktop_mode)
+    }
+
+    fn debugger_controls_available(&self) -> bool {
+        self.debugger
+            .execution
+            .as_ref()
+            .is_none_or(|execution| execution.mode() == self.desktop_mode)
     }
 
     pub(super) fn show_terminal_instead_of_debugger(&mut self) {
-        self.debugger.visible = false;
+        if self.debugger_visible() {
+            self.debugger.visible_in = None;
+        }
         self.close_launch_profiles();
     }
 
@@ -1347,7 +1402,7 @@ impl KarWorkbench {
                     s,
                 )
                 .on_press(cx, |this, _, cx| {
-                    this.debugger.visible = false;
+                    this.show_terminal_instead_of_debugger();
                     cx.notify();
                 }),
             )
@@ -1632,6 +1687,51 @@ mod tests {
     use crate::{prefs::DesktopMode, workbench::WorkbenchConfig};
     use gpui_kit::component::input::Position;
     use std::time::{Duration, Instant};
+
+    #[::core::prelude::v1::test]
+    fn background_ide_breakpoint_leaves_the_kwork_view_in_place() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let config = WorkbenchConfig {
+            workspace_dir: project.clone(),
+            chat_dir: root.join("chats"),
+            docs_dir: root.join("docs"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let (view, window) =
+            app.add_window_view(|window, cx| KarWorkbench::new(config, window, cx));
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.main_stage_view = MainStageView::AgentSpace;
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                wb.open_debugger(cx);
+                let id = Uuid::new_v4();
+                wb.debugger.execution = Some(Execution::Adapter {
+                    id,
+                    workspace: project,
+                    mode: DesktopMode::Ide,
+                    control: None,
+                    running: true,
+                    stopping: false,
+                });
+                wb.set_desktop_mode(DesktopMode::Kwork, window, cx);
+                wb.debugger_update(id, DebugUpdate::Paused(DebugPause::default()), window, cx);
+                assert_eq!(wb.main_stage_view, MainStageView::AgentSpace);
+                assert!(!wb.debugger_visible() && !wb.bottom_terminal_open);
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                assert!(
+                    wb.debugger_visible()
+                        && wb.bottom_terminal_open
+                        && wb.debugger.paused.is_some()
+                );
+            })
+        });
+    }
 
     #[::core::prelude::v1::test]
     #[ignore = "requires the K toolchain and LLDB launch permission"]

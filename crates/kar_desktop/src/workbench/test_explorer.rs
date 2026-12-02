@@ -25,6 +25,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct TestExplorer {
     view: Option<ExplorerView>,
+    inactive_view: Option<ExplorerView>,
     sessions: BTreeMap<PathBuf, Session>,
 }
 
@@ -64,7 +65,9 @@ enum Run {
 
 impl KarWorkbench {
     pub(super) fn open_test_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ide_surface.problems.visible = false;
+        if self.ide_active() {
+            self.ide_surface.problems.visible = false;
+        }
         let workspace = self.effective_workspace_dir();
         if !self.test_explorer_visible() {
             let search = cx.new(|cx| {
@@ -103,7 +106,9 @@ impl KarWorkbench {
                 scroll: UniformListScrollHandle::new(),
             });
         }
-        self.windows_build_form = None;
+        if !self.ide_active() {
+            self.windows_build_form = None;
+        }
         self.show_terminal_instead_of_debugger();
         self.main_stage_view = MainStageView::Conversation;
         self.set_bottom_terminal_open(true, cx);
@@ -120,6 +125,13 @@ impl KarWorkbench {
 
     pub(super) fn hide_test_explorer(&mut self) {
         self.test_explorer.view = None;
+    }
+
+    pub(super) fn swap_test_explorer_view(&mut self) {
+        std::mem::swap(
+            &mut self.test_explorer.view,
+            &mut self.test_explorer.inactive_view,
+        );
     }
 
     pub(super) fn test_explorer_busy(&self, workspace: &Path) -> bool {

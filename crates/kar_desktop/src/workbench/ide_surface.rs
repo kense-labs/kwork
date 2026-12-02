@@ -11,6 +11,7 @@ use crate::{
     ide_navigation::NavigationMode,
     kar_bridge::KarCommand,
     prefs::DesktopMode,
+    pty_terminal::InteractivePtySession,
     ui_motion::{Tactile, icon_button_sm, primary_button_sm, render_toast, soft_button_sm},
     ui_primitives::{FS_META, StudioPalette, macos_traffic_pad, titlebar_row, ui_font},
 };
@@ -36,6 +37,8 @@ pub(super) struct IdeSurface {
     pub(super) formatting: Option<Task<()>>,
     pub(super) explorer: super::file_explorer::IdeFileExplorer,
     pub(super) pending_entry_rename: Option<(PathBuf, PathBuf)>,
+    inactive_pty: Option<std::sync::Arc<InteractivePtySession>>,
+    pub(super) inactive_task_reveal: bool,
 }
 
 impl KarWorkbench {
@@ -61,6 +64,12 @@ impl KarWorkbench {
         self.focus_handle.focus(window, cx);
         self.toast = None;
         self.hide_all_browser_webviews();
+        std::mem::swap(&mut self.active_pty, &mut self.ide_surface.inactive_pty);
+        std::mem::swap(
+            &mut self.reveal_build_task,
+            &mut self.ide_surface.inactive_task_reveal,
+        );
+        self.swap_test_explorer_view();
 
         match mode {
             DesktopMode::Ide => {
@@ -238,7 +247,6 @@ impl KarWorkbench {
         self.ide_surface.problems.visible = false;
         self.hide_test_explorer();
         self.show_terminal_instead_of_debugger();
-        self.windows_build_form = None;
         self.set_bottom_terminal_open(true, cx);
         cx.notify();
     }
@@ -303,6 +311,18 @@ impl KarWorkbench {
                         .child(label)
                         .on_press(cx, move |this, window, cx| {
                             this.set_desktop_mode(mode, window, cx)
+                        })
+                        .map(|button| {
+                            div()
+                                .flex_none()
+                                .debug_selector(move || {
+                                    match mode {
+                                        DesktopMode::Kwork => "desktop-switch-to-kwork",
+                                        DesktopMode::Ide => "desktop-switch-to-ide",
+                                    }
+                                    .into()
+                                })
+                                .child(button)
                         })
                 }),
             )
@@ -958,5 +978,104 @@ mod tests {
                 assert!(wb.source_is_dirty(&path));
             })
         });
+    }
+
+    #[cfg(all(unix, debug_assertions))]
+    #[::core::prelude::v1::test]
+    fn mode_switch_buttons_keep_both_interactive_shells_alive() {
+        use crate::prefs::SidebarMode;
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let chat_root = root.join("chat-project");
+        let ide_root = root.join("ide-project");
+        std::fs::create_dir(&chat_root).unwrap();
+        std::fs::create_dir(&ide_root).unwrap();
+        let config = WorkbenchConfig {
+            workspace_dir: chat_root.clone(),
+            chat_dir: root.join("chats"),
+            docs_dir: root.join("docs"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let (view, window) = app.add_window_view(|window, cx| {
+            let mut wb = KarWorkbench::new(config, window, cx);
+            wb.set_sidebar_mode(SidebarMode::Expanded, cx);
+            wb.prefs.ide_workspace = Some(ide_root.clone());
+            wb
+        });
+        let kwork_shell = window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.ensure_interactive_pty(cx);
+                let shell = wb.active_pty.clone().unwrap();
+                shell
+                    .send_line("KWORK_SWITCH_PROBE=conversation-shell")
+                    .unwrap();
+                wb.open_test_explorer(window, cx);
+                shell
+            })
+        });
+        window.run_until_parked();
+        let ide_button = window.debug_bounds("desktop-switch-to-ide").unwrap();
+        window.simulate_click(ide_button.center(), Modifiers::default());
+        let ide_shell = window.update(|_, cx| {
+            view.update(cx, |wb, cx| {
+                assert!(wb.ide_active());
+                assert_eq!(wb.effective_workspace_dir(), ide_root);
+                assert!(!wb.test_explorer_visible());
+                assert!(wb.active_pty.is_none());
+                wb.ensure_interactive_pty(cx);
+                let shell = wb.active_pty.clone().unwrap();
+                assert!(!Arc::ptr_eq(&shell, &kwork_shell));
+                shell.send_line("KWORK_SWITCH_PROBE=editor-shell").unwrap();
+                shell
+            })
+        });
+        window.run_until_parked();
+        let kwork_button = window.debug_bounds("desktop-switch-to-kwork").unwrap();
+        window.simulate_click(kwork_button.center(), Modifiers::default());
+        let command = "printf '%s' \"$KWORK_SWITCH_PROBE\" > switch-proof.txt";
+        window.update(|_, cx| {
+            let wb = view.read(cx);
+            assert!(!wb.ide_active());
+            assert_eq!(wb.effective_workspace_dir(), chat_root);
+            assert!(wb.test_explorer_visible());
+            let restored = wb.active_pty.as_ref().unwrap();
+            assert!(Arc::ptr_eq(restored, &kwork_shell));
+            restored.send_line(command).unwrap();
+        });
+        window.run_until_parked();
+        let ide_button = window.debug_bounds("desktop-switch-to-ide").unwrap();
+        window.simulate_click(ide_button.center(), Modifiers::default());
+        window.update(|_, cx| {
+            let wb = view.read(cx);
+            assert!(wb.ide_active());
+            let restored = wb.active_pty.as_ref().unwrap();
+            assert!(Arc::ptr_eq(restored, &ide_shell));
+            restored.send_line(command).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for (project, expected) in [
+            (chat_root, "conversation-shell"),
+            (ide_root, "editor-shell"),
+        ] {
+            loop {
+                let output = std::fs::read_to_string(project.join("switch-proof.txt")).ok();
+                if output.as_deref() == Some(expected) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "The shell state did not survive. Got {output:?}"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
     }
 }
