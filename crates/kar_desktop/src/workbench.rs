@@ -20,6 +20,7 @@ mod resize;
 mod read_receipts;
 mod provider_sign_in;
 mod source;
+mod windows_build;
 pub(crate) use source::init_source_keys;
 use resize::{Divider, PaneDrag, Span};
 use std::cell::RefCell;
@@ -888,6 +889,7 @@ pub struct KarWorkbench {
     pub(crate) build_task_diagnostics: BTreeMap<Uuid, build_tasks::BuildTaskDiagnostics>,
     pub(crate) reveal_build_task: bool,
     debugger: debug::DebugWorkbench,
+    windows_build_form: Option<windows_build::WindowsBuildForm>,
     pub(crate) terminal_cmd_input: Entity<Input>,
     pub skills_sheet_open: bool,
     pub workspace_inventory: WorkspaceInventorySnapshot,
@@ -2078,6 +2080,7 @@ impl KarWorkbench {
             build_task_diagnostics: BTreeMap::new(),
             reveal_build_task: false,
             debugger: debug::DebugWorkbench::default(),
+            windows_build_form: None,
             terminal_cmd_input,
             skills_sheet_open: config.open_skills_sheet,
             workspace_inventory: crate::studio_hub::seed_local_workspace_inventory(
@@ -3804,6 +3807,7 @@ impl KarWorkbench {
             "build_project" => self.build_selected_workspace(cx),
             "cmake_test" => self.build_cmake(true, cx),
             "dotnet_projects" => self.open_dotnet_projects(cx),
+            "windows_build" => self.open_windows_build(window, cx),
             "dotnet_build" => self.build_dotnet(false, cx),
             "dotnet_test" => self.build_dotnet(true, cx),
             "dotnet_run" => self.run_dotnet_project(cx),
@@ -4799,6 +4803,17 @@ impl KarWorkbench {
                 }
                 self.sync_workspace_panels(window, cx);
                 self.notify_toast(format!("已创建隔离 Worktree `{branch}`"), cx);
+            }
+            KarBridgeEvent::WindowsBuildSource { id, root } => {
+                if let Some(task) = self.build_task_diagnostics.get_mut(&id) {
+                    task.remote_root = Some(root);
+                }
+            }
+            KarBridgeEvent::WindowsBuildArtifact { id, path } => {
+                if let Some(task) = self.build_task_diagnostics.get_mut(&id) {
+                    task.artifact = Some(path);
+                    cx.notify();
+                }
             }
             KarBridgeEvent::TerminalOutputChunk { id, chunk } => {
                 let chunk = self.build_task_output(id, chunk);
@@ -10607,6 +10622,15 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: "",
         icon: ProIcon::Play,
         keywords: "cmake run cpp c++ launch 运行 启动",
+    },
+    PaletteItem {
+        id: "windows_build",
+        label: "Windows 远程构建",
+        label_en: "Remote Windows build",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Bolt,
+        keywords: "windows remote ssh roylin msbuild msvc wpf winforms 远程 构建 编译",
     },
     PaletteItem {
         id: "dotnet_projects",

@@ -137,6 +137,7 @@ pub(super) struct DebugWorkbench {
 
 impl KarWorkbench {
     fn open_debugger(&mut self, cx: &mut Context<Self>) {
+        self.windows_build_form = None;
         self.debugger.visible = true;
         self.main_stage_view = MainStageView::Conversation;
         self.set_bottom_terminal_open(true, cx);

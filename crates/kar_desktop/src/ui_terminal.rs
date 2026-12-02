@@ -1441,12 +1441,23 @@ impl KarWorkbench {
     pub(crate) fn enqueue_terminal_command(
         &mut self, cwd: std::path::PathBuf, cmd: String, invocation: Option<(std::path::PathBuf, Vec<std::ffi::OsString>)>, cx: &mut Context<Self>,
     ) -> Uuid {
+        let id = self.register_terminal_run(cwd.clone(), cmd.clone(), cx);
+        self.bridge.send(match invocation {
+            Some((program, args)) => KarCommand::RunBuildCommand { id, cwd, command: cmd, program, args },
+            None => KarCommand::RunWorkspaceCommand { id, cwd, command: cmd },
+        });
+        id
+    }
+
+    pub(crate) fn register_terminal_run(
+        &mut self, cwd: std::path::PathBuf, cmd: String, cx: &mut Context<Self>,
+    ) -> Uuid {
         let id = Uuid::new_v4();
         let started_at = chrono::Local::now().format("%H:%M:%S").to_string();
         self.terminal_runs.push(TerminalRunRecord {
             id,
-            command: cmd.clone(),
-            cwd: cwd.clone(),
+            command: cmd,
+            cwd,
             output: String::new(),
             running: true,
             exit_code: None,
@@ -1458,10 +1469,6 @@ impl KarWorkbench {
             let discarded = self.terminal_runs.remove(oldest);
             self.build_task_diagnostics.remove(&discarded.id);
         }
-        self.bridge.send(match invocation {
-            Some((program, args)) => KarCommand::RunBuildCommand { id, cwd, command: cmd, program, args },
-            None => KarCommand::RunWorkspaceCommand { id, cwd, command: cmd },
-        });
         cx.notify();
         id
     }
@@ -1490,7 +1497,9 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.debugger_visible() {
+        if self.windows_build_visible() {
+            self.render_windows_build(s, cx)
+        } else if self.debugger_visible() {
             self.render_debugger(s, cx)
         } else {
             self.render_command_stream(true, s, window, cx)
@@ -2085,6 +2094,16 @@ impl KarWorkbench {
                     );
                 }
                 if let Some(diagnostics) = self.build_task_diagnostics.get(&run_id) {
+                    if let Some(path) = diagnostics.artifact.clone() {
+                        lines = lines.child(
+                            soft_button_sm(
+                                SharedString::from(format!("windows-artifact-{run_id}")),
+                                loc.pick("显示 Windows 构建产物", "Show Windows build artifacts"),
+                                s,
+                            )
+                            .on_press(cx, move |_, _, cx| cx.reveal_path(&path)),
+                        );
+                    }
                     for (index, diagnostic) in diagnostics.items.iter().enumerate() {
                         let place = diagnostic.location.clone();
                         let level = if diagnostic.is_warning {

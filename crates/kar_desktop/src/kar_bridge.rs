@@ -321,6 +321,11 @@ pub enum KarCommand {
         cwd: PathBuf,
         command: String,
     },
+    RunWindowsBuild {
+        id: Uuid,
+        workspace: PathBuf,
+        profile: crate::remote_windows::WindowsBuildProfile,
+    },
     RunBuildCommand { id: Uuid, cwd: PathBuf, command: String, program: PathBuf, args: Vec<std::ffi::OsString> },
     LoadCargoTargets { workspace: PathBuf },
     ConfigureCmake { workspace: PathBuf },
@@ -682,6 +687,8 @@ pub enum KarBridgeEvent {
         result: Result<Option<WorkspaceFilePreview>, String>,
     },
     Language(crate::ide_language::LanguageEvent),
+    WindowsBuildSource { id: Uuid, root: String },
+    WindowsBuildArtifact { id: Uuid, path: PathBuf },
     DotnetProjectsLoaded {
         workspace: PathBuf,
         result: Result<crate::dotnet_project::DotnetInventory, String>,
@@ -5662,6 +5669,33 @@ async fn worker_loop(
                     let _ = evt_tx
                         .send(KarBridgeEvent::TerminalCommandFinished { id, exit_code })
                         .await;
+                });
+            }
+            KarCommand::RunWindowsBuild { id, workspace, profile } => {
+                let (cancel, mut cancellation) = watch::channel(false);
+                state.running_terminals.retain(|_, sender| sender.receiver_count() > 0);
+                state.running_terminals.insert(id, cancel);
+                let events = state.evt_tx.clone();
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        result = crate::remote_windows::run(id, &workspace, profile, &events) => result,
+                        _ = cancellation.changed() => {
+                            let _ = events.send(KarBridgeEvent::TerminalOutputChunk {
+                                id, chunk: "Windows build connection cancelled.\n".into(),
+                            }).await;
+                            Ok(130)
+                        }
+                    };
+                    let exit_code = match result {
+                        Ok(code) => code,
+                        Err(error) => {
+                            let _ = events.send(KarBridgeEvent::TerminalOutputChunk {
+                                id, chunk: format!("{error:#}\n"),
+                            }).await;
+                            1
+                        }
+                    };
+                    let _ = events.send(KarBridgeEvent::TerminalCommandFinished { id, exit_code }).await;
                 });
             }
             KarCommand::KillWorkspaceCommand { id } => {

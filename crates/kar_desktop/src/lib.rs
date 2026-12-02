@@ -35,6 +35,7 @@ pub mod qr;
 pub mod registry;
 pub mod remote_link;
 mod remote_web;
+mod remote_windows;
 pub mod schedules;
 pub mod studio_hub;
 pub mod types;

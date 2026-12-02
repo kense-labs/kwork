@@ -132,14 +132,26 @@ pub(super) enum BuildOutput {
     Cargo,
     CompilerText,
     Dotnet,
+    WindowsRemote,
 }
 
 pub(crate) struct BuildTaskDiagnostics {
     output: BuildOutput,
     pub(crate) items: Vec<BuildDiagnostic>,
+    pub(crate) remote_root: Option<String>,
+    pub(crate) artifact: Option<PathBuf>,
 }
 
 impl BuildTaskDiagnostics {
+    pub(super) fn new(output: BuildOutput) -> Self {
+        Self {
+            output,
+            items: Vec::new(),
+            remote_root: None,
+            artifact: None,
+        }
+    }
+
     fn add(&mut self, item: Option<BuildDiagnostic>) {
         if let Some(item) = item
             && self.items.len() < 100
@@ -179,14 +191,17 @@ fn text_diagnostic(workspace: &Path, line: &str) -> Option<BuildDiagnostic> {
     })
 }
 
-fn msbuild_diagnostic(workspace: &Path, output: &str) -> Option<BuildDiagnostic> {
+fn parse_msbuild_diagnostic(
+    output: &str,
+    resolve: impl FnOnce(&str, Option<&str>) -> Option<PathBuf>,
+) -> Option<BuildDiagnostic> {
     let output = output.trim();
     let (message, project) = output
         .strip_suffix(']')
         .and_then(|line| line.rsplit_once(" ["))
-        .filter(|(_, project)| crate::dotnet_project::is_project(Path::new(project)))
+        .filter(|(_, project)| crate::remote_windows::is_build_file(Path::new(project)))
         .map_or((output, None), |(line, project)| (line, Some(project)));
-    let (place, level, message) = ["): error ", "): warning "]
+    let (place, level, message) = ["): fatal error ", "): error ", "): warning "]
         .into_iter()
         .find_map(|marker| {
             message
@@ -201,23 +216,29 @@ fn msbuild_diagnostic(workspace: &Path, output: &str) -> Option<BuildDiagnostic>
         .and_then(|n| n.parse::<usize>().ok())
         .unwrap_or(1)
         .saturating_sub(1);
-    let file = Path::new(filename);
-    let absolute = if file.is_absolute() {
-        file.to_owned()
-    } else if let Some(parent) = project.and_then(|path| Path::new(path).parent()) {
-        workspace.join(parent).join(file)
-    } else {
-        workspace.join(file)
-    };
     Some(BuildDiagnostic {
         message: message.to_owned(),
         is_warning: level == "): warning ",
         location: SourceLocation {
-            path: workspace_relative(workspace, absolute.to_str()?)?,
+            path: resolve(filename, project)?,
             line,
             column,
             utf16_column: true,
         },
+    })
+}
+
+fn msbuild_diagnostic(workspace: &Path, output: &str) -> Option<BuildDiagnostic> {
+    parse_msbuild_diagnostic(output, |filename, project| {
+        let file = Path::new(filename);
+        let absolute = if file.is_absolute() {
+            file.to_owned()
+        } else if let Some(parent) = project.and_then(|path| Path::new(path).parent()) {
+            workspace.join(parent).join(file)
+        } else {
+            workspace.join(file)
+        };
+        workspace_relative(workspace, absolute.to_str()?)
     })
 }
 
@@ -251,18 +272,14 @@ impl KarWorkbench {
             Some((program, arguments)),
             cx,
         );
-        self.build_task_diagnostics.insert(
-            id,
-            BuildTaskDiagnostics {
-                output,
-                items: Vec::new(),
-            },
-        );
+        self.build_task_diagnostics
+            .insert(id, BuildTaskDiagnostics::new(output));
         self.reveal_build_task = true;
         id
     }
 
     pub(super) fn show_build_terminal(&mut self, cx: &mut Context<Self>) {
+        self.windows_build_form = None;
         self.show_terminal_instead_of_debugger();
         self.main_stage_view = MainStageView::Conversation;
         self.set_bottom_terminal_open(true, cx);
@@ -323,8 +340,22 @@ impl KarWorkbench {
             .iter()
             .find(|run| run.id == id)
             .map(|run| run.cwd.as_path());
+        if matches!(diagnostics.output, BuildOutput::WindowsRemote) {
+            let item =
+                workspace
+                    .zip(diagnostics.remote_root.as_deref())
+                    .and_then(|(local, remote)| {
+                        parse_msbuild_diagnostic(&chunk, |file, project| {
+                            let file =
+                                crate::remote_windows::local_source_path(remote, file, project)?;
+                            local.join(&file).is_file().then_some(file)
+                        })
+                    });
+            diagnostics.add(item);
+            return chunk;
+        }
         let parser = match diagnostics.output {
-            BuildOutput::Cargo => None,
+            BuildOutput::Cargo | BuildOutput::WindowsRemote => None,
             BuildOutput::CompilerText => {
                 Some(text_diagnostic as fn(&Path, &str) -> Option<BuildDiagnostic>)
             }
@@ -401,6 +432,26 @@ mod tests {
         assert_eq!(item.message, "CS0103: Unknown name");
         assert!(
             msbuild_diagnostic(root, "/outside/Bad.cs(1,1): warning CS0001: skipped").is_none()
+        );
+    }
+
+    #[test]
+    fn windows_build_errors_resolve_to_the_local_source() {
+        let root = r"C:\Users\dev\Temp\kwrok-build-123\workspace";
+        let diagnostic = parse_msbuild_diagnostic(
+            r"main.cpp(4,12): error C2065: 'missing': undeclared identifier [C:\Users\dev\Temp\kwrok-build-123\workspace\Native App\App.vcxproj]",
+            |path, project| crate::remote_windows::local_source_path(root, path, project),
+        )
+        .unwrap();
+
+        assert_eq!(diagnostic.location.path, Path::new("Native App/main.cpp"));
+        assert_eq!(
+            (diagnostic.location.line, diagnostic.location.column),
+            (3, 11)
+        );
+        assert_eq!(
+            diagnostic.message,
+            "C2065: 'missing': undeclared identifier"
         );
     }
 }

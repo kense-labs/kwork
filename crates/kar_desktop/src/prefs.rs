@@ -446,6 +446,7 @@ pub struct DesktopPreferences {
     pub sidebar_mode: Option<SidebarMode>,
     pub thread_details_open: bool,
     pub tree_show_hidden: bool,
+    pub(crate) windows_build_profiles: BTreeMap<PathBuf, crate::remote_windows::WindowsBuildProfile>,
     pub bottom_terminal_open: bool,
     #[serde(default = "default_terminal_h")]
     pub bottom_terminal_h: f32,
@@ -567,6 +568,7 @@ impl Default for DesktopPreferences {
             sidebar_mode: None,
             thread_details_open: true,
             tree_show_hidden: false,
+            windows_build_profiles: BTreeMap::new(),
             bottom_terminal_open: false,
             bottom_terminal_h: default_terminal_h(),
             active_project_filter: None,
