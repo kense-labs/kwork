@@ -11,7 +11,10 @@ use std::{
 
 use gpui::{prelude::*, *};
 use gpui_kit::component::input::{GutterDecoration, RopeExt};
-use kui::primitives::pro_icons::{ProIcon, pro_icon};
+use kui::primitives::{
+    editor::{EditEvent, Editor, InputMode},
+    pro_icons::{ProIcon, pro_icon},
+};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -158,6 +161,11 @@ enum Execution {
 
 type ProjectKey = (PathBuf, ProjectSystem);
 
+struct DebugEvaluation {
+    request: Uuid,
+    result: Option<Result<DebugVariable, String>>,
+}
+
 #[derive(Default)]
 pub(super) struct DebugWorkbench {
     visible: bool,
@@ -174,6 +182,8 @@ pub(super) struct DebugWorkbench {
     verified: BTreeMap<SourceKey, BTreeMap<u32, bool>>,
     paused: Option<DebugPause>,
     children: BTreeMap<i64, Vec<DebugVariable>>,
+    evaluation_input: Option<Entity<Editor>>,
+    evaluation: Option<DebugEvaluation>,
     output: String,
     message: Option<String>,
     profile_editor: Option<profiles::ProfileEditor>,
@@ -782,20 +792,98 @@ impl KarWorkbench {
     }
 
     fn send_debug_action(&mut self, action: DebugAction, cx: &mut Context<Self>) {
-        if let Some(Execution::Adapter {
+        self.try_send_debug_action(action, cx);
+    }
+
+    fn try_send_debug_action(&mut self, action: DebugAction, cx: &mut Context<Self>) -> bool {
+        let Some(Execution::Adapter {
             control: Some(control),
             stopping: false,
             ..
         }) = &self.debugger.execution
-            && !control.send(action)
-        {
-            self.notify_warning(
-                self.ui_locale.pick(
-                    "调试器暂时无法接收命令。",
-                    "The debugger could not accept the command.",
-                ),
+        else {
+            return false;
+        };
+        if control.send(action) {
+            return true;
+        }
+        self.notify_warning(
+            self.ui_locale.pick(
+                "调试器暂时无法接收命令。",
+                "The debugger could not accept the command.",
+            ),
+            cx,
+        );
+        false
+    }
+
+    fn ensure_debug_evaluation_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.debugger.evaluation_input.is_some() {
+            return;
+        }
+        let loc = self.ui_locale;
+        let input = cx.new(|cx| {
+            let mut editor = Editor::new(
+                loc.pick("调试表达式", "Debug expression"),
+                InputMode::Single,
+                window,
                 cx,
             );
+            editor
+                .set_placeholder(loc.pick("变量、字段或表达式", "Variable, field, or expression"));
+            editor.font_size = FS_UI;
+            editor
+        });
+        cx.subscribe_in(
+            &input,
+            window,
+            |this, _, event: &EditEvent, _, cx| match event {
+                EditEvent::Submitted => this.evaluate_debug_expression(cx),
+                EditEvent::Changed => {
+                    this.debugger.evaluation = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        self.debugger.evaluation_input = Some(input);
+    }
+
+    fn evaluate_debug_expression(&mut self, cx: &mut Context<Self>) {
+        let (Some(input), Some(frame)) = (
+            &self.debugger.evaluation_input,
+            self.debugger
+                .paused
+                .as_ref()
+                .and_then(|paused| paused.frame),
+        ) else {
+            return;
+        };
+        let expression = input.read(cx).value().trim().to_owned();
+        if expression.is_empty()
+            || self
+                .debugger
+                .evaluation
+                .as_ref()
+                .is_some_and(|evaluation| evaluation.result.is_none())
+        {
+            return;
+        }
+        let request = Uuid::new_v4();
+        if self.try_send_debug_action(
+            DebugAction::Evaluate {
+                request,
+                frame,
+                expression,
+            },
+            cx,
+        ) {
+            self.debugger.evaluation = Some(DebugEvaluation {
+                request,
+                result: None,
+            });
+            cx.notify();
         }
     }
 
@@ -846,16 +934,19 @@ impl KarWorkbench {
                 *running = true;
                 self.debugger.paused = None;
                 self.debugger.children.clear();
+                self.debugger.evaluation = None;
             }
             DebugUpdate::Paused(paused) => {
                 *running = false;
                 self.debugger.children.clear();
+                self.debugger.evaluation = None;
                 let location = paused
                     .frames
                     .iter()
                     .find(|frame| Some(frame.id) == paused.frame)
                     .and_then(|frame| debugger_location(&root, frame));
                 self.debugger.paused = Some(paused);
+                self.ensure_debug_evaluation_input(window, cx);
                 if root == self.effective_workspace_dir() {
                     self.open_debugger(cx);
                     if let Some(location) = location {
@@ -865,6 +956,16 @@ impl KarWorkbench {
             }
             DebugUpdate::Children(reference, items) => {
                 self.debugger.children.insert(reference, items);
+            }
+            DebugUpdate::Evaluated { request, result } => {
+                if let Some(evaluation) = self
+                    .debugger
+                    .evaluation
+                    .as_mut()
+                    .filter(|evaluation| evaluation.request == request)
+                {
+                    evaluation.result = Some(result);
+                }
             }
             DebugUpdate::Breakpoints(path, states) => {
                 if let Ok(path) = path.strip_prefix(&root) {
@@ -904,6 +1005,7 @@ impl KarWorkbench {
                 self.debugger.execution = None;
                 self.debugger.paused = None;
                 self.debugger.children.clear();
+                self.debugger.evaluation = None;
                 self.debugger.message = Some(match result {
                     Ok(Some(exit)) => format!("{} {exit}", loc.pick("进程退出", "Process exited")),
                     Ok(None) => loc.pick("调试已结束。", "Debug session ended.").into(),
@@ -1314,6 +1416,11 @@ impl KarWorkbench {
                 loc.pick("暂停原因", "Stopped"),
                 paused.reason
             )));
+            if paused.frame.is_some()
+                && let Some(input) = &self.debugger.evaluation_input
+            {
+                content = content.child(self.render_debug_evaluation(input, s, cx));
+            }
             if paused.threads.len() > 1 {
                 for thread in &paused.threads {
                     let id = thread.id;
@@ -1388,6 +1495,68 @@ impl KarWorkbench {
             .into_any_element()
     }
 
+    fn render_debug_evaluation(
+        &self,
+        input: &Entity<Editor>,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let loc = self.ui_locale;
+        let evaluation = self.debugger.evaluation.as_ref();
+        let waiting = evaluation.is_some_and(|evaluation| evaluation.result.is_none());
+        let empty = input.read(cx).value().trim().is_empty();
+        let mut section = div().flex().flex_col().gap(px(4.)).mb(px(3.)).child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .min_h(px(28.))
+                        .px(px(7.))
+                        .flex()
+                        .items_center()
+                        .bg(s.card)
+                        .border_1()
+                        .border_color(s.line_soft)
+                        .rounded(px(5.))
+                        .child(input.clone()),
+                )
+                .child(
+                    soft_button_sm(
+                        "debug-evaluate-expression",
+                        if waiting {
+                            loc.pick("求值中…", "Evaluating…")
+                        } else {
+                            loc.pick("求值", "Evaluate")
+                        },
+                        s,
+                    )
+                    .disabled(waiting || empty)
+                    .on_press(cx, |this, _, cx| this.evaluate_debug_expression(cx)),
+                ),
+        );
+        if let Some(result) = evaluation.and_then(|evaluation| evaluation.result.as_ref()) {
+            match result {
+                Ok(variable) => {
+                    section = section.children(self.render_debug_variables(
+                        std::slice::from_ref(variable),
+                        "expression".into(),
+                        0,
+                        s,
+                        cx,
+                    ));
+                }
+                Err(error) => {
+                    section = section.child(div().text_color(s.pro.red_ink).child(error.clone()));
+                }
+            }
+        }
+        section
+    }
+
     fn render_debug_variables(
         &self,
         variables: &[DebugVariable],
@@ -1455,4 +1624,117 @@ fn debugger_location(workspace: &Path, frame: &DebugFrame) -> Option<SourceLocat
         column: frame.column.saturating_sub(1) as usize,
         utf16_column,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{prefs::DesktopMode, workbench::WorkbenchConfig};
+    use gpui_kit::component::input::Position;
+    use std::time::{Duration, Instant};
+
+    #[::core::prelude::v1::test]
+    #[ignore = "requires the K toolchain and LLDB launch permission"]
+    fn live_klang_workbench_evaluates_an_expression_at_a_breakpoint() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let project = root.join("project");
+        let path = Path::new("main.k");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join(path),
+            "fn main() {\n    let probe_value = 7;\n    let answer = probe_value + 1;\n    print(answer);\n}\n",
+        )
+        .unwrap();
+        let config = WorkbenchConfig {
+            workspace_dir: project,
+            chat_dir: root.join("chats"),
+            docs_dir: root.join("docs"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let (view, window) =
+            app.add_window_view(|window, cx| KarWorkbench::new(config, window, cx));
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                wb.open_workspace_code_tab(path.to_owned(), cx);
+            });
+        });
+        wait_for_debugger("open the K source", || {
+            window.run_until_parked();
+            window.update(|_, cx| view.read(cx).source_editor(path).is_some())
+        });
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.focus_source_editor(path, window, cx);
+                wb.source_editor(path).unwrap().update(cx, |editor, cx| {
+                    editor.set_cursor_position(Position::new(2, 4), window, cx);
+                });
+            });
+        });
+        window.simulate_keystrokes("f9 f5");
+        wait_for_debugger("reach the K breakpoint", || {
+            window.run_until_parked();
+            window.update(|_, cx| {
+                view.read(cx)
+                    .debugger
+                    .paused
+                    .as_ref()
+                    .is_some_and(|paused| paused.frame.is_some())
+            })
+        });
+        window.update(|window, cx| {
+            let input = view.read(cx).debugger.evaluation_input.clone().unwrap();
+            input.update(cx, |editor, cx| editor.focus(window, cx));
+        });
+        window.simulate_input("probe_value");
+        window.simulate_keystrokes("enter");
+        wait_for_debugger("evaluate the K expression", || {
+            window.run_until_parked();
+            window.update(|_, cx| {
+                let Some(result) = view
+                    .read(cx)
+                    .debugger
+                    .evaluation
+                    .as_ref()
+                    .and_then(|evaluation| evaluation.result.as_ref())
+                else {
+                    return false;
+                };
+                let variable = result.as_ref().unwrap();
+                assert_eq!((&*variable.name, &*variable.value), ("probe_value", "7"));
+                true
+            })
+        });
+        window.simulate_keystrokes("f10");
+        wait_for_debugger("refresh the frame after stepping", || {
+            window.run_until_parked();
+            window.update(|_, cx| {
+                let wb = view.read(cx);
+                wb.debugger.evaluation.is_none()
+                    && wb
+                        .debugger
+                        .paused
+                        .as_ref()
+                        .and_then(|paused| paused.frames.first())
+                        .is_some_and(|frame| frame.line == 4)
+            })
+        });
+        window.simulate_keystrokes("shift-f5");
+        wait_for_debugger("stop the K debugger", || {
+            window.run_until_parked();
+            window.update(|_, cx| view.read(cx).debugger.execution.is_none())
+        });
+    }
+
+    fn wait_for_debugger(step: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(Instant::now() < deadline, "Timed out waiting to {step}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }

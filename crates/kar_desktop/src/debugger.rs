@@ -46,7 +46,15 @@ pub enum DebugAction {
     Thread(i64),
     Frame(i64),
     Expand(i64),
-    Breakpoints { path: PathBuf, lines: Vec<u32> },
+    Evaluate {
+        request: Uuid,
+        frame: i64,
+        expression: String,
+    },
+    Breakpoints {
+        path: PathBuf,
+        lines: Vec<u32>,
+    },
     Stop,
 }
 
@@ -99,6 +107,10 @@ pub enum DebugUpdate {
     Running,
     Paused(DebugPause),
     Children(i64, Vec<DebugVariable>),
+    Evaluated {
+        request: Uuid,
+        result: Result<DebugVariable, String>,
+    },
     Breakpoints(PathBuf, Vec<(u32, bool)>),
     BreakpointChanged(PathBuf, u32, bool),
     Output(String),
@@ -489,6 +501,23 @@ impl Connection {
         Ok(())
     }
 
+    async fn evaluate(&mut self, expression: String, frame: i64) -> Result<DebugVariable> {
+        let reply = self
+            .request(
+                "evaluate",
+                json!({"expression":expression, "frameId":frame, "context":"watch"}),
+            )
+            .await?;
+        let value = reply["result"]
+            .as_str()
+            .context("The debugger returned no value")?;
+        Ok(DebugVariable {
+            name: expression,
+            value: value.to_owned(),
+            variables_reference: reply["variablesReference"].as_i64().unwrap_or(0),
+        })
+    }
+
     async fn thread(&mut self, paused: &mut DebugPause, id: i64) -> Result<()> {
         let reply = self
             .request(
@@ -706,6 +735,24 @@ async fn control(
         DebugAction::Expand(reference) if paused.is_some() => {
             DebugUpdate::Children(reference, connection.variables(reference).await?)
         }
+        DebugAction::Evaluate {
+            request,
+            frame,
+            expression,
+        } => {
+            let result = if paused
+                .as_ref()
+                .is_some_and(|state| state.frame == Some(frame))
+            {
+                connection
+                    .evaluate(expression, frame)
+                    .await
+                    .map_err(|error| error.to_string())
+            } else {
+                Err("The selected frame is no longer paused".into())
+            };
+            DebugUpdate::Evaluated { request, result }
+        }
         DebugAction::Breakpoints { path, lines } => {
             let states = connection.breakpoints(&path, lines).await?;
             DebugUpdate::Breakpoints(path, states)
@@ -728,6 +775,34 @@ mod tests {
                     bail!("{error}");
                 }
                 return Ok(update);
+            }
+        }
+    }
+
+    async fn evaluate_during_test(
+        debug: &DebugControl,
+        receiver: &async_channel::Receiver<KarBridgeEvent>,
+        frame: i64,
+        expression: &str,
+    ) -> Result<DebugVariable> {
+        let request = Uuid::new_v4();
+        ensure!(debug.send(DebugAction::Evaluate {
+            request,
+            frame,
+            expression: expression.to_owned(),
+        }));
+        loop {
+            match next_debug_update(receiver).await? {
+                DebugUpdate::Evaluated {
+                    request: id,
+                    result,
+                } if id == request => {
+                    return result.map_err(anyhow::Error::msg);
+                }
+                DebugUpdate::Finished(result) => {
+                    bail!("Program exited during evaluation: {result:?}")
+                }
+                _ => {}
             }
         }
     }
@@ -910,6 +985,19 @@ mod tests {
                             "Expected initialized local variable, received {:?}",
                             paused.scopes
                         );
+                        if adapter == DebugAdapter::Klang {
+                            let frame = paused.frame.context("No selected K frame")?;
+                            let result =
+                                evaluate_during_test(&debug, &receiver, frame, "probe_value")
+                                    .await?;
+                            ensure!(
+                                result.name == "probe_value" && result.value == "7",
+                                "{result:?}"
+                            );
+                            let result =
+                                evaluate_during_test(&debug, &receiver, frame, "token.len").await?;
+                            ensure!(result.value == "11", "{result:?}");
+                        }
                         break;
                     }
                     DebugUpdate::Finished(exit) => {
