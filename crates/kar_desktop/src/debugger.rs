@@ -99,6 +99,7 @@ pub enum DebugUpdate {
     Paused(DebugPause),
     Children(i64, Vec<DebugVariable>),
     Breakpoints(PathBuf, Vec<(u32, bool)>),
+    BreakpointChanged(PathBuf, u32, bool),
     Output(String),
     Warning(String),
     Finished(Result<Option<i64>, String>),
@@ -108,29 +109,49 @@ pub enum DebugUpdate {
 pub enum DebugAdapter {
     Lldb,
     Klang,
+    NetCoreDbg,
+}
+
+#[derive(Clone, Debug)]
+pub struct DebugTarget {
+    pub(crate) program: PathBuf,
+    pub(crate) adapter: DebugAdapter,
+    pub(crate) cwd: Option<PathBuf>,
+}
+
+impl DebugTarget {
+    pub(crate) fn new(program: PathBuf, adapter: DebugAdapter) -> Self {
+        Self {
+            program,
+            adapter,
+            cwd: None,
+        }
+    }
 }
 
 pub(crate) fn start(
     id: Uuid,
     workspace: PathBuf,
-    program: PathBuf,
-    adapter: DebugAdapter,
+    target: DebugTarget,
     breakpoints: Breakpoints,
     events: async_channel::Sender<KarBridgeEvent>,
 ) -> DebugControl {
     let (sender, actions) = async_channel::bounded(64);
     tokio::spawn(async move {
-        let result = run(
-            id,
-            &workspace,
-            &program,
-            adapter,
-            breakpoints,
-            actions,
-            &events,
-        )
-        .await
-        .map_err(|error| format!("{error:#}"));
+        let result = run(id, &workspace, &target, breakpoints, actions, &events)
+            .await
+            .map(|exit| {
+                // NetCoreDbg can report a false zero on macOS arm64 (Samsung/netcoredbg#256).
+                if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                    && target.adapter == DebugAdapter::NetCoreDbg
+                    && exit == Some(0)
+                {
+                    None
+                } else {
+                    exit
+                }
+            })
+            .map_err(|error| format!("{error:#}"));
         emit(&events, id, DebugUpdate::Finished(result)).await;
     });
     DebugControl(sender)
@@ -167,17 +188,26 @@ struct Connection {
     sequence: u64,
     queued: VecDeque<Value>,
     responses: BTreeMap<u64, Value>,
+    breakpoint_ids: BTreeMap<i64, (PathBuf, u32)>,
 }
 
 impl Connection {
     async fn open(workspace: &Path, kind: DebugAdapter) -> Result<Self> {
-        let lldb = adapter().await?;
         let (mut command, hint) = match kind {
-            DebugAdapter::Lldb => (Command::new(lldb), "Install LLDB with lldb-dap."),
+            DebugAdapter::Lldb => (
+                Command::new(adapter().await?),
+                "Install LLDB with lldb-dap.",
+            ),
             DebugAdapter::Klang => {
                 let mut command = Command::new("k");
-                command.args(["dap", "--lldb-dap"]).arg(lldb);
+                command.args(["dap", "--lldb-dap"]).arg(adapter().await?);
                 (command, "Install the Kense Labs K toolchain and LLDB.")
+            }
+            DebugAdapter::NetCoreDbg => {
+                let mut command = Command::new("netcoredbg");
+                command.arg("--interpreter=vscode");
+                crate::dotnet_project::configure_app_host(&mut command);
+                (command, "Install Samsung NetCoreDbg and the .NET SDK.")
             }
         };
         let mut child = command
@@ -217,6 +247,7 @@ impl Connection {
             sequence: 0,
             queued: VecDeque::new(),
             responses: BTreeMap::new(),
+            breakpoint_ids: BTreeMap::new(),
         })
     }
 
@@ -307,15 +338,21 @@ impl Connection {
 
     async fn launch(
         &mut self,
-        program: &Path,
+        target: &DebugTarget,
         workspace: &Path,
-        kind: DebugAdapter,
         breakpoints: Breakpoints,
     ) -> Result<Vec<(PathBuf, Vec<(u32, bool)>)>> {
+        let kind = target.adapter;
+        let adapter_id = match kind {
+            DebugAdapter::Lldb => "lldb",
+            DebugAdapter::Klang => "klang",
+            DebugAdapter::NetCoreDbg => "coreclr",
+        };
+        let cwd = target.cwd.as_deref().unwrap_or(workspace);
         self.request(
             "initialize",
             json!({
-                "adapterID": if kind == DebugAdapter::Klang { "klang" } else { "lldb" },
+                "adapterID": adapter_id,
                 "clientID":"kwrok", "pathFormat":"path",
                 "linesStartAt1":true, "columnsStartAt1":true, "supportsRunInTerminalRequest":false,
             }),
@@ -326,7 +363,7 @@ impl Connection {
             .send(
                 "launch",
                 json!({
-                    "program": program, "cwd": workspace, "stopOnEntry": false,
+                    "program": target.program, "cwd": cwd, "stopOnEntry": false,
                     "disableASLR": false, "console": "internalConsole",
                 }),
             )
@@ -371,17 +408,23 @@ impl Connection {
             .request(
                 "setBreakpoints",
                 json!({
-                    "source":{"path":path}, "breakpoints":requested,
+                    "source":{"name":path.file_name().and_then(|name| name.to_str()), "path":path}, "breakpoints":requested,
                 }),
             )
             .await?;
         let states = reply["breakpoints"]
             .as_array()
             .context("LLDB omitted breakpoint statuses")?;
+        self.breakpoint_ids.retain(|_, (file, _)| file != path);
         Ok(lines
             .into_iter()
             .zip(states)
-            .map(|(line, state)| (line, state["verified"] == true))
+            .map(|(line, state)| {
+                if let Some(id) = state["id"].as_i64() {
+                    self.breakpoint_ids.insert(id, (path.to_owned(), line));
+                }
+                (line, state["verified"] == true)
+            })
             .collect())
     }
 
@@ -452,19 +495,22 @@ fn list<T: serde::de::DeserializeOwned>(reply: Value, name: &str, limit: usize) 
 async fn run(
     id: Uuid,
     workspace: &Path,
-    program: &Path,
-    adapter: DebugAdapter,
+    target: &DebugTarget,
     breakpoints: Breakpoints,
     actions: async_channel::Receiver<DebugAction>,
     events: &async_channel::Sender<KarBridgeEvent>,
 ) -> Result<Option<i64>> {
-    let mut connection = Connection::open(workspace, adapter).await?;
+    ensure!(
+        target.program.is_file(),
+        "The executable or assembly does not exist: {}",
+        target.program.display()
+    );
+    let mut connection = Connection::open(workspace, target.adapter).await?;
     let result = session(
         &mut connection,
         id,
         workspace,
-        program,
-        adapter,
+        target,
         breakpoints,
         actions,
         events,
@@ -492,16 +538,12 @@ async fn session(
     connection: &mut Connection,
     id: Uuid,
     workspace: &Path,
-    program: &Path,
-    adapter: DebugAdapter,
+    target: &DebugTarget,
     breakpoints: Breakpoints,
     actions: async_channel::Receiver<DebugAction>,
     events: &async_channel::Sender<KarBridgeEvent>,
 ) -> Result<Option<i64>> {
-    for (path, states) in connection
-        .launch(program, workspace, adapter, breakpoints)
-        .await?
-    {
+    for (path, states) in connection.launch(target, workspace, breakpoints).await? {
         emit(events, id, DebugUpdate::Breakpoints(path, states)).await;
     }
     emit(events, id, DebugUpdate::Running).await;
@@ -538,6 +580,21 @@ async fn session(
                     }
                     emit(events, id, DebugUpdate::Paused(state.clone())).await;
                     paused = Some(state);
+                }
+                Some("breakpoint") if event["body"]["reason"] == "changed" => {
+                    let breakpoint = &event["body"]["breakpoint"];
+                    if let Some((file, line)) = breakpoint["id"]
+                        .as_i64()
+                        .and_then(|id| connection.breakpoint_ids.get(&id))
+                        && let Some(verified) = breakpoint["verified"].as_bool()
+                    {
+                        emit(
+                            events,
+                            id,
+                            DebugUpdate::BreakpointChanged(file.clone(), *line, verified),
+                        )
+                        .await;
+                    }
                 }
                 Some("exited") => exit = event["body"]["exitCode"].as_i64(),
                 Some("terminated") => return Ok(exit),
@@ -700,6 +757,46 @@ mod tests {
         assert_debug_sequence(root, source.clone(), source, DebugAdapter::Klang, 4).await
     }
 
+    #[tokio::test]
+    #[ignore = "requires .NET 10 and NetCoreDbg"]
+    async fn live_dotnet_assembly_debugger_reads_managed_locals() -> Result<()> {
+        use crate::dotnet_project::{self, Configuration};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let project = root.join("Managed Probe.csproj");
+        let source = root.join("Program.cs");
+        std::fs::write(
+            &project,
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup></Project>"#,
+        )?;
+        std::fs::write(
+            &source,
+            "using System;\nclass Probe {\n    public static void Main() {\n        int probe_value = 7;\n        int result = probe_value + 1;\n        Console.WriteLine(result);\n    }\n}\n",
+        )?;
+        let model =
+            dotnet_project::discover(&root, None, Some(&source), Configuration::Debug).await?;
+        ensure!(model.warnings.is_empty(), "{:?}", model.warnings);
+        let target = model
+            .targets
+            .first()
+            .context("Missing evaluated C# startup project")?;
+        let args = dotnet_project::build_arguments(
+            &target.project,
+            target.configuration,
+            Some(&target.framework),
+        );
+        dotnet_project::dotnet_output(&root, &args).await?;
+        assert_debug_sequence(
+            root,
+            target.assembly.clone(),
+            source,
+            DebugAdapter::NetCoreDbg,
+            5,
+        )
+        .await
+    }
+
     async fn assert_debug_sequence(
         root: PathBuf,
         program: PathBuf,
@@ -711,8 +808,7 @@ mod tests {
         let debug = start(
             Uuid::new_v4(),
             root,
-            program,
-            adapter,
+            DebugTarget::new(program, adapter),
             BTreeMap::from([(source.clone(), vec![line])]),
             events,
         );
@@ -722,6 +818,9 @@ mod tests {
                 match next_debug_update(&receiver).await? {
                     DebugUpdate::Breakpoints(path, states) => {
                         verified |= path == source && states == vec![(line, true)];
+                    }
+                    DebugUpdate::BreakpointChanged(path, resolved_line, resolved) => {
+                        verified |= path == source && resolved_line == line && resolved;
                     }
                     DebugUpdate::Paused(paused) => {
                         ensure!(verified);
@@ -768,7 +867,14 @@ mod tests {
             ensure!(debug.send(DebugAction::Continue));
             loop {
                 if let DebugUpdate::Finished(result) = next_debug_update(&receiver).await? {
-                    ensure!(result == Ok(Some(0)));
+                    let expected = if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                        && adapter == DebugAdapter::NetCoreDbg
+                    {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                    ensure!(result == Ok(expected));
                     return Ok::<(), anyhow::Error>(());
                 }
             }

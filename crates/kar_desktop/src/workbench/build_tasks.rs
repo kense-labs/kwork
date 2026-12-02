@@ -45,10 +45,16 @@ pub(crate) struct BuildDiagnostic {
 
 pub(super) fn workspace_relative(workspace: &Path, file: &str) -> Option<PathBuf> {
     let file = Path::new(file);
-    let path = if file.is_absolute() {
-        file.strip_prefix(workspace).ok()?
-    } else {
+    let canonical_file;
+    let canonical_workspace;
+    let path = if !file.is_absolute() {
         file
+    } else if let Ok(relative) = file.strip_prefix(workspace) {
+        relative
+    } else {
+        canonical_file = file.canonicalize().ok()?;
+        canonical_workspace = workspace.canonicalize().ok()?;
+        canonical_file.strip_prefix(&canonical_workspace).ok()?
     };
     (!path.as_os_str().is_empty()
         && path
@@ -89,28 +95,33 @@ fn compiler_diagnostic(workspace: &Path, message: &Value) -> Option<BuildDiagnos
 pub(super) enum ProjectSystem {
     Cargo,
     Cmake,
+    Dotnet,
 }
 
 impl ProjectSystem {
-    pub(super) fn manifest(self) -> &'static str {
+    pub(super) fn manifest(self) -> Option<&'static str> {
         match self {
-            Self::Cargo => "Cargo.toml",
-            Self::Cmake => "CMakeLists.txt",
+            Self::Cargo => Some("Cargo.toml"),
+            Self::Cmake => Some("CMakeLists.txt"),
+            Self::Dotnet => None,
         }
     }
 
     pub(super) fn detect(root: &Path, active: Option<&Path>) -> Option<Self> {
-        let cargo = root.join(Self::Cargo.manifest()).is_file();
-        let cmake = root.join(Self::Cmake.manifest()).is_file();
-        match (
-            cargo,
-            cmake,
-            active.and_then(crate::ide_language::Language::for_path),
-        ) {
-            (_, true, Some(crate::ide_language::Language::Cpp)) | (false, true, _) => {
-                Some(Self::Cmake)
-            }
+        use crate::ide_language::Language;
+        let cargo = root.join("Cargo.toml").is_file();
+        let cmake = root.join("CMakeLists.txt").is_file();
+        if active.is_some_and(|file| {
+            Language::for_path(file) == Some(Language::Csharp)
+                || crate::dotnet_project::is_solution(file)
+                || crate::dotnet_project::is_project(file)
+        }) {
+            return Some(Self::Dotnet);
+        }
+        match (cargo, cmake, active.and_then(Language::for_path)) {
+            (_, true, Some(Language::Cpp)) | (false, true, _) => Some(Self::Cmake),
             (true, _, _) => Some(Self::Cargo),
+            _ if crate::dotnet_project::has_manifest(root) => Some(Self::Dotnet),
             _ => None,
         }
     }
@@ -120,6 +131,7 @@ impl ProjectSystem {
 pub(super) enum BuildOutput {
     Cargo,
     CompilerText,
+    Dotnet,
 }
 
 pub(crate) struct BuildTaskDiagnostics {
@@ -167,10 +179,52 @@ fn text_diagnostic(workspace: &Path, line: &str) -> Option<BuildDiagnostic> {
     })
 }
 
+fn msbuild_diagnostic(workspace: &Path, output: &str) -> Option<BuildDiagnostic> {
+    let output = output.trim();
+    let (message, project) = output
+        .strip_suffix(']')
+        .and_then(|line| line.rsplit_once(" ["))
+        .filter(|(_, project)| crate::dotnet_project::is_project(Path::new(project)))
+        .map_or((output, None), |(line, project)| (line, Some(project)));
+    let (place, level, message) = ["): error ", "): warning "]
+        .into_iter()
+        .find_map(|marker| {
+            message
+                .split_once(marker)
+                .map(|(place, text)| (place, marker, text))
+        })?;
+    let (filename, coordinates) = place.rsplit_once('(')?;
+    let mut coordinates = coordinates.split(',');
+    let line = coordinates.next()?.parse::<usize>().ok()?.checked_sub(1)?;
+    let column = coordinates
+        .next()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(1)
+        .saturating_sub(1);
+    let file = Path::new(filename);
+    let absolute = if file.is_absolute() {
+        file.to_owned()
+    } else if let Some(parent) = project.and_then(|path| Path::new(path).parent()) {
+        workspace.join(parent).join(file)
+    } else {
+        workspace.join(file)
+    };
+    Some(BuildDiagnostic {
+        message: message.to_owned(),
+        is_warning: level == "): warning ",
+        location: SourceLocation {
+            path: workspace_relative(workspace, absolute.to_str()?)?,
+            line,
+            column,
+            utf16_column: true,
+        },
+    })
+}
+
 impl KarWorkbench {
     pub(super) fn start_cargo_task(&mut self, task: CargoTask, cx: &mut Context<Self>) {
         let root = self.effective_workspace_dir();
-        if !self.can_start_build_task(&root, Some(ProjectSystem::Cargo.manifest()), cx) {
+        if !self.can_start_build_task(&root, ProjectSystem::Cargo.manifest(), cx) {
             return;
         }
         let command = task.command();
@@ -269,8 +323,17 @@ impl KarWorkbench {
             .iter()
             .find(|run| run.id == id)
             .map(|run| run.cwd.as_path());
-        if matches!(diagnostics.output, BuildOutput::CompilerText) {
-            diagnostics.add(workspace.and_then(|root| text_diagnostic(root, &chunk)));
+        let parser = match diagnostics.output {
+            BuildOutput::Cargo => None,
+            BuildOutput::CompilerText => {
+                Some(text_diagnostic as fn(&Path, &str) -> Option<BuildDiagnostic>)
+            }
+            BuildOutput::Dotnet => {
+                Some(msbuild_diagnostic as fn(&Path, &str) -> Option<BuildDiagnostic>)
+            }
+        };
+        if let Some(parse) = parser {
+            diagnostics.add(workspace.and_then(|root| parse(root, &chunk)));
             return chunk;
         }
         let Ok(event) = serde_json::from_str::<Value>(&chunk) else {
@@ -320,5 +383,24 @@ mod tests {
         assert_eq!(diagnostic.message, "unknown name");
         assert!(!diagnostic.is_warning);
         assert!(workspace_relative(root, "../sibling.rs").is_none());
+    }
+    #[test]
+    fn msbuild_error_uses_the_project_directory_and_source_coordinates() {
+        let root = Path::new("/repo");
+        let item = msbuild_diagnostic(
+            root,
+            "Source (copy).cs(6,8): error CS0103: Unknown name [/repo/App With Spaces/App.csproj]",
+        )
+        .unwrap();
+        assert_eq!(
+            item.location.path,
+            Path::new("App With Spaces/Source (copy).cs")
+        );
+        assert_eq!((item.location.line, item.location.column), (5, 7));
+        assert!(item.location.utf16_column);
+        assert_eq!(item.message, "CS0103: Unknown name");
+        assert!(
+            msbuild_diagnostic(root, "/outside/Bad.cs(1,1): warning CS0001: skipped").is_none()
+        );
     }
 }

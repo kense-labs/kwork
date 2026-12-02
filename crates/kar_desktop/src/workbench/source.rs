@@ -194,7 +194,10 @@ impl KarWorkbench {
         let text = editor_text(&preview.content);
         let editor = cx.new(|cx| {
             let language = match preview.language.as_str() {
-                "C#" => "csharp".to_owned(),
+                "C#" => {
+                    super::language::register_csharp_grammar();
+                    "csharp".to_owned()
+                }
                 "C++" => "cpp".to_owned(),
                 "K" => {
                     super::klang::register_grammar();

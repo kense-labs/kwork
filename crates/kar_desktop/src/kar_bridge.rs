@@ -324,11 +324,16 @@ pub enum KarCommand {
     RunBuildCommand { id: Uuid, cwd: PathBuf, command: String, program: PathBuf, args: Vec<std::ffi::OsString> },
     LoadCargoTargets { workspace: PathBuf },
     ConfigureCmake { workspace: PathBuf },
+    LoadDotnetProjects {
+        workspace: PathBuf,
+        requested: Option<PathBuf>,
+        active_source: Option<PathBuf>,
+        configuration: crate::dotnet_project::Configuration,
+    },
     StartDebugger {
         id: Uuid,
         workspace: PathBuf,
-        program: PathBuf,
-        adapter: crate::debugger::DebugAdapter,
+        target: crate::debugger::DebugTarget,
         breakpoints: std::collections::BTreeMap<PathBuf, Vec<u32>>,
     },
     /// Stop a running workspace shell command in the integrated Right-Dock Terminal.
@@ -677,6 +682,10 @@ pub enum KarBridgeEvent {
         result: Result<Option<WorkspaceFilePreview>, String>,
     },
     Language(crate::ide_language::LanguageEvent),
+    DotnetProjectsLoaded {
+        workspace: PathBuf,
+        result: Result<crate::dotnet_project::DotnetInventory, String>,
+    },
     CmakeConfigured {
         workspace: PathBuf,
         result: Result<Vec<crate::cmake_project::CmakeTarget>, String>,
@@ -5566,7 +5575,12 @@ async fn worker_loop(
                 tokio::spawn(async move {
                     use tokio::io::{AsyncBufReadExt, BufReader};
                     let mut child_cmd = if let Some((program, args)) = invocation {
+                        let is_dotnet = program == std::path::Path::new("dotnet");
                         let mut process = tokio::process::Command::new(program);
+                        if is_dotnet {
+                            crate::dotnet_project::configure_app_host(&mut process);
+                            process.env("DOTNET_NOLOGO", "1").env("DOTNET_CLI_UI_LANGUAGE", "en-US");
+                        }
                         process.args(args);
                         process
                     } else {
@@ -5839,6 +5853,15 @@ async fn worker_loop(
             KarCommand::StartLanguageServer { workspace, language } => {
                 crate::ide_language::start(workspace, language, state.evt_tx.clone());
             }
+            KarCommand::LoadDotnetProjects { workspace, requested, active_source, configuration } => {
+                let events = state.evt_tx.clone();
+                tokio::spawn(async move {
+                    let result = crate::dotnet_project::discover(
+                        &workspace, requested.as_deref(), active_source.as_deref(), configuration,
+                    ).await.map_err(|error| format!("{error:#}"));
+                    let _ = events.send(KarBridgeEvent::DotnetProjectsLoaded { workspace, result }).await;
+                });
+            }
             KarCommand::ConfigureCmake { workspace } => {
                 let events = state.evt_tx.clone();
                 tokio::spawn(async move {
@@ -5855,8 +5878,8 @@ async fn worker_loop(
                     let _ = events.send(KarBridgeEvent::CargoTargetsLoaded { workspace, result }).await;
                 });
             }
-            KarCommand::StartDebugger { id, workspace, program, adapter, breakpoints } => {
-                let control = crate::debugger::start(id, workspace, program, adapter, breakpoints, state.evt_tx.clone());
+            KarCommand::StartDebugger { id, workspace, target, breakpoints } => {
+                let control = crate::debugger::start(id, workspace, target, breakpoints, state.evt_tx.clone());
                 state.emit(KarBridgeEvent::DebuggerConnected { id, control });
             }
             KarCommand::ProbeWorkspaceInventory {

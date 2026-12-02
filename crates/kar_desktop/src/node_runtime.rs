@@ -62,6 +62,8 @@ pub(crate) fn extra_user_bin_dirs(home: &Path) -> Vec<PathBuf> {
     let mut out = vec![
         home.join(".local/bin"),
         home.join(".cargo/bin"),
+        home.join(".dotnet"),
+        home.join(".dotnet/tools"),
         home.join(".bun/bin"),
         home.join(".opencode/bin"),
         home.join(".kimi-code/bin"),

@@ -1,5 +1,7 @@
 //! Project launch targets and local debugging in the workbench drawer.
 
+mod dotnet;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
@@ -12,6 +14,8 @@ use kui::primitives::pro_icons::{ProIcon, pro_icon};
 use serde_json::Value;
 use uuid::Uuid;
 
+use self::dotnet::DotnetSettings;
+
 use super::{
     KarWorkbench, MainStageView, SourceLocation,
     build_tasks::{BuildOutput, CargoTask, ProjectSystem, workspace_relative},
@@ -21,8 +25,10 @@ use crate::{
     cargo_project::{CargoTarget, preferred_target as preferred_cargo_target},
     cmake_project::{self, CmakeTarget},
     debugger::{
-        DebugAction, DebugAdapter, DebugControl, DebugFrame, DebugPause, DebugUpdate, DebugVariable,
+        DebugAction, DebugAdapter, DebugControl, DebugFrame, DebugPause, DebugTarget, DebugUpdate,
+        DebugVariable,
     },
+    dotnet_project::{DotnetInventory, DotnetTarget},
     kar_bridge::KarCommand,
     ui_motion::{Tactile, icon_button_sm, soft_button_sm},
     ui_primitives::{FS_META, FS_UI, StudioPalette, mono_font},
@@ -40,6 +46,7 @@ enum Launch {
 enum LaunchTarget {
     Cargo(CargoTarget),
     Cmake(CmakeTarget),
+    Dotnet(DotnetTarget),
 }
 
 impl LaunchTarget {
@@ -47,6 +54,15 @@ impl LaunchTarget {
         match self {
             Self::Cargo(target) => target.label(),
             Self::Cmake(target) => target.name.clone(),
+            Self::Dotnet(target) => format!(
+                "{} · {}",
+                target
+                    .project
+                    .file_stem()
+                    .unwrap_or(target.project.as_os_str())
+                    .to_string_lossy(),
+                target.framework,
+            ),
         }
     }
 
@@ -54,6 +70,7 @@ impl LaunchTarget {
         match self {
             Self::Cargo(_) => ProjectSystem::Cargo,
             Self::Cmake(_) => ProjectSystem::Cmake,
+            Self::Dotnet(_) => ProjectSystem::Dotnet,
         }
     }
 
@@ -63,6 +80,9 @@ impl LaunchTarget {
                 a.package_id == b.package_id && a.name == b.name && a.example == b.example
             }
             (Self::Cmake(a), Self::Cmake(b)) => a.name == b.name,
+            (Self::Dotnet(a), Self::Dotnet(b)) => {
+                a.project == b.project && a.framework == b.framework
+            }
             _ => false,
         }
     }
@@ -71,7 +91,7 @@ impl LaunchTarget {
 enum AfterBuild {
     Debug {
         cargo: Option<CargoTarget>,
-        program: Option<PathBuf>,
+        program: Option<DebugTarget>,
     },
     Run(PathBuf),
     Test(PathBuf),
@@ -101,6 +121,9 @@ pub(super) struct DebugWorkbench {
     inventory: Option<ProjectKey>,
     loading: BTreeSet<ProjectKey>,
     targets: Vec<LaunchTarget>,
+    dotnet: Option<DotnetInventory>,
+    dotnet_settings: BTreeMap<PathBuf, DotnetSettings>,
+    show_dotnet_projects: bool,
     selected: BTreeMap<ProjectKey, LaunchTarget>,
     next: Option<Launch>,
     execution: Option<Execution>,
@@ -159,6 +182,7 @@ impl KarWorkbench {
         match self.workspace_project_system() {
             Some(ProjectSystem::Cargo) => self.start_cargo_task(CargoTask::Build, cx),
             Some(ProjectSystem::Cmake) => self.build_cmake(false, cx),
+            Some(ProjectSystem::Dotnet) => self.build_dotnet(false, cx),
             None => self.missing_build_manifest(cx),
         }
     }
@@ -181,8 +205,8 @@ impl KarWorkbench {
     fn missing_build_manifest(&mut self, cx: &mut Context<Self>) {
         self.notify_warning(
             self.ui_locale.pick(
-                "打开 Cargo、CMake 或 K 语言项目。",
-                "Open a Cargo, CMake or K project.",
+                "打开 Cargo、CMake、.NET 或 K 语言项目。",
+                "Open a Cargo, CMake, .NET or K project.",
             ),
             cx,
         );
@@ -195,13 +219,16 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) {
         let root = self.effective_workspace_dir();
-        if !root.join(system.manifest()).is_file() {
+        if system
+            .manifest()
+            .is_some_and(|manifest| !root.join(manifest).is_file())
+        {
             self.missing_build_manifest(cx);
             return;
         }
         if self.debugger.execution.is_some()
             || (system == ProjectSystem::Cmake
-                && !self.can_start_build_task(&root, Some(system.manifest()), cx))
+                && !self.can_start_build_task(&root, system.manifest(), cx))
         {
             return;
         }
@@ -215,6 +242,21 @@ impl KarWorkbench {
             self.bridge.send(match system {
                 ProjectSystem::Cargo => KarCommand::LoadCargoTargets { workspace: root },
                 ProjectSystem::Cmake => KarCommand::ConfigureCmake { workspace: root },
+                ProjectSystem::Dotnet => {
+                    let active_source = self.active_source_path().map(|path| root.join(path));
+                    let settings = self
+                        .debugger
+                        .dotnet_settings
+                        .entry(root.clone())
+                        .or_default();
+                    self.debugger.dotnet = None;
+                    KarCommand::LoadDotnetProjects {
+                        workspace: root,
+                        requested: settings.scope.clone(),
+                        active_source,
+                        configuration: settings.configuration,
+                    }
+                }
             });
         }
     }
@@ -294,6 +336,9 @@ impl KarWorkbench {
         self.debugger.targets = targets;
         let loc = self.ui_locale;
         match intent {
+            Some(intent @ (Launch::Build | Launch::Test)) if key.1 == ProjectSystem::Dotnet => {
+                self.dotnet_scope_task(intent, cx);
+            }
             Some(intent @ (Launch::Build | Launch::Test)) => {
                 self.start_cmake_task(None, intent, cx);
             }
@@ -322,13 +367,14 @@ impl KarWorkbench {
         match target {
             LaunchTarget::Cargo(target) => self.launch_cargo_target(target, intent, cx),
             LaunchTarget::Cmake(target) => self.start_cmake_task(Some(target), intent, cx),
+            LaunchTarget::Dotnet(target) => self.launch_dotnet_target(target, intent, cx),
         }
     }
 
     fn launch_cargo_target(&mut self, target: CargoTarget, intent: Launch, cx: &mut Context<Self>) {
         let root = self.effective_workspace_dir();
         if self.debugger.execution.is_some()
-            || !self.can_start_build_task(&root, Some(ProjectSystem::Cargo.manifest()), cx)
+            || !self.can_start_build_task(&root, ProjectSystem::Cargo.manifest(), cx)
         {
             return;
         }
@@ -371,7 +417,7 @@ impl KarWorkbench {
     ) {
         let root = self.effective_workspace_dir();
         if self.debugger.execution.is_some()
-            || !self.can_start_build_task(&root, Some(ProjectSystem::Cmake.manifest()), cx)
+            || !self.can_start_build_task(&root, ProjectSystem::Cmake.manifest(), cx)
         {
             return;
         }
@@ -386,7 +432,7 @@ impl KarWorkbench {
             (Launch::Run, Some(target)) => Some(AfterBuild::Run(target.program)),
             (Launch::Debug, Some(target)) => Some(AfterBuild::Debug {
                 cargo: None,
-                program: Some(target.program),
+                program: Some(DebugTarget::new(target.program, DebugAdapter::Lldb)),
             }),
             (Launch::Test, None) => Some(AfterBuild::Test(build)),
             (Launch::Build, None) => None,
@@ -461,7 +507,7 @@ impl KarWorkbench {
                 .is_some_and(|kinds| kinds.iter().any(|item| item == kind))
             && let Some(path) = artifact["executable"].as_str()
         {
-            *program = Some(path.into());
+            *program = Some(DebugTarget::new(path.into(), DebugAdapter::Lldb));
         }
     }
 
@@ -529,7 +575,7 @@ impl KarWorkbench {
                     program: Some(program),
                     ..
                 } => {
-                    self.start_debug_adapter(id, workspace, program, DebugAdapter::Lldb);
+                    self.start_debug_adapter(id, workspace, program);
                 }
                 AfterBuild::Debug { program: None, .. } => {
                     self.debugger.message = Some(
@@ -560,17 +606,15 @@ impl KarWorkbench {
         self.debugger.inventory = None;
         self.debugger.targets.clear();
         self.debugger.next = None;
-        self.start_debug_adapter(Uuid::new_v4(), root, program, DebugAdapter::Klang);
+        self.start_debug_adapter(
+            Uuid::new_v4(),
+            root,
+            DebugTarget::new(program, DebugAdapter::Klang),
+        );
         self.open_debugger(cx);
     }
 
-    fn start_debug_adapter(
-        &mut self,
-        id: Uuid,
-        workspace: PathBuf,
-        program: PathBuf,
-        adapter: DebugAdapter,
-    ) {
+    fn start_debug_adapter(&mut self, id: Uuid, workspace: PathBuf, target: DebugTarget) {
         let breakpoints = self
             .debugger
             .breakpoints
@@ -588,8 +632,7 @@ impl KarWorkbench {
         self.bridge.send(KarCommand::StartDebugger {
             id,
             workspace,
-            program,
-            adapter,
+            target,
             breakpoints,
         });
     }
@@ -703,6 +746,20 @@ impl KarWorkbench {
                     self.debugger
                         .verified
                         .insert(key.clone(), states.into_iter().collect());
+                    self.paint_breakpoints(&key, cx);
+                }
+            }
+            DebugUpdate::BreakpointChanged(path, line, verified) => {
+                if let Some(file) = path
+                    .to_str()
+                    .and_then(|file| workspace_relative(&root, file))
+                {
+                    let key = (root.clone(), file);
+                    self.debugger
+                        .verified
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(line, verified);
                     self.paint_breakpoints(&key, cx);
                 }
             }
@@ -876,6 +933,9 @@ impl KarWorkbench {
                 loc.pick("已暂停", "Paused")
             }
             Some(Execution::Adapter { .. }) => loc.pick("正在启动调试器…", "Starting debugger…"),
+            None if loading && system == Some(ProjectSystem::Dotnet) => {
+                loc.pick("正在读取 .NET 解决方案…", "Loading .NET solution…")
+            }
             None if loading && system == Some(ProjectSystem::Cmake) => {
                 loc.pick("正在配置 CMake 项目…", "Configuring the CMake project…")
             }
@@ -1042,6 +1102,9 @@ impl KarWorkbench {
             .when_some(self.debugger.message.clone(), |content, message| {
                 content.child(div().text_color(s.text).child(message))
             });
+        if idle && !loading && project.is_some_and(|(_, system)| *system == ProjectSystem::Dotnet) {
+            content = content.children(self.render_dotnet_projects(&workspace, s, cx));
+        }
         if idle && project.is_some() && !loading {
             for (index, target) in self.debugger.targets.iter().enumerate() {
                 let target = target.clone();
@@ -1211,10 +1274,12 @@ impl KarWorkbench {
 
 fn debugger_location(workspace: &Path, frame: &DebugFrame) -> Option<SourceLocation> {
     let path = workspace_relative(workspace, frame.path()?.to_str()?)?;
+    let utf16_column = crate::ide_language::Language::for_path(&path)
+        == Some(crate::ide_language::Language::Csharp);
     Some(SourceLocation {
         path,
         line: frame.line.checked_sub(1)? as usize,
         column: frame.column.saturating_sub(1) as usize,
-        utf16_column: false,
+        utf16_column,
     })
 }

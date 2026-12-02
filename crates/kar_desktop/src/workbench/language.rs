@@ -27,6 +27,25 @@ use crate::{
     kar_bridge::KarCommand,
 };
 
+pub(super) fn register_csharp_grammar() {
+    use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
+
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        LanguageRegistry::singleton().register(
+            "csharp",
+            &GrammarConfig::new(
+                "csharp",
+                tree_sitter_c_sharp::LANGUAGE.into(),
+                Vec::new(),
+                tree_sitter_c_sharp::HIGHLIGHTS_QUERY,
+                "",
+                "",
+            ),
+        );
+    });
+}
+
 pub(super) enum LanguageState {
     Starting,
     Ready(LanguageClient),
@@ -184,6 +203,7 @@ impl KarWorkbench {
                 match language {
                     Language::Rust => loc.pick("停止 Rust 语言服务", "Stop Rust language server"),
                     Language::Cpp => loc.pick("停止 C/C++ 语言服务", "Stop C/C++ language server"),
+                    Language::Csharp => loc.pick("停止 C# 语言服务", "Stop the C# language server"),
                     Language::K => loc.pick("停止 K 语言服务", "Stop K language server"),
                 },
                 false,
@@ -197,6 +217,10 @@ impl KarWorkbench {
                     Language::Cpp => loc.pick(
                         "为此工作区启用 C/C++ 语言服务",
                         "Enable C/C++ language features for this workspace",
+                    ),
+                    Language::Csharp => loc.pick(
+                        "为此工作区启用 C# 语言服务",
+                        "Enable C# language features for this workspace",
                     ),
                     Language::K => loc.pick(
                         "为此工作区启用 K 语言服务",

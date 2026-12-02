@@ -56,8 +56,13 @@ impl KarWorkbench {
     pub(super) fn prefers_klang_project(&self) -> bool {
         let root = self.effective_workspace_dir();
         self.active_k_source().is_some()
-            || (!root.join("Cargo.toml").is_file()
+            || (!self.active_source_path().is_some_and(|p| {
+                Language::for_path(&p).is_some()
+                    || crate::dotnet_project::is_project(&p)
+                    || crate::dotnet_project::is_solution(&p)
+            }) && !root.join("Cargo.toml").is_file()
                 && !root.join("CMakeLists.txt").is_file()
+                && !crate::dotnet_project::has_manifest(&root)
                 && self.k_entry(&root).is_some())
     }
 

@@ -14,6 +14,7 @@ mod cmake_project;
 pub mod client_store;
 pub mod coedit;
 mod debugger;
+mod dotnet_project;
 mod engine;
 pub mod hardware;
 pub mod forge_devices_voice;

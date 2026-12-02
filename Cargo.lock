@@ -6846,6 +6846,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "tree-sitter-c-sharp",
  "tree-sitter-klang",
  "unicode-bidi",
  "unicode-script",

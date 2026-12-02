@@ -3803,6 +3803,11 @@ impl KarWorkbench {
             "cmake_build" => self.build_cmake(false, cx),
             "build_project" => self.build_selected_workspace(cx),
             "cmake_test" => self.build_cmake(true, cx),
+            "dotnet_projects" => self.open_dotnet_projects(cx),
+            "dotnet_build" => self.build_dotnet(false, cx),
+            "dotnet_test" => self.build_dotnet(true, cx),
+            "dotnet_run" => self.run_dotnet_project(cx),
+            "csharp_language" => self.toggle_language(crate::ide_language::Language::Csharp, cx),
             "cmake_run" => self.run_cmake_target(cx),
             "debug_start" => self.debug_or_continue(cx),
             "rust_language" => self.toggle_language(crate::ide_language::Language::Rust, cx),
@@ -4844,6 +4849,9 @@ impl KarWorkbench {
                 self.source_saved(workspace, rel_path, text, result, cx);
             }
             KarBridgeEvent::Language(event) => self.on_language(event, cx),
+            KarBridgeEvent::DotnetProjectsLoaded { workspace, result } => {
+                self.dotnet_projects_loaded(workspace, result, cx);
+            }
             KarBridgeEvent::CmakeConfigured { workspace, result } => {
                 self.cmake_configured(workspace, result, cx);
             }
@@ -10599,6 +10607,51 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: "",
         icon: ProIcon::Play,
         keywords: "cmake run cpp c++ launch 运行 启动",
+    },
+    PaletteItem {
+        id: "dotnet_projects",
+        label: "打开 .NET 解决方案与项目",
+        label_en: "Open .NET solutions and projects",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::List,
+        keywords: "dotnet csharp csproj sln slnx projects 解决方案 项目",
+    },
+    PaletteItem {
+        id: "dotnet_build",
+        label: "构建 .NET 解决方案或项目",
+        label_en: "Build .NET solution or project",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Bolt,
+        keywords: "dotnet csharp msbuild compile 构建 编译",
+    },
+    PaletteItem {
+        id: "dotnet_test",
+        label: "测试 .NET 解决方案或项目",
+        label_en: "Test .NET solution or project",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Check,
+        keywords: "dotnet csharp mstest xunit nunit 测试",
+    },
+    PaletteItem {
+        id: "dotnet_run",
+        label: "运行 .NET 启动项目",
+        label_en: "Run .NET startup project",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Play,
+        keywords: "dotnet csharp run launch 运行 启动",
+    },
+    PaletteItem {
+        id: "csharp_language",
+        label: "切换 C# 语言服务",
+        label_en: "Toggle the C# language server",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Code,
+        keywords: "csharp roslyn lsp completion diagnostics 补全 诊断 代码跳转",
     },
     PaletteItem {
         id: "build_project",

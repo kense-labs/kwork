@@ -28,6 +28,7 @@ use crate::{
 pub enum Language {
     Rust,
     Cpp,
+    Csharp,
     K,
 }
 
@@ -35,6 +36,7 @@ impl Language {
     pub(crate) fn for_path(path: &Path) -> Option<Self> {
         match path.extension()?.to_str()? {
             "rs" => Some(Self::Rust),
+            "cs" | "CS" => Some(Self::Csharp),
             "k" | "K" => Some(Self::K),
             "c" | "h" | "cc" | "cpp" | "cxx" | "C" | "hh" | "hpp" | "hxx" | "H" | "inl" | "ixx"
             | "cppm" => Some(Self::Cpp),
@@ -47,6 +49,7 @@ impl Language {
             Self::Rust => "rust",
             Self::Cpp if uri.path().ends_with(".c") => "c",
             Self::Cpp => "cpp",
+            Self::Csharp => "csharp",
             Self::K => "klang",
         }
     }
@@ -55,6 +58,7 @@ impl Language {
         match self {
             Self::Rust => "rust-analyzer",
             Self::Cpp => "clangd",
+            Self::Csharp => "roslyn-language-server",
             Self::K => "k",
         }
     }
@@ -63,6 +67,9 @@ impl Language {
         match self {
             Self::Rust => "Install it with rustup component add rust-analyzer rust-src",
             Self::Cpp => "Install clangd through LLVM or the macOS Command Line Tools",
+            Self::Csharp => {
+                "Install the .NET 10 runtime and the official roslyn-language-server .NET tool"
+            }
             Self::K => "Install the Kense Labs K toolchain and make k available on PATH",
         }
     }
@@ -81,6 +88,17 @@ impl Language {
                 flag.push(build);
                 command.arg(flag);
             }
+        }
+        if self == Self::Csharp {
+            command.args([
+                "--stdio",
+                "--autoLoadProjects",
+                "--telemetryLevel",
+                "off",
+                "--logLevel",
+                "Error",
+            ]);
+            crate::dotnet_project::configure_app_host(&mut command);
         }
         if self == Self::K {
             command.arg("lsp");
@@ -141,6 +159,14 @@ enum CommandToServer {
 struct Document {
     text: Arc<str>,
     version: i32,
+    diagnostics_dirty: bool,
+}
+
+struct DiagnosticRequest {
+    uri: Url,
+    version: i32,
+    text: Arc<str>,
+    deadline: Instant,
 }
 
 impl LanguageClient {
@@ -275,26 +301,29 @@ async fn run(
             "initializationOptions": initialization_options,
             "capabilities": {
                 "general": {"positionEncodings": ["utf-16"]},
-                "workspace": {"workspaceFolders": true, "configuration": true},
+                "workspace": {"workspaceFolders": true, "configuration": true, "diagnostics": {"refreshSupport": true}},
                 "textDocument": {
                     "completion": {"completionItem": {"snippetSupport": false}},
                     "definition": {"linkSupport": true},
                     "hover": {"contentFormat": ["markdown", "plaintext"]},
-                    "publishDiagnostics": {"versionSupport": true}
+                    "publishDiagnostics": {"versionSupport": true},
+                    "diagnostic": {"dynamicRegistration": false}
                 }
             }
         }))).await?;
-        time::timeout(Duration::from_secs(20), async {
+        let initialized = time::timeout(Duration::from_secs(20), async {
             loop {
                 let message = messages.recv().await.context("Language server exited during startup")??;
                 if message["id"] == 0 && message.get("method").is_none() {
-                    return into_response(message).map(drop);
+                    return into_response(message);
                 }
                 if let Some(reply) = server_request(&message, &folder) {
                     write_message(&mut writer, &reply).await?;
                 }
             }
         }).await.context("Timed out starting language server")??;
+        let diagnostics = initialized["capabilities"]["diagnosticProvider"].as_object();
+        let diagnostic_identifier = diagnostics.and_then(|provider| provider.get("identifier")).and_then(Value::as_str);
         write_message(&mut writer, &notification("initialized", json!({}))).await?;
 
         let (sender, commands) = async_channel::bounded(32);
@@ -304,8 +333,10 @@ async fn run(
 
         let mut documents = HashMap::<Url, Document>::new();
         let mut pending = HashMap::new();
+        let mut diagnostic_requests = HashMap::<u64, DiagnosticRequest>::new();
         let mut next_id = 1;
-        let mut timer = time::interval(Duration::from_secs(1));
+        let mut timer = time::interval(if diagnostics.is_some() { Duration::from_millis(300) } else { Duration::from_secs(1) });
+        timer.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 command = commands.recv() => {
@@ -341,6 +372,27 @@ async fn run(
                     let message = message.context("Language server exited")??;
                     if let Some(reply) = server_request(&message, &folder) {
                         write_message(&mut writer, &reply).await?;
+                        if message["method"] == "workspace/diagnostic/refresh" {
+                            for doc in documents.values_mut() {
+                                doc.diagnostics_dirty = true;
+                            }
+                        }
+                    } else if let Some(response_id) = message["id"].as_u64()
+                        && let Some(request) = diagnostic_requests.remove(&response_id)
+                    {
+                        if let Some(doc) = documents.get(&request.uri)
+                            && doc.version == request.version
+                            && Arc::ptr_eq(&doc.text, &request.text)
+                            && message["result"]["kind"] == "full"
+                            && let Ok(items) = serde_json::from_value(message["result"]["items"].clone())
+                            && let Ok(absolute) = request.uri.to_file_path()
+                            && let Ok(path) = absolute.strip_prefix(workspace)
+                        {
+                            let _ = events.send(KarBridgeEvent::Language(LanguageEvent::Diagnostics {
+                                workspace: workspace.to_owned(), path: path.to_owned(),
+                                text: request.text, items,
+                            })).await;
+                        }
                     } else if let Some(response_id) = message["id"].as_u64()
                         && let Some((reply, _)) = pending.remove(&response_id)
                     {
@@ -367,6 +419,26 @@ async fn run(
                 _ = timer.tick() => {
                     let now = Instant::now();
                     pending.retain(|_, (reply, deadline)| !reply.is_closed() && *deadline > now);
+                    diagnostic_requests.retain(|_, request| request.deadline > now);
+                    if diagnostics.is_some() {
+                        for (uri, doc) in &mut documents {
+                            if !doc.diagnostics_dirty || diagnostic_requests.values().any(|pending| &pending.uri == uri) {
+                                continue;
+                            }
+                            let id = next_id;
+                            next_id += 1;
+                            let mut params = json!({"textDocument": {"uri": uri.as_str()}});
+                            if let Some(identifier) = diagnostic_identifier {
+                                params["identifier"] = json!(identifier);
+                            }
+                            write_message(&mut writer, &request(id, "textDocument/diagnostic", params)).await?;
+                            doc.diagnostics_dirty = false;
+                            diagnostic_requests.insert(id, DiagnosticRequest {
+                                uri: uri.clone(), version: doc.version, text: doc.text.clone(),
+                                deadline: now + Duration::from_secs(10),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -398,12 +470,20 @@ async fn sync_document(
             )
             .await?;
             doc.text = text;
+            doc.diagnostics_dirty = true;
         }
     } else {
         write_message(writer, &notification("textDocument/didOpen", json!({
             "textDocument": {"uri": uri.as_str(), "languageId": language.language_id(&uri), "version": 1, "text": &*text}
         }))).await?;
-        documents.insert(uri, Document { text, version: 1 });
+        documents.insert(
+            uri,
+            Document {
+                text,
+                version: 1,
+                diagnostics_dirty: true,
+            },
+        );
     }
     Ok(())
 }
@@ -442,6 +522,7 @@ fn server_request(message: &Value, folder: &Value) -> Option<Value> {
         ),
         "workspace/workspaceFolders" => json!([folder]),
         "window/workDoneProgress/create"
+        | "workspace/diagnostic/refresh"
         | "client/registerCapability"
         | "client/unregisterCapability" => Value::Null,
         "workspace/applyEdit" => json!({"applied": false}),
@@ -548,6 +629,89 @@ mod tests {
             }
         })
         .await??;
+        client.stop();
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "requires .NET 10 and the official Roslyn language server"]
+    async fn live_dotnet_roslyn_resolves_project_reference_and_pulls_diagnostics() -> Result<()> {
+        use crate::dotnet_project;
+
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().canonicalize()?;
+        let app = workspace.join("App");
+        let library = workspace.join("Shared");
+        std::fs::create_dir(&app)?;
+        std::fs::create_dir(&library)?;
+        let program = app.join("Program.cs");
+        let helper = library.join("Helper.cs");
+        let source = "using Shared;\nclass Program {\n    static void Main() { int result = Helper.Answer(); }\n}\n";
+        std::fs::write(&program, source)?;
+        std::fs::write(
+            &helper,
+            "namespace Shared; public static class Helper { public static int Answer() => 42; }\n",
+        )?;
+        std::fs::write(
+            app.join("App.csproj"),
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup><ItemGroup><ProjectReference Include="../Shared/Shared.csproj" /></ItemGroup></Project>"#,
+        )?;
+        std::fs::write(
+            library.join("Shared.csproj"),
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"#,
+        )?;
+        std::fs::write(
+            workspace.join("Fixture.slnx"),
+            r#"<Solution><Project Path="App/App.csproj" /><Project Path="Shared/Shared.csproj" /></Solution>"#,
+        )?;
+        dotnet_project::dotnet_output(&workspace, &["restore".into(), "Fixture.slnx".into()])
+            .await?;
+        let uri = Url::from_file_path(program).expect("source URI");
+        let destination = Url::from_file_path(helper).expect("definition URI");
+        let (events, incoming) = async_channel::unbounded();
+        start(workspace, Language::Csharp, events);
+        let client = match time::timeout(Duration::from_secs(20), incoming.recv()).await?? {
+            KarBridgeEvent::Language(LanguageEvent::Ready { client, .. }) => client,
+            other => return Err(anyhow!("Unexpected startup event: {other:?}")),
+        };
+        let position = source.lines().nth(2).unwrap().find("Answer").unwrap();
+        time::timeout(Duration::from_secs(45), async {
+            loop {
+                let reply = client
+                    .request(
+                        uri.clone(),
+                        Arc::from(source),
+                        "textDocument/definition",
+                        json!({
+                            "textDocument": {"uri": uri.as_str()},
+                            "position": {"line": 2, "character": position},
+                        }),
+                    )
+                    .await?;
+                if reply.to_string().contains(destination.as_str()) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                time::sleep(Duration::from_millis(300)).await;
+            }
+        })
+        .await
+        .context("Roslyn did not resolve the project reference")??;
+        let changed = source.replace("Helper.Answer()", "MissingProbe");
+        client.sync(uri, changed.clone());
+        time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let KarBridgeEvent::Language(LanguageEvent::Diagnostics { text, items, .. }) =
+                    incoming.recv().await?
+                    && &*text == changed
+                    && items
+                        .iter()
+                        .any(|item| item.message.contains("MissingProbe"))
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await
+        .context("Roslyn did not publish pulled diagnostics for the changed document")??;
         client.stop();
         Ok(())
     }
