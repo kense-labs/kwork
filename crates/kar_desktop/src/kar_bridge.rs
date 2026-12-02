@@ -384,6 +384,10 @@ pub enum KarCommand {
         text: String,
     },
     StartLanguageServer { workspace: PathBuf, language: crate::ide_language::Language },
+    PreviewSourceRename {
+        request: crate::ide_refactor::RenameRequest,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<crate::ide_refactor::RenameFile>, String>>,
+    },
     /// Probe workspace Skills, Slash Commands, MCP Servers & Tools via `kar::inventory`.
     ProbeWorkspaceInventory {
         workspace: PathBuf,
@@ -5921,6 +5925,20 @@ async fn worker_loop(
             }
             KarCommand::StartLanguageServer { workspace, language } => {
                 crate::ide_language::start(workspace, language, state.evt_tx.clone());
+            }
+            KarCommand::PreviewSourceRename { request, mut reply } => {
+                let engine = state.project_engine(&request.workspace);
+                tokio::spawn(async move {
+                    let prepare = async {
+                        crate::ide_refactor::prepare_rename(&engine?, request).await
+                    };
+                    tokio::select! {
+                        _ = reply.closed() => {}
+                        result = prepare => {
+                            let _ = reply.send(result.map_err(|error| format!("{error:#}")));
+                        }
+                    }
+                });
             }
             KarCommand::LoadDotnetProjects { workspace, requested, active_source, configuration } => {
                 let events = state.evt_tx.clone();

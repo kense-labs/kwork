@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::Context as _;
 use gpui::*;
 use gpui_kit::component::input::{
     EditorState, GutterDecorationCollection, InputEvent, Position, RopeExt,
@@ -49,7 +50,7 @@ pub(super) struct WorkspaceCodeTabs {
     order: Vec<PathBuf>,
 }
 
-fn editor_text(text: &str) -> String {
+pub(crate) fn editor_text(text: &str) -> String {
     if uses_crlf(text) {
         text.replace("\r\n", "\n")
     } else {
@@ -125,8 +126,9 @@ impl KarWorkbench {
         let RightPaneSurface::CodeFile(path) = &self.right_surface else {
             return None;
         };
-        ((self.ide_active() || self.layout_mode != WorkspaceLayoutMode::ChatFocus) && self.source_editor(path).is_some())
-            .then(|| path.clone())
+        ((self.ide_active() || self.layout_mode != WorkspaceLayoutMode::ChatFocus)
+            && self.source_editor(path).is_some())
+        .then(|| path.clone())
     }
 
     pub(super) fn source_workspace_has_unsaved_files(&self, workspace: &Path) -> bool {
@@ -135,12 +137,87 @@ impl KarWorkbench {
             .any(|((root, _), doc)| root == workspace && (doc.dirty || doc.saving))
     }
 
-    pub(super) fn ide_search_overlays(&self, workspace: &Path, cx: &App) -> BTreeMap<PathBuf, Arc<str>> {
+    pub(super) fn ide_search_overlays(
+        &self,
+        workspace: &Path,
+        cx: &App,
+    ) -> BTreeMap<PathBuf, Arc<str>> {
         self.source_documents
             .iter()
             .filter(|((root, _), doc)| root == workspace && (doc.dirty || doc.saving))
-            .map(|((_, path), doc)| (path.clone(), Arc::from(doc.editor.read(cx).text().to_string())))
+            .map(|((_, path), doc)| {
+                (
+                    path.clone(),
+                    Arc::from(doc.editor.read(cx).text().to_string()),
+                )
+            })
             .collect()
+    }
+
+    pub(super) fn apply_rename_drafts(
+        &mut self,
+        workspace: &Path,
+        files: Vec<crate::ide_refactor::RenameFile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<usize> {
+        anyhow::ensure!(
+            self.ide_active() && workspace == self.panel_workspace,
+            "The IDE project changed. Preview the rename again."
+        );
+        let files: Vec<_> = files
+            .into_iter()
+            .filter(|file| &*file.before != file.after)
+            .collect();
+        anyhow::ensure!(
+            !files.is_empty(),
+            "The new name leaves all source files unchanged"
+        );
+        for file in &files {
+            let key = self.source_key(&file.path);
+            let valid = match self.source_documents.get(&key) {
+                Some(doc) => {
+                    !doc.saving && doc.editor.read(cx).text().bytes().eq(file.before.bytes())
+                }
+                None => file
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.editable),
+            };
+            anyhow::ensure!(
+                valid,
+                "{} changed in the editor. Preview the rename again.",
+                file.path.display()
+            );
+        }
+        let active = self.active_source_path();
+        let mut drafts = Vec::with_capacity(files.len());
+        for file in files {
+            let path = file.path;
+            if let Some(snapshot) = file.snapshot {
+                self.attach_source_editor(&snapshot, window, cx);
+                self.open_code_tabs.entry(path.clone()).or_insert(snapshot);
+            }
+            let editor = self
+                .source_editor(&path)
+                .context("Could not open the rename target")?;
+            if self.open_code_tabs.contains_key(&path) && !self.code_tab_order.contains(&path) {
+                self.code_tab_order.push(path.clone());
+            }
+            drafts.push((path, editor, file.after));
+        }
+        let count = drafts.len();
+        for (path, editor, updated) in drafts {
+            editor.update(cx, |editor, cx| {
+                let caret = editor.cursor_position();
+                editor.replace_all(updated, window, cx);
+                if active.as_ref() == Some(&path) {
+                    editor.set_cursor_position(caret, window, cx);
+                }
+            });
+        }
+        cx.notify();
+        Ok(count)
     }
 
     pub(crate) fn open_source_at(

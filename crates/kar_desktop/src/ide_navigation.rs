@@ -85,7 +85,7 @@ pub(crate) async fn navigate(
     }
 }
 
-fn local_path(workspace: &Path, uri: &Url) -> Option<PathBuf> {
+pub(crate) fn local_path(workspace: &Path, uri: &Url) -> Option<PathBuf> {
     let absolute = uri.to_file_path().ok()?;
     let relative = absolute.strip_prefix(workspace).ok()?;
     (!relative.as_os_str().is_empty()

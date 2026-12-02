@@ -112,6 +112,7 @@ pub struct LanguageClient {
     sender: async_channel::Sender<CommandToServer>,
     pub(crate) document_symbols: bool,
     pub(crate) references: bool,
+    pub(crate) rename: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +152,7 @@ enum CommandToServer {
     },
     Request {
         documents: Vec<(Url, Arc<str>)>,
+        temporary: Vec<(Url, Arc<str>)>,
         method: &'static str,
         params: Value,
         reply: oneshot::Sender<Result<Value>>,
@@ -213,10 +215,22 @@ impl LanguageClient {
         method: &'static str,
         params: Value,
     ) -> Result<Value> {
+        self.request_with_temporary_documents(documents, Vec::new(), method, params)
+            .await
+    }
+
+    pub(crate) async fn request_with_temporary_documents(
+        &self,
+        documents: Vec<(Url, Arc<str>)>,
+        temporary: Vec<(Url, Arc<str>)>,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value> {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(CommandToServer::Request {
                 documents,
+                temporary,
                 method,
                 params,
                 reply,
@@ -311,12 +325,14 @@ async fn run(
             "initializationOptions": initialization_options,
             "capabilities": {
                 "general": {"positionEncodings": ["utf-16"]},
-                "workspace": {"workspaceFolders": true, "configuration": true, "diagnostics": {"refreshSupport": true}},
+                "workspace": {"workspaceFolders": true, "configuration": true, "diagnostics": {"refreshSupport": true},
+                    "workspaceEdit": {"documentChanges": true}},
                 "textDocument": {
                     "completion": {"completionItem": {"snippetSupport": false}},
                     "definition": {"linkSupport": true},
                     "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                     "references": {"dynamicRegistration": false},
+                    "rename": {"dynamicRegistration": false, "prepareSupport": false},
                     "hover": {"contentFormat": ["markdown", "plaintext"]},
                     "publishDiagnostics": {"versionSupport": true},
                     "diagnostic": {"dynamicRegistration": false}
@@ -346,10 +362,12 @@ async fn run(
                 sender,
                 document_symbols: supports("documentSymbolProvider"),
                 references: supports("referencesProvider"),
+                rename: supports("renameProvider"),
             },
         })).await.map_err(|_| anyhow!("The editor is closed"))?;
 
         let mut documents = HashMap::<Url, Document>::new();
+        let mut temporary_documents = HashMap::<Url, usize>::new();
         let mut pending = HashMap::new();
         let mut diagnostic_requests = HashMap::<u64, DiagnosticRequest>::new();
         let mut next_id = 1;
@@ -359,13 +377,17 @@ async fn run(
             tokio::select! {
                 command = commands.recv() => {
                     match command {
-                        Ok(CommandToServer::Sync { uri, text }) => sync_document(&mut writer, &mut documents, language, uri, text).await?,
+                        Ok(CommandToServer::Sync { uri, text }) => {
+                            temporary_documents.remove(&uri);
+                            sync_document(&mut writer, &mut documents, language, uri, text).await?;
+                        }
                         Ok(CommandToServer::Saved { uri }) => {
                             if documents.contains_key(&uri) {
                                 write_message(&mut writer, &notification("textDocument/didSave", json!({"textDocument": {"uri": uri.as_str()}}))).await?;
                             }
                         }
                         Ok(CommandToServer::Close { uri }) => {
+                            temporary_documents.remove(&uri);
                             if documents.remove(&uri).is_some() {
                                 write_message(&mut writer, &notification("textDocument/didClose", json!({"textDocument": {"uri": uri.as_str()}}))).await?;
                             }
@@ -375,15 +397,35 @@ async fn run(
                                 "settings": {"klang": {"entryFiles": [path]}},
                             }))).await?;
                         }
-                        Ok(CommandToServer::Request { documents: updates, method, params, reply }) => {
+                        Ok(CommandToServer::Request { documents: updates, temporary, method, params, reply }) => {
                             if reply.is_closed() { continue; }
                             for (uri, text) in updates {
+                                temporary_documents.remove(&uri);
                                 sync_document(&mut writer, &mut documents, language, uri, text).await?;
+                            }
+                            let mut borrowed = Vec::with_capacity(temporary.len());
+                            let mut conflict = false;
+                            for (uri, text) in temporary {
+                                if !documents.contains_key(&uri) || temporary_documents.contains_key(&uri) {
+                                    *temporary_documents.entry(uri.clone()).or_default() += 1;
+                                    borrowed.push(uri.clone());
+                                    sync_document(&mut writer, &mut documents, language, uri, text).await?;
+                                } else if documents.get(&uri).is_some_and(|doc| doc.text != text) {
+                                    conflict = true;
+                                    break;
+                                }
+                            }
+                            if conflict || reply.is_closed() {
+                                release_temporary(&mut writer, &mut documents, &mut temporary_documents, borrowed).await?;
+                                if conflict {
+                                    let _ = reply.send(Err(anyhow!("A rename target was opened and edited. Preview again.")));
+                                }
+                                continue;
                             }
                             let id = next_id;
                             next_id += 1;
                             write_message(&mut writer, &request(id, method, params)).await?;
-                            pending.insert(id, (reply, Instant::now() + Duration::from_secs(8)));
+                            pending.insert(id, (reply, Instant::now() + Duration::from_secs(8), borrowed));
                         }
                         Err(_) => return Ok(()),
                     }
@@ -414,13 +456,14 @@ async fn run(
                             })).await;
                         }
                     } else if let Some(response_id) = message["id"].as_u64()
-                        && let Some((reply, _)) = pending.remove(&response_id)
+                        && let Some((reply, _, borrowed)) = pending.remove(&response_id)
                     {
                         let result = match message["error"]["code"].as_i64() {
                             // Rust-analyzer cancels queries while its project snapshot changes.
                             Some(-32801 | -32800) => Ok(Value::Null),
                             _ => into_response(message),
                         };
+                        release_temporary(&mut writer, &mut documents, &mut temporary_documents, borrowed).await?;
                         let _ = reply.send(result);
                     } else if message["method"] == "textDocument/publishDiagnostics"
                         && let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(message["params"].clone())
@@ -438,11 +481,19 @@ async fn run(
                 }
                 _ = timer.tick() => {
                     let now = Instant::now();
-                    pending.retain(|_, (reply, deadline)| !reply.is_closed() && *deadline > now);
+                    let expired: Vec<_> = pending.iter().filter(|(_, (reply, deadline, _))| {
+                        reply.is_closed() || *deadline <= now
+                    }).map(|(id, _)| *id).collect();
+                    for id in expired {
+                        if let Some((_, _, borrowed)) = pending.remove(&id) {
+                            release_temporary(&mut writer, &mut documents, &mut temporary_documents, borrowed).await?;
+                        }
+                    }
                     diagnostic_requests.retain(|_, request| request.deadline > now);
                     if diagnostics.is_some() {
                         for (uri, doc) in &mut documents {
-                            if !doc.diagnostics_dirty || diagnostic_requests.values().any(|pending| &pending.uri == uri) {
+                            if !doc.diagnostics_dirty || temporary_documents.contains_key(uri)
+                                || diagnostic_requests.values().any(|pending| &pending.uri == uri) {
                                 continue;
                             }
                             let id = next_id;
@@ -466,6 +517,34 @@ async fn run(
     read_task.abort();
     let _ = child.kill().await;
     session
+}
+
+async fn release_temporary(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    documents: &mut HashMap<Url, Document>,
+    temporary: &mut HashMap<Url, usize>,
+    borrowed: Vec<Url>,
+) -> Result<()> {
+    for uri in borrowed {
+        if let Some(count) = temporary.get_mut(&uri) {
+            *count -= 1;
+            if *count == 0 {
+                temporary.remove(&uri);
+                documents.remove(&uri);
+                write_message(
+                    writer,
+                    &notification(
+                        "textDocument/didClose",
+                        json!({
+                            "textDocument": {"uri": uri.as_str()},
+                        }),
+                    ),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn sync_document(

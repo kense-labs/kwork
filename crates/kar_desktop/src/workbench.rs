@@ -14,9 +14,11 @@ mod hardware;
 mod klang;
 mod language;
 mod navigation;
+mod refactor;
 mod search;
 pub(crate) use hardware::speech_suffix;
 pub(crate) use build_tasks::SourceLocation;
+pub(crate) use source::editor_text;
 mod slash_actions;
 mod planning;
 mod resize;
@@ -3740,10 +3742,10 @@ impl KarWorkbench {
         PALETTE_ITEMS
             .iter()
             .filter(|item|item.id!="side_question" || self.supports_side_question())
-            .filter(|item| !matches!(item.id, "ide_search" | "ide_outline" | "ide_references") || self.ide_active())
+            .filter(|item| !matches!(item.id, "ide_search" | "ide_outline" | "ide_references" | "ide_symbol_rename") || self.ide_active())
             .filter(|item| !self.ide_active() || matches!(item.id,
                 "pick_workspace" | "save_doc" | "files_dock" | "git_workbench" | "terminal_dock" | "ide_search" |
-                "ide_outline" | "ide_references" |
+                "ide_outline" | "ide_references" | "ide_symbol_rename" |
                 "build_project" | "debug_start" | "launch_profiles" | "test_explorer" | "toggle_theme" | "open_settings" |
                 "cargo_check" | "cargo_build" | "cargo_test" | "cargo_targets" | "cargo_run" |
                 "cmake_targets" | "cmake_build" | "cmake_test" | "cmake_run" |
@@ -3814,6 +3816,7 @@ impl KarWorkbench {
             "ide_search" => self.open_ide_search(window, cx),
             "ide_outline" => self.open_code_navigation(crate::ide_navigation::NavigationMode::Outline, cx),
             "ide_references" => self.open_code_navigation(crate::ide_navigation::NavigationMode::References, cx),
+            "ide_symbol_rename" => self.open_symbol_rename(window, cx),
             "pick_attachment" => self.pick_attachments(window, cx),
             "open_file" => self.pick_documents(window, cx),
             "save_doc" => {
@@ -7759,6 +7762,13 @@ impl KarWorkbench {
         if self.any_dialog_open(cx) {
             return;
         }
+        if self.ide_surface.rename.is_open() {
+            if ev.keystroke.key == "escape" {
+                self.close_symbol_rename(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         // When the interactive PTY terminal owns focus, pure Ctrl chords (Ctrl+Q, Ctrl+K, Ctrl+N,
         // Ctrl+J, Ctrl+W, etc.) belong to the shell/TUI, never to desktop app shortcuts.
         if self.pty_focus.is_focused(window)
@@ -7799,6 +7809,14 @@ impl KarWorkbench {
             return;
         }
 
+        if self.ide_active() && key == "f2" && !cmd && !shift && !ev.is_held
+            && !ev.keystroke.modifiers.alt && !self.command_palette_open
+        {
+            self.open_symbol_rename(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.ide_active() && key == "f12" && shift && !cmd && !ev.is_held
             && !ev.keystroke.modifiers.alt && !self.command_palette_open
         {
@@ -10818,6 +10836,15 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: "Shift+F12",
         icon: ProIcon::Link,
         keywords: "usage references find symbol 查找引用 使用位置",
+    },
+    PaletteItem {
+        id: "ide_symbol_rename",
+        label: "重命名符号",
+        label_en: "Rename symbol",
+        section: "工作区",
+        shortcut: "F2",
+        icon: ProIcon::NewChat,
+        keywords: "symbol rename refactor 重命名 符号 重构",
     },
     PaletteItem {
         id: "test_explorer",

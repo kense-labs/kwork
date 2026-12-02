@@ -28,6 +28,7 @@ pub(super) struct IdeSurface {
     pub(super) sidebar_hidden: bool,
     pub(super) search: super::search::WorkspaceSearch,
     pub(super) navigation: super::navigation::CodeNavigation,
+    pub(super) rename: super::refactor::SymbolRename,
 }
 
 impl KarWorkbench {
@@ -47,6 +48,7 @@ impl KarWorkbench {
         self.close_all_overlays(cx);
         self.close_command_palette(window, cx);
         self.close_launch_profiles();
+        self.ide_surface.rename.reset();
         self.focus_handle.focus(window, cx);
         self.toast = None;
         self.hide_all_browser_webviews();
@@ -140,6 +142,7 @@ impl KarWorkbench {
         if self.prefs.ide_workspace.as_ref() != Some(&directory) {
             self.prefs.ide_workspace = Some(directory);
             self.close_launch_profiles();
+            self.ide_surface.rename.reset();
             self.ide_surface.active_file = None;
             self.ide_surface.show_changes = false;
             self.sync_workspace_panels(window, cx);
@@ -785,6 +788,7 @@ impl KarWorkbench {
             );
 
         let palette = self.render_command_palette_modal(s, window, cx);
+        let rename = self.render_symbol_rename(width, height, s, cx);
         let settings = self.render_settings_modal(s, window, cx);
         let toast = render_toast(self.toast.as_ref(), s, window, cx);
         div()
@@ -814,6 +818,7 @@ impl KarWorkbench {
                 root.child(shield)
             })
             .child(palette)
+            .child(rename)
             .child(settings)
             .child(self.branch_dialog.clone())
             .child(self.quick_edit_dialog.clone())

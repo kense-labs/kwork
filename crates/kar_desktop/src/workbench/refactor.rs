@@ -1,0 +1,594 @@
+//! Preview and apply semantic renames to local IDE drafts.
+
+use std::{path::PathBuf, sync::Arc};
+
+use gpui::{prelude::*, *};
+use kui::primitives::editor::{EditEvent, Editor, InputMode};
+use lsp_types::Position;
+
+use super::KarWorkbench;
+use crate::{
+    ide_language::Language,
+    ide_refactor::{RenameFile, RenameRequest, verify_unopened},
+    kar_bridge::KarCommand,
+    ui_motion::{primary_button_sm, soft_button_sm},
+    ui_primitives::{FS_META, FS_UI, StudioPalette},
+};
+
+#[derive(Default)]
+pub(super) struct SymbolRename {
+    editor: Option<Entity<Editor>>,
+    origin: Option<Origin>,
+    phase: Phase,
+    task: Option<Task<()>>,
+}
+
+struct Origin {
+    workspace: PathBuf,
+    path: PathBuf,
+    position: Position,
+    text: Arc<str>,
+}
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Editing,
+    Loading,
+    Ready(Vec<RenameFile>),
+    Applying,
+    Error(String),
+}
+
+impl SymbolRename {
+    pub(super) fn is_open(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.origin = None;
+        self.clear_preview();
+    }
+
+    fn clear_preview(&mut self) {
+        self.task = None;
+        self.phase = Phase::Editing;
+    }
+}
+
+impl KarWorkbench {
+    pub(super) fn open_symbol_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ide_active() || self.ide_surface.rename.is_open() {
+            return;
+        }
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let workspace = self.panel_workspace.clone();
+        let key = (workspace.clone(), path.clone());
+        let loc = self.ui_locale;
+        let Some((client, _)) = self.language_document(&key) else {
+            self.notify_toast(
+                loc.pick(
+                    "请先为当前文件启用本机语言服务。",
+                    "Enable the local language server for this file first.",
+                ),
+                cx,
+            );
+            return;
+        };
+        if !client.rename {
+            self.notify_toast(
+                loc.pick(
+                    "当前语言服务的符号重命名不可用。",
+                    "Symbol rename is unavailable with the current language server.",
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(source) = self.source_editor(&path) else {
+            return;
+        };
+        let source = source.read(cx);
+        let origin = Origin {
+            workspace,
+            path,
+            position: source.cursor_position(),
+            text: Arc::from(source.text().to_string()),
+        };
+        if self.ide_surface.rename.editor.is_none() {
+            let label = loc.pick("新的符号名称", "New symbol name");
+            let input = cx.new(|cx| {
+                let mut editor = Editor::new(label, InputMode::Single, window, cx);
+                editor.font_size = FS_UI;
+                editor
+            });
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &EditEvent, window, cx| match event {
+                    EditEvent::Changed => {
+                        this.ide_surface.rename.clear_preview();
+                        cx.notify();
+                    }
+                    EditEvent::Submitted => this.preview_symbol_rename(cx),
+                    EditEvent::Escape => this.close_symbol_rename(window, cx),
+                    _ => {}
+                },
+            )
+            .detach();
+            self.ide_surface.rename.editor = Some(input);
+        }
+        self.ide_surface.rename.origin = Some(origin);
+        self.ide_surface.rename.clear_preview();
+        if let Some(input) = &self.ide_surface.rename.editor {
+            input.update(cx, |editor, cx| {
+                editor.set_value("", window, cx);
+                editor.set_label(loc.pick("新的符号名称", "New symbol name"));
+                editor.set_placeholder(loc.pick("输入新名称", "Enter a new name"));
+                editor.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_symbol_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ide_surface.rename.reset();
+        if let Some(path) = self.active_source_path() {
+            self.focus_source_editor(&path, window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn preview_symbol_rename(&mut self, cx: &mut Context<Self>) {
+        let rename = &self.ide_surface.rename;
+        if matches!(rename.phase, Phase::Loading | Phase::Applying) {
+            return;
+        }
+        let (Some(origin), Some(input)) = (&rename.origin, &rename.editor) else {
+            return;
+        };
+        let name = input.read(cx).value().trim().to_owned();
+        if name.is_empty() || origin.workspace != self.panel_workspace {
+            return;
+        }
+        let key = (origin.workspace.clone(), origin.path.clone());
+        let Some((client, uri)) = self.language_document(&key) else {
+            self.report_rename_error(
+                self.ui_locale
+                    .pick("语言服务已停止。", "The language server has stopped.")
+                    .to_owned(),
+                cx,
+            );
+            return;
+        };
+        let Some(source) = self.source_editor(&origin.path) else {
+            return;
+        };
+        if !source.read(cx).text().bytes().eq(origin.text.bytes()) {
+            self.report_rename_error(
+                self.ui_locale
+                    .pick(
+                        "当前源码已变化。请关闭并重新发起重命名。",
+                        "The source changed. Close and start the rename again.",
+                    )
+                    .to_owned(),
+                cx,
+            );
+            return;
+        }
+        let language = Language::for_path(&origin.path);
+        let open = self
+            .source_documents
+            .iter()
+            .filter(|((workspace, path), _)| {
+                workspace == &origin.workspace && Language::for_path(path) == language
+            })
+            .map(|((_, path), doc)| {
+                (
+                    path.clone(),
+                    Arc::from(doc.editor.read(cx).text().to_string()),
+                )
+            })
+            .collect();
+        let request = RenameRequest {
+            workspace: origin.workspace.clone(),
+            client,
+            uri,
+            position: origin.position,
+            name,
+            open,
+        };
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        self.ide_surface.rename.phase = Phase::Loading;
+        self.bridge
+            .send(KarCommand::PreviewSourceRename { request, reply });
+        self.ide_surface.rename.task = Some(cx.spawn(async move |this, cx| {
+            let result = receive
+                .await
+                .unwrap_or_else(|_| Err("Rename preview could not finish".to_owned()));
+            let _ = this.update(cx, |this, cx| {
+                this.ide_surface.rename.phase = match result {
+                    Ok(files) => Phase::Ready(files),
+                    Err(error) => Phase::Error(error),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn apply_symbol_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rename = &mut self.ide_surface.rename;
+        let Some(origin) = &rename.origin else { return };
+        if !matches!(rename.phase, Phase::Ready(_)) {
+            return;
+        }
+        let Phase::Ready(files) = std::mem::replace(&mut rename.phase, Phase::Applying) else {
+            return;
+        };
+        let workspace = origin.workspace.clone();
+        let checked_workspace = workspace.clone();
+        let verified = cx.background_spawn(async move {
+            verify_unopened(&checked_workspace, &files).map(|()| files)
+        });
+        rename.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = verified.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let count = result
+                    .and_then(|files| this.apply_rename_drafts(&workspace, files, window, cx));
+                match count {
+                    Ok(count) => {
+                        if let Some(task) = this.ide_surface.rename.task.take() {
+                            task.detach();
+                        }
+                        this.close_symbol_rename(window, cx);
+                        let message = match this.ui_locale {
+                            crate::ui_primitives::UiLocale::Zh => {
+                                format!("已修改 {count} 个草稿文件")
+                            }
+                            crate::ui_primitives::UiLocale::En => {
+                                format!("Updated drafts in {count} files")
+                            }
+                        };
+                        this.notify_toast(message, cx);
+                    }
+                    Err(error) => this.report_rename_error(error.to_string(), cx),
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn report_rename_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.ide_surface.rename.phase = Phase::Error(error);
+        cx.notify();
+    }
+
+    pub(super) fn render_symbol_rename(
+        &self,
+        width: f32,
+        height: f32,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rename = &self.ide_surface.rename;
+        let Some(origin) = &rename.origin else {
+            return div().into_any_element();
+        };
+        let loc = self.ui_locale;
+        let busy = matches!(rename.phase, Phase::Loading | Phase::Applying);
+        let valid_name = rename
+            .editor
+            .as_ref()
+            .is_some_and(|editor| !editor.read(cx).value().trim().is_empty());
+        let preview_ready = matches!(rename.phase, Phase::Ready(_));
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap(px(9.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(16.))
+                    .child(loc.pick("重命名符号", "Rename symbol")),
+            )
+            .child(
+                div()
+                    .text_color(s.muted)
+                    .text_size(px(FS_META))
+                    .truncate()
+                    .child(format!(
+                        "{}:{}:{}",
+                        origin.path.display(),
+                        origin.position.line + 1,
+                        origin.position.character + 1
+                    )),
+            )
+            .when_some(rename.editor.as_ref(), |content, editor| {
+                content.child(
+                    div()
+                        .bg(s.surface)
+                        .border_1()
+                        .border_color(s.line_strong)
+                        .rounded(px(6.))
+                        .px(px(8.))
+                        .min_h(px(31.))
+                        .flex()
+                        .items_center()
+                        .child(editor.clone()),
+                )
+            });
+        match &rename.phase {
+            Phase::Ready(files) => {
+                let count = files.iter().map(|file| file.rows.len()).sum::<usize>();
+                let label = match loc {
+                    crate::ui_primitives::UiLocale::Zh => {
+                        format!("{} 个文件 · {count} 处改动", files.len())
+                    }
+                    crate::ui_primitives::UiLocale::En => {
+                        format!("{} files · {count} changes", files.len())
+                    }
+                };
+                let mut list = div()
+                    .id("rename-preview-list")
+                    .max_h(px((height - 294.).clamp(64., 320.)))
+                    .overflow_y_scroll()
+                    .text_size(px(FS_META))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.));
+                for file in files {
+                    list = list.child(
+                        div()
+                            .pt(px(5.))
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(file.path.display().to_string()),
+                    );
+                    for row in file.rows.iter().take(12) {
+                        list = list.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .rounded(px(4.))
+                                .px(px(5.))
+                                .py(px(2.))
+                                .bg(s.soft)
+                                .child(
+                                    div()
+                                        .min_w(px(29.))
+                                        .flex_none()
+                                        .text_color(s.muted)
+                                        .child(row.line.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(s.pro.red_ink)
+                                        .child(row.from.clone()),
+                                )
+                                .child(div().flex_none().text_color(s.muted).child("→"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(s.pro.green_ink)
+                                        .child(row.to.clone()),
+                                ),
+                        );
+                    }
+                    if file.rows.len() > 12 {
+                        list = list.child(div().text_color(s.muted).child(format!(
+                            "+{} {}",
+                            file.rows.len() - 12,
+                            loc.pick("处改动", "more changes")
+                        )));
+                    }
+                }
+                content = content
+                    .child(
+                        div()
+                            .text_size(px(FS_META))
+                            .text_color(s.muted)
+                            .child(label),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .text_color(s.muted)
+                            .text_size(px(FS_META))
+                            .child(loc.pick(
+                                "改动将进入编辑器草稿。保存时写入磁盘。",
+                                "Changes become editor drafts. Save to write them to disk.",
+                            )),
+                    );
+            }
+            Phase::Error(error) => {
+                content = content.child(
+                    div()
+                        .text_size(px(FS_META))
+                        .text_color(s.pro.red_ink)
+                        .child(error.clone()),
+                );
+            }
+            Phase::Loading | Phase::Applying => {
+                let step = if matches!(rename.phase, Phase::Loading) {
+                    loc.pick("正在准备预览…", "Preparing preview…")
+                } else {
+                    loc.pick("正在核对文件内容…", "Checking file snapshots…")
+                };
+                content =
+                    content.child(div().text_size(px(FS_META)).text_color(s.muted).child(step));
+            }
+            Phase::Editing => {}
+        }
+        let card = div()
+            .w(px((width - 40.).clamp(266., 560.)))
+            .p(px(15.))
+            .bg(s.card)
+            .border_1()
+            .border_color(s.line_strong)
+            .rounded(px(10.))
+            .child(content)
+            .child(
+                div()
+                    .pt(px(10.))
+                    .flex()
+                    .justify_end()
+                    .gap(px(7.))
+                    .child(
+                        soft_button_sm("rename-symbol-cancel", loc.pick("取消", "Cancel"), s)
+                            .on_press(cx, |this, window, cx| this.close_symbol_rename(window, cx)),
+                    )
+                    .child(
+                        soft_button_sm(
+                            "rename-symbol-preview",
+                            loc.pick("预览改动", "Preview changes"),
+                            s,
+                        )
+                        .disabled(!valid_name || busy)
+                        .on_press(cx, |this, _, cx| this.preview_symbol_rename(cx)),
+                    )
+                    .child(
+                        primary_button_sm(
+                            "rename-symbol-apply",
+                            loc.pick("应用到草稿", "Apply to drafts"),
+                            s,
+                        )
+                        .disabled(!preview_ready)
+                        .on_press(cx, |this, window, cx| this.apply_symbol_rename(window, cx)),
+                    ),
+            );
+        self.render_modal(
+            "symbol-rename-modal",
+            true,
+            53.,
+            card.into_any_element(),
+            Self::close_symbol_rename,
+            cx,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    use crate::{
+        kar_bridge::KarBridgeEvent, prefs::DesktopMode, studio_hub::workspace_preview,
+        workbench::WorkbenchConfig,
+    };
+
+    #[::core::prelude::v1::test]
+    fn rename_checks_all_drafts_before_editing_and_keeps_undo() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let main = Path::new("main.k");
+        let helper = Path::new("helper.k");
+        let before = "fn main() { answer(); }\n";
+        let helper_before = "fn answer() {}\n";
+        std::fs::write(workspace.join(main), before).unwrap();
+        std::fs::write(workspace.join(helper), helper_before).unwrap();
+        let config = WorkbenchConfig {
+            workspace_dir: workspace.clone(),
+            chat_dir: root.join("chats"),
+            docs_dir: root.join("docs"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let (view, window) =
+            app.add_window_view(|window, cx| KarWorkbench::new(config, window, cx));
+        let draft = "// existing draft\nfn main() { answer(); }\n";
+        let preview = |path: &Path, content: &str| {
+            let mut preview = workspace_preview(&workspace, path.to_owned(), content.into(), false);
+            preview.editable = true;
+            preview
+        };
+        let plan = |baseline: &str| {
+            vec![
+                RenameFile {
+                    path: helper.into(),
+                    before: Arc::from(helper_before),
+                    after: "fn resolve() {}\n".into(),
+                    snapshot: Some(preview(helper, helper_before)),
+                    rows: Vec::new(),
+                },
+                RenameFile {
+                    path: main.into(),
+                    before: Arc::from(baseline),
+                    after: baseline.replace("answer", "resolve"),
+                    snapshot: None,
+                    rows: Vec::new(),
+                },
+            ]
+        };
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                wb.on_bridge_event(
+                    KarBridgeEvent::WorkspaceFileLoaded {
+                        workspace: workspace.clone(),
+                        requested: main.into(),
+                        preview: preview(main, before),
+                    },
+                    window,
+                    cx,
+                );
+                wb.source_editor(main)
+                    .unwrap()
+                    .update(cx, |editor, cx| editor.replace_all(draft, window, cx));
+                assert!(
+                    wb.apply_rename_drafts(&workspace, plan(before), window, cx)
+                        .is_err()
+                );
+                assert!(wb.source_editor(helper).is_none());
+                assert_eq!(
+                    wb.apply_rename_drafts(&workspace, plan(draft), window, cx)
+                        .unwrap(),
+                    2
+                );
+                assert_eq!(
+                    wb.source_editor(main).unwrap().read(cx).value(),
+                    draft.replace("answer", "resolve")
+                );
+                assert_eq!(
+                    wb.source_editor(helper).unwrap().read(cx).value(),
+                    "fn resolve() {}\n"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(workspace.join(main)).unwrap(),
+                    before
+                );
+                assert_eq!(
+                    std::fs::read_to_string(workspace.join(helper)).unwrap(),
+                    helper_before
+                );
+            });
+        });
+        window.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        });
+        window.update(|_, cx| {
+            view.update(cx, |wb, cx| {
+                assert_eq!(wb.source_editor(main).unwrap().read(cx).value(), draft);
+                assert!(wb.source_is_dirty(main));
+                assert!(wb.source_is_dirty(helper));
+            });
+        });
+    }
+}
