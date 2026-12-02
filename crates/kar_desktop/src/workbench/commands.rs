@@ -8,7 +8,7 @@ use crate::ui_primitives::{
     FS_META, FS_UI, HEADER_H, ICON_SM, R_CTRL, StudioPalette, frosted_panel,
 };
 use gpui::{prelude::*, *};
-use kui::primitives::pro_icons::{ProIcon, pro_icon, pro_svg};
+use kui::primitives::pro_icons::{ProIcon, pro_icon};
 
 #[derive(Default)]
 pub(super) struct SlashPicker {
@@ -847,16 +847,18 @@ impl KarWorkbench {
                     )),
             );
         }
+        let amber = crate::ui_primitives::grok_amber(s.dark);
         for (i, choice) in choices.into_iter().enumerate() {
+            let is_goal = choice.action == Command::Goal
+                || choice.name.eq_ignore_ascii_case("/goal");
+            let is_plan = choice.action == Command::PlanMode
+                || choice.name.eq_ignore_ascii_case("/plan");
             let label = choice.label;
             let alias = (label != choice.name).then(|| choice.name.clone());
-            let icon = if choice.action == Command::Goal {
-                pro_svg(
-                    "0 0 24 24",
-                    r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.6 10.1a9 9 0 1 1-6.7-6.7M16.8 11a5 5 0 1 1-3.8-3.8M12 12l8-8M17 4h3v3"/></g>"#,
-                    ICON_SM,
-                    s.ink,
-                )
+            let icon = if is_goal {
+                crate::ui_primitives::render_goal_target_icon(ICON_SM, amber)
+            } else if is_plan {
+                crate::ui_primitives::render_plan_todo_icon(ICON_SM, amber)
             } else {
                 pro_icon(choice.icon, ICON_SM, s.ink)
             };
@@ -887,7 +889,7 @@ impl KarWorkbench {
                             .truncate()
                             .text_size(s.font_size(FS_UI))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(s.ink)
+                            .text_color(if is_goal || is_plan { amber } else { s.ink })
                             .child(label),
                     )
                     .child(
@@ -899,12 +901,21 @@ impl KarWorkbench {
                             .text_color(s.muted)
                             .child(choice.description),
                     )
-                    .when_some(alias, |row, alias| {
+                    .when(is_plan, |row| {
                         row.child(
                             div()
                                 .flex_none()
                                 .text_size(s.font_size(FS_META))
                                 .text_color(s.muted)
+                                .child("⇧⇥"),
+                        )
+                    })
+                    .when_some(alias, |row, alias| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_size(s.font_size(FS_META))
+                                .text_color(if is_goal || is_plan { amber } else { s.muted })
                                 .child(alias),
                         )
                     })

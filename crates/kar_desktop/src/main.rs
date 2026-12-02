@@ -102,6 +102,8 @@ struct CliOptions {
     open_agent_space_members: bool,
     open_agent_space_drag: bool,
     browser_omnibox_query: Option<String>,
+    composer_text: Option<String>,
+    open_plan_mode: bool,
     browser_vp_menu: bool,
     browser_video_fs: bool,
     browser_console: bool,
@@ -165,6 +167,8 @@ fn parse_cli() -> CliOptions {
     let mut open_agent_space_members = false;
     let mut open_agent_space_drag = false;
     let mut browser_omnibox_query = None;
+    let mut composer_text = None;
+    let mut open_plan_mode = false;
     let mut browser_vp_menu = false;
     let mut browser_video_fs = false;
     let mut browser_console = false;
@@ -545,6 +549,12 @@ fn parse_cli() -> CliOptions {
                     screenshot_delay_ms = ms;
                 }
             }
+            "--composer-text" => {
+                composer_text = args.next();
+            }
+            "--open-plan-mode" => {
+                open_plan_mode = true;
+            }
             other if !other.starts_with('-') => {
                 wb.open_files.push(PathBuf::from(other));
             }
@@ -580,6 +590,8 @@ fn parse_cli() -> CliOptions {
         open_agent_space_members,
         open_agent_space_drag,
         browser_omnibox_query,
+        composer_text,
+        open_plan_mode,
         browser_vp_menu,
         browser_video_fs,
         browser_console,
@@ -702,6 +714,8 @@ fn main() {
         let open_space_members = opts.open_agent_space_members;
         let open_space_drag = opts.open_agent_space_drag;
         let br_omnibox_q = opts.browser_omnibox_query.clone();
+        let cmp_text = opts.composer_text.clone();
+        let enter_plan = opts.open_plan_mode;
         let br_vp_menu = opts.browser_vp_menu;
         let br_video_fs = opts.browser_video_fs;
         let br_console = opts.browser_console;
@@ -745,6 +759,8 @@ fn main() {
             || open_space
             || open_space_members
             || br_omnibox_q.is_some()
+            || cmp_text.is_some()
+            || enter_plan
             || br_inspect
             || br_inspect_pop
             || br_pin
@@ -1093,6 +1109,12 @@ fn main() {
                             tab.loading = true;
                             tab.load_progress = 0.62;
                             cx.notify();
+                        }
+                        if enter_plan {
+                            wb.toggle_plan_mode(window, cx);
+                        }
+                        if let Some(ref text) = cmp_text {
+                            wb.set_composer_draft(text.clone(), window, cx);
                         }
                     });
                     window.refresh();

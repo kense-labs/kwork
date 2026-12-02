@@ -1,5 +1,4 @@
 use super::*;
-use crate::ui_motion::soft_button_sm;
 
 #[derive(Default)]
 pub(super) struct AsterPlanning {
@@ -31,14 +30,14 @@ impl KarWorkbench {
         }
     }
 
-    pub(super) fn aster_switching(&self) -> bool {
+    pub(crate) fn aster_switching(&self) -> bool {
         self.aster_planning
             .pending
             .as_ref()
             .is_some_and(|(id, _)| Some(*id) == self.current_chat_id())
     }
 
-    fn aster_in_plan(&self) -> bool {
+    pub(crate) fn aster_in_plan(&self) -> bool {
         if matches!(self.access_mode, ChatAccessMode::NoneSelected) {
             return self.aster_planning.draft && crate::aster::is_aster(&self.selected_runtime);
         }
@@ -86,10 +85,11 @@ impl KarWorkbench {
                 plan: true,
             });
         }
+        self.sync_plan_placeholder(cx);
         cx.notify();
     }
 
-    fn leave_aster_plan(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn leave_aster_plan(&mut self, cx: &mut Context<Self>) {
         if self.turn_in_progress() || self.aster_switching() {
             return;
         }
@@ -102,6 +102,7 @@ impl KarWorkbench {
         } else {
             self.aster_planning.draft = false;
         }
+        self.sync_plan_placeholder(cx);
         cx.notify();
     }
 
@@ -131,6 +132,7 @@ impl KarWorkbench {
         match result {
             Ok(plan) => {
                 self.aster_planning.active = Some((chat_id, plan));
+                self.sync_plan_placeholder(cx);
                 if plan
                     && let Some(topic) = pending
                     && self.composer_editor.read(cx).value().trim() == topic.trim()
@@ -140,56 +142,45 @@ impl KarWorkbench {
             }
             Err(detail) => self.notify_toast(detail, cx),
         }
+        self.sync_plan_placeholder(cx);
         cx.notify();
     }
 
-    pub(crate) fn render_aster_mode(
-        &self,
-        s: &StudioPalette,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let switching = self.aster_switching();
-        if !switching && !self.aster_in_plan() {
-            return None;
+    pub(crate) fn is_plan_mode_active(&self) -> bool {
+        self.aster_in_plan() || self.planning_here()
+    }
+
+    pub(crate) fn can_toggle_plan_mode(&self) -> bool {
+        self.is_plan_mode_active()
+            || self.supports_aster_planning()
+            || self.supports_planning()
+    }
+
+    pub fn toggle_plan_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.slash.close();
+        if self.aster_in_plan() {
+            self.leave_aster_plan(cx);
+            self.composer_editor
+                .update(cx, |ed, cx| ed.focus(window, cx));
+            return;
         }
-        let loc = self.ui_locale;
-        let label = if switching {
-            loc.pick("正在切换模式…", "Switching mode…")
-        } else {
-            loc.pick("计划模式", "Plan mode")
-        };
-        let can_leave = !switching
-            && !self.turn_in_progress()
-            && matches!(
-                self.access_mode,
-                ChatAccessMode::WriteController { .. } | ChatAccessMode::NoneSelected
-            );
-        Some(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .pb(px(6.))
-                .text_size(px(FS_META))
-                .text_color(s.muted)
-                .child(label)
-                .when(can_leave, |d| {
-                    d.child(
-                        soft_button_sm(
-                            "aster-leave-plan",
-                            loc.pick("退出计划模式", "Exit plan mode"),
-                            s,
-                        )
-                        .tip(loc.pick(
-                            "切回普通模式后，可以继续追问或要求实施计划",
-                            "Return to normal mode to continue or implement the plan",
-                        ))
-                        .on_press(cx, |this: &mut Self, _, cx| this.leave_aster_plan(cx)),
-                    )
-                })
-                .into_any_element(),
-        )
+        if self.planning_here() {
+            if !self.planning.is_creating() {
+                self.exit_plan(window, cx);
+            }
+            return;
+        }
+        if self.supports_aster_planning() || self.supports_planning() {
+            let draft = self.composer_editor.read(cx).value().to_owned();
+            self.enter_planning(&draft, false, window, cx);
+        }
+    }
+
+    pub fn set_composer_draft(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_editor.update(cx, |ed, cx| {
+            ed.set_value(text, window, cx);
+            ed.focus(window, cx);
+        });
+        cx.notify();
     }
 }

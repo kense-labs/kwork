@@ -644,6 +644,80 @@ pub fn render_side_question_icon(side: f32, color: Hsla) -> AnyElement {
     pro_symbol("0 0 24 24", SVG_SIDE_QUESTION, side, color)
 }
 
+/// Grok Build `list-todo` 16×16 plan mode icon (two open circles + two horizontal lines).
+const SVG_PLAN_LIST_TODO: &str = r#"<path d="M4 8.875c1.726 0 3.125 1.4 3.125 3.125S5.725 15.125 4 15.125.875 13.725.875 12 2.275 8.875 4 8.875m0 1.25c-1.036 0-1.875.84-1.875 1.875s.84 1.875 1.875 1.875 1.875-.84 1.875-1.875-.84-1.875-1.875-1.875m10.5 1.25c.345 0 .625.28.625.625s-.28.625-.625.625h-5c-.345 0-.625-.28-.625-.625s.28-.625.625-.625zM4 .875c1.726 0 3.125 1.4 3.125 3.125S5.725 7.125 4 7.125.875 5.725.875 4 2.275.875 4 .875m0 1.25c-1.036 0-1.875.84-1.875 1.875S2.965 5.875 4 5.875 5.875 5.035 5.875 4 5.035 2.125 4 2.125m10.5 1.25c.345 0 .625.28.625.625s-.28.625-.625.625h-5c-.345 0-.625-.28-.625-.625s.28-.625.625-.625z" fill="currentColor"></path>"#;
+
+/// Target icon shared by `/goal` slash command and active Goal status badge.
+const SVG_GOAL_TARGET: &str = r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.6 10.1a9 9 0 1 1-6.7-6.7M16.8 11a5 5 0 1 1-3.8-3.8M12 12l8-8M17 4h3v3"/></g>"#;
+
+/// Grok Build signature warm amber-yellow (`--cursor-yellow` = `charts.yellow`):
+/// `#F69F16` in Dark mode, `#AA6300` in Light mode for WCAG AA+ contrast.
+pub(crate) fn grok_amber(dark: bool) -> Hsla {
+    if dark {
+        rgb(0xF69F16).into()
+    } else {
+        rgb(0xAA6300).into()
+    }
+}
+
+/// Grok Build Plan pill warm amber background tint (`--cursor-bg-yellow-secondary`).
+pub(crate) fn grok_amber_bg(dark: bool) -> Hsla {
+    if dark {
+        grok_amber(true).opacity(0.18)
+    } else {
+        grok_amber(false).opacity(0.10)
+    }
+}
+
+/// Hover background tint for Grok Build warm amber pills and controls.
+pub(crate) fn grok_amber_bg_hover(dark: bool) -> Hsla {
+    if dark {
+        grok_amber(true).opacity(0.28)
+    } else {
+        grok_amber(false).opacity(0.17)
+    }
+}
+
+/// Subtle warm amber border stroke for Plan mode pill and composer aura.
+pub(crate) fn grok_amber_border(dark: bool) -> Hsla {
+    if dark {
+        grok_amber(true).opacity(0.28)
+    } else {
+        grok_amber(false).opacity(0.26)
+    }
+}
+
+pub(crate) fn render_plan_todo_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 16 16", SVG_PLAN_LIST_TODO, side, color)
+}
+
+pub(crate) fn render_goal_target_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_GOAL_TARGET, side, color)
+}
+
+/// Returns the byte range of a leading `/goal` or `/plan` slash command token so
+/// both the live composer editor and sent user bubbles highlight it in Grok Build amber-yellow.
+pub(crate) fn leading_amber_command_range(text: &str) -> Option<std::ops::Range<usize>> {
+    let start = text
+        .char_indices()
+        .find(|(_, ch)| !ch.is_whitespace())
+        .map(|(i, _)| i)?;
+    let rest = &text[start..];
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let token_len = rest
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(rest.len(), |(i, _)| i);
+    let token = &rest[..token_len];
+    if token.eq_ignore_ascii_case("/goal") || token.eq_ignore_ascii_case("/plan") {
+        Some(start..start + token_len)
+    } else {
+        None
+    }
+}
+
 /// Line icon for a kind of document.
 pub fn render_doc_outline_icon(kind: OfficeKind, side: f32, color: Hsla) -> AnyElement {
     let path = match kind {
@@ -1382,4 +1456,22 @@ pub(crate) fn section_heading(label: &'static str, count: Option<usize>, s: &Stu
                     .child(n.to_string()),
             )
         })
+}
+
+#[cfg(test)]
+mod amber_command_tests {
+    use super::leading_amber_command_range;
+
+    #[test]
+    fn highlights_leading_goal_and_plan_tokens_only() {
+        assert_eq!(leading_amber_command_range("/goal"), Some(0..5));
+        assert_eq!(leading_amber_command_range("/goal 优化体验"), Some(0..5));
+        assert_eq!(leading_amber_command_range("  /GOAL --budget 1000 fix"), Some(2..7));
+        assert_eq!(leading_amber_command_range("/plan\nrefactor"), Some(0..5));
+        assert_eq!(leading_amber_command_range("/goal/path"), None);
+        assert_eq!(leading_amber_command_range("/goals"), None);
+        assert_eq!(leading_amber_command_range("/planner"), None);
+        assert_eq!(leading_amber_command_range("hello /goal"), None);
+        assert_eq!(leading_amber_command_range(""), None);
+    }
 }

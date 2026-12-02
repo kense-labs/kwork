@@ -1708,7 +1708,7 @@ impl KarWorkbench {
         let dropzone = self.file_dropzone.clone();
         let slash_popup = self.slash_popup(s, window, cx);
         let browsing_commands = slash_popup.is_some();
-        let planning = self.planning_here();
+        let planning = self.planning_has_panel();
         let composer =
             self.render_composer(pane_w, composer_status, slash_popup, s, window, cx);
         let content = chat_content_lane(pane_w, thread_w, window)
@@ -2025,9 +2025,10 @@ impl KarWorkbench {
                     })
                 })
                 .child(pro_icon(perm_icon, 14.5, perm_icon_col))
-                .when(card_width >= 380., |b| {
-                    b.child(loc.approval_label(cur_approval))
-                })
+                .when(
+                    card_width >= if self.is_plan_mode_active() { 450. } else { 380. },
+                    |b| b.child(loc.approval_label(cur_approval)),
+                )
                 .child(pro_icon(ProIcon::ChevronDown, 11., s.muted))
                 .on_press(cx, |this, _, cx| {
                     this.toggle_menu(Menu::ComposerApproval, cx)
@@ -2234,6 +2235,85 @@ impl KarWorkbench {
 
         let can_switch_perm = self.access_mode.is_writable()
             || matches!(self.access_mode, ChatAccessMode::NoneSelected);
+        let plan_active = self.is_plan_mode_active();
+        let plan_switching = self.aster_switching();
+        let plan_control: Option<AnyElement> = if plan_active || plan_switching {
+            let amber = crate::ui_primitives::grok_amber(s.dark);
+            let amber_bg = if s.dark {
+                amber.opacity(0.20)
+            } else {
+                amber.opacity(0.11)
+            };
+            let amber_bg_hover = crate::ui_primitives::grok_amber_bg_hover(s.dark);
+            let can_exit = !plan_switching && !self.turn_in_progress() && self.can_toggle_plan_mode();
+            let pill_label = if plan_switching {
+                loc.pick("切换中…", "Switching…")
+            } else {
+                loc.pick("计划", "Plan")
+            };
+            Some(
+                div()
+                    .id("cmp-plan-pill")
+                    .h(px(28.))
+                    .pl(px(10.))
+                    .pr(px(5.))
+                    .rounded_full()
+                    .bg(amber_bg)
+                    .when(!s.dark, |d| d.border_1().border_color(amber.opacity(0.16)))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.5))
+                    .tooltip(move |win, cx| {
+                        Tooltip::new(loc.pick(
+                            "计划模式已开启 · 先规划再实施（⇧⇥ 切换）",
+                            "Plan mode active · Plan before editing (⇧⇥ to toggle)",
+                        ))
+                        .build(win, cx)
+                    })
+                    .child(crate::ui_primitives::render_plan_todo_icon(14.5, amber))
+                    .child(
+                        div()
+                            .text_size(s.font_size(FS_CONTROL))
+                            .line_height(s.line_height(LH_CONTROL))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(amber)
+                            .child(pill_label),
+                    )
+                    .child(
+                        Tactile::ghost("cmp-plan-exit", s)
+                            .size(px(20.))
+                            .radius(R_PILL)
+                            .flex_none()
+                            .justify_center()
+                            .fills(transparent_black(), amber_bg_hover)
+                            .disabled(!can_exit)
+                            .aria(loc.pick("退出计划模式", "Exit plan mode"))
+                            .tip(loc.pick("退出计划模式  ⇧⇥", "Exit plan mode  ⇧⇥"))
+                            .child(pro_icon(ProIcon::Close, 11.5, amber.opacity(0.68)))
+                            .on_press(cx, |this, win, cx| {
+                                this.toggle_plan_mode(win, cx);
+                            }),
+                    )
+                    .into_any_element(),
+            )
+        } else if self.can_toggle_plan_mode() {
+            Some(
+                Tactile::ghost("cmp-plan-enter", s)
+                    .size(px(CTRL_H))
+                    .flex_none()
+                    .justify_center()
+                    .aria(loc.pick("计划模式", "Plan mode"))
+                    .tip(loc.pick("计划模式 · 先规划再实施  ⇧⇥", "Plan mode  ⇧⇥"))
+                    .child(crate::ui_primitives::render_plan_todo_icon(15., s.muted))
+                    .on_press(cx, |this, win, cx| {
+                        this.toggle_plan_mode(win, cx);
+                    })
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         let left = if self.active_voice_rec.is_some() {
             self.render_recording_controls(card_width, s, window, cx)
         } else if dictation.is_some() {
@@ -2272,6 +2352,7 @@ impl KarWorkbench {
                         this.composer_editor.read(cx).focus.clone().focus(win, cx);
                     }),
                 )
+                .when_some(plan_control, |d, p| d.child(p))
                 .when(can_switch_perm, |d| d.child(perm_pill))
                 .when_some(ctx_control, |d, c| d.child(c))
         };
@@ -2477,10 +2558,26 @@ impl KarWorkbench {
             .when_some(bg_cmds_bar, |d, b| d.child(b))
             .when_some(queued_bar, |d, q| d.child(q))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, win, cx| {
+                let editor = this.composer_editor.read(cx);
+                let mods = ev.keystroke.modifiers;
+                if ev.keystroke.key == "tab"
+                    && mods.shift
+                    && !mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && this.composer_dictation().is_none()
+                    && editor.focus_handle(cx).is_focused(win)
+                    && !editor.is_composing()
+                    && this.can_toggle_plan_mode()
+                {
+                    this.toggle_plan_mode(win, cx);
+                    win.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 this.navigate_slash_picker(ev, win, cx);
             }))
             .children(composer_status)
-            .children(self.render_aster_mode(s, cx))
             .children(self.render_planning_panel(pane_w, window, s, cx))
             .child(
                 div()
@@ -3160,7 +3257,36 @@ impl KarWorkbench {
             .active_tab()
             .is_some_and(|t| !t.url.is_empty());
         let loc = self.ui_locale;
-        let mut rows: Vec<AnyElement> = vec![
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if self.can_toggle_plan_mode() {
+            let plan_active = self.is_plan_mode_active();
+            let amber = crate::ui_primitives::grok_amber(s.dark);
+            rows.push(
+                menu_item(
+                    "cmp-add-plan-mode",
+                    Some(crate::ui_primitives::render_plan_todo_icon(
+                        ICON_SM,
+                        if plan_active { amber } else { s.muted },
+                    )),
+                    if plan_active {
+                        loc.pick("退出计划模式", "Exit Plan mode")
+                    } else {
+                        loc.pick("计划模式", "Plan mode")
+                    },
+                    s,
+                )
+                .lit(plan_active)
+                .child(menu_hint("⇧⇥", s))
+                .when(plan_active, |r| r.child(menu_check(s)))
+                .on_press(cx, |this, win, cx| {
+                    this.open_menu = None;
+                    this.toggle_plan_mode(win, cx);
+                })
+                .into_any_element(),
+            );
+            rows.push(menu_divider(s).into_any_element());
+        }
+        rows.extend([
             menu_icon_item(
                 "cmp-add-selection",
                 ProIcon::Pin,
@@ -3208,7 +3334,7 @@ impl KarWorkbench {
             .child(menu_hint("⌘O", s))
             .on_press(cx, |this, window, cx| this.pick_documents(window, cx))
             .into_any_element(),
-        ];
+        ]);
         if self.chat_is_open() {
             rows.push(
                 menu_icon_item(
@@ -3933,6 +4059,9 @@ impl KarWorkbench {
         };
 
         if let Some(g) = goal {
+            let amber = crate::ui_primitives::grok_amber(s.dark);
+            let amber_bg = crate::ui_primitives::grok_amber_bg(s.dark);
+            let amber_border = crate::ui_primitives::grok_amber_border(s.dark);
             // The objective yields space first; the state and controls stay reachable.
             if let Some((used, limit)) = g
                 .tokens_used
@@ -3943,12 +4072,31 @@ impl KarWorkbench {
                     (used as f64 / limit as f64).min(1.) as f32,
                     14.,
                     2.,
-                    s.ink,
+                    amber,
                     s.line_strong,
                 ));
-            } else if phase.is_none() {
-                row = row.child(pro_icon(ProIcon::Tasks, ICON_SM, s.muted));
             }
+            row = row.child(
+                div()
+                    .flex_none()
+                    .h(px(22.))
+                    .px(px(7.))
+                    .rounded_full()
+                    .bg(amber_bg)
+                    .border_1()
+                    .border_color(amber_border)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(crate::ui_primitives::render_goal_target_icon(12., amber))
+                    .child(
+                        div()
+                            .text_size(s.font_size(FS_TAG))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(amber)
+                            .child("/goal"),
+                    ),
+            );
             row = row.child(
                 div()
                     .flex_1()
@@ -6298,6 +6446,21 @@ fn user_bubble(
     let focus = focus.read(cx).clone();
     let keyboard_focus = window.last_input_was_keyboard() && focus.contains_focused(window, cx);
     let text = SharedString::from(text.to_owned());
+    let bubble_content: AnyElement =
+        if let Some(range) = crate::ui_primitives::leading_amber_command_range(&text) {
+            StyledText::new(text.clone())
+                .with_highlights([(
+                    range,
+                    HighlightStyle {
+                        color: Some(crate::ui_primitives::grok_amber(s.dark)),
+                        font_weight: Some(FontWeight::MEDIUM),
+                        ..Default::default()
+                    },
+                )])
+                .into_any_element()
+        } else {
+            text.clone().into_any_element()
+        };
     let bubble = div()
         .min_w_0()
         .max_w_full()
@@ -6308,7 +6471,7 @@ fn user_bubble(
         .text_size(s.font_size(FS_READ))
         .line_height(s.line_height(LH_READ))
         .text_color(s.ink)
-        .child(text.clone());
+        .child(bubble_content);
     let actions = div()
         .id(SharedString::from(format!("user-message-actions-{key}")))
         .track_focus(&focus)

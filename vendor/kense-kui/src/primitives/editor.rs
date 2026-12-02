@@ -1003,7 +1003,13 @@ impl Editor {
         let styled = if show_ghost {
             let mut base = run.clone();
             base.len = self.value.len();
-            let mut runs = if blank { Vec::new() } else { vec![base] };
+            let mut runs = if blank {
+                Vec::new()
+            } else if let Some(styler) = self.run_styler.as_ref() {
+                styler(&self.value, &base)
+            } else {
+                vec![base]
+            };
             let fade = self.ghost_fade_out.map_or(1., |started| {
                 1. - ease((now.duration_since(started).as_secs_f32() / 0.11).clamp(0., 1.))
             });

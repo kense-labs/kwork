@@ -939,6 +939,34 @@ pub struct KarWorkbench {
     pub(crate) caffeinate_guard: crate::forge_devices_voice::CaffeinateGuard,
 }
 
+/// Inline syntax highlight for composer slash commands matching Grok Build (`--cursor-yellow`):
+/// highlights leading `/goal` and `/plan` tokens in warm amber-yellow (`#F69F16` Dark / `#AA6300` Light).
+fn build_composer_run_styler() -> kui::primitives::editor::RunStyler {
+    std::rc::Rc::new(|text: &str, base: &TextRun| {
+        let Some(range) = crate::ui_primitives::leading_amber_command_range(text) else {
+            return vec![base.clone()];
+        };
+        let dark = base.color.l > 0.5;
+        let amber = crate::ui_primitives::grok_amber(dark);
+        let mut runs = Vec::with_capacity(3);
+        if range.start > 0 {
+            let mut prefix = base.clone();
+            prefix.len = range.start;
+            runs.push(prefix);
+        }
+        let mut cmd = base.clone();
+        cmd.len = range.end - range.start;
+        cmd.color = amber;
+        runs.push(cmd);
+        if range.end < text.len() {
+            let mut rest = base.clone();
+            rest.len = text.len() - range.end;
+            runs.push(rest);
+        }
+        runs
+    })
+}
+
 impl KarWorkbench {
     pub fn new(mut config: WorkbenchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         config.workspace_dir = crate::studio_hub::normalize_project_path(&config.workspace_dir);
@@ -1183,6 +1211,7 @@ impl KarWorkbench {
             ));
             ed.font_size = FS_READ;
             ed.set_command_submit(true);
+            ed.set_run_styler(build_composer_run_styler());
             ed
         });
         cx.subscribe_in(
@@ -2705,11 +2734,7 @@ impl KarWorkbench {
                 cx.notify();
             });
         }
-        let cmp_ph = self.composer_placeholder_for_mode(&self.access_mode);
-        self.composer_editor.update(cx, |ed, cx| {
-            ed.set_placeholder(cmp_ph);
-            cx.notify();
-        });
+        self.sync_plan_placeholder(cx);
         let invite = self.kremote_invite_input.read(cx).value(cx).to_string();
         self.kremote_invite_input = Self::kremote_invite_field(self.ui_locale, window, cx);
         self.kremote_invite_input.update(cx, |input, cx| input.set_value(invite, window, cx));
@@ -5322,6 +5347,7 @@ impl KarWorkbench {
             }
         }
         self.open_menu = None;
+        self.sync_plan_placeholder(cx);
         self.refresh_agent_notice(cx);
         cx.notify();
     }

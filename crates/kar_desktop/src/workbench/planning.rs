@@ -80,6 +80,10 @@ impl PlanPreview {
 }
 
 impl Planning {
+    pub(super) fn is_creating(&self) -> bool {
+        self.creating.is_some()
+    }
+
     pub(super) fn observe_attempt(&mut self, attempt: &PendingPromptAttempt) {
         if !attempt.in_flight {
             self.dispatching.remove(&attempt.request_id);
@@ -146,6 +150,16 @@ impl KarWorkbench {
             && self
                 .current_plan()
                 .is_some_and(|p| !matches!(p.phase, Phase::Saved | Phase::Submitted))
+    }
+
+    /// True only when Codex local planning has an active card above the composer
+    /// (working, ready, clarification questions, or interrupted) — never in bare `Phase::Draft`,
+    /// where the Grok Build inline amber `Plan ×` pill in the composer toolbar suffices.
+    pub(crate) fn planning_has_panel(&self) -> bool {
+        self.planning_here()
+            && self
+                .current_plan()
+                .is_some_and(|p| !matches!(p.phase, Phase::Draft | Phase::Saved | Phase::Submitted))
     }
 
     pub(super) fn restore_workspace_plan(&mut self, cx: &mut Context<Self>) -> bool {
@@ -245,22 +259,26 @@ impl KarWorkbench {
 
     pub(super) fn sync_plan_placeholder(&self, cx: &mut Context<Self>) {
         let loc = self.ui_locale;
-        let label = if !self.planning_here() {
-            self.composer_placeholder_for_mode(&self.access_mode)
-        } else if self
-            .current_plan()
-            .is_some_and(|p| self.planning.questions.contains_key(&p.id))
-        {
-            loc.pick("输入你的回答…", "Type your answer…")
-        } else if self
-            .current_plan()
-            .is_some_and(|p| p.phase == Phase::Working)
-        {
-            loc.pick("正在规划…", "Planning…")
-        } else if self.current_plan().is_some_and(|p| !p.proposal.is_empty()) {
-            loc.pick("想调整哪里？", "What should change in the plan?")
+        let label = if self.planning_here() {
+            if self
+                .current_plan()
+                .is_some_and(|p| self.planning.questions.contains_key(&p.id))
+            {
+                loc.pick("输入你的回答…", "Type your answer…")
+            } else if self
+                .current_plan()
+                .is_some_and(|p| p.phase == Phase::Working)
+            {
+                loc.pick("正在规划…", "Planning…")
+            } else if self.current_plan().is_some_and(|p| !p.proposal.is_empty()) {
+                loc.pick("想调整哪里？或点击「实施计划」…", "Refine plan, or click Build…")
+            } else {
+                loc.pick("规划更改…", "Plan changes")
+            }
+        } else if self.aster_in_plan() {
+            loc.pick("规划更改…", "Plan changes")
         } else {
-            loc.pick("描述你想规划的任务…", "What would you like to plan?")
+            self.composer_placeholder_for_mode(&self.access_mode)
         };
         self.composer_editor.update(cx, |ed, cx| {
             ed.set_placeholder(label);
@@ -602,7 +620,7 @@ impl KarWorkbench {
         }
     }
 
-    fn exit_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn exit_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(chat) = self.plan_owner()
             && let Some(mut plan) = self.current_plan().cloned()
         {
