@@ -74,6 +74,36 @@ fn goal_command(argument: &str, runtime: &str) -> Result<GoalAction, GoalCommand
     parse_goal(argument).map_err(|()| GoalCommandError::Syntax)
 }
 
+/// Pure visibility predicate for the composer `/goal` status bar so completed goals
+/// automatically hide once the user starts a subsequent non-goal task (unless updated),
+/// while guarding against NaN/negative/corrupt timestamps.
+pub(crate) fn should_show_composer_goal(
+    goal: &GoalSnapshot,
+    turn_in_progress: bool,
+    dismissed_fingerprint: Option<&(String, Option<u64>)>,
+    last_turn_started_ms: Option<u64>,
+) -> bool {
+    if goal.status != "complete" {
+        return true;
+    }
+    if turn_in_progress {
+        return false;
+    }
+    let fingerprint = (goal.objective.clone(), goal.updated_at.map(f64::to_bits));
+    if dismissed_fingerprint == Some(&fingerprint) {
+        return false;
+    }
+    if let Some(updated_sec) = goal.updated_at.filter(|s| s.is_finite() && *s > 0.0) {
+        let completed_ms = (updated_sec * 1000.0) as u64;
+        if let Some(started_ms) = last_turn_started_ms
+            && started_ms > completed_ms.saturating_add(1500)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 impl KarWorkbench {
     pub(super) fn goal_supports_token_budget(&self) -> bool {
         self.active_or_selected_runtime_id() == "codex"
@@ -106,6 +136,35 @@ impl KarWorkbench {
         let id = self.current_chat_id()?;
         (self.projected.chat_id == Some(id)).then_some(())?;
         self.projected.goal.as_ref()?.as_ref()
+    }
+
+    /// Returns the goal that should be shown in the composer status bar.
+    /// Once a goal is `complete`, it automatically hides as soon as the user starts a
+    /// subsequent non-goal task (unless the user explicitly modifies/updates the goal).
+    pub(crate) fn visible_composer_goal(&self) -> Option<&GoalSnapshot> {
+        let id = self.current_chat_id()?;
+        let goal = self.current_goal()?;
+        let last_turn_started = self.projected.turns.last().map(|t| t.started_ms);
+        should_show_composer_goal(
+            goal,
+            self.turn_in_progress(),
+            self.dismissed_completed_goals.get(&id),
+            last_turn_started,
+        )
+        .then_some(goal)
+    }
+
+    pub(crate) fn dismiss_completed_goal_on_next_task(&mut self, raw_prompt: &str) {
+        if raw_prompt.trim_start().to_ascii_lowercase().starts_with("/goal") {
+            return;
+        }
+        if let Some(id) = self.current_chat_id()
+            && let Some(goal) = self.current_goal()
+            && goal.status == "complete"
+        {
+            self.dismissed_completed_goals
+                .insert(id, (goal.objective.clone(), goal.updated_at.map(f64::to_bits)));
+        }
     }
 
     pub(crate) fn goal_status_label(&self, status: &str) -> String {
@@ -360,9 +419,21 @@ impl KarWorkbench {
                         .update(cx, |ed, cx| ed.set_value("", window, cx));
                 }
             }
-            Err(GoalCommandError::BudgetUnavailable) => self.notify_warning(
-                self.ui_locale.pick("DSH 目标按轮次计限。用 /goal set <目标> 设置目标。","DSH limits goals by rounds. Use /goal set <objective> to set a goal."),cx
-            ),
+            Err(GoalCommandError::BudgetUnavailable) => {
+                let runtime = self.active_or_selected_runtime_id();
+                let msg = if runtime == "dsh" {
+                    self.ui_locale.pick(
+                        "DSH 目标按轮次计限。用 /goal set <目标> 设置目标。",
+                        "DSH limits goals by rounds. Use /goal set <objective> to set a goal.",
+                    )
+                } else {
+                    self.ui_locale.pick(
+                        "当前智能体不支持自定义 token 预算，请直接用 /goal <目标> 设置目标。",
+                        "This runtime does not support custom token budgets. Use /goal <objective> instead.",
+                    )
+                };
+                self.notify_warning(msg, cx);
+            }
             Err(GoalCommandError::Syntax) if !self.goal_supports_token_budget() => self.notify_warning(
                 self.ui_locale.pick("用 /goal set <目标> 设置目标，或用 status、pause、resume、complete、clear 管理目标。","Use /goal set <objective>, or manage a goal with status, pause, resume, complete or clear."),cx
             ),
@@ -415,6 +486,7 @@ impl KarWorkbench {
                 self.sync_goal_form(id, goal.as_ref(), window, cx);
                 self.projected.goal = Some(goal.clone());
                 if action != GoalAction::Inspect {
+                    self.dismissed_completed_goals.remove(&id);
                     let text = match goal {
                         Some(goal) => format!(
                             "{} · {}",
@@ -527,5 +599,79 @@ mod tests {
         }
         assert!(GoalAction::Pause.available("active"));
         assert!(!GoalAction::Resume.available("complete"));
+    }
+
+    #[test]
+    fn adversarial_goal_visibility_and_command_edge_cases() {
+        let mut goal: kar::GoalSnapshot = serde_json::from_value(serde_json::json!({
+            "objective": "优化目标与计划交互\n支持多行描述",
+            "status": "complete",
+            "updated_at": 1_700_000_000.0
+        }))
+        .expect("goal snapshot");
+
+        // Freshly completed goal stays visible right after finishing.
+        assert!(super::should_show_composer_goal(
+            &goal,
+            false,
+            None,
+            Some(1_700_000_000_500)
+        ));
+        // Hides immediately once a new turn starts running.
+        assert!(!super::should_show_composer_goal(
+            &goal,
+            true,
+            None,
+            Some(1_700_000_000_500)
+        ));
+        // Hides when explicitly dismissed for the same (objective, updated_at) fingerprint.
+        let fp = (goal.objective.clone(), goal.updated_at.map(f64::to_bits));
+        assert!(!super::should_show_composer_goal(
+            &goal,
+            false,
+            Some(&fp),
+            Some(1_700_000_000_500)
+        ));
+        // Reappears immediately if the user modifies the goal objective.
+        goal.objective = "新目标：重写侧边栏".into();
+        assert!(super::should_show_composer_goal(
+            &goal,
+            false,
+            Some(&fp),
+            Some(1_700_000_000_500)
+        ));
+        // Hides across restarts when a subsequent turn started after completion (+1500ms grace).
+        assert!(!super::should_show_composer_goal(
+            &goal,
+            false,
+            None,
+            Some(1_700_000_005_000)
+        ));
+        // Corrupt/adversarial timestamps (NaN, negative, Inf, 0) must never falsely hide it.
+        for bad_ts in [f64::NAN, -10.0, f64::INFINITY, f64::NEG_INFINITY, 0.0] {
+            goal.updated_at = Some(bad_ts);
+            assert!(
+                super::should_show_composer_goal(&goal, false, None, Some(1_700_000_005_000)),
+                "corrupt updated_at={bad_ts} must not falsely hide completed goal"
+            );
+        }
+        // Non-complete statuses always stay visible even while a turn is running.
+        for st in ["active", "paused", "blocked", "budgetLimited", "usageLimited"] {
+            goal.status = st.into();
+            assert!(super::should_show_composer_goal(&goal, true, Some(&fp), Some(u64::MAX)));
+        }
+        // Adversarial multi-line CJK/emoji `/goal` parsing and non-Codex budget rejection.
+        let parsed = goal_command("写一个测试\n覆盖边界条件 🎯", "aster").expect("multiline goal");
+        assert_eq!(
+            parsed,
+            GoalAction::Set(GoalEdit {
+                objective: "写一个测试\n覆盖边界条件 🎯".into(),
+                token_budget: None,
+            })
+        );
+        assert_eq!(
+            goal_command("--budget 5000 ship", "aster"),
+            Err(GoalCommandError::BudgetUnavailable)
+        );
     }
 }

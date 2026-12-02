@@ -601,7 +601,7 @@ impl KarWorkbench {
 
         let suggestions_sw = Self::settings_switch(
             "appearance-prompt-suggestions",
-            loc.pick("显示智能追问建议气泡", "Show follow-up prompt suggestions"),
+            loc.pick("输入框内显示智能追问建议", "Show follow-up suggestions in composer"),
             self.prefs.prompt_suggestions_enabled,
             |wb, cx| {
                 wb.prefs.prompt_suggestions_enabled = !wb.prefs.prompt_suggestions_enabled;

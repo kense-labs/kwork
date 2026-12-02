@@ -20,8 +20,8 @@ use crate::{
         soft_button_sm, spinner, text_button_sm,
     },
     ui_primitives::{
-        FS_CONTROL, FS_META, FS_TITLE, FS_UI, ICON_SM, ICON_XS, LH_META, LH_UI,
-        R_SM, StudioPalette, card_box, mono_font, render_provider_color_tile,
+        CTRL_SM_H, FS_CONTROL, FS_META, FS_TITLE, FS_UI, ICON_SM, ICON_XS, LH_META, LH_UI,
+        R_CTRL, R_SM, StudioPalette, card_box, mono_font, render_provider_color_tile,
         search_input_box, settings_divider, settings_input_action_row, settings_page_shell, settings_row_item,
         settings_section_title, sub_card_box, tnum_features,
     },
@@ -101,9 +101,13 @@ impl KarWorkbench {
                 ),
                 false,
             ),
-            ModelCatalogState::Available if provider.models.is_empty() && is_builtin => {
-                (loc.pick("尚未配置模型", "No models configured"), true)
-            }
+            ModelCatalogState::Available if provider.models.is_empty() && is_builtin => (
+                loc.pick(
+                    "尚未配置 API，配置后自动显示模型",
+                    "No API configured yet — add an API key to show models",
+                ),
+                true,
+            ),
             ModelCatalogState::Available if provider.models.is_empty() => (
                 loc.pick(
                     "此智能体未列出其他模型",
@@ -131,11 +135,24 @@ impl KarWorkbench {
                 .text_size(s.font_size(FS_META))
                 .text_color(s.muted)
                 .child(div().min_w_0().child(message))
+                .when(show_config && !self.settings_open, |row| {
+                    row.child(
+                        text_button_sm(
+                            "open-builtin-api-settings",
+                            loc.pick("配置 API", "Configure API"),
+                            s,
+                        )
+                        .on_press(cx, |wb, _, cx| {
+                            wb.close_menu(cx);
+                            wb.open_settings(crate::ui_settings::SettingsTab::Agents, cx);
+                        }),
+                    )
+                })
                 .when(show_config, |row| {
                     row.child(
                         text_button_sm(
                             "open-builtin-model-config",
-                            loc.pick("打开配置", "Configure"),
+                            loc.pick("打开配置", "Open config"),
                             s,
                         )
                         .on_press(cx, |_, _, cx| {
@@ -796,18 +813,65 @@ impl KarWorkbench {
                         .child(render_provider_color_tile(id, AGENT_TILE, s, cx))
                         .child(agent_text(name.clone(), String::new(), s));
                     let mut details = None;
+                    let installing_this = self.installing_agents.contains(id.as_str());
                     if agent.can_install && agent.install_lines.len() <= 1 {
                         let id = id.clone();
                         let line = agent.install_lines.first().map(|(line, _)| line.clone());
-                        row = row.child(
+                        let btn = if installing_this {
+                            Tactile::soft(("agent-oneclick-install", ix), s)
+                                .h(px(CTRL_SM_H))
+                                .px(px(10.))
+                                .radius(R_CTRL)
+                                .gap(px(6.))
+                                .text_size(s.font_size(FS_META))
+                                .font_weight(FontWeight::MEDIUM)
+                                .fills(s.soft.opacity(0.45), s.soft.opacity(0.45))
+                                .ink(s.muted, s.muted)
+                                .disabled(true)
+                                .aria(format!("{} {name}", loc.pick("安装中", "Installing")))
+                                .child(crate::ui_motion::isolated_spinner(
+                                    SharedString::from(format!("agent-install-spin-{id}")),
+                                    11.5,
+                                    s.muted,
+                                    window,
+                                    cx,
+                                ))
+                                .child(loc.pick("安装中…", "Installing…"))
+                        } else {
                             soft_button_sm(("agent-oneclick-install", ix), loc.pick("安装", "Install"), s)
                                 .aria(format!("{} {name}", loc.pick("安装", "Install")))
-                                .on_press(cx, move |wb, _, _| {
-                                    wb.bridge.send(KarCommand::InstallAgent {
-                                        runtime_id: id.clone(),
-                                        line: line.clone(),
-                                    })
-                                }),
+                                .on_press(cx, move |wb, _, cx| {
+                                    if wb.installing_agents.insert(id.clone()) {
+                                        wb.bridge.send(KarCommand::InstallAgent {
+                                            runtime_id: id.clone(),
+                                            line: line.clone(),
+                                        });
+                                        cx.notify();
+                                    }
+                                })
+                        };
+                        row = row.child(btn);
+                    } else if installing_this {
+                        row = row.child(
+                            Tactile::soft(("agent-install-options", ix), s)
+                                .h(px(CTRL_SM_H))
+                                .px(px(10.))
+                                .radius(R_CTRL)
+                                .gap(px(6.))
+                                .text_size(s.font_size(FS_META))
+                                .font_weight(FontWeight::MEDIUM)
+                                .fills(s.soft.opacity(0.45), s.soft.opacity(0.45))
+                                .ink(s.muted, s.muted)
+                                .disabled(true)
+                                .aria(format!("{} {name}", loc.pick("安装中", "Installing")))
+                                .child(crate::ui_motion::isolated_spinner(
+                                    SharedString::from(format!("agent-install-spin-{id}")),
+                                    11.5,
+                                    s.muted,
+                                    window,
+                                    cx,
+                                ))
+                                .child(loc.pick("安装中…", "Installing…")),
                         );
                     } else {
                         let state = window.use_keyed_state(
@@ -854,11 +918,14 @@ impl KarWorkbench {
                                         .tip(description.clone())
                                         .on_press(
                                             cx,
-                                            move |wb, _, _| {
-                                                wb.bridge.send(KarCommand::InstallAgent {
-                                                    runtime_id: id.clone(),
-                                                    line: Some(line_id.clone()),
-                                                });
+                                            move |wb, _, cx| {
+                                                if wb.installing_agents.insert(id.clone()) {
+                                                    wb.bridge.send(KarCommand::InstallAgent {
+                                                        runtime_id: id.clone(),
+                                                        line: Some(line_id.clone()),
+                                                    });
+                                                    cx.notify();
+                                                }
                                             },
                                         ),
                                     );
@@ -1060,11 +1127,40 @@ impl KarWorkbench {
         for (ix, item) in self.registry_catalog.iter().enumerate() {
             if self.registry_installed.iter().any(|i| i.id == item.id) { continue; }
             let id = item.id.clone();
+            let acp_key = format!("acp:{id}");
+            let installing_acp = self.installing_agents.contains(&acp_key);
+            let install_btn = if installing_acp {
+                Tactile::soft(("acp-install", ix), s)
+                    .h(px(CTRL_SM_H))
+                    .px(px(10.))
+                    .radius(R_CTRL)
+                    .gap(px(6.))
+                    .text_size(s.font_size(FS_META))
+                    .font_weight(FontWeight::MEDIUM)
+                    .fills(s.soft.opacity(0.45), s.soft.opacity(0.45))
+                    .ink(s.muted, s.muted)
+                    .disabled(true)
+                    .child(crate::ui_motion::isolated_spinner(
+                        SharedString::from(format!("acp-install-spin-{id}")),
+                        11.5,
+                        s.muted,
+                        window,
+                        cx,
+                    ))
+                    .child(loc.pick("安装中…", "Installing…"))
+            } else {
+                soft_button_sm(("acp-install", ix), loc.pick("安装", "Install"), s)
+                    .tip(item.description.clone())
+                    .on_press(cx, move |wb, _, cx| {
+                        if wb.installing_agents.insert(acp_key.clone()) {
+                            wb.bridge.send(KarCommand::Registry(crate::registry::Action::Prepare(id.clone())));
+                            cx.notify();
+                        }
+                    })
+            };
             acp_card = acp_card.child(settings_divider(s)).child(div().flex().px(px(14.)).py(px(6.)).items_center().justify_between()
                 .child(div().flex_1().min_w_0().truncate().child(format!("{} · {}",item.name,item.version)))
-                .child(soft_button_sm(("acp-install", ix), loc.pick("安装", "Install"), s)
-                    .tip(item.description.clone())
-                    .on_press(cx, move |wb, _, _| wb.bridge.send(KarCommand::Registry(crate::registry::Action::Prepare(id.clone()))))));
+                .child(install_btn));
         }
         acp_card = acp_card.child(settings_divider(s)).child(
             div()

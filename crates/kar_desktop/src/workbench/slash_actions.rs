@@ -22,7 +22,6 @@ pub(super) enum LocalSlash {
     Files,
     Diff,
     Terminal,
-    Skills,
     Stop,
     Search,
     Tasks,
@@ -131,7 +130,7 @@ impl KarWorkbench {
                 self.supports_side_question() && !self.side_question_pending
             }
             Stop => (writer || remote) && self.turn_in_progress(),
-            Attach | Browser | Files | Terminal | Skills => local,
+            Attach | Browser | Files | Terminal => local,
             Diff => {
                 local
                     && self.git_snapshot.is_repo
@@ -231,7 +230,6 @@ impl KarWorkbench {
             Files => self.open_files_dock_tab(cx),
             Diff => self.open_git_workbench_tab(cx),
             Terminal => self.open_terminal_dock_tab(cx),
-            Skills => self.toggle_skills_sheet(cx),
             Stop => self.bridge.send(KarCommand::AbortTurn),
             Search => {
                 self.set_sidebar_open(true, cx);

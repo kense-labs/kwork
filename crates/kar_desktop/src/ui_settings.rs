@@ -27,7 +27,7 @@ use crate::{
     ui_primitives::{
         FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS, R_CARD, R_CTRL, R_MODAL, R_PILL, R_SM,
         StudioPalette, UiLocale, card_box, mono_font, render_kbd, render_schedule_repeat_icon,
-        render_skills_puzzle_icon, render_usage_pulse_icon, settings_divider, settings_page_shell,
+        render_usage_pulse_icon, settings_divider, settings_page_shell,
         settings_row_item, settings_section_title, tnum_features,
     },
     workbench::KarWorkbench,
@@ -49,7 +49,6 @@ pub enum SettingsTab {
     Archived,
     Voice,
     Agents,
-    SkillsMcp,
     Usage,
     Schedules,
     ProjectsGit,
@@ -60,14 +59,13 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::General,
         Self::Appearance,
         Self::Keybindings,
         Self::Archived,
         Self::Voice,
         Self::Agents,
-        Self::SkillsMcp,
         Self::Usage,
         Self::Schedules,
         Self::ProjectsGit,
@@ -77,13 +75,12 @@ impl SettingsTab {
         Self::Account,
     ];
 
-    pub const PRIMARY_NAV: [Self; 8] = [
+    pub const PRIMARY_NAV: [Self; 7] = [
         Self::General,
         Self::Appearance,
         Self::Keybindings,
         Self::Archived,
         Self::Agents,
-        Self::SkillsMcp,
         Self::Schedules,
         Self::Usage,
     ];
@@ -103,7 +100,6 @@ impl SettingsTab {
             Self::Keybindings => locale.pick("快捷键", "Shortcuts"),
             Self::Archived => locale.pick("已结项与归档", "Settled & Archived"),
             Self::Agents => self.title(locale),
-            Self::SkillsMcp => locale.pick("技能与工具", "Skills & Tools"),
             Self::Schedules => locale.pick("自动化与协同", "Automation & Sync"),
             Self::Usage => locale.pick("工程与维护", "Projects & System"),
             Self::Account => locale.pick("账号", "Account"),
@@ -119,7 +115,6 @@ impl SettingsTab {
             Self::Archived => "settings-archived",
             Self::Voice => "settings-voice",
             Self::Agents => "settings-agents",
-            Self::SkillsMcp => "settings-skills",
             Self::Usage => "settings-usage",
             Self::Schedules => "settings-schedules",
             Self::ProjectsGit => "settings-projects-git",
@@ -138,7 +133,6 @@ impl SettingsTab {
             Self::Archived => "已结项与归档",
             Self::Voice => "语音听写",
             Self::Agents => "智能体与账号",
-            Self::SkillsMcp => "技能与工具",
             Self::Usage => "用量统计",
             Self::Schedules => "定时任务",
             Self::ProjectsGit => "项目与 Git",
@@ -157,7 +151,6 @@ impl SettingsTab {
             Self::Archived => "Settled & Archived Chats",
             Self::Voice => "Voice & Dictation",
             Self::Agents => "Agents & Accounts",
-            Self::SkillsMcp => "Skills & MCP",
             Self::Usage => "Usage & Cache",
             Self::Schedules => "Scheduled Tasks",
             Self::ProjectsGit => "Projects & Git",
@@ -249,12 +242,6 @@ const SETTINGS_DEEP_INDEX: &[DeepSettingItem] = &[
         title_zh: "添加自定义 ACP 智能体",
         title_en: "Community ACP agent registry",
         keywords: "acp community goose aider cline roo 第三方 商店 注册",
-    },
-    DeepSettingItem {
-        tab: SettingsTab::SkillsMcp,
-        title_zh: "技能（SKILL.md）、斜杠命令与 MCP 工具箱",
-        title_en: "Skills, slash commands & MCP servers",
-        keywords: "skill mcp tool command 技能 插件 工具",
     },
     DeepSettingItem {
         tab: SettingsTab::Usage,
@@ -364,13 +351,6 @@ impl KarWorkbench {
         match tab {
             SettingsTab::Schedules => {
                 self.refresh_schedules(crate::remote_link::now_epoch_ms(), true, cx)
-            }
-            SettingsTab::SkillsMcp => {
-                let rt = self.active_or_selected_runtime_id().to_owned();
-                self.bridge.send(KarCommand::ProbeWorkspaceInventory {
-                    workspace: self.effective_workspace_dir(),
-                    runtime_id: rt,
-                });
             }
             SettingsTab::Usage => {
                 self.bridge.send(KarCommand::RefreshUsageAnalytics {
@@ -1883,6 +1863,9 @@ impl KarWorkbench {
                                         s,
                                     )
                                     .on_press(cx, |wb, _, cx| {
+                                        wb.bridge.send(KarCommand::GitHubAccount(
+                                            GitHubAccountAction::CancelSignIn,
+                                        ));
                                         wb.github_auth_status = GitHubAuthStatus::SignedOut;
                                         cx.notify();
                                     }),
@@ -1929,6 +1912,9 @@ impl KarWorkbench {
                         .child(
                             soft_button("account-cancel-auth", loc.pick("取消", "Cancel"), s)
                                 .on_press(cx, |wb, _, cx| {
+                                    wb.bridge.send(KarCommand::GitHubAccount(
+                                        GitHubAccountAction::CancelSignIn,
+                                    ));
                                     wb.github_auth_status = GitHubAuthStatus::SignedOut;
                                     cx.notify();
                                 }),
@@ -2187,7 +2173,7 @@ impl KarWorkbench {
                 .on_press(cx, |wb, _, cx| wb.refresh_agents(cx))
                 .into_any_element(),
             ),
-            SettingsTab::SkillsMcp | SettingsTab::Usage | SettingsTab::Devices => Some(
+            SettingsTab::Usage | SettingsTab::Devices => Some(
                 text_button("settings-refresh", loc.pick("刷新", "Refresh"), s)
                     .on_press(cx, move |wb, _, cx| wb.select_settings_tab(tab, cx))
                     .into_any_element(),
@@ -2390,7 +2376,6 @@ impl KarWorkbench {
                 SettingsTab::Keybindings => pro_icon(ProIcon::Code, 15., color),
                 SettingsTab::Archived => pro_icon(ProIcon::Inbox, 15., color),
                 SettingsTab::Agents => pro_icon(ProIcon::Users, 15., color),
-                SettingsTab::SkillsMcp => render_skills_puzzle_icon(15., color),
                 SettingsTab::Schedules => render_schedule_repeat_icon(15., color),
                 SettingsTab::Usage => render_usage_pulse_icon(15., color),
                 SettingsTab::Account => render_github_mark_icon(15., color),
@@ -2642,7 +2627,6 @@ impl KarWorkbench {
                 .overflow_y_scroll()
                 .child(self.render_agents_panel(s, window, cx))
                 .into_any_element(),
-            SettingsTab::SkillsMcp => self.render_skills_mcp_panel(s, window, cx),
             SettingsTab::Usage => self.render_usage_panel(s, window, cx),
             SettingsTab::Schedules => div()
                 .id("kar-settings-schedules-scroll")

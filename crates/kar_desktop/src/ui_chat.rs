@@ -44,7 +44,7 @@ use kui::{
         editor::{EditEvent, Editor, InputMode},
         glyph::Glyph,
         ops_surface::{Fold, arrive},
-        pro_icons::{ProIcon, pro_icon},
+        pro_icons::{ProIcon, pro_icon, pro_symbol},
     },
 };
 use uuid::Uuid;
@@ -60,7 +60,7 @@ use crate::{
     },
     ui_motion::{
         copy_text_button, copy_with_hint,
-        MenuPlacement, Tactile, close_button, disclosure_body, disclosure_line, icon_button,
+        MenuPlacement, Tactile, disclosure_body, disclosure_line, icon_button,
         icon_button_sm, menu_caption,
         menu_check, menu_divider, menu_hint, menu_host, menu_icon_item, menu_item,
         pulse_beacon, soft_button, soft_button_sm, text_button, text_button_sm,
@@ -131,14 +131,14 @@ impl KarWorkbench {
         let activity = composer_activity::current(
             &self.access_mode,
             &self.projected,
-            self.queued_prompt.is_some(),
+            !self.queued_prompts.is_empty(),
             self.prompt_attempts.values(),
             &self.connection_state,
         );
         let on_start_screen = activity.is_none()
             && self.projected.turns.is_empty()
             && self.active_briefs.is_empty()
-            && self.queued_prompt.is_none()
+            && self.queued_prompts.is_empty()
             && decision.is_none()
             && !view_only;
         let is_working = self.turn_in_progress();
@@ -192,7 +192,7 @@ impl KarWorkbench {
             let mut rows = Vec::new();
             if self.projected.turns.is_empty()
                 && self.active_briefs.is_empty()
-                && self.queued_prompt.is_none()
+                && self.queued_prompts.is_empty()
                 && decision.is_none()
                 && activity.is_none()
             {
@@ -225,7 +225,9 @@ impl KarWorkbench {
                 if let Some(briefs_el) = self.render_brief_cards_for_chat(&s, window, cx) {
                     rows.push(briefs_el.into_any_element());
                 }
-                if let Some(queued) = self.queued_prompt.clone() {
+                if self.creating_chat.is_some()
+                    && let Some(queued) = self.queued_prompts.front().cloned()
+                {
                     rows.push(
                         arrive(self.render_queued_turn(&queued, &s, window, cx), "turn-in-queued", 0, 6., cx)
                             .into_any_element(),
@@ -233,52 +235,6 @@ impl KarWorkbench {
                 }
                 if let Some(tasks_el) = self.render_active_tasks(&s, window, cx) {
                     rows.push(tasks_el.into_any_element());
-                }
-
-                let show_followups = !is_working
-                    && !view_only
-                    && !self.projected.turns.is_empty()
-                    && self.composer_editor.read(cx).value().trim().is_empty()
-                    && self.projected.pending_requests.is_empty()
-                    && self.live_prompt_suggestion.is_some();
-                if show_followups {
-                    let mut strip = div()
-                        .pt(px(4.))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.));
-                    if let Some(ref sugg) = self.live_prompt_suggestion
-                        && !sugg.text.trim().is_empty()
-                    {
-                        let prompt_txt = sugg.text.clone();
-                        let label_txt: String = {
-                            let chars: String = prompt_txt.chars().take(44).collect();
-                            if prompt_txt.chars().count() > 44 {
-                                format!("{chars}…")
-                            } else {
-                                chars
-                            }
-                        };
-                        strip = strip.child(
-                            Tactile::soft("followup-live-kar-sugg", &s)
-                                .fills(s.pro.accent_soft, s.pro.accent_soft)
-                                .h(px(26.))
-                                .px(px(10.))
-                                .radius(R_PILL)
-                                .gap(px(5.))
-                                .text_size(s.font_size(FS_TAG))
-                                .font_weight(FontWeight::MEDIUM)
-                                .ink(s.pro.accent_info, s.pro.accent_info)
-                                .child(pro_icon(ProIcon::Sparkles, 12., s.pro.accent_info))
-                                .child(label_txt)
-                                .on_press(cx, move |this, window, cx| {
-                                    this.live_prompt_suggestion = None;
-                                    this.fill_starter_prompt(&prompt_txt, window, cx);
-                                }),
-                        );
-                    }
-                    rows.push(strip.into_any_element());
                 }
             }
 
@@ -371,11 +327,36 @@ impl KarWorkbench {
             let (previous_chat, previous_width) =
                 previous.update(cx, |last, _| std::mem::replace(last, geometry));
             let same_thread = previous_chat == geometry.0;
+            let last_seen_tail = window.use_keyed_state("last-seen-tail-turn", cx, |_, _| tail);
+            let tail_appended = last_seen_tail.update(cx, |prev, _| {
+                let changed = same_thread && tail.is_some() && *prev != tail;
+                *prev = tail;
+                changed
+            });
+            if tail_appended && !self.chat_follow_paused && pending_count == 0 {
+                let scroll_handle = self.chat_scroll.clone();
+                let view = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    scroll_handle.scroll_to_bottom();
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
+            }
             let reflow = same_thread && (previous_width - center_w).abs() > 0.01;
             let anchor = (reflow && scroll_remaining > 1. && !reveal_question)
                 .then(|| reading_anchor::ReadingAnchor::capture(&self.chat_scroll)).flatten();
             let handle = self.chat_scroll.clone();
             let count = rows.len();
+            let measured_scroll_h = f32::from(self.chat_scroll.bounds().size.height);
+            let timeline_viewport_h = if measured_scroll_h > 1. {
+                measured_scroll_h
+            } else {
+                (f32::from(window.viewport_size().height) - HEADER_H - 180.).max(0.)
+            };
+            let last_turn_min_h = if count > 1 && question.is_none() {
+                last_turn_canvas_min_height(timeline_viewport_h)
+            } else {
+                0.
+            };
             let scroll = div()
                 .id("kar-timeline-scroll")
                 .track_scroll(&self.chat_scroll)
@@ -383,8 +364,50 @@ impl KarWorkbench {
                 .flex()
                 .flex_col()
                 .overflow_y_scroll()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        this.chat_selection_drag_start = Some(ev.position);
+                        if this.chat_selection_popover.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                        let start = this.chat_selection_drag_start.take().unwrap_or(ev.position);
+                        let end = ev.position;
+                        let anchor = point(
+                            px((f32::from(start.x) + f32::from(end.x)) * 0.5),
+                            start.y.min(end.y),
+                        );
+                        let view = cx.entity().downgrade();
+                        window.defer(cx, move |window, cx| {
+                            let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
+                            let trimmed = selected.trim().to_owned();
+                            let _ = view.update(cx, |this, cx| {
+                                if trimmed.is_empty() {
+                                    if this.chat_selection_popover.take().is_some() {
+                                        cx.notify();
+                                    }
+                                } else {
+                                    this.chat_selection_popover =
+                                        Some(crate::workbench::ChatSelectionPopover {
+                                            text: trimmed,
+                                            anchor,
+                                        });
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }),
+                )
                 .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                     this.turn_navigation.cancel_jump();
+                    if this.chat_selection_popover.take().is_some() {
+                        cx.notify();
+                    }
                     let dy = event.delta.pixel_delta(window.line_height()).y;
                     if dy > px(0.) && this.chat_scroll.max_offset().y > px(1.) {
                         this.chat_follow_paused = true;
@@ -401,10 +424,15 @@ impl KarWorkbench {
                     }
                 }))
                 .children(rows.into_iter().enumerate().map(|(index, row)| {
+                    let is_last = index + 1 == count;
                     let row = chat_content_lane(center_w, thread_w, window)
                         .flex_none()
                         .pt(px(if index == 0 { 24. } else { 32. }))
-                        .when(index + 1 == count, |d| d.pb(px(32.)))
+                        .when(is_last, |d| {
+                            d.pb(px(32.)).when(last_turn_min_h > 0., |d| {
+                                d.min_h(px(last_turn_min_h)).flex().flex_col()
+                            })
+                        })
                         .when(show_rail, |d| d.pl(px(rail_padding)))
                         .child(row).into_any_element();
                     match &anchor {
@@ -466,6 +494,7 @@ impl KarWorkbench {
             stage
         };
 
+        let selection_popover = self.render_chat_selection_popover(&s, window, cx);
         let drop_ring = s.pro.accent_info;
         let pane = div()
             .id("kar-chat-drop-zone")
@@ -474,9 +503,22 @@ impl KarWorkbench {
             .flex_col()
             .overflow_hidden()
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.bg(drop_ring.opacity(0.05))
+                style.bg(drop_ring.opacity(0.035))
             })
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                let inside = ev.bounds.contains(&ev.event.position);
+                if inside {
+                    let paths = ev.drag(cx).paths().to_vec();
+                    if this.chat_file_drag_over.as_ref() != Some(&paths) {
+                        this.chat_file_drag_over = Some(paths);
+                        cx.notify();
+                    }
+                } else if this.chat_file_drag_over.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.chat_file_drag_over = None;
                 this.handle_dropped_paths(paths.paths(), window, cx);
             }))
             .child(header)
@@ -494,8 +536,232 @@ impl KarWorkbench {
                         stage,
                     )),
             )
+            .child(selection_popover)
             .into_any_element();
         (pane, show_review_rail)
+    }
+
+    /// Codex-style floating capsule above highlighted text inside the chat timeline:
+    /// `[ 添加到对话 | 复制 ]` (`[ Add to chat | Copy ]`).
+    fn render_chat_selection_popover(
+        &self,
+        s: &StudioPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_selection = gpui_kit::base::TextSelection::has_selection(window, cx);
+        let live = has_selection
+            .then_some(self.chat_selection_popover.as_ref())
+            .flatten()
+            .filter(|p| !p.text.trim().is_empty());
+        let retained = window.use_keyed_state(
+            "chat-selection-popover-retained",
+            cx,
+            |_, _| None::<crate::workbench::ChatSelectionPopover>,
+        );
+        if let Some(pop) = live {
+            let needs_update = retained
+                .read(cx)
+                .as_ref()
+                .is_none_or(|prev| prev.text != pop.text || prev.anchor != pop.anchor);
+            if needs_update {
+                let next = pop.clone();
+                retained.update(cx, |slot, _| *slot = Some(next));
+            }
+        }
+        let open = live.is_some();
+        let Some(popover) = retained.read(cx).clone() else {
+            return div().into_any_element();
+        };
+
+        let loc = self.ui_locale;
+        let s = *s;
+        let text_for_add = popover.text.clone();
+        let text_for_copy = popover.text;
+        let anchor = popover.anchor;
+        let flip_below = f32::from(anchor.y) < 88.;
+        let half_w = match loc {
+            UiLocale::Zh => 76.,
+            UiLocale::En => 84.,
+        };
+        let add_label = loc.pick("添加到对话", "Add to chat");
+        let copy_label = loc.pick("复制", "Copy");
+        let weak_dismiss = cx.weak_entity();
+        let weak_add = cx.weak_entity();
+        let weak_copy = cx.weak_entity();
+
+        pro_presence("chat-selection-popover", open, 0.12, 0.09, move |amount| {
+            let travel = 4. * (1. - amount);
+            let pos = if flip_below {
+                point(anchor.x - px(half_w), anchor.y + px(22. - travel))
+            } else {
+                point(anchor.x - px(half_w), anchor.y - px(12. - travel))
+            };
+            let corner = if flip_below {
+                Anchor::TopLeft
+            } else {
+                Anchor::BottomLeft
+            };
+            let bg = if s.dark {
+                s.card.blend(white().opacity(0.06))
+            } else {
+                s.card
+            };
+            let border = if s.dark {
+                white().opacity(0.14)
+            } else {
+                black().opacity(0.10)
+            };
+            let divider = if s.dark {
+                white().opacity(0.12)
+            } else {
+                black().opacity(0.10)
+            };
+            let hover_fill = if s.dark {
+                white().opacity(0.09)
+            } else {
+                black().opacity(0.06)
+            };
+
+            let add_text = text_for_add.clone();
+            let copy_text = text_for_copy.clone();
+            let dismiss_entity = weak_dismiss.clone();
+            let add_entity = weak_add.clone();
+            let copy_entity = weak_copy.clone();
+
+            let capsule = div()
+                .id("chat-selection-capsule")
+                .h(px(34.))
+                .px(px(4.))
+                .rounded_full()
+                .bg(bg.opacity(0.97))
+                .border_1()
+                .border_color(border)
+                .shadow(vec![BoxShadow {
+                    color: black().opacity(if s.dark { 0.42 } else { 0.14 }),
+                    offset: point(px(0.), px(6.)),
+                    blur_radius: px(18.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .opacity(amount)
+                .when(open, |d| {
+                    d.occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down_out(move |_, _, cx| {
+                            if let Some(ent) = dismiss_entity.upgrade() {
+                                ent.update(cx, |this, cx| {
+                                    if this.chat_selection_popover.take().is_some() {
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                })
+                .child(
+                    div()
+                        .id("chat-sel-add-to-chat")
+                        .h(px(26.))
+                        .px(px(11.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(s.font_size(FS_CONTROL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.ink)
+                        .hover(move |h| h.bg(hover_fill))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            let quoted = add_text
+                                .lines()
+                                .map(|line| format!("> {line}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let block = format!("{quoted}\n\n");
+                            gpui_kit::base::TextSelection::clear(window, cx);
+                            if let Some(ent) = add_entity.upgrade() {
+                                ent.update(cx, |this, cx| {
+                                    this.chat_selection_popover = None;
+                                    this.composer_editor.update(cx, |ed, cx| {
+                                        let cur = ed.value().to_owned();
+                                        let next = if cur.trim().is_empty() {
+                                            block.clone()
+                                        } else if cur.ends_with("\n\n") {
+                                            format!("{cur}{block}")
+                                        } else if cur.ends_with('\n') {
+                                            format!("{cur}\n{block}")
+                                        } else {
+                                            format!("{cur}\n\n{block}")
+                                        };
+                                        ed.set_value(next, window, cx);
+                                        ed.focus(window, cx);
+                                    });
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .child(add_label),
+                )
+                .child(div().w(px(1.)).h(px(15.)).bg(divider))
+                .child(
+                    div()
+                        .id("chat-sel-copy")
+                        .h(px(26.))
+                        .px(px(11.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_size(s.font_size(FS_CONTROL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.ink)
+                        .hover(move |h| h.bg(hover_fill))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                            gpui_kit::base::TextSelection::clear(window, cx);
+                            if let Some(ent) = copy_entity.upgrade() {
+                                ent.update(cx, |this, cx| {
+                                    this.chat_selection_popover = None;
+                                    this.notify_toast(
+                                        this.ui_locale.pick("已复制选中内容", "Copied selection"),
+                                        cx,
+                                    );
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .child(copy_label),
+                );
+
+            div()
+                .absolute()
+                .size_0()
+                .child(
+                    deferred(
+                        anchored()
+                            .position(pos)
+                            .anchor(corner)
+                            .snap_to_window_with_margin(Edges::all(px(12.)))
+                            .child(capsule),
+                    )
+                    .with_priority(3),
+                )
+                .into_any_element()
+        })
     }
 
     fn jump_to_latest(
@@ -587,8 +853,8 @@ impl KarWorkbench {
                     }
                 })
                 .or_else(|| {
-                    self.queued_prompt
-                        .as_ref()
+                    self.queued_prompts
+                        .front()
                         .map(|q| q.text.lines().next().unwrap_or_default().to_owned())
                 })
                 .unwrap_or_else(|| loc.pick("新对话", "New thread").into()),
@@ -1896,6 +2162,45 @@ impl KarWorkbench {
             .into_any_element()
     }
 
+    /// Returns the active Codex-style follow-up prompt suggestion shown as ghost placeholder
+    /// inside an empty composer after a completed assistant turn.
+    pub(crate) fn active_followup_suggestion(&self, cx: &Context<Self>) -> Option<&str> {
+        if !self.prefs.prompt_suggestions_enabled
+            || self.turn_in_progress()
+            || !self.access_mode.is_writable()
+            || self.projected.turns.is_empty()
+            || !self.projected.pending_requests.is_empty()
+            || !self.queued_prompts.is_empty()
+            || self.composer_dictation().is_some()
+            || !self.composer_editor.read(cx).value().is_empty()
+        {
+            return None;
+        }
+        self.live_prompt_suggestion
+            .as_ref()
+            .map(|s| s.text.trim())
+            .filter(|text| !text.is_empty())
+    }
+
+    /// Materialize the muted follow-up suggestion into real editable foreground text inside the
+    /// composer (matching Codex's ghost-suggestion accept interaction).
+    pub(crate) fn accept_followup_suggestion(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(text) = self.active_followup_suggestion(cx).map(str::to_owned) else {
+            return false;
+        };
+        self.live_prompt_suggestion = None;
+        self.composer_editor.update(cx, |ed, cx| {
+            ed.set_value(text, window, cx);
+            ed.focus(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
     fn render_composer(
         &self,
         pane_w: f32,
@@ -1919,6 +2224,14 @@ impl KarWorkbench {
                 editor.font_size = target_composer_fs;
             });
         }
+        let active_suggestion = self.active_followup_suggestion(cx).map(str::to_owned);
+        let desired_placeholder: SharedString = match active_suggestion.as_deref() {
+            Some(sugg) => sugg.to_owned().into(),
+            None => self.active_composer_placeholder().into(),
+        };
+        self.composer_editor.update(cx, |editor, _| {
+            editor.set_placeholder(desired_placeholder);
+        });
         let mut visible_draft = self.composer_editor.read(cx).value().to_owned();
         let has_draft = !visible_draft.trim().is_empty() || !self.pending_attachments.is_empty();
         let dictation = self.composer_dictation();
@@ -1930,28 +2243,34 @@ impl KarWorkbench {
         let thread_w = self.prefs.chat_width_mode.width_for_pane(pane_w);
         let card_width = (pane_w - 2. * chat_lane_gutter(pane_w, window)).min(thread_w);
         let input_width = (card_width - 26.).max(60.);
-        let lines = if visible_draft.is_empty() {
-            2
-        } else if visible_draft.len() > 4096 {
-            10
+        let measure_text = if visible_draft.is_empty() {
+            active_suggestion.as_deref().unwrap_or("")
         } else {
-            let run = window.text_style().to_run(visible_draft.len());
+            visible_draft.as_str()
+        };
+        let max_measured_lines = if visible_draft.is_empty() { 4 } else { 10 };
+        let lines = if measure_text.is_empty() {
+            2
+        } else if measure_text.len() > 4096 {
+            max_measured_lines
+        } else {
+            let run = window.text_style().to_run(measure_text.len());
             window
                 .text_system()
                 .shape_text(
-                    visible_draft.clone().into(),
+                    measure_text.to_owned().into(),
                     s.font_size(FS_READ),
                     &[run],
                     Some(px(input_width)),
-                    Some(10),
+                    Some(max_measured_lines),
                 )
                 .map(|rows| {
                     rows.iter()
                         .map(|r| r.wrap_boundaries().len() + 1)
                         .sum::<usize>()
                 })
-                .unwrap_or_else(|_| visible_draft.lines().count())
-                .clamp(2, 10)
+                .unwrap_or_else(|_| measure_text.lines().count())
+                .clamp(2, max_measured_lines)
         };
         // Keep the transcript and pending requests reachable beside a long draft.
         // The editor scrolls internally once it takes a third of the chat height.
@@ -1969,7 +2288,11 @@ impl KarWorkbench {
 
         let chat_open = self.chat_is_open();
         let turn_running = self.turn_in_progress();
-        let can_send = has_draft && dictation.is_none() && !self.plan_input_blocked() && self.queued_prompt.is_none() && (!turn_running || chat_open);
+        let can_send = has_draft
+            && dictation.is_none()
+            && !self.plan_input_blocked()
+            && self.creating_chat.is_none()
+            && (!turn_running || chat_open);
 
         let start = MenuPlacement::AboveStart;
         let end = MenuPlacement::AboveEnd;
@@ -1993,8 +2316,7 @@ impl KarWorkbench {
             .values()
             .any(|cmd| self.projected.turns.iter().any(|t| t.id == cmd.turn_id))
             .then(|| self.render_background_commands_strip(s, cx));
-        let queued_bar = (!self.projected.queued_inputs.is_empty())
-            .then(|| self.render_queued_inputs_strip(s, cx));
+        let queued_bar = self.render_queued_messages_panel(s, window, cx);
 
         let loc = self.ui_locale;
         let compact_bar = pane_w < 600.;
@@ -2501,15 +2823,104 @@ impl KarWorkbench {
         let editor_focus = self.composer_editor.read(cx).focus.clone();
         let editor_focused = editor_focus.is_focused(window);
         let composer_drop_ring = s.pro.accent_info;
+        let active_file_drag = cx
+            .has_active_drag()
+            .then_some(self.chat_file_drag_over.as_deref())
+            .flatten();
+        let drag_overlay_open = active_file_drag.is_some();
+        let drag_label: SharedString = match active_file_drag {
+            Some([single]) => {
+                let name = single
+                    .file_name()
+                    .unwrap_or(single.as_os_str())
+                    .to_string_lossy();
+                match loc {
+                    UiLocale::Zh => format!("松开以添加 {name}").into(),
+                    UiLocale::En => format!("Drop to attach {name}").into(),
+                }
+            }
+            Some(many) if many.len() > 1 => match loc {
+                UiLocale::Zh => format!("松开以添加 {} 个文件", many.len()).into(),
+                UiLocale::En => format!("Drop {} files to attach", many.len()).into(),
+            },
+            _ => loc
+                .pick("松开以添加文件到对话", "Drop files to attach")
+                .into(),
+        };
+        let drag_palette = *s;
+        let drag_overlay = pro_presence(
+            "composer-file-drop-overlay",
+            drag_overlay_open,
+            0.14,
+            0.10,
+            move |amount| {
+                let bg = if drag_palette.dark {
+                    drag_palette.card.blend(drag_palette.pro.accent_info.opacity(0.10))
+                } else {
+                    drag_palette.card.blend(drag_palette.pro.accent_info.opacity(0.06))
+                };
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(12.))
+                    .bg(bg.opacity(0.94 * amount))
+                    .border_2()
+                    .border_color(drag_palette.pro.accent_info.opacity(0.72 * amount))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .opacity(amount)
+                    .child(
+                        div()
+                            .mt(px(4. * (1. - amount)))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(R_PILL))
+                            .bg(drag_palette.pro.accent_soft.opacity(0.9))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(pro_icon(ProIcon::Upload, 15., drag_palette.pro.accent_info))
+                            .child(
+                                div()
+                                    .max_w(px(280.))
+                                    .truncate()
+                                    .text_size(drag_palette.font_size(FS_CONTROL))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(drag_palette.ink)
+                                    .child(drag_label.clone()),
+                            ),
+                    )
+                    .into_any_element()
+            },
+        );
         let write_card = crate::ui_primitives::frosted_composer(s)
             .id("kar-composer-drop-zone")
-            .when(editor_focused, |card| card.border_color(s.ink.opacity(0.24)))
+            .relative()
+            .when(editor_focused && !drag_overlay_open, |card| {
+                card.border_color(s.ink.opacity(0.24))
+            })
+            .when(drag_overlay_open, |card| {
+                card.border_color(composer_drop_ring.opacity(0.72))
+            })
             .drag_over::<ExternalPaths>(move |card, _, _, _| {
                 card.border_color(composer_drop_ring)
                     .bg(composer_drop_ring.opacity(0.06))
             })
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                if ev.bounds.contains(&ev.event.position) {
+                    let paths = ev.drag(cx).paths().to_vec();
+                    if this.chat_file_drag_over.as_ref() != Some(&paths) {
+                        this.chat_file_drag_over = Some(paths);
+                        cx.notify();
+                    }
+                }
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.chat_file_drag_over = None;
                 this.handle_dropped_paths(paths.paths(), window, cx);
+                cx.stop_propagation();
             }))
             .w_full()
             .pt(px(11.))
@@ -2541,7 +2952,8 @@ impl KarWorkbench {
                     .gap(px(5.))
                     .child(left)
                     .child(right),
-            );
+            )
+            .child(drag_overlay);
 
         let is_draft = !chat_open && !matches!(self.access_mode, ChatAccessMode::DemoShowcase);
         div()
@@ -2570,11 +2982,25 @@ impl KarWorkbench {
                     cx.stop_propagation();
                     return;
                 }
+                if matches!(ev.keystroke.key.as_str(), "enter" | "tab")
+                    && !mods.shift
+                    && !mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && !this.is_slash_picker_open(cx)
+                    && editor.focus_handle(cx).is_focused(win)
+                    && !editor.is_composing()
+                    && this.accept_followup_suggestion(win, cx)
+                {
+                    win.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 this.navigate_slash_picker(ev, win, cx);
             }))
             .children(composer_status)
             .children(self.render_planning_panel(pane_w, window, s, cx))
-            .children(self.render_aster_plan_ready_card(s, cx))
+            .children(self.render_aster_plan_ready_card(s, window, cx))
             .child(
                 div()
                     .relative()
@@ -3008,45 +3434,391 @@ impl KarWorkbench {
         col.into_any_element()
     }
 
-    fn render_queued_inputs_strip(&self, s: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
-        let can_steer = self.projected.can_steer;
-        let loc = self.ui_locale;
-        let (edit_label, edit_tip) = if self.access_mode.is_remote_paired() {
-            (
-                loc.pick("复制到草稿", "Copy to draft"),
-                loc.pick(
-                    "原消息保留在主机待发队列中",
-                    "The original remains queued on the host",
-                ),
-            )
+    /// Antigravity-style Queued Messages card docked above the composer while an agent is working.
+    fn render_queued_messages_panel(
+        &self,
+        s: &StudioPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        const SVG_PENCIL_EDIT: &str = concat!(
+            r##"<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##,
+            r##"<path d="m15 5 4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"##,
+        );
+
+        let local_items: Vec<&QueuedPrompt> = if self.creating_chat.is_none() {
+            self.queued_prompts.iter().collect()
         } else {
-            (
-                loc.pick("编辑", "Edit"),
-                loc.pick("取回到输入框继续修改", "Return to the composer to edit"),
-            )
+            Vec::new()
         };
-        let mut col = div()
-            .w_full()
-            .px(px(6.))
-            .py(px(4.))
-            .flex()
-            .flex_col()
-            .gap(px(4.));
-        for (ix, item) in self.projected.queued_inputs.iter().enumerate() {
+        let backend_items = &self.projected.queued_inputs;
+        let total_count = local_items.len() + backend_items.len();
+        if total_count == 0 {
+            return None;
+        }
+
+        let loc = self.ui_locale;
+        let expanded = self.queued_messages_expanded;
+        let can_steer = self.projected.can_steer;
+        let only_backend_steering = local_items.is_empty() && can_steer && !self.access_mode.is_remote_paired();
+        let subtitle = if only_backend_steering {
+            loc.pick("正在汇入当前任务", "Steering active turn")
+        } else {
+            loc.pick("智能体完成后自动发送", "Sends after agent finishes working")
+        };
+
+        let preview_lines = |raw: &str, attach_count: usize| -> (String, Option<String>) {
+            let cleaned = strip_selection_envelope(raw).trim();
+            let lines: Vec<&str> = cleaned
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            match lines.as_slice() {
+                [] => {
+                    let fallback = match loc {
+                        UiLocale::Zh if attach_count > 0 => format!("已附带 {attach_count} 个文件"),
+                        UiLocale::En if attach_count == 1 => "1 attachment".to_owned(),
+                        UiLocale::En if attach_count > 1 => format!("{attach_count} attachments"),
+                        UiLocale::Zh => "排队消息".to_owned(),
+                        UiLocale::En => "Queued message".to_owned(),
+                    };
+                    (fallback, None)
+                }
+                [first] => ((*first).to_owned(), None),
+                [first, second] => ((*first).to_owned(), Some((*second).to_owned())),
+                [first, second, ..] => ((*first).to_owned(), Some(format!("{second}…"))),
+            }
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(total_count);
+        let mut estimated_h = 0.0f32;
+
+        for (ix, item) in local_items.iter().enumerate() {
+            let item_id = item.id;
+            let (line1, line2) = preview_lines(&item.text, item.attachments.len());
+            let has_second_line = line2.is_some();
+            estimated_h += if has_second_line { 52. } else { 42. };
+
+            let thumbs = (!item.attachments.is_empty()).then(|| {
+                let mut strip = div().flex_none().flex().items_center().gap(px(4.));
+                let shown = item.attachments.len().min(3);
+                for path in item.attachments.iter().take(shown) {
+                    let tile = if composer_controls::is_image_attachment(path) {
+                        div()
+                            .size(px(28.))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .overflow_hidden()
+                            .bg(s.soft)
+                            .border_1()
+                            .border_color(s.line_soft)
+                            .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
+                    } else {
+                        let icon_el: AnyElement = if let Some(kind) = OfficeKind::for_path(path) {
+                            render_office_chip(kind, s).into_any_element()
+                        } else if composer_controls::is_code_attachment(path) {
+                            pro_icon(ProIcon::Code, 13., s.pro.accent_info).into_any_element()
+                        } else {
+                            pro_icon(ProIcon::PageDoc, 13., s.muted).into_any_element()
+                        };
+                        div()
+                            .size(px(28.))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .bg(s.soft)
+                            .border_1()
+                            .border_color(s.line_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_el)
+                    };
+                    strip = strip.child(tile);
+                }
+                if item.attachments.len() > shown {
+                    strip = strip.child(
+                        div()
+                            .h(px(28.))
+                            .px(px(6.))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .bg(s.soft)
+                            .border_1()
+                            .border_color(s.line_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(s.font_size(FS_TAG))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(s.muted)
+                            .child(format!("+{}", item.attachments.len() - shown)),
+                    );
+                }
+                strip
+            });
+
+            let send_now_btn = icon_button_sm(
+                ("queued-send-now", ix),
+                ProIcon::ArrowRight,
+                loc.pick("立即发送", "Send now"),
+                s,
+            )
+            .on_press(cx, move |this, _, cx| {
+                this.send_queued_prompt_now(item_id, cx);
+            });
+
+            let edit_btn = Tactile::ghost(("queued-edit", ix), s)
+                .size(px(CTRL_SM_H))
+                .flex_none()
+                .radius(R_CTRL)
+                .justify_center()
+                .ink(s.muted, s.ink)
+                .aria(loc.pick("编辑消息", "Edit message"))
+                .tip(loc.pick("取回到输入框编辑", "Edit in composer"))
+                .child(pro_symbol("0 0 24 24", SVG_PENCIL_EDIT, ICON_XS, s.muted))
+                .on_press(cx, move |this, window, cx| {
+                    this.edit_queued_prompt(item_id, window, cx);
+                });
+
+            let delete_btn = icon_button_sm(
+                ("queued-remove", ix),
+                ProIcon::Trash,
+                loc.pick("删除此条排队消息", "Remove queued message"),
+                s,
+            )
+            .ink(s.muted, s.pro.red_ink)
+            .on_press(cx, move |this, _, cx| {
+                this.remove_queued_prompt(item_id, cx);
+            });
+
+            rows.push(
+                arrive(
+                    div()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(7.))
+                        .when(ix > 0, |d| d.border_t_1().border_color(s.line_soft.opacity(0.6)))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .when_some(thumbs, |row, t| row.child(t))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(s.font_size(FS_CONTROL))
+                                        .text_color(s.ink)
+                                        .child(line1),
+                                )
+                                .when_some(line2, |col, second| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(s.font_size(FS_CONTROL))
+                                            .text_color(s.ink.opacity(0.86))
+                                            .child(second),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(send_now_btn)
+                                .child(edit_btn)
+                                .child(delete_btn),
+                        ),
+                    (ElementId::Uuid(item_id), "queued-local-row"),
+                    0,
+                    4.,
+                    cx,
+                ),
+            );
+        }
+
+        let edit_backend_tip = if self.access_mode.is_remote_paired() {
+            loc.pick("复制到草稿（原消息保留在主机队列中）", "Copy to draft (remains queued on host)")
+        } else {
+            loc.pick("取回到输入框继续修改", "Return to composer to edit")
+        };
+
+        for (ix, item) in backend_items.iter().enumerate() {
             let input_id = item.id;
-            let raw_clean = strip_selection_envelope(&item.text).to_owned();
-            let text = raw_clean.lines().next().unwrap_or("").to_owned();
+            let (line1, line2) = preview_lines(&item.text, 0);
+            let has_second_line = line2.is_some();
+            estimated_h += if has_second_line { 52. } else { 42. };
             let can_withdraw =
                 self.access_mode.is_writable() && item.status == kar::chat::InputStatus::Pending;
-            col = col.child(
+            let row_ix = local_items.len() + ix;
+
+            let status_badge = if self.access_mode.is_remote_paired()
+                && item.status == kar::chat::InputStatus::Sending
+            {
+                Some(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(R_PILL))
+                        .bg(s.pro.accent_soft)
+                        .text_size(s.font_size(FS_TAG))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.pro.accent_info)
+                        .child(loc.pick("发送中", "Sending")),
+                )
+            } else if can_steer && !self.access_mode.is_remote_paired() {
+                Some(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(R_PILL))
+                        .bg(s.pro.accent_soft)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(s.font_size(FS_TAG))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(s.pro.accent_info)
+                        .child(render_steer_merge_icon(11., s.pro.accent_info))
+                        .child(loc.pick("汇入", "Steer")),
+                )
+            } else {
+                None
+            };
+
+            let edit_btn = Tactile::ghost(("queued-backend-edit", ix), s)
+                .size(px(CTRL_SM_H))
+                .flex_none()
+                .radius(R_CTRL)
+                .justify_center()
+                .ink(s.muted, s.ink)
+                .disabled(!can_withdraw)
+                .aria(loc.pick("编辑消息", "Edit message"))
+                .tip(edit_backend_tip)
+                .child(pro_symbol("0 0 24 24", SVG_PENCIL_EDIT, ICON_XS, s.muted))
+                .on_press(cx, move |this, window, cx| {
+                    this.withdraw_or_edit_queued_input(input_id, true, window, cx);
+                });
+
+            let delete_btn = icon_button_sm(
+                ("queued-backend-remove", ix),
+                ProIcon::Trash,
+                loc.pick("撤回排队消息", "Withdraw queued message"),
+                s,
+            )
+            .ink(s.muted, s.pro.red_ink)
+            .disabled(!can_withdraw)
+            .on_press(cx, move |this, window, cx| {
+                this.withdraw_or_edit_queued_input(input_id, false, window, cx);
+            });
+
+            rows.push(
+                arrive(
+                    div()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(7.))
+                        .when(row_ix > 0, |d| d.border_t_1().border_color(s.line_soft.opacity(0.6)))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .when_some(status_badge, |row, badge| row.child(badge))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(s.font_size(FS_CONTROL))
+                                        .text_color(s.ink)
+                                        .child(line1),
+                                )
+                                .when_some(line2, |col, second| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(s.font_size(FS_CONTROL))
+                                            .text_color(s.ink.opacity(0.86))
+                                            .child(second),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(edit_btn)
+                                .child(delete_btn),
+                        ),
+                    (ElementId::Uuid(input_id), "queued-backend-row"),
+                    0,
+                    4.,
+                    cx,
+                ),
+            );
+        }
+
+        let body_h = (estimated_h + 6.).min(216.);
+        let fold = Fold::get("composer-queued-messages-fold", expanded, body_h, 0.18, window, cx);
+        let body = fold.mounted().then(|| {
+            fold.wrap(
+                0.,
                 div()
-                    .h(px(30.))
-                    .pl(px(8.))
-                    .pr(px(4.))
-                    .rounded(px(R_CTRL))
-                    .bg(s.card)
-                    .border_1()
-                    .border_color(s.line_soft)
+                    .id("composer-queued-messages-list")
+                    .w_full()
+                    .max_h(px(216.))
+                    .overflow_y_scroll()
+                    .pb(px(4.))
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
+        });
+
+        let header_hover = if s.dark {
+            white().opacity(0.04)
+        } else {
+            black().opacity(0.03)
+        };
+        let card = frosted_card(s)
+            .w_full()
+            .mb(px(8.))
+            .rounded(px(12.))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("composer-queued-messages-header")
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(12.))
+                    .cursor_pointer()
+                    .hover(move |h| h.bg(header_hover))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.queued_messages_expanded = !this.queued_messages_expanded;
+                        cx.notify();
+                    }))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3057,49 +3829,39 @@ impl KarWorkbench {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .child(if can_steer {
-                                render_steer_merge_icon(ICON_XS, s.pro.accent_info)
-                            } else {
-                                pro_icon(ProIcon::Clock, ICON_XS, s.muted)
-                            })
+                            .gap(px(8.))
                             .child(
                                 div()
                                     .flex_none()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(R_PILL))
-                                    .bg(if can_steer {
-                                        s.pro.accent_soft
-                                    } else {
-                                        s.soft
-                                    })
-                                    .text_size(s.font_size(FS_TAG))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if can_steer {
-                                        s.pro.accent_info
-                                    } else {
-                                        s.muted
-                                    })
-                                    .child(if self.access_mode.is_remote_paired() {
-                                        if item.status == kar::chat::InputStatus::Sending {
-                                            loc.pick("发送中", "Sending")
-                                        } else {
-                                            loc.pick("待发", "Queued")
-                                        }
-                                    } else if can_steer {
-                                        loc.pick("平滑汇入", "Steering")
-                                    } else {
-                                        loc.pick("待发队列", "Queued")
-                                    }),
+                                    .text_size(s.font_size(FS_META))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(s.ink)
+                                    .child(loc.pick("排队消息", "Queued Messages")),
                             )
                             .child(
                                 div()
+                                    .flex_none()
+                                    .min_w(px(18.))
+                                    .h(px(18.))
+                                    .px(px(5.))
+                                    .rounded_full()
+                                    .bg(s.soft)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(s.font_size(FS_TAG))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(s.ink)
+                                    .child(total_count.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .text_size(s.font_size(FS_META))
-                                    .text_color(s.ink)
-                                    .child(text),
+                                    .text_color(s.muted)
+                                    .child(subtitle),
                             ),
                     )
                     .child(
@@ -3107,36 +3869,21 @@ impl KarWorkbench {
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap(px(2.))
-                            .child(
-                                text_button(("edit-queued", ix), edit_label, s)
-                                    .disabled(!can_withdraw)
-                                    .tip(edit_tip)
-                                    .on_press(cx, move |this, window, cx| {
-                                        this.withdraw_or_edit_queued_input(
-                                            input_id,
-                                            true,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                            )
-                            .child(
-                                text_button(("withdraw-queued", ix), self.ui_locale.pick("撤回", "Withdraw"), s)
-                                    .disabled(!can_withdraw)
-                                    .on_press(cx, move |this, window, cx| {
-                                        this.withdraw_or_edit_queued_input(
-                                            input_id,
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                            ),
+                            .justify_center()
+                            .child(pro_icon(
+                                if expanded {
+                                    ProIcon::ChevronDown
+                                } else {
+                                    ProIcon::ChevronUp
+                                },
+                                13.,
+                                s.muted,
+                            )),
                     ),
-            );
-        }
-        col.into_any_element()
+            )
+            .when_some(body, |d, b| d.child(b));
+
+        Some(arrive(card, "composer-queued-messages-card", 0, 6., cx))
     }
 
     fn render_pinned_chip(
@@ -3395,17 +4142,6 @@ impl KarWorkbench {
                 self.ui_locale.pick("浏览对话指令…", "Browse chat commands…"), s)
                 .on_press(cx, |this, win, cx| this.open_slash_picker(win, cx))
                 .into_any_element(),
-        );
-        rows.push(
-            menu_item(
-                "cmp-open-skills-hub",
-                Some(render_skills_puzzle_icon(ICON, s.muted)),
-                "打开技能与 MCP 中心…",
-                s,
-            )
-            .child(menu_hint("⇧⌘M", s))
-            .on_press(cx, |this, _, cx| this.toggle_skills_sheet(cx))
-            .into_any_element(),
         );
         self.render_menu(Menu::ComposerSkills, placement, 244., rows, s, cx)
     }
@@ -4045,7 +4781,7 @@ impl KarWorkbench {
     ) -> Option<AnyElement> {
         use crate::kar_bridge::GoalAction;
 
-        let goal = self.current_goal();
+        let goal = self.visible_composer_goal();
         let aster_goal = if goal.is_none() {
             self.current_aster_goal()
         } else {
@@ -4161,6 +4897,13 @@ impl KarWorkbench {
                     s.line_strong,
                 ));
             }
+            let compact_objective: String = g
+                .objective
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
             right = right.child(goal_pill()).child(
                 div()
                     .min_w_0()
@@ -4168,7 +4911,7 @@ impl KarWorkbench {
                     .truncate()
                     .text_size(s.font_size(FS_META))
                     .text_color(s.text)
-                    .child(g.objective.clone()),
+                    .child(compact_objective),
             );
             if activity.is_none() || g.status != "active" {
                 let status = self.goal_status_label(&g.status);
@@ -4193,6 +4936,7 @@ impl KarWorkbench {
                         .flex_none()
                         .font_features(tnum_features())
                         .text_size(s.font_size(FS_META))
+                        .text_color(s.muted)
                         .child(worked_duration(seconds.saturating_mul(1000), loc)),
                 );
             }
@@ -4231,6 +4975,13 @@ impl KarWorkbench {
             }
             row = row.child(right);
         } else if let Some(ag) = aster_goal {
+            let aster_objective: String = ag
+                .objective
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
             let mut right = div()
                 .flex_1()
                 .min_w_0()
@@ -4246,10 +4997,10 @@ impl KarWorkbench {
                         .truncate()
                         .text_size(s.font_size(FS_META))
                         .text_color(s.text)
-                        .child(if ag.objective.is_empty() {
+                        .child(if aster_objective.is_empty() {
                             loc.pick("持续目标模式", "Goal mode").to_owned()
                         } else {
-                            ag.objective.clone()
+                            aster_objective
                         }),
                 );
             if activity.is_none() || !ag.running {
@@ -4277,6 +5028,7 @@ impl KarWorkbench {
                         .flex_none()
                         .font_features(tnum_features())
                         .text_size(s.font_size(FS_META))
+                        .text_color(s.muted)
                         .child(worked_duration(end - ag.started_ms, loc)),
                 );
             }
@@ -5072,81 +5824,141 @@ impl KarWorkbench {
             && !self.projected.queued_inputs.iter().any(crate::kar_bridge::input_outstanding);
         let show_hold_rollback = (can_rollback_after && has_checkpoint_changes) || can_undo_turn;
         let show_extra_actions = show_hold_rollback || can_rewind_context;
-        let extra_actions_key = (turn_id, usize::MAX);
-        let extra_actions_open = self.part_is_open(extra_actions_key, false);
-        let rewind_context_btn = current_cid
-            .filter(|_| can_rewind_context && extra_actions_open)
-            .map(|chat_id| {
-                let turns = &self.projected.turns;
-                let head = turns.last().expect("rendered turn").id;
-                let (target, count) = if self.projected.info.as_ref().is_some_and(|info| info.process_only) {
-                    (UndoTarget::ArchiveAndRestart, turns.len())
-                } else {
-                    UndoTarget::before(turns, turn_index)
-                };
-                let confirmation = window.use_keyed_state(
-                    SharedString::from(format!("confirm-undo-{chat_id}-{turn_id}-{head}")), cx, |_, _| false,
-                );
-                let armed = *confirmation.read(cx);
-                let (label, confirm, hint) = match target {
-                    UndoTarget::ArchiveAndRestart => (
-                        loc.pick("归档并重新开始", "Archive and start over"),
-                        loc.pick("确认归档并新建", "Confirm archive and restart").to_string(),
-                        loc.pick("归档整个对话，在同一工作区开始新对话。原对话和文件均保留。",
-                            "Archive this conversation and start a new chat in this workspace. Your history and files are kept.").to_string(),
-                    ),
-                    UndoTarget::KeepThrough(_) => {
-                        let earlier_cut = count > turns.len() - turn_index;
-                        let label = if earlier_cut { loc.pick("退回上一已完成轮", "Return to last completed turn") }
-                            else { loc.pick("仅撤回对话", "Undo messages") };
-                        let confirm = match loc {
-                            UiLocale::Zh => format!("确认撤回 {count} 轮"),
-                            UiLocale::En if count == 1 => "Undo 1 turn?".into(),
-                            UiLocale::En => format!("Undo {count} turns?"),
-                        };
-                        let hint = match loc {
-                            UiLocale::Zh => format!("退回上一已完成轮，将撤回 {count} 轮对话。工作区文件保留。"),
-                            UiLocale::En if count == 1 => "Remove this turn and keep the workspace files.".into(),
-                            UiLocale::En => format!("Return to the preceding completed turn and remove {count} turns. Workspace files are kept."),
-                        };
-                        (label, confirm, hint)
-                    }
-                };
-                let text = if armed { confirm } else { label.to_owned() };
-                Tactile::soft(format!("rewind-ctx-{turn_id}"), s)
-                    .h(px(CTRL_SM_H))
-                    .px(px(10.))
-                    .radius(R_CTRL)
-                    .gap(px(5.))
-                    .text_size(s.font_size(FS_META))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(s.ink)
-                    .aria(text.clone())
-                    .tip(hint)
-                    .child(pro_icon(ProIcon::Undo, ICON_XS, s.muted))
-                    .child(text)
-                    .on_press(cx, move |this, _, cx| {
-                        if !armed {
-                            confirmation.update(cx, |pending, cx| { *pending = true; cx.notify(); });
-                        } else {
-                            this.part_open.insert(extra_actions_key, false);
-                            this.bridge.send(KarCommand::UndoChatTurns {
-                                chat_id, expected_head: head, target,
-                            });
-                        }
-                        cx.notify();
-                    })
-                    .into_any_element()
-            });
-        let rollback_hold = current_cid.filter(|_| show_hold_rollback && extra_actions_open).map(|chat_id| {
-            let before = can_undo_turn && !(can_rollback_after && has_checkpoint_changes);
-            let tip = if before {
-                loc.pick("按住约一秒，将文件恢复到本轮开始之前", "Hold for one second to restore files from before this turn")
+        let turn_menu = Menu::TurnActions(turn_id);
+        let turn_menu_open = self.open_menu == Some(turn_menu);
+
+        let mut turn_menu_rows: Vec<AnyElement> = Vec::new();
+        if let Some(chat_id) = current_cid.filter(|_| can_rewind_context) {
+            let turns = &self.projected.turns;
+            let head = turns.last().expect("rendered turn").id;
+            let (target, count) = if self.projected.info.as_ref().is_some_and(|info| info.process_only) {
+                (UndoTarget::ArchiveAndRestart, turns.len())
             } else {
-                loc.pick("按住约一秒，将文件恢复到本轮结束时", "Hold for one second to restore files to the end of this turn")
+                UndoTarget::before(turns, turn_index)
             };
-            let label = if before { loc.pick("按住撤销改动", "Hold to undo") }
-                        else { loc.pick("按住恢复文件", "Hold to restore") };
+            let confirmation = window.use_keyed_state(
+                SharedString::from(format!("confirm-undo-{chat_id}-{turn_id}-{head}")),
+                cx,
+                |_, _| false,
+            );
+            if !turn_menu_open && *confirmation.read(cx) {
+                confirmation.update(cx, |pending, _| *pending = false);
+            }
+            let armed = *confirmation.read(cx);
+            let (label, sub, confirm_title, confirm_sub) = match target {
+                UndoTarget::ArchiveAndRestart => (
+                    loc.pick("归档并重新开始", "Archive and start over").to_owned(),
+                    loc.pick("保留原对话与文件，在当前工作区开启新对话", "Keep history & files, start fresh here").to_owned(),
+                    loc.pick("再次点击确认归档并新建", "Click again to archive & restart").to_owned(),
+                    loc.pick("点击外部或按 Esc 取消", "Click outside or Esc to cancel").to_owned(),
+                ),
+                UndoTarget::KeepThrough(_) => {
+                    let earlier_cut = count > turns.len() - turn_index;
+                    let label = if earlier_cut {
+                        loc.pick("退回上一已完成轮", "Return to last completed turn")
+                    } else {
+                        loc.pick("撤回对话", "Undo messages")
+                    }
+                    .to_owned();
+                    let sub = match loc {
+                        UiLocale::Zh => format!("保留工作区文件，撤回 {count} 轮对话"),
+                        UiLocale::En if count == 1 => "Keep workspace files · undo 1 turn".into(),
+                        UiLocale::En => format!("Keep workspace files · undo {count} turns"),
+                    };
+                    let confirm_title = match loc {
+                        UiLocale::Zh => format!("再次点击确认撤回 {count} 轮"),
+                        UiLocale::En if count == 1 => "Click again to undo 1 turn".into(),
+                        UiLocale::En => format!("Click again to undo {count} turns"),
+                    };
+                    let confirm_sub = loc.pick("点击外部或按 Esc 取消", "Click outside or Esc to cancel").to_owned();
+                    (label, sub, confirm_title, confirm_sub)
+                }
+            };
+            let title_text = if armed { confirm_title } else { label };
+            let desc_text = if armed { confirm_sub } else { sub };
+            let row = Tactile::ghost(format!("rewind-ctx-{turn_id}"), s)
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .radius(R_SM)
+                .gap(px(9.))
+                .items_start()
+                .when(armed, |btn| {
+                    btn.fills(s.pro.red_soft, s.pro.red_soft.blend(s.pro.red_ink.opacity(0.10)))
+                        .ink(s.pro.red_ink, s.pro.red_ink)
+                })
+                .when(!armed, |btn| btn.ink(s.ink, s.ink))
+                .aria(title_text.clone())
+                .child(
+                    div()
+                        .pt(px(2.))
+                        .flex_none()
+                        .child(pro_icon(
+                            ProIcon::Undo,
+                            14.,
+                            if armed { s.pro.red_ink } else { s.muted },
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(s.font_size(FS_CONTROL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if armed { s.pro.red_ink } else { s.ink })
+                                .child(title_text),
+                        )
+                        .child(
+                            div()
+                                .text_size(s.font_size(FS_TAG))
+                                .text_color(if armed {
+                                    s.pro.red_ink.opacity(0.82)
+                                } else {
+                                    s.muted
+                                })
+                                .child(desc_text),
+                        ),
+                )
+                .on_press(cx, move |this, _, cx| {
+                    if !armed {
+                        confirmation.update(cx, |pending, cx| {
+                            *pending = true;
+                            cx.notify();
+                        });
+                    } else {
+                        confirmation.update(cx, |pending, _| *pending = false);
+                        this.close_menu(cx);
+                        this.bridge.send(KarCommand::UndoChatTurns {
+                            chat_id,
+                            expected_head: head,
+                            target,
+                        });
+                    }
+                    cx.notify();
+                });
+            turn_menu_rows.push(row.into_any_element());
+        }
+
+        if let Some(chat_id) = current_cid.filter(|_| show_hold_rollback) {
+            if !turn_menu_rows.is_empty() {
+                turn_menu_rows.push(menu_divider(s).into_any_element());
+            }
+            let before = can_undo_turn && !(can_rollback_after && has_checkpoint_changes);
+            let caption = if before {
+                loc.pick("按住约一秒，恢复到本轮开始前的文件", "Hold 1s to restore files before this turn")
+            } else {
+                loc.pick("按住约一秒，恢复到本轮结束时的文件", "Hold 1s to restore files after this turn")
+            };
+            let label = if before {
+                loc.pick("按住撤销文件改动", "Hold to undo files")
+            } else {
+                loc.pick("按住恢复工作区文件", "Hold to restore files")
+            };
             let hold = self.rollback_hold_buttons.borrow_mut().entry((chat_id, turn_id, before)).or_insert_with(|| {
                 let btn = cx.new(|cx| HoldToConfirm::new(format!("hold-rb-{chat_id}-{turn_id}"), label, window, cx)
                     .with_duration(Duration::from_millis(950))
@@ -5157,7 +5969,10 @@ impl KarWorkbench {
                 cx.subscribe(&btn, move |this, btn, event: &HoldEvent, cx| {
                     if *event == HoldEvent::Confirmed {
                         if matches!(this.access_mode, ChatAccessMode::WriteController { chat_id: id } if id == chat_id)
-                            && !this.turn_in_progress() && this.part_is_open(extra_actions_key, false) {
+                            && !this.turn_in_progress()
+                            && this.open_menu == Some(Menu::TurnActions(turn_id))
+                        {
+                            this.close_menu(cx);
                             this.bridge.send(KarCommand::RollbackToTurn { chat_id, turn_id, before });
                         }
                         btn.update(cx, |b, cx| b.reset(cx));
@@ -5165,11 +5980,26 @@ impl KarWorkbench {
                 }).detach();
                 btn
             }).clone();
-            div().id(SharedString::from(format!("turn-restore-tip-{turn_id}")))
-                .aria_description(tip)
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                .child(hold)
-        });
+            turn_menu_rows.push(
+                div()
+                    .w_full()
+                    .px(px(8.))
+                    .pt(px(5.))
+                    .pb(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .px(px(2.))
+                            .text_size(s.font_size(FS_TAG))
+                            .text_color(s.muted)
+                            .child(caption),
+                    )
+                    .child(hold)
+                    .into_any_element(),
+            );
+        }
 
         if finish_time.is_some() || copy_button.is_some() || stopped.is_some() || can_retry || can_fork || show_extra_actions
         {
@@ -5189,7 +6019,7 @@ impl KarWorkbench {
                             && !window.last_input_was_touch()
                             && stopped.is_none()
                             && !can_retry
-                            && !extra_actions_open,
+                            && !turn_menu_open,
                         |row| {
                             row.opacity(0.)
                                 .group_hover(action_group.clone(), |hover| hover.opacity(1.))
@@ -5236,22 +6066,33 @@ impl KarWorkbench {
                             }),
                         )
                     })
-                    .when(show_extra_actions, |row| {
-                        row.child(
-                            icon_button_sm(
-                                format!("turn-actions-{turn_id}"),
-                                ProIcon::MoreHorizontal,
-                                loc.pick("更多本轮操作（撤回对话 / 恢复文件）", "More turn actions"),
-                                s,
-                            )
-                            .lit(extra_actions_open)
-                            .expanded(extra_actions_open)
+                    .when(show_extra_actions && !turn_menu_rows.is_empty(), |row| {
+                        let more_tip = loc.pick("更多本轮操作", "More turn actions");
+                        let trigger = Tactile::ghost(format!("turn-actions-{turn_id}"), s)
+                            .size(px(CTRL_SM_H))
+                            .flex_none()
+                            .radius(R_CTRL)
+                            .justify_center()
+                            .ink(s.muted, s.ink)
+                            .lit(turn_menu_open)
+                            .expanded(turn_menu_open)
+                            .aria(more_tip)
+                            .when(!turn_menu_open, |b| b.tip(more_tip))
+                            .child(pro_icon(ProIcon::MoreHorizontal, ICON_XS, s.muted))
                             .on_press(cx, move |this, _, cx| {
-                                this.part_open
-                                    .insert(extra_actions_key, !extra_actions_open);
-                                cx.notify();
-                            }),
-                        )
+                                this.toggle_menu(turn_menu, cx);
+                            });
+                        row.child(menu_host(
+                            trigger,
+                            self.render_menu(
+                                turn_menu,
+                                MenuPlacement::AboveStart,
+                                256.,
+                                turn_menu_rows,
+                                s,
+                                cx,
+                            ),
+                        ))
                     })
                     .when_some(finish_time, |row, time| {
                         let agent = self.client_reducer.turn_captures.get(&turn_id)
@@ -5272,9 +6113,7 @@ impl KarWorkbench {
                             )
                             .mx(px(4.)),
                         )
-                    })
-                    .when_some(rewind_context_btn, |row, btn| row.child(btn))
-                    .when_some(rollback_hold, |row, hold| row.child(hold)),
+                    }),
             );
         }
 
@@ -6280,31 +7119,6 @@ impl KarWorkbench {
             self.composer_editor
                 .update(cx, |ed, cx| ed.focus(window, cx));
         }
-        if attached_files > 0 {
-            let msg = match self.ui_locale {
-                crate::ui_primitives::UiLocale::Zh => {
-                    if attached_files == 1 {
-                        let name = paths
-                            .iter()
-                            .find(|p| p.is_file())
-                            .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("文件");
-                        format!("已添加附件：{name}")
-                    } else {
-                        format!("已添加 {attached_files} 个附件")
-                    }
-                }
-                crate::ui_primitives::UiLocale::En => {
-                    if attached_files == 1 {
-                        "Attached 1 file".to_owned()
-                    } else {
-                        format!("Attached {attached_files} files")
-                    }
-                }
-            };
-            self.notify_toast(msg, cx);
-        }
         cx.notify();
     }
 
@@ -6425,6 +7239,17 @@ fn chat_content_lane(width: f32, thread_w: f32, window: &Window) -> Div {
         .mx_auto()
         .max_w(px(thread_w + 2. * gutter))
         .px(px(gutter))
+}
+
+/// Minimum height reserved for the latest turn in a multi-turn conversation so a newly
+/// sent prompt lifts into the upper reading viewport with spacious streaming room below
+/// (matching Antigravity), rather than hugging the bottom composer. Once the reply grows
+/// taller than this canvas, `min_h` naturally yields with zero extra bottom void.
+fn last_turn_canvas_min_height(viewport_h: f32) -> f32 {
+    if viewport_h <= 160. {
+        return 0.;
+    }
+    (viewport_h - 96.).clamp(120., (viewport_h - 24.).max(120.))
 }
 
 fn turn_matches_search(turn: &ChatTurn, query_lc: &str) -> bool {
@@ -7003,8 +7828,11 @@ impl KarWorkbench {
             loc.pick("智能体默认", "Agent default")
         };
         let mut choices = Vec::new();
+        let has_default_entry = !is_builtin || !provider.models.is_empty();
         // Typing a model's own name should select that explicit model rather than the default alias.
-        if query.is_empty() || default_label.to_lowercase().contains(query) {
+        if has_default_entry
+            && (query.is_empty() || default_label.to_lowercase().contains(query))
+        {
             let label = provider
                 .models
                 .iter()
@@ -7083,5 +7911,14 @@ mod streaming_tail_tests {
             msg(Role::Assistant, "   \n  ", false),
         ];
         assert!(!has_later_visible_turn_item(&items, 0, &src));
+    }
+
+    #[test]
+    fn last_turn_canvas_reserves_breathing_room_and_scales_safely() {
+        assert_eq!(super::last_turn_canvas_min_height(120.), 0.);
+        assert_eq!(super::last_turn_canvas_min_height(800.), 704.);
+        assert_eq!(super::last_turn_canvas_min_height(500.), 404.);
+        assert!(super::last_turn_canvas_min_height(240.) >= 120.);
+        assert!(super::last_turn_canvas_min_height(240.) < 240.);
     }
 }

@@ -55,7 +55,6 @@ pub mod ui_schedules;
 pub mod ui_settings;
 pub mod ui_settings_panels;
 pub mod ui_sidebar;
-pub mod ui_skills_mcp;
 pub mod ui_terminal;
 pub mod ui_usage;
 pub mod workbench;

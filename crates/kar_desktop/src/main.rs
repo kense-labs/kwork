@@ -403,7 +403,6 @@ fn parse_cli() -> CliOptions {
                     open_settings_tab = Some(match v.as_str() {
                         "appearance" | "theme" => SettingsTab::Appearance,
                         "keybindings" | "keys" => SettingsTab::Keybindings,
-                        "skills" | "mcp" => SettingsTab::SkillsMcp,
                         "usage" | "cache" => SettingsTab::Usage,
                         "projects" | "git" => SettingsTab::ProjectsGit,
                         "devices" | "preview" => SettingsTab::Devices,

@@ -469,6 +469,8 @@ pub enum GitHubAccountAction {
     StartupCheck,
     /// Interactive sign-in via GitHub CLI (`gh auth token` if already logged in, otherwise `gh auth login --web`).
     SignInWithGhCli,
+    /// Cancel any in-flight interactive GitHub CLI device-code login process.
+    CancelSignIn,
     /// Interactive sign-in with a GitHub Personal Access Token verified live against `api.github.com/user`.
     SignInWithToken(String),
     /// Refresh the currently signed-in GitHub profile and avatar.
@@ -526,6 +528,9 @@ pub enum KarBridgeEvent {
         workspace: PathBuf,
     },
     ProvidersProbing(bool),
+    AgentInstallFinished {
+        id: String,
+    },
     ProvidersUpdated { providers: Vec<ProviderStatusInfo>, accounts_checked: bool, workspace: PathBuf },
     ProviderQuotaUpdated {
         runtime_id: String,
@@ -738,6 +743,7 @@ pub enum KarBridgeEvent {
         sync_to_agent_space: bool,
         avatar: Option<crate::github_auth::CachedAvatarPayload>,
     },
+    GitHubCliAvailabilityChanged(bool),
     GitHubDeviceCode(crate::github_auth::GitHubDevicePrompt),
     GitHubKworkStarUpdated {
         starred: bool,
@@ -3390,6 +3396,10 @@ async fn worker_loop(
                 state.emit(KarBridgeEvent::ProvidersUpdated { providers, accounts_checked: true, workspace: state.workspace.clone() });
             }
             KarCommand::Registry(action) => {
+                let prepare_id = match &action {
+                    crate::registry::Action::Prepare(id) => Some(format!("acp:{id}")),
+                    _ => None,
+                };
                 let engine = state.engine.clone();
                 let events = state.evt_tx.clone();
                 tokio::spawn(async move {
@@ -3397,7 +3407,19 @@ async fn worker_loop(
                         Some(engine) => crate::registry::run(engine, action, events.clone()).await,
                         None => Err(anyhow::anyhow!("工作台引擎未连接")),
                     };
-                    if let Err(error) = result { let _ = events.send(KarBridgeEvent::ToastMessage { text: format!("ACP：{error}"), warning: true }).await; }
+                    if let Err(error) = result {
+                        let _ = events
+                            .send(KarBridgeEvent::ToastMessage {
+                                text: format!("ACP：{error}"),
+                                warning: true,
+                            })
+                            .await;
+                    }
+                    if let Some(id) = prepare_id {
+                        let _ = events
+                            .send(KarBridgeEvent::AgentInstallFinished { id })
+                            .await;
+                    }
                 });
             }
             KarCommand::StoreForgeCredentials(credentials) => {
@@ -4772,6 +4794,7 @@ async fn worker_loop(
                     state.emit(KarBridgeEvent::ToastMessage { text: "正在准备内置运行环境…".into(), warning: false });
                     let cmd = state.cmd_tx.clone();
                     let events = state.evt_tx.clone();
+                    let finish_id = runtime_id.clone();
                     tokio::spawn(async move {
                         let result = tokio::task::spawn_blocking(crate::aster::install).await;
                         let (text, warning) = match result {
@@ -4780,6 +4803,7 @@ async fn worker_loop(
                             Err(e) => (format!("内置运行环境安装中断：{e}"), true),
                         };
                         let _ = events.send(KarBridgeEvent::ToastMessage { text, warning }).await;
+                        let _ = events.send(KarBridgeEvent::AgentInstallFinished { id: finish_id }).await;
                         let _ = cmd.send(KarCommand::ProbeProvidersOnly).await;
                     });
                     continue;
@@ -4789,6 +4813,7 @@ async fn worker_loop(
                         text: format!("未知智能体：{runtime_id}"),
                         warning: true,
                     });
+                    state.emit(KarBridgeEvent::AgentInstallFinished { id: runtime_id });
                     continue;
                 };
                 let name = runtime_display_name(&runtime_id);
@@ -4801,6 +4826,7 @@ async fn worker_loop(
                 });
                 let evt_tx = state.evt_tx.clone();
                 let cmd_tx = state.cmd_tx.clone();
+                let finish_id = runtime_id.clone();
                 tokio::spawn(async move {
                     let uses_npm = matches!(
                         rt.install_plan_for(line.as_deref()),
@@ -4822,6 +4848,7 @@ async fn worker_loop(
                                     text: format!("{name} 安装失败：{err}"),
                                     warning: true,
                                 });
+                                let _ = evt_tx.send_blocking(KarBridgeEvent::AgentInstallFinished { id: finish_id });
                                 return;
                             }
                             Err(err) => {
@@ -4829,6 +4856,7 @@ async fn worker_loop(
                                     text: format!("{name} 环境准备中断：{err}"),
                                     warning: true,
                                 });
+                                let _ = evt_tx.send_blocking(KarBridgeEvent::AgentInstallFinished { id: finish_id });
                                 return;
                             }
                         }
@@ -4857,6 +4885,7 @@ async fn worker_loop(
                                 text: format!("{name} 安装完成，正在刷新状态…"),
                                 warning: false,
                             });
+                            let _ = evt_tx.send_blocking(KarBridgeEvent::AgentInstallFinished { id: finish_id });
                             let _ = cmd_tx.send(KarCommand::ProbeProvidersOnly).await;
                         }
                         Ok(kar::InstallResult::Unsupported(refusal)) => {
@@ -4865,6 +4894,7 @@ async fn worker_loop(
                                 text: format!("{name} 安装失败：{friendly}"),
                                 warning: true,
                             });
+                            let _ = evt_tx.send_blocking(KarBridgeEvent::AgentInstallFinished { id: finish_id });
                         }
                         Ok(kar::InstallResult::Failed { output, .. }) => {
                             let last_line = output
@@ -4878,6 +4908,7 @@ async fn worker_loop(
                                 text: format!("{name} 安装失败：{friendly}"),
                                 warning: true,
                             });
+                            let _ = evt_tx.send_blocking(KarBridgeEvent::AgentInstallFinished { id: finish_id });
                         }
                         Err(err) => {
                             let friendly =
@@ -4886,6 +4917,7 @@ async fn worker_loop(
                                 text: format!("{name} 安装失败：{friendly}"),
                                 warning: true,
                             });
+                            let _ = evt_tx.send_blocking(KarBridgeEvent::AgentInstallFinished { id: finish_id });
                         }
                     }
                 });
@@ -6551,6 +6583,17 @@ async fn worker_loop(
     cmd_rx.close();
 }
 
+static ACTIVE_GH_SIGNIN_CANCEL: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>> =
+    std::sync::Mutex::new(None);
+
+fn cancel_active_github_signin() {
+    if let Ok(mut guard) = ACTIVE_GH_SIGNIN_CANCEL.lock()
+        && let Some(tx) = guard.take()
+    {
+        let _ = tx.send(());
+    }
+}
+
 fn spawn_github_account_action(
     action: GitHubAccountAction,
     store_dir: PathBuf,
@@ -6559,10 +6602,11 @@ fn spawn_github_account_action(
     tokio::spawn(async move {
         use crate::github_auth::{
             GITHUB_API_BASE, GitHubAuthSource, GitHubAuthStatus, KWORK_GITHUB_REPO,
-            PersistedGitHubAccount, check_repo_starred, fetch_avatar_bytes,
-            fetch_github_profile_from_api, load_cached_avatar, load_persisted_account,
-            parse_gh_device_prompt, probe_gh_cli_installed, read_gh_cli_token, save_cached_avatar,
-            save_persisted_account, sign_out_persisted_account, star_repo_with_user_consent,
+            PersistedGitHubAccount, check_repo_starred, ensure_gh_cli_installed,
+            fetch_avatar_bytes, fetch_github_profile_from_api, load_cached_avatar,
+            load_persisted_account, parse_gh_device_prompt, probe_gh_cli_installed,
+            read_gh_cli_token, save_cached_avatar, save_persisted_account,
+            sign_out_persisted_account, star_repo_with_user_consent,
         };
 
         let gh_available = tokio::task::spawn_blocking(probe_gh_cli_installed)
@@ -6571,6 +6615,7 @@ fn spawn_github_account_action(
 
         let sync_and_emit = |profile: crate::github_auth::GitHubAccountProfile,
                              token_to_save: Option<String>,
+                             gh_cli_available: bool,
                              sync_to_agent_space: bool,
                              store_dir: PathBuf,
                              evt_tx: async_channel::Sender<KarBridgeEvent>| async move {
@@ -6594,14 +6639,18 @@ fn spawn_github_account_action(
             let _ = save_persisted_account(&store_dir, &persisted);
             let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
                 status: GitHubAuthStatus::SignedIn(profile),
-                gh_cli_available: gh_available,
+                gh_cli_available,
                 sync_to_agent_space,
                 avatar,
             });
         };
 
         match action {
+            GitHubAccountAction::CancelSignIn => {
+                cancel_active_github_signin();
+            }
             GitHubAccountAction::SignOut => {
+                cancel_active_github_signin();
                 let prev = load_persisted_account(&store_dir);
                 let _ = sign_out_persisted_account(&store_dir);
                 let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
@@ -6627,6 +6676,23 @@ fn spawn_github_account_action(
                 });
             }
             GitHubAccountAction::StartupCheck => {
+                // Default-provision GitHub CLI (`gh`) quietly in the background if missing,
+                // so GitHub OAuth login and PR/Issue workflows work out of the box.
+                if !gh_available {
+                    let evt_tx_bg = evt_tx.clone();
+                    tokio::spawn(async move {
+                        let installed = tokio::task::spawn_blocking(ensure_gh_cli_installed)
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .is_some();
+                        if installed {
+                            let _ = evt_tx_bg.send_blocking(
+                                KarBridgeEvent::GitHubCliAvailabilityChanged(true),
+                            );
+                        }
+                    });
+                }
                 let persisted = load_persisted_account(&store_dir);
                 let cached_avatar = load_cached_avatar(&store_dir);
                 if let Some(ref profile) = persisted.profile {
@@ -6656,6 +6722,7 @@ fn spawn_github_account_action(
                         sync_and_emit(
                             fresh,
                             save_tok,
+                            gh_available,
                             persisted.sync_to_agent_space,
                             store_dir,
                             evt_tx,
@@ -6680,6 +6747,7 @@ fn spawn_github_account_action(
                         sync_and_emit(
                             profile,
                             None,
+                            gh_available,
                             persisted.sync_to_agent_space,
                             store_dir,
                             evt_tx,
@@ -6716,6 +6784,7 @@ fn spawn_github_account_action(
                                 sync_and_emit(
                                     profile,
                                     save_tok,
+                                    gh_available,
                                     persisted.sync_to_agent_space,
                                     store_dir,
                                     evt_tx,
@@ -6764,6 +6833,7 @@ fn spawn_github_account_action(
                         sync_and_emit(
                             profile,
                             Some(clean),
+                            gh_available,
                             persisted.sync_to_agent_space,
                             store_dir,
                             evt_tx,
@@ -6783,15 +6853,39 @@ fn spawn_github_account_action(
             GitHubAccountAction::SignInWithGhCli => {
                 let persisted = load_persisted_account(&store_dir);
                 if !gh_available {
-                    let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
-                        status: GitHubAuthStatus::Error(
-                            "本机未安装 GitHub CLI (gh)，请使用下方的 GitHub Token 登录".into(),
-                        ),
-                        gh_cli_available: false,
-                        sync_to_agent_space: persisted.sync_to_agent_space,
-                        avatar: None,
+                    let _ = evt_tx.send_blocking(KarBridgeEvent::ToastMessage {
+                        text: "正在自动下载 GitHub CLI (gh)…".into(),
+                        warning: false,
                     });
-                    return;
+                    match tokio::task::spawn_blocking(ensure_gh_cli_installed).await {
+                        Ok(Ok(_)) => {
+                            let _ = evt_tx.send_blocking(
+                                KarBridgeEvent::GitHubCliAvailabilityChanged(true),
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                                status: GitHubAuthStatus::Error(format!(
+                                    "自动下载 GitHub CLI 失败：{err}。你也可以使用下方的 GitHub Token 登录"
+                                )),
+                                gh_cli_available: false,
+                                sync_to_agent_space: persisted.sync_to_agent_space,
+                                avatar: None,
+                            });
+                            return;
+                        }
+                        Err(_) => {
+                            let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
+                                status: GitHubAuthStatus::Error(
+                                    "自动下载 GitHub CLI 中断，请重试或使用下方的 GitHub Token 登录".into(),
+                                ),
+                                gh_cli_available: false,
+                                sync_to_agent_space: persisted.sync_to_agent_space,
+                                avatar: None,
+                            });
+                            return;
+                        }
+                    }
                 }
                 // 1. Fast path: `gh` already authenticated -> verify & sign in immediately.
                 if let Some(tok) = tokio::task::spawn_blocking(read_gh_cli_token)
@@ -6810,6 +6904,7 @@ fn spawn_github_account_action(
                             sync_and_emit(
                                 profile,
                                 None,
+                                true,
                                 persisted.sync_to_agent_space,
                                 store_dir,
                                 evt_tx,
@@ -6830,9 +6925,18 @@ fn spawn_github_account_action(
                 }
 
                 // 2. Interactive web device-code flow via `gh auth login --web`.
-                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                cancel_active_github_signin();
+                let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                if let Ok(mut guard) = ACTIVE_GH_SIGNIN_CANCEL.lock() {
+                    *guard = Some(cancel_tx);
+                }
+
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut cmd = tokio::process::Command::new("gh");
                 cmd.env("PATH", augmented_path_os())
+                    // Prevent `gh` from racing with Kwork's own `cx.open_url(...)` browser launch.
+                    .env("BROWSER", "true")
+                    .env("GH_BROWSER", "true")
                     .args([
                         "auth",
                         "login",
@@ -6861,48 +6965,69 @@ fn spawn_github_account_action(
                     }
                 };
 
-                let mut stdin = child.stdin.take();
+                let mut stdin_guard = child.stdin.take();
                 let stderr = child.stderr.take();
                 let stdout = child.stdout.take();
-                let prompt_tx = evt_tx.clone();
-                let read_stream = |stream_opt: Option<tokio::process::ChildStderr>,
-                                   out_opt: Option<tokio::process::ChildStdout>,
-                                   tx: async_channel::Sender<KarBridgeEvent>| async move {
-                    let mut buf = String::new();
-                    let mut emitted = false;
-                    if let Some(err_stream) = stream_opt {
-                        let mut lines = BufReader::new(err_stream).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            buf.push_str(&line);
-                            buf.push('\n');
-                            if !emitted && let Some(prompt) = parse_gh_device_prompt(&buf) {
-                                emitted = true;
-                                let _ = tx.send_blocking(KarBridgeEvent::GitHubDeviceCode(prompt));
+                let shared_buf = std::sync::Arc::new(tokio::sync::Mutex::new((String::new(), false)));
+
+                let spawn_chunk_reader = |stream: Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>,
+                                          shared: std::sync::Arc<tokio::sync::Mutex<(String, bool)>>,
+                                          tx: async_channel::Sender<KarBridgeEvent>| {
+                    tokio::spawn(async move {
+                        let Some(mut reader) = stream else { return; };
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            match reader.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let text = String::from_utf8_lossy(&chunk[..n]);
+                                    let mut guard = shared.lock().await;
+                                    guard.0.push_str(&text);
+                                    if !guard.1
+                                        && let Some(prompt) = parse_gh_device_prompt(&guard.0)
+                                    {
+                                        guard.1 = true;
+                                        let _ = tx.send_blocking(KarBridgeEvent::GitHubDeviceCode(prompt));
+                                    }
+                                }
                             }
                         }
-                    }
-                    if let Some(out_stream) = out_opt {
-                        let mut lines = BufReader::new(out_stream).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            buf.push_str(&line);
-                            buf.push('\n');
-                            if !emitted && let Some(prompt) = parse_gh_device_prompt(&buf) {
-                                emitted = true;
-                                let _ = tx.send_blocking(KarBridgeEvent::GitHubDeviceCode(prompt));
-                            }
-                        }
-                    }
+                    })
                 };
 
-                let reader_task = tokio::spawn(read_stream(stderr, stdout, prompt_tx));
-                if let Some(mut s_in) = stdin.take() {
+                let err_task = spawn_chunk_reader(
+                    stderr.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+                    shared_buf.clone(),
+                    evt_tx.clone(),
+                );
+                let out_task = spawn_chunk_reader(
+                    stdout.map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+                    shared_buf.clone(),
+                    evt_tx.clone(),
+                );
+
+                // Keep stdin open while `gh` polls; sending `\n` satisfies older `gh` prompts
+                // ("Press Enter to open...") without causing premature EOF.
+                if let Some(ref mut s_in) = stdin_guard {
                     let _ = s_in.write_all(b"\n").await;
                     let _ = s_in.flush().await;
                 }
 
-                let wait_res =
-                    tokio::time::timeout(Duration::from_secs(180), child.wait()).await;
-                let _ = reader_task.await;
+                let outcome = tokio::select! {
+                    _ = &mut cancel_rx => {
+                        let _ = child.kill().await;
+                        None
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(180), child.wait()) => {
+                        Some(res)
+                    }
+                };
+                drop(stdin_guard);
+                let _ = err_task.await;
+                let _ = out_task.await;
+                let Some(wait_res) = outcome else {
+                    return;
+                };
                 match wait_res {
                     Ok(Ok(status)) if status.success() => {
                         if let Some(tok) = tokio::task::spawn_blocking(read_gh_cli_token)
@@ -6921,6 +7046,7 @@ fn spawn_github_account_action(
                                     sync_and_emit(
                                         profile,
                                         None,
+                                        true,
                                         persisted.sync_to_agent_space,
                                         store_dir,
                                         evt_tx,
@@ -6951,10 +7077,22 @@ fn spawn_github_account_action(
                         });
                     }
                     Ok(_) => {
+                        let detail = {
+                            let guard = shared_buf.lock().await;
+                            guard
+                                .0
+                                .lines()
+                                .rev()
+                                .map(str::trim)
+                                .find(|line| !line.is_empty())
+                                .map(str::to_owned)
+                        };
+                        let msg = match detail {
+                            Some(d) => format!("GitHub 浏览器授权未完成：{d}"),
+                            None => "GitHub 浏览器授权未完成，可重试或使用 Token 登录".into(),
+                        };
                         let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
-                            status: GitHubAuthStatus::Error(
-                                "GitHub 浏览器授权未完成，可重试或使用 Token 登录".into(),
-                            ),
+                            status: GitHubAuthStatus::Error(msg),
                             gh_cli_available: true,
                             sync_to_agent_space: persisted.sync_to_agent_space,
                             avatar: None,

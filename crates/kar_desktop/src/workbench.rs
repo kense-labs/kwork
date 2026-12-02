@@ -207,7 +207,7 @@ struct PendingNavigation {
     started: bool,
 }
 
-struct PendingChatCreation {
+pub(crate) struct PendingChatCreation {
     request: Uuid,
     goal_draft: Option<(PathBuf, String)>,
 }
@@ -273,6 +273,7 @@ pub enum Menu {
     BrowserViewport,
     BrowserMore,
     BrowserTabActions(u64),
+    TurnActions(Uuid),
 }
 
 impl Menu {
@@ -305,6 +306,7 @@ impl Menu {
             Self::BrowserViewport => "menu-browser-viewport",
             Self::BrowserMore => "menu-browser-more",
             Self::BrowserTabActions(_) => "menu-browser-tab-actions",
+            Self::TurnActions(_) => "menu-turn-actions",
         }
     }
 }
@@ -409,12 +411,31 @@ impl ComposerDrafts {
     }
 }
 
-/// A message typed on the start screen, held until the chat it belongs to exists.
-#[derive(Clone, Debug, Default)]
+/// A message queued while a chat is starting or while an active turn is still running.
+#[derive(Clone, Debug)]
 pub struct QueuedPrompt {
+    pub id: Uuid,
     pub text: String,
     pub target: Option<SelectionTarget>,
     pub attachments: Vec<PathBuf>,
+}
+
+impl Default for QueuedPrompt {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            text: String::new(),
+            target: None,
+            attachments: Vec::new(),
+        }
+    }
+}
+
+/// Floating Codex-style selection toolbar (`添加到对话 | 复制`) anchored above highlighted chat text.
+#[derive(Clone, Debug)]
+pub struct ChatSelectionPopover {
+    pub text: String,
+    pub anchor: Point<Pixels>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -714,12 +735,13 @@ pub struct KarWorkbench {
     pub providers: Vec<ProviderStatusInfo>,
     pub registry_catalog: Vec<crate::registry::CatalogEntry>,
     pub registry_installed: Vec<crate::registry::Installed>,
+    pub(crate) installing_agents: std::collections::HashSet<String>,
     pub chat_list: Vec<ChatListEntry>,
     read_receipts: read_receipts::ThreadReadReceipts,
     opened_unread_reply: Option<(Uuid, u64)>,
     pub(crate) pending_delete_chat: Option<(Uuid, Instant)>,
     pending_navigation: Option<PendingNavigation>,
-    creating_chat: Option<PendingChatCreation>,
+    pub(crate) creating_chat: Option<PendingChatCreation>,
     pub access_mode: ChatAccessMode,
     pub connection_state: FeedConnectionState,
     pub projected: ProjectedChatState,
@@ -727,14 +749,23 @@ pub struct KarWorkbench {
     pub turn_targets: BTreeMap<Uuid, SelectionTarget>,
     pub prompt_attempts: BTreeMap<Uuid, PendingPromptAttempt>,
     pub active_http_server_url: Option<String>,
-    /// Typed on the start screen and waiting for its chat to be created.
+    /// Typed on the start screen or queued while an active turn is still running.
     drafts: ComposerDrafts,
-    pub(crate) queued_prompt: Option<QueuedPrompt>,
+    pub(crate) queued_prompts: std::collections::VecDeque<QueuedPrompt>,
+    pub(crate) queued_messages_expanded: bool,
+    /// Completed goals dismissed once the user starts a subsequent non-goal task.
+    pub(crate) dismissed_completed_goals: std::collections::HashMap<Uuid, (String, Option<u64>)>,
+    /// Pointer-down origin inside the chat timeline, used to anchor the Codex-style selection bar.
+    pub(crate) chat_selection_drag_start: Option<Point<Pixels>>,
+    /// Active floating selection action bar (`添加到对话 | 复制`) over highlighted chat text.
+    pub(crate) chat_selection_popover: Option<ChatSelectionPopover>,
     slash: commands::SlashPicker,
     planning: planning::Planning,
     aster_planning: aster_plan::AsterPlanning,
     /// Local files/images queued as attachments on the next prompt.
     pub(crate) pending_attachments: Vec<PathBuf>,
+    /// External file paths currently hovering over the chat pane during a drag-and-drop gesture.
+    pub(crate) chat_file_drag_over: Option<Vec<PathBuf>>,
     /// Pending approval/question request keys already submitted to the runtime,
     /// preventing double-clicks or auto-approve races from hitting `request is unknown or already answered`.
     pub(crate) submitted_request_ids: std::collections::HashSet<String>,
@@ -1718,9 +1749,7 @@ impl KarWorkbench {
         } else {
             RightPaneSurface::Office
         };
-        let (initial_settings_open, initial_settings_tab) = if config.open_skills_sheet {
-            (true, SettingsTab::SkillsMcp)
-        } else if config.open_usage_sheet {
+        let (initial_settings_open, initial_settings_tab) = if config.open_usage_sheet {
             (true, SettingsTab::Usage)
         } else if config.open_schedules_sheet {
             (true, SettingsTab::Schedules)
@@ -1907,6 +1936,7 @@ impl KarWorkbench {
             reasoning_effort: agent_choice.and_then(|c| c.effort),
             providers: Vec::new(),
             registry_catalog: vec![], registry_installed: vec![],
+            installing_agents: std::collections::HashSet::new(),
             chat_list: Vec::new(),
             read_receipts,
             opened_unread_reply: None,
@@ -1921,11 +1951,16 @@ impl KarWorkbench {
             prompt_attempts: BTreeMap::new(),
             active_http_server_url: None,
             drafts: ComposerDrafts::new(config.workspace_dir.clone()),
-            queued_prompt: None,
+            queued_prompts: std::collections::VecDeque::new(),
+            queued_messages_expanded: true,
+            dismissed_completed_goals: std::collections::HashMap::new(),
+            chat_selection_drag_start: None,
+            chat_selection_popover: None,
             slash: commands::SlashPicker::default(),
             planning: planning::Planning::default(),
             aster_planning: Default::default(),
             pending_attachments: Vec::new(),
+            chat_file_drag_over: None,
             submitted_request_ids: std::collections::HashSet::new(),
             copy_buttons: BTreeMap::new(),
             part_open: BTreeMap::new(),
@@ -2423,7 +2458,7 @@ impl KarWorkbench {
             // Preserve the ultra-slim Mini Icon Rail (`72pt`) so users can watch widescreen
             // browser content while still monitoring live agent spinners & `?` alerts on the left.
             if self.sidebar_mode == SidebarMode::Expanded {
-                self.set_sidebar_mode(SidebarMode::Hidden, cx);
+                self.set_sidebar_mode(SidebarMode::Rail, cx);
                 self.restore_sidebar_after_browser_full = true;
             }
             if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
@@ -2803,8 +2838,14 @@ impl KarWorkbench {
 
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         let compact = self.previous_window_width < COMPACT_WORKSPACE_WIDTH;
-        let effective = if compact && mode == SidebarMode::Rail {
-            SidebarMode::Expanded
+        let effective = if compact {
+            if mode == SidebarMode::Rail {
+                SidebarMode::Expanded
+            } else {
+                mode
+            }
+        } else if mode == SidebarMode::Hidden {
+            SidebarMode::Rail
         } else {
             mode
         };
@@ -2845,11 +2886,14 @@ impl KarWorkbench {
     }
 
     pub fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        let compact = self.previous_window_width < COMPACT_WORKSPACE_WIDTH;
         self.set_sidebar_mode(
             if open {
                 SidebarMode::Expanded
-            } else {
+            } else if compact {
                 SidebarMode::Hidden
+            } else {
+                SidebarMode::Rail
             },
             cx,
         );
@@ -3718,7 +3762,6 @@ impl KarWorkbench {
             "browser_dock" => self.open_browser_dock_tab(cx),
             "files_dock" => self.open_files_dock_tab(cx),
             "terminal_dock" => self.open_terminal_dock_tab(cx),
-            "skills_mcp" => self.open_settings(SettingsTab::SkillsMcp, cx),
             "usage_analytics" => self.open_settings(SettingsTab::Usage, cx),
             "handoff_chat" => self.toggle_handoff_sheet(cx),
             "side_question" => self.toggle_side_question_sheet(cx),
@@ -3764,6 +3807,9 @@ impl KarWorkbench {
             KarBridgeEvent::EditorsLoaded(editors) => self.installed_editors = editors,
             KarBridgeEvent::RegistryCatalog(rows) => self.registry_catalog = rows,
             KarBridgeEvent::RegistryInstalled(rows) => {
+                for installed in &rows {
+                    self.installing_agents.remove(&format!("acp:{}", installed.id));
+                }
                 crate::registry::merge(&mut self.providers, &rows);
                 self.registry_installed = rows;
             }
@@ -3826,6 +3872,9 @@ impl KarWorkbench {
             KarBridgeEvent::ProvidersProbing(probing) => {
                 self.providers_probing = probing;
             }
+            KarBridgeEvent::AgentInstallFinished { id } => {
+                self.installing_agents.remove(&id);
+            }
             KarBridgeEvent::ProviderQuotaUpdated {
                 runtime_id,
                 quota_summary,
@@ -3853,6 +3902,11 @@ impl KarWorkbench {
                         if matches!(provider.auth, crate::types::ProviderAuthState::LoggedIn { .. }) {
                             self.provider_sign_in.signed_in(&provider.id);
                         }
+                    }
+                }
+                for provider in &list {
+                    if provider.readiness() != crate::types::ProviderReadiness::NotInstalled {
+                        self.installing_agents.remove(&provider.id);
                     }
                 }
                 crate::registry::merge(&mut list, &self.registry_installed);
@@ -3913,7 +3967,7 @@ impl KarWorkbench {
                     }
                 }
                 if (latest || resume) && matches!(self.access_mode, ChatAccessMode::NoneSelected)
-                    && self.queued_prompt.is_none() && self.composer_editor.read(cx).value().is_empty()
+                    && self.queued_prompts.is_empty() && self.composer_editor.read(cx).value().is_empty()
                     && self.config.subscribe_http.is_none() && !self.config.start_demo_chat {
                     let chat = if latest {
                         self.chat_list.first().map(|entry| entry.info.id)
@@ -4016,7 +4070,7 @@ impl KarWorkbench {
                 self.creating_chat = None;
                 let mode = ChatAccessMode::WriteController { chat_id };
                 self.on_bridge_event(KarBridgeEvent::AccessModeChanged(mode), window, cx);
-                if let Some(queued) = self.queued_prompt.take() {
+                if let Some(queued) = self.queued_prompts.pop_front() {
                     self.dispatch_prompt(queued.text, queued.target, queued.attachments, cx);
                 }
             }
@@ -4048,6 +4102,8 @@ impl KarWorkbench {
                     self.notify_warning(format!("无法保存上次打开的对话：{err}"), cx);
                 }
                 if chat_changed {
+                    self.chat_selection_popover = None;
+                    self.chat_selection_drag_start = None;
                     self.side_question_open=false;
                     self.side_question_capability=None;
                     self.side_question_request = None;
@@ -4094,6 +4150,9 @@ impl KarWorkbench {
                         }
                         ChatAccessMode::NoneSelected => {}
                     }
+                }
+                if chat_changed && self.creating_chat.is_none() && !self.queued_prompts.is_empty() {
+                    self.restore_queued_prompt(window, cx);
                 }
                 self.switch_composer_draft(window, cx);
                 if chat_changed {
@@ -4315,7 +4374,7 @@ impl KarWorkbench {
                     if !now_pending
                         && self.creating_chat.is_none()
                         && self.access_mode.is_writable()
-                        && let Some(queued) = self.queued_prompt.take()
+                        && let Some(queued) = self.queued_prompts.pop_front()
                     {
                         self.dispatch_prompt(queued.text, queued.target, queued.attachments, cx);
                     }
@@ -4443,6 +4502,7 @@ impl KarWorkbench {
                 self.prepend_composer_draft(
                     location.clone(),
                     QueuedPrompt {
+                        id: Uuid::new_v4(),
                         text,
                         target,
                         attachments,
@@ -5132,7 +5192,19 @@ impl KarWorkbench {
                 }
                 self.github_auth_status = status;
             }
+            KarBridgeEvent::GitHubCliAvailabilityChanged(available) => {
+                self.github_gh_cli_available = available;
+            }
             KarBridgeEvent::GitHubDeviceCode(prompt) => {
+                let code = prompt.user_code.clone();
+                let uri = prompt.verification_uri.clone();
+                cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                cx.open_url(&uri);
+                let msg = match self.ui_locale {
+                    UiLocale::Zh => format!("验证码 {code} 已复制，正在打开 GitHub 验证页面"),
+                    UiLocale::En => format!("Code {code} copied — opening GitHub verification page"),
+                };
+                self.notify_toast(msg, cx);
                 self.github_auth_status =
                     crate::github_auth::GitHubAuthStatus::DeviceCodeReady(prompt);
             }
@@ -6001,6 +6073,7 @@ impl KarWorkbench {
             self.finish_dictation(window, cx);
         }
         let Some(next) = self.drafts.switch(next, || QueuedPrompt {
+            id: Uuid::new_v4(),
             text: self.composer_editor.read(cx).value().to_owned(),
             target: self.pinned_target.take(),
             attachments: std::mem::take(&mut self.pending_attachments),
@@ -6019,9 +6092,69 @@ impl KarWorkbench {
                 cx,
             );
         }
-        if let Some(queued) = self.queued_prompt.take() {
+        while let Some(queued) = self.queued_prompts.pop_back() {
             self.prepend_composer_draft(self.drafts.location.clone(), queued, window, cx);
         }
+    }
+
+    pub(crate) fn remove_queued_prompt(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.queued_prompts.retain(|q| q.id != id);
+        cx.notify();
+    }
+
+    pub(crate) fn edit_queued_prompt(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.queued_prompts.iter().position(|q| q.id == id) else {
+            return;
+        };
+        if let Some(item) = self.queued_prompts.remove(pos) {
+            self.prepend_composer_draft(self.drafts.location.clone(), item, window, cx);
+            self.composer_editor
+                .update(cx, |ed, cx| ed.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn send_queued_prompt_now(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(pos) = self.queued_prompts.iter().position(|q| q.id == id) else {
+            return;
+        };
+        let Some(item) = self.queued_prompts.remove(pos) else {
+            return;
+        };
+        if !self.turn_in_progress() {
+            self.dispatch_prompt(item.text, item.target, item.attachments, cx);
+            return;
+        }
+        self.dismiss_completed_goal_on_next_task(&item.text);
+        if self.projected.can_steer {
+            let request_id = Uuid::new_v4();
+            let payload = match &item.target {
+                Some(tgt) => tgt.compose_prompt(&item.text),
+                None => item.text.clone(),
+            };
+            if let Some(ref tgt) = item.target {
+                self.turn_targets.insert(request_id, tgt.clone());
+            }
+            self.record_immutable_turn_capture(request_id, item.target.as_ref(), &item.attachments);
+            self.bridge.send(KarCommand::SteerOrQueuePrompt {
+                request_id,
+                raw_user_text: item.text,
+                payload,
+                target: item.target,
+                attachments: item.attachments,
+            });
+        } else {
+            // Runtime does not support mid-turn steering: move this message to the front
+            // and interrupt the current turn so it dispatches immediately next.
+            self.queued_prompts.push_front(item);
+            self.bridge.send(KarCommand::AbortTurn);
+        }
+        cx.notify();
     }
 
     fn prepend_composer_draft(
@@ -6040,6 +6173,7 @@ impl KarWorkbench {
             return;
         }
         let mut draft = QueuedPrompt {
+            id: Uuid::new_v4(),
             text: self.composer_editor.read(cx).value().to_owned(),
             target: self.pinned_target.take(),
             attachments: std::mem::take(&mut self.pending_attachments),
@@ -6137,6 +6271,36 @@ impl KarWorkbench {
         cx.notify();
     }
 
+    pub(crate) fn is_slash_picker_open(&self, cx: &Context<Self>) -> bool {
+        self.slash
+            .is_open_for(self.composer_editor.read(cx).value())
+    }
+
+    pub fn inject_token_into_composer(
+        &mut self,
+        prefix_token: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.access_mode.is_writable()
+            && !matches!(self.access_mode, crate::types::ChatAccessMode::NoneSelected)
+        {
+            return;
+        }
+        self.reveal_chat_composer(window, cx);
+        let current = self.composer_editor.read(cx).value().to_owned();
+        let next = if current.trim().is_empty() {
+            prefix_token.to_owned()
+        } else {
+            format!("{prefix_token}{current}")
+        };
+        self.composer_editor
+            .update(cx, |ed, cx| ed.set_value(next, window, cx));
+        let focus = self.composer_editor.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
     pub fn fill_starter_prompt(
         &mut self,
         prompt: &str,
@@ -6170,7 +6334,7 @@ impl KarWorkbench {
         self.open_menu = None;
         let typed = self.composer_editor.read(cx).value().trim().to_owned();
         if (typed.is_empty() && self.pending_attachments.is_empty())
-            || self.queued_prompt.is_some()
+            || self.creating_chat.is_some()
         {
             return;
         }
@@ -6192,19 +6356,22 @@ impl KarWorkbench {
                         ..
                     }
             ) {
+                self.dismiss_completed_goal_on_next_task(&raw);
                 let target = self.pinned_target.take();
                 let attachments = std::mem::take(&mut self.pending_attachments);
                 self.composer_editor
                     .update(cx, |ed, cx| ed.set_value("", window, cx));
-                self.chat_follow_paused = false;
-                self.chat_scroll.scroll_to_bottom();
                 if self.prefs.follow_up_mode == crate::prefs::FollowUpMode::Queue {
-                    self.queued_prompt = Some(QueuedPrompt {
+                    self.queued_prompts.push_back(QueuedPrompt {
+                        id: Uuid::new_v4(),
                         text: raw,
                         target,
                         attachments,
                     });
+                    self.queued_messages_expanded = true;
                 } else {
+                    self.chat_follow_paused = false;
+                    self.chat_scroll.scroll_to_bottom();
                     let request_id = Uuid::new_v4();
                     let payload = match &target {
                         Some(tgt) => tgt.compose_prompt(&raw),
@@ -6229,7 +6396,8 @@ impl KarWorkbench {
 
         if matches!(self.access_mode, ChatAccessMode::NoneSelected) {
             if self.create_new_real_chat(cx) {
-                self.queued_prompt = Some(QueuedPrompt {
+                self.queued_prompts.push_back(QueuedPrompt {
+                    id: Uuid::new_v4(),
                     text: raw,
                     target: self.pinned_target.take(),
                     attachments: std::mem::take(&mut self.pending_attachments),
@@ -6263,6 +6431,7 @@ impl KarWorkbench {
     }
 
     fn dispatch_prompt_id(&mut self, request_id: Uuid, raw: String, target: Option<SelectionTarget>, attachments: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.dismiss_completed_goal_on_next_task(&raw);
         let payload = match &target {
             Some(tgt) => tgt.compose_prompt(&raw),
             None => raw.clone(),
@@ -7429,6 +7598,24 @@ impl KarWorkbench {
             return;
         }
 
+        // Codex-style follow-up suggestion: pressing Enter or Tab when the composer is empty
+        // materializes the muted ghost suggestion into real editable text in the composer.
+        if !cmd
+            && !shift
+            && !ev.keystroke.modifiers.alt
+            && matches!(key, "enter" | "tab")
+            && self.open_menu.is_none()
+            && !self.command_palette_open
+            && !self.chat_search_open
+            && self.main_stage_view == MainStageView::Conversation
+            && self.focus_handle.is_focused(window)
+            && self.accept_followup_suggestion(window, cx)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
         // Custom & built-in dynamic keybindings (`prefs.matches_command`) + `⌘Q` quit safety
         let ks = &ev.keystroke;
         if cmd && key.eq_ignore_ascii_case("q") && !shift && !ks.modifiers.alt {
@@ -7567,7 +7754,6 @@ impl KarWorkbench {
                 }
                 "editor.open_external" => self.open_workspace_in_preferred_editor(None, cx),
                 "settings.agents" => self.toggle_settings(SettingsTab::Agents, cx),
-                "settings.skills_mcp" => self.toggle_settings(SettingsTab::SkillsMcp, cx),
                 "settings.usage" => self.toggle_settings(SettingsTab::Usage, cx),
                 "settings.schedules" => self.toggle_settings(SettingsTab::Schedules, cx),
                 "settings.keybindings" => self.toggle_settings(SettingsTab::Keybindings, cx),
@@ -7785,10 +7971,6 @@ impl KarWorkbench {
                     self.open_terminal_dock_tab(cx);
                     true
                 }
-                "m" if shift => {
-                    self.toggle_settings(SettingsTab::SkillsMcp, cx);
-                    true
-                }
                 "u" if shift => {
                     self.toggle_settings(SettingsTab::Usage, cx);
                     true
@@ -7820,6 +8002,10 @@ impl KarWorkbench {
                 || self.open_menu.is_some())
         {
             self.close_all_overlays(cx);
+            cx.stop_propagation();
+        } else if key == "escape" && self.chat_selection_popover.take().is_some() {
+            gpui_kit::base::TextSelection::clear(window, cx);
+            cx.notify();
             cx.stop_propagation();
         } else if key == "escape" && self.thread_details_open && !self.thread_details_margin_available {
             self.toggle_thread_details(cx);
@@ -8475,7 +8661,8 @@ impl KarWorkbench {
             });
         } else if matches!(self.access_mode, ChatAccessMode::NoneSelected) {
             if self.create_new_real_chat(cx) {
-                self.queued_prompt = Some(QueuedPrompt {
+                self.queued_prompts.push_back(QueuedPrompt {
+                    id: Uuid::new_v4(),
                     text: formatted,
                     target: None,
                     attachments: Vec::new(),
@@ -9100,10 +9287,6 @@ impl KarWorkbench {
         cx.notify();
     }
 
-    pub fn toggle_skills_sheet(&mut self, cx: &mut Context<Self>) {
-        self.toggle_settings(SettingsTab::SkillsMcp, cx);
-    }
-
     pub fn toggle_usage_sheet(&mut self, cx: &mut Context<Self>) {
         self.toggle_settings(SettingsTab::Usage, cx);
     }
@@ -9262,7 +9445,14 @@ impl Render for KarWorkbench {
         let should_auto_collapse = (self.sidebar_open && crossed_compact)
             || (self.sidebar_mode == SidebarMode::Expanded && crossed_split);
         if should_auto_collapse {
-            self.set_sidebar_mode(SidebarMode::Hidden, cx);
+            self.set_sidebar_mode(
+                if compact {
+                    SidebarMode::Hidden
+                } else {
+                    SidebarMode::Rail
+                },
+                cx,
+            );
             self.restore_sidebar_after_resize = true;
         } else if self.restore_sidebar_after_resize
             && !compact
@@ -9329,19 +9519,22 @@ impl Render for KarWorkbench {
         let sidebar_w = if compact {
             self.sidebar_anim.get(window, cx).clamp(0., SIDEBAR_W)
         } else {
-            self.sidebar_anim.get(window, cx).clamp(0., expanded_rail_width)
+            self.sidebar_anim
+                .get(window, cx)
+                .clamp(SIDEBAR_RAIL_W, expanded_rail_width)
         };
-        // Keep the Expanded Sidebar clipped during `Expanded → Rail` until near-rest (`+10pt`)
-        // so the DOM never tears down and remounts at peak mid-slide velocity.
-        let render_mini_rail = !compact
-            && ((self.sidebar_mode == SidebarMode::Rail && sidebar_w <= SIDEBAR_RAIL_W + 10.)
-                || (self.sidebar_mode == SidebarMode::Hidden
-                    && self.sidebar_last_visible_mode == SidebarMode::Rail
-                    && sidebar_w <= SIDEBAR_RAIL_W + 4.));
-        let rail_width = if render_mini_rail {
-            SIDEBAR_RAIL_W
+        // Continuous Grok-Dashboard morph progress: `0.0` = compact icon rail (`SIDEBAR_RAIL_W`),
+        // `1.0` = full expanded sidebar (`expanded_rail_width`).
+        let sidebar_expand_t = if compact {
+            1.
         } else {
-            expanded_rail_width
+            ((sidebar_w - SIDEBAR_RAIL_W) / (expanded_rail_width - SIDEBAR_RAIL_W).max(1.))
+                .clamp(0., 1.)
+        };
+        let rail_width = if compact {
+            SIDEBAR_W
+        } else {
+            sidebar_w
         };
         let rail_reveal = (sidebar_w / expanded_rail_width.max(1.)).clamp(0., 1.);
         self.inline_sidebar_reveal = if compact { 0. } else { rail_reveal };
@@ -9591,7 +9784,8 @@ impl Render for KarWorkbench {
             (term_drawer_h > 0.5).then(|| self.render_bottom_terminal_drawer(&s, window, cx));
         let doc_left_x = rail_space + if single_dock { 0. } else { chat_w + gutter_w };
         let doc_view = show_doc.then(|| self.render_office_pane(dock_w, doc_left_x, single_dock, window, cx));
-        let sidebar_view = (sidebar_w > 0.5).then(|| self.render_sidebar(rail_width, render_mini_rail, window, cx));
+        let sidebar_view = (sidebar_w > 0.5)
+            .then(|| self.render_sidebar(rail_width, sidebar_expand_t, window, cx));
 
         // An in-flight split is narrower than its draggable minimum. Until the visible
         // boundary reaches that minimum, a drag would snap to a different width.
@@ -9769,15 +9963,22 @@ impl Render for KarWorkbench {
                 .flex_none()
                 .when(compact, |d| d.bg(s.stage))
                 .overflow_hidden()
-                .child(
+                .child(if compact {
                     div()
                         .absolute()
                         .right_0()
                         .top_0()
                         .w(px(rail_width))
                         .h_full()
-                        .child(sidebar),
-                )
+                        .child(sidebar)
+                } else {
+                    // Anchor left so Grok-style icons smoothly glide into center instead of
+                    // sliding off the left edge during collapse/expand.
+                    div()
+                        .w_full()
+                        .h_full()
+                        .child(sidebar)
+                })
         });
         let (inline_rail, drawer_rail) = if compact { (None, rail) } else { (rail, None) };
 
@@ -9856,6 +10057,12 @@ impl Render for KarWorkbench {
                     }
                     if this.open_menu.is_some() {
                         this.close_menu(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.chat_selection_popover.take().is_some() {
+                        gpui_kit::base::TextSelection::clear(window, cx);
+                        cx.notify();
                         cx.stop_propagation();
                         return;
                     }
@@ -10334,15 +10541,6 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         keywords: "schedule cron automation 定时 排程 自动化 关联会话",
     },
     PaletteItem {
-        id: "skills_mcp",
-        label: "技能和 MCP",
-        label_en: "Skills and MCP",
-        section: "系统与设置",
-        shortcut: "⇧⌘M",
-        icon: ProIcon::Sliders,
-        keywords: "skills mcp commands tools schema 技能 指令 工具",
-    },
-    PaletteItem {
         id: "usage_analytics",
         label: "查看用量",
         label_en: "View usage",
@@ -10509,7 +10707,7 @@ mod composer_draft_tests {
         let mut drafts = ComposerDrafts::new(first.clone());
         let attachment = first.join("notes.md");
         assert!(drafts.switch(DraftLocation::Project(first.clone()), || panic!("same editor")).is_none());
-        let first_draft = QueuedPrompt { text: "project notes".into(), attachments: vec![attachment.clone()], target: None };
+        let first_draft = QueuedPrompt { id: Uuid::new_v4(), text: "project notes".into(), attachments: vec![attachment.clone()], target: None };
         assert!(drafts.switch(chat.clone(), || first_draft).unwrap().text.is_empty());
         assert!(drafts.switch(second.clone(), || QueuedPrompt { text: "chat draft".into(), ..Default::default() }).unwrap().text.is_empty());
         let restored = drafts.switch(DraftLocation::Project(first), QueuedPrompt::default).unwrap();

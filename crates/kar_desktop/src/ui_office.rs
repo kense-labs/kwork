@@ -1557,7 +1557,7 @@ impl KarWorkbench {
             PullRequests,
             Terminal,
             Browser,
-            Canvas,
+            Library,
         }
 
         let tiles: [(DockLauncherAction, Option<ProIcon>, &str); 6] = [
@@ -1587,9 +1587,9 @@ impl KarWorkbench {
                 loc.pick("浏览器", "Browser"),
             ),
             (
-                DockLauncherAction::Canvas,
-                Some(ProIcon::Sparkles),
-                loc.pick("画布", "Canvas"),
+                DockLauncherAction::Library,
+                Some(ProIcon::Grid),
+                loc.pick("文档库", "Library"),
             ),
         ];
 
@@ -1670,7 +1670,7 @@ impl KarWorkbench {
                         .text_color(s.ink)
                         .child(label),
                 )
-                .on_press(cx, move |this, win, cx| match action {
+                .on_press(cx, move |this, _win, cx| match action {
                     DockLauncherAction::Files => this.open_surface(&RightPaneSurface::Files, cx),
                     DockLauncherAction::Changes => {
                         this.open_surface(&RightPaneSurface::GitWorkbench, cx)
@@ -1685,15 +1685,22 @@ impl KarWorkbench {
                     DockLauncherAction::Browser => {
                         this.open_surface(&RightPaneSurface::Browser, cx)
                     }
-                    DockLauncherAction::Canvas => {
-                        this.open_blank_office_tab(OfficeKind::Markdown, win, cx);
+                    DockLauncherAction::Library => {
+                        this.open_office_gallery_stage(cx);
                     }
                 })
         };
 
-        // Grok Build-inspired centered 3×2 glass tile grid (falls back to 2×3 when pane is narrow).
+        // Balanced 3×2 glass tile grid (falls back to 2×3 when pane is narrow).
         let cols = if pane_w < 340. { 2 } else { 3 };
-        let grid_max_w = if cols == 3 { 366. } else { 248. };
+        let docs_single_row = pane_w >= 436.;
+        let grid_max_w = if docs_single_row {
+            408.
+        } else if cols == 3 {
+            366.
+        } else {
+            248.
+        };
         let mut grid = div()
             .w_full()
             .max_w(px(grid_max_w))
@@ -1708,87 +1715,63 @@ impl KarWorkbench {
             grid = grid.child(row);
         }
 
-        // Tactile Office quick-action buttons matching the launcher tile glass language & width.
-        let doc_create_row = div()
-            .w_full()
-            .flex()
-            .when(cols == 2, |d| d.flex_wrap())
-            .items_center()
-            .gap(px(8.))
-            .children(
-                [
-                    (OfficeKind::Word, "DOCX"),
-                    (OfficeKind::Excel, "XLSX"),
-                    (OfficeKind::Ppt, "PPTX"),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (kind, tag))| {
-                    Tactile::ghost(("dock-quick-doc", i), s)
-                        .fills(tile_bg, tile_hover)
-                        .outlined(tile_border, tile_border_hover)
-                        .shadow(tile_shadow.clone())
-                        .flex_1()
-                        .min_w(px(if cols == 2 { 104. } else { 96. }))
-                        .h(px(36.))
-                        .px(px(10.))
-                        .radius(9.)
-                        .justify_center()
-                        .gap(px(6.))
-                        .text_size(s.font_size(FS_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .ink(s.ink, s.ink)
-                        .child(render_office_chip(kind, s))
-                        .child(format!("+ {tag}"))
-                        .on_press(cx, move |this, win, cx| {
-                            this.open_blank_office_tab(kind, win, cx);
-                        })
-                }),
-            );
+        // Unified document creation buttons: DOCX, XLSX, PPTX, and MD share the exact same card language.
+        let doc_kinds: [(OfficeKind, &'static str); 4] = [
+            (OfficeKind::Word, "DOCX"),
+            (OfficeKind::Excel, "XLSX"),
+            (OfficeKind::Ppt, "PPTX"),
+            (OfficeKind::Markdown, "MD"),
+        ];
+        let make_doc_btn = |i: usize,
+                            kind: OfficeKind,
+                            tag: &'static str,
+                            cx: &mut Context<Self>| {
+            Tactile::ghost(("dock-quick-doc", i), s)
+                .fills(tile_bg, tile_hover)
+                .outlined(tile_border, tile_border_hover)
+                .shadow(tile_shadow.clone())
+                .flex_1()
+                .min_w(px(88.))
+                .h(px(36.))
+                .px(px(10.))
+                .radius(9.)
+                .justify_center()
+                .gap(px(6.))
+                .text_size(s.font_size(FS_META))
+                .font_weight(FontWeight::MEDIUM)
+                .ink(s.ink, s.ink)
+                .child(render_office_chip(kind, s))
+                .child(format!("+ {tag}"))
+                .on_press(cx, move |this, win, cx| {
+                    this.open_blank_office_tab(kind, win, cx);
+                })
+        };
+        let doc_cols = if docs_single_row { 4 } else { 2 };
+        let mut doc_create_grid = div().w_full().flex().flex_col().gap(px(8.));
+        for (row_idx, chunk) in doc_kinds.chunks(doc_cols).enumerate() {
+            let mut row = div().w_full().flex().items_center().gap(px(8.));
+            for (offset, (kind, tag)) in chunk.iter().copied().enumerate() {
+                row = row.child(make_doc_btn(row_idx * doc_cols + offset, kind, tag, cx));
+            }
+            doc_create_grid = doc_create_grid.child(row);
+        }
 
-        let file_actions_row = div()
+        let open_local_row = Tactile::ghost("dock-quick-open-file", s)
+            .fills(tile_bg, tile_hover)
+            .outlined(tile_border, tile_border_hover)
+            .shadow(tile_shadow)
             .w_full()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(
-                Tactile::ghost("dock-quick-open-file", s)
-                    .fills(tile_bg, tile_hover)
-                    .outlined(tile_border, tile_border_hover)
-                    .shadow(tile_shadow.clone())
-                    .flex_1()
-                    .min_w(px(108.))
-                    .h(px(36.))
-                    .px(px(10.))
-                    .radius(9.)
-                    .justify_center()
-                    .gap(px(6.))
-                    .text_size(s.font_size(FS_META))
-                    .font_weight(FontWeight::MEDIUM)
-                    .ink(s.ink, s.ink)
-                    .child(pro_icon(ProIcon::Folder, ICON_SM, s.muted))
-                    .child(loc.pick("打开本地文件…", "Open file…"))
-                    .on_press(cx, |this, win, cx| this.pick_documents(win, cx)),
-            )
-            .child(
-                Tactile::ghost("dock-quick-gallery", s)
-                    .fills(tile_bg, tile_hover)
-                    .outlined(tile_border, tile_border_hover)
-                    .shadow(tile_shadow)
-                    .flex_1()
-                    .min_w(px(96.))
-                    .h(px(36.))
-                    .px(px(10.))
-                    .radius(9.)
-                    .justify_center()
-                    .gap(px(6.))
-                    .text_size(s.font_size(FS_META))
-                    .font_weight(FontWeight::MEDIUM)
-                    .ink(s.ink, s.ink)
-                    .child(pro_icon(ProIcon::PageDoc, ICON_SM, s.muted))
-                    .child(loc.pick("文档库", "Library"))
-                    .on_press(cx, |this, _, cx| this.open_office_gallery_stage(cx)),
-            );
+            .h(px(36.))
+            .px(px(12.))
+            .radius(9.)
+            .justify_center()
+            .gap(px(7.))
+            .text_size(s.font_size(FS_META))
+            .font_weight(FontWeight::MEDIUM)
+            .ink(s.ink, s.ink)
+            .child(pro_icon(ProIcon::Folder, ICON_SM, s.muted))
+            .child(loc.pick("打开本地文件…", "Open local file…"))
+            .on_press(cx, |this, win, cx| this.pick_documents(win, cx));
 
         let quick_docs = div()
             .w_full()
@@ -1796,8 +1779,8 @@ impl KarWorkbench {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(doc_create_row)
-            .child(file_actions_row);
+            .child(doc_create_grid)
+            .child(open_local_row);
 
         div()
             .id("office-dock-launcher-scroll")
@@ -1809,7 +1792,7 @@ impl KarWorkbench {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.))
+            .gap(px(14.))
             .child(grid)
             .child(quick_docs)
             .into_any_element()

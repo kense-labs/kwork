@@ -1032,7 +1032,7 @@ pub fn render_office_chip(kind: OfficeKind, s: &StudioPalette) -> Div {
         OfficeKind::Word => (s.pro.accent_soft, s.pro.accent_info, "W"),
         OfficeKind::Excel => (s.pro.green_soft, s.pro.green_ink, "X"),
         OfficeKind::Ppt => (s.pro.amber_soft, s.pro.amber_ink, "P"),
-        OfficeKind::Markdown => (s.soft, s.ink, "M"),
+        OfficeKind::Markdown => (s.pro.purple.opacity(if s.dark { 0.22 } else { 0.13 }), s.pro.purple, "M"),
         OfficeKind::Pdf => (s.pro.red_soft, s.pro.red_ink, "F"),
     };
     div()

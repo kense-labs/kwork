@@ -257,9 +257,9 @@ impl KarWorkbench {
         true
     }
 
-    pub(super) fn sync_plan_placeholder(&self, cx: &mut Context<Self>) {
+    pub(crate) fn active_composer_placeholder(&self) -> &'static str {
         let loc = self.ui_locale;
-        let label = if self.planning_here() {
+        if self.planning_here() {
             if self
                 .current_plan()
                 .is_some_and(|p| self.planning.questions.contains_key(&p.id))
@@ -271,15 +271,23 @@ impl KarWorkbench {
             {
                 loc.pick("正在规划…", "Planning…")
             } else if self.current_plan().is_some_and(|p| !p.proposal.is_empty()) {
-                loc.pick("想调整哪里？或点击「实施计划」…", "Refine plan, or click Build…")
+                loc.pick("想调整哪里？输入修改意见并发送…", "Describe changes and send to refine plan…")
             } else {
                 loc.pick("规划更改…", "Plan changes")
             }
         } else if self.aster_in_plan() {
-            loc.pick("规划更改…", "Plan changes")
+            if self.render_aster_plan_has_ready() {
+                loc.pick("想调整哪里？输入修改意见并发送…", "Describe changes and send to refine plan…")
+            } else {
+                loc.pick("规划更改…", "Plan changes")
+            }
         } else {
             self.composer_placeholder_for_mode(&self.access_mode)
-        };
+        }
+    }
+
+    pub(super) fn sync_plan_placeholder(&self, cx: &mut Context<Self>) {
+        let label = self.active_composer_placeholder();
         self.composer_editor.update(cx, |ed, cx| {
             ed.set_placeholder(label);
             cx.notify();
@@ -352,11 +360,14 @@ impl KarWorkbench {
             return true;
         };
         let accepted = if let Some(p) = self.current_plan()
-            && self.planning.questions.contains_key(&p.id)
+            && let Some(question_id) = self
+                .planning
+                .questions
+                .get(&p.id)
+                .and_then(Clarification::next)
+                .map(|q| q.id.clone())
         {
-            if let Some(question_id) = self.planning.questions[&p.id].next().map(|q| q.id.clone()) {
-                self.answer_plan_question(owner, p.id, &question_id, typed, window, cx);
-            }
+            self.answer_plan_question(owner, p.id, &question_id, typed, window, cx);
             true
         } else {
             self.generate_plan(owner, typed, cx)
@@ -436,14 +447,12 @@ impl KarWorkbench {
             .filter(|p| !p.proposal.is_empty())
             .map(|p| p.proposal.clone());
         let original = last.map(|p| p.topic.as_str()).unwrap_or("");
-        let topic = if previous.is_some() && !original.is_empty() && original != input {
-            format!(
-                "{original}\n\n{}\n{input}",
-                self.ui_locale.pick("修改要求", "Requested revision")
-            )
-        } else {
-            input.to_owned()
-        };
+        let topic = compose_plan_revision_topic(
+            original,
+            input,
+            previous.is_some(),
+            self.ui_locale.pick("修改要求", "Requested revision"),
+        );
         let id = Uuid::new_v4();
         let p = Plan {
             id,
@@ -817,11 +826,12 @@ impl KarWorkbench {
             );
             return;
         }
-        let slug: String = title
+        let raw_slug: String = title
             .chars()
             .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
             .take(28)
             .collect();
+        let slug = raw_slug.trim_matches(['-', '_']);
         let short_id = &id.simple().to_string()[..8];
         let filename = if slug.is_empty() {
             format!("plan-{short_id}.plan.md")
@@ -867,21 +877,83 @@ impl KarWorkbench {
     }
 }
 
-pub(crate) fn plan_proposal_title(proposal: &str) -> &str {
-    if let Some(heading) = proposal.lines().find_map(|line| {
-        let trimmed = line.trim();
-        trimmed
-            .starts_with('#')
-            .then(|| trimmed.trim_start_matches('#').trim())
-            .filter(|s| !s.is_empty())
-    }) {
-        return heading;
+/// Combine an original planning topic with a new user revision without duplicating repeated
+/// trailing revisions or letting retry loops grow the persisted topic unboundedly.
+pub(crate) fn compose_plan_revision_topic(
+    original: &str,
+    input: &str,
+    has_previous_proposal: bool,
+    revision_heading: &str,
+) -> String {
+    let orig = original.trim();
+    let next = input.trim();
+    if next.is_empty() {
+        return orig.to_owned();
     }
-    proposal
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().trim_start_matches(['#', '*', '-', ' ']).trim())
-        .unwrap_or("")
+    if !has_previous_proposal || orig.is_empty() || orig == next {
+        return next.to_owned();
+    }
+    // Avoid duplicating the exact same revision if the user retried or double-submitted.
+    if orig.lines().rev().map(str::trim).find(|l| !l.is_empty()) == Some(next) {
+        return orig.to_owned();
+    }
+    // Keep at most the root topic + the 4 most recent revisions so persisted plans stay bounded.
+    let mut sections: Vec<&str> = orig.split("\n\n").filter(|s| !s.trim().is_empty()).collect();
+    if sections.len() > 5 {
+        let root = sections[0];
+        let tail = &sections[sections.len() - 4..];
+        let mut bounded = Vec::with_capacity(5);
+        bounded.push(root);
+        bounded.extend_from_slice(tail);
+        sections = bounded;
+    }
+    let base = sections.join("\n\n");
+    format!("{base}\n\n{revision_heading}\n{next}")
+}
+
+pub(crate) fn plan_proposal_title(proposal: &str) -> &str {
+    let mut in_fence = false;
+    for raw in proposal.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            let cleaned = trimmed
+                .trim_start_matches('#')
+                .trim()
+                .trim_end_matches('#')
+                .trim()
+                .trim_matches('*')
+                .trim();
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+    let mut in_fence = false;
+    for raw in proposal.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches(['#', '*', '-', ' '])
+            .trim_end_matches(['#', '*'])
+            .trim();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    ""
 }
 
 pub(crate) fn plan_todo_count(proposal: &str) -> usize {
@@ -937,5 +1009,32 @@ mod tests {
         let numbered = "# Plan Mode Polish\n1. Remove toolbar icon\n2. Upgrade questions\n   1. nested subitem\n3. Add View Plan\n";
         assert_eq!(plan_proposal_title(numbered), "Plan Mode Polish");
         assert_eq!(plan_todo_count(numbered), 3);
+    }
+
+    #[test]
+    fn adversarial_plan_revision_topic_and_markdown_parsing() {
+        use super::compose_plan_revision_topic;
+
+        // First revision appends cleanly; repeating the exact same revision deduplicates.
+        let v1 = compose_plan_revision_topic("成都吃喝玩乐", "你要让我选一下呀", true, "修改要求");
+        assert_eq!(v1, "成都吃喝玩乐\n\n修改要求\n你要让我选一下呀");
+        let retry_same = compose_plan_revision_topic(&v1, "你要让我选一下呀", true, "修改要求");
+        assert_eq!(retry_same, v1);
+        let blank = compose_plan_revision_topic(&v1, "   \n  ", true, "修改要求");
+        assert_eq!(blank, v1);
+
+        // 10 consecutive revisions stay bounded (root + most recent revisions, never unbounded).
+        let mut cur = "原始规划主题".to_owned();
+        for i in 1..=10 {
+            cur = compose_plan_revision_topic(&cur, &format!("第{i}次调整"), true, "修改要求");
+        }
+        assert!(cur.starts_with("原始规划主题"));
+        assert!(cur.contains("第10次调整"));
+        assert!(cur.split("\n\n").count() <= 6);
+
+        // Code-fenced fake headings and ATX closing hashes / CRLF / bold formatting.
+        let tricky = "```bash\r\n# NOT A TITLE\r\n- [ ] fake todo\r\n```\r\n\r\n## **成都周末路线** ##\r\n* [x] 选茶馆\r\n+ [ ] 选展览\r\n";
+        assert_eq!(plan_proposal_title(tricky), "成都周末路线");
+        assert_eq!(plan_todo_count(tricky), 2);
     }
 }

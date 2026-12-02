@@ -599,6 +599,16 @@ pub(crate) fn shimmer(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<TextShimmer> {
+    let text: SharedString = if text.contains(['\n', '\r']) {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+            .into()
+    } else {
+        text
+    };
     let size = f32::from(StudioPalette::get(cx).font_size(size));
     let key = SharedString::from(format!("{id}-{}", size.to_bits()));
     let view = window

@@ -307,7 +307,7 @@ impl KarWorkbench {
                     .text_color(s.muted)
                     .child(format!(
                         "{} / {}",
-                        questions.answers.len() + 1,
+                        (questions.answers.len() + 1).min(questions.questions.len()),
                         questions.questions.len()
                     )),
             );
@@ -444,35 +444,65 @@ impl KarWorkbench {
                     )),
             );
             panel = panel.child(body);
-        } else if let Some((id, text)) = match (phase, record, preview) {
-            (Phase::Ready, Some(p), _) if expanded => Some((p.id, p.proposal.as_str())),
-            (Phase::Working, Some(p), Some(draft)) => Some((p.id, draft.text.as_str())),
+        } else if let Some((id, text, preview_open)) = match (phase, record, preview) {
+            (Phase::Ready, Some(p), _) if !p.proposal.trim().is_empty() => {
+                Some((p.id, p.proposal.as_str(), expanded))
+            }
+            (Phase::Working, Some(p), Some(draft)) => Some((p.id, draft.text.as_str(), true)),
             _ => None,
         } {
-            panel = panel.child(
-                div()
-                    .id("proposal-scroll")
-                    .w_full()
-                    .min_w_0()
-                    .border_t_1()
-                    .border_color(s.line_soft)
-                    .pt(px(8.))
-                    .max_h(px(if phase == Phase::Ready {
-                        ready_h
-                    } else {
-                        question_h
-                    }))
-                    .overflow_y_scroll()
-                    .px(px(4.))
-                    .child(self.render_assistant_markdown_blocks(
-                        id,
-                        0,
-                        text,
-                        phase == Phase::Working,
-                        s,
-                        cx,
-                    )),
+            let max_body_h = if phase == Phase::Ready {
+                ready_h
+            } else {
+                question_h
+            };
+            let fold = kui::primitives::ops_surface::Fold::get(
+                SharedString::from(format!("plan-proposal-fold-{id}")),
+                preview_open,
+                max_body_h + 18.,
+                0.18,
+                window,
+                cx,
             );
+            if fold.mounted() {
+                let scroll_id = SharedString::from(format!(
+                    "proposal-scroll-{id}-{}",
+                    if phase == Phase::Working { "w" } else { "r" }
+                ));
+                panel = panel.child(
+                    fold.wrap(
+                        0.,
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .border_t_1()
+                            .border_color(s.line_soft)
+                            .child(
+                                div()
+                                    .id(scroll_id)
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_h(px(max_body_h))
+                                    .overflow_y_scroll()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .py(px(8.))
+                                            .px(px(4.))
+                                            .child(self.render_assistant_markdown_blocks(
+                                                id,
+                                                0,
+                                                text,
+                                                phase == Phase::Working,
+                                                s,
+                                                cx,
+                                            )),
+                                    ),
+                            ),
+                    ),
+                );
+            }
         } else if phase == Phase::Interrupted
             && let (Some(p), Some(chat)) = (record, chat)
         {
@@ -514,8 +544,16 @@ impl KarWorkbench {
                 .planning
                 .progress
                 .get(&p.id)
-                .unwrap_or(&p.topic)
-                .clone();
+                .cloned()
+                .unwrap_or_else(|| {
+                    p.topic
+                        .lines()
+                        .rev()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .unwrap_or(loc.pick("正在制定计划…", "Planning…"))
+                        .to_owned()
+                });
             panel = panel.child(
                 div()
                     .px(px(4.))
@@ -622,9 +660,23 @@ impl KarWorkbench {
                                     loc.pick("继续调整", "Refine"),
                                     s,
                                 )
-                                .on_press(cx, |wb, win, cx| {
+                                .tip(loc.pick(
+                                    "收起预览并在下方输入框输入修改意见",
+                                    "Collapse preview and type revision notes below",
+                                ))
+                                .on_press(cx, move |wb, win, cx| {
+                                    wb.planning.expanded.remove(&cid);
+                                    wb.sync_plan_placeholder(cx);
                                     wb.composer_editor
                                         .update(cx, |ed, cx| ed.focus(win, cx));
+                                    wb.notify_toast(
+                                        wb.ui_locale.pick(
+                                            "请在下方输入修改意见并发送",
+                                            "Type your revision below and send",
+                                        ),
+                                        cx,
+                                    );
+                                    cx.notify();
                                 }),
                             )
                             .child(

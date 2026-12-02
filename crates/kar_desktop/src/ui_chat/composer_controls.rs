@@ -99,7 +99,87 @@ impl KarWorkbench {
                     }),
             )
     }
+}
 
+pub(super) fn is_image_attachment(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff"
+            )
+        })
+}
+
+pub(super) fn is_code_attachment(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "rs" | "ts"
+                    | "tsx"
+                    | "js"
+                    | "jsx"
+                    | "py"
+                    | "go"
+                    | "java"
+                    | "kt"
+                    | "swift"
+                    | "c"
+                    | "cc"
+                    | "cpp"
+                    | "h"
+                    | "hpp"
+                    | "cs"
+                    | "rb"
+                    | "php"
+                    | "sh"
+                    | "zsh"
+                    | "bash"
+                    | "sql"
+                    | "json"
+                    | "toml"
+                    | "yaml"
+                    | "yml"
+                    | "xml"
+                    | "html"
+                    | "css"
+                    | "scss"
+            )
+        })
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024. * 1024.))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", (bytes as f64 / 1024.).max(1.))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn attachment_subtitle(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_uppercase())
+        .filter(|s| !s.is_empty());
+    let size = std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| format_bytes_short(m.len()));
+    match (ext, size) {
+        (Some(e), Some(sz)) => format!("{e} · {sz}"),
+        (Some(e), None) => e,
+        (None, Some(sz)) => sz,
+        (None, None) => "FILE".to_owned(),
+    }
+}
+
+impl KarWorkbench {
     pub(super) fn render_attachment_tray(
         &self,
         s: &StudioPalette,
@@ -112,75 +192,182 @@ impl KarWorkbench {
             .unwrap_or_else(|| ElementId::Path(self.config.workspace_dir.as_path().into()));
         window.with_id(owner, |window| {
             let open = !self.pending_attachments.is_empty();
-            let fold = Fold::get("composer-attachment-tray", open, 34., 0.2, window, cx);
-            if !fold.mounted() {
-                return div();
-            }
-            // Retain the last row until collapse finishes; a closed chip cannot remove a new file.
             let retained = window.use_state(cx, |_, _| Vec::<PathBuf>::new());
             if open && *retained.read(cx) != self.pending_attachments {
                 retained.update(cx, |paths, _| paths.clone_from(&self.pending_attachments));
             }
+            let items = retained.read(cx).clone();
+            let has_images = items.iter().any(|p| is_image_attachment(p));
+            let tray_h = if has_images { 68. } else { 54. };
+            let fold = Fold::get("composer-attachment-tray", open, tray_h, 0.2, window, cx);
+            if !fold.mounted() {
+                return div();
+            }
+            let card_bg = if s.dark {
+                s.soft.opacity(0.92)
+            } else {
+                s.card
+            };
+            let card_border = if s.dark {
+                white().opacity(0.10)
+            } else {
+                black().opacity(0.09)
+            };
+            let card_border_hover = if s.dark {
+                white().opacity(0.22)
+            } else {
+                black().opacity(0.20)
+            };
             let mut row = div()
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.))
-                .pb(px(6.));
-            for path in retained.read(cx).clone() {
+                .gap(px(8.))
+                .pb(px(8.));
+            for path in items {
                 let name = path
                     .file_name()
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy()
                     .into_owned();
-                let file_mark = OfficeKind::for_path(&path)
-                    .map(|kind| render_office_chip(kind, s).into_any_element())
-                    .unwrap_or_else(|| pro_icon(ProIcon::PageDoc, ICON_SM, s.muted));
+                let subtitle = attachment_subtitle(&path);
                 let key = ElementId::Path(path.as_path().into());
-                let remove = format!(
+                let remove_tip = format!(
                     "{} {name}",
                     self.ui_locale.pick("移除附件", "Remove attachment")
                 );
-                let chip = div()
-                    .h(px(28.))
-                    .max_w_full()
-                    .min_w_0()
-                    .pl(px(8.))
-                    .pr(px(3.))
-                    .rounded(px(R_CTRL))
-                    .bg(s.soft)
-                    .border_1()
-                    .border_color(s.line_soft)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(file_mark)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(px(160.))
-                            .truncate()
-                            .text_size(s.font_size(FS_META))
-                            .text_color(s.ink)
-                            .child(name),
-                    )
-                    .child(
-                        close_button(key.clone(), remove, s)
-                            .disabled(!open)
-                            .on_press(cx, move |this, _, cx| {
-                                this.pending_attachments.retain(|item| item != &path);
-                                cx.notify();
-                            }),
-                    );
-                row = row.child(arrive(chip, key, 0, 2., cx));
+                let tooltip_text = format!("{name} · {subtitle}");
+
+                let card = if is_image_attachment(&path) {
+                    let remove_path = path.clone();
+                    div()
+                        .id((key.clone(), "img"))
+                        .relative()
+                        .size(px(56.))
+                        .flex_none()
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(card_border)
+                        .hover(move |h| h.border_color(card_border_hover))
+                        .tooltip(move |win, cx| Tooltip::new(tooltip_text.clone()).build(win, cx))
+                        .child(
+                            img(path.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(3.))
+                                .child(
+                                    Tactile::ghost((key.clone(), "rm"), s)
+                                        .size(px(18.))
+                                        .radius(R_PILL)
+                                        .justify_center()
+                                        .fills(black().opacity(0.62), black().opacity(0.84))
+                                        .disabled(!open)
+                                        .aria(remove_tip.clone())
+                                        .tip(remove_tip)
+                                        .child(pro_icon(ProIcon::Close, 10., white()))
+                                        .on_press(cx, move |this, _, cx| {
+                                            this.pending_attachments
+                                                .retain(|item| item != &remove_path);
+                                            cx.notify();
+                                        }),
+                                ),
+                        )
+                } else {
+                    let remove_path = path.clone();
+                    let icon_badge: AnyElement = if let Some(kind) = OfficeKind::for_path(&path) {
+                        render_office_chip(kind, s).into_any_element()
+                    } else if is_code_attachment(&path) {
+                        pro_icon(ProIcon::Code, 14., s.pro.accent_info).into_any_element()
+                    } else {
+                        pro_icon(ProIcon::PageDoc, 14., s.muted).into_any_element()
+                    };
+                    div()
+                        .id((key.clone(), "file"))
+                        .relative()
+                        .h(px(44.))
+                        .min_w(px(124.))
+                        .max_w(px(236.))
+                        .pl(px(8.))
+                        .pr(px(6.))
+                        .rounded(px(10.))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(card_border)
+                        .hover(move |h| h.border_color(card_border_hover))
+                        .tooltip(move |win, cx| Tooltip::new(tooltip_text.clone()).build(win, cx))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .size(px(28.))
+                                .flex_none()
+                                .rounded(px(7.))
+                                .bg(s.tray)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon_badge),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(s.font_size(FS_META))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(s.ink)
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_size(px(FS_TAG))
+                                        .text_color(s.muted)
+                                        .child(subtitle),
+                                ),
+                        )
+                        .child(
+                            Tactile::ghost((key.clone(), "rm"), s)
+                                .size(px(20.))
+                                .flex_none()
+                                .radius(R_PILL)
+                                .justify_center()
+                                .disabled(!open)
+                                .aria(remove_tip.clone())
+                                .tip(remove_tip)
+                                .child(pro_icon(ProIcon::Close, 11., s.muted))
+                                .on_press(cx, move |this, _, cx| {
+                                    this.pending_attachments
+                                        .retain(|item| item != &remove_path);
+                                    cx.notify();
+                                }),
+                        )
+                };
+                row = row.child(arrive(card, key, 0, 4., cx));
             }
             fold.wrap(
                 0.,
-                div().px(px(16.)).child(
+                div().px(px(12.)).child(
                     div()
                         .id("pending-attachment-list")
                         .w_full()
-                        .max_h(px(68.))
+                        .max_h(px(136.))
                         .overflow_y_scroll()
                         .on_scroll(|_, _, cx| cx.stop_propagation())
                         .child(row),

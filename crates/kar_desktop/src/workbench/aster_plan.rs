@@ -183,10 +183,29 @@ impl KarWorkbench {
                     self.submit_composer_prompt(window, cx);
                 }
             }
-            Err(detail) => self.notify_toast(detail, cx),
+            Err(detail) => {
+                // If exiting plan mode to implement failed, restore the Ready Plan card so the
+                // user doesn't lose access to their generated plan.
+                if pending.as_ref().is_some_and(|(expected, _)| !*expected) {
+                    self.aster_planning.dismissed_ready_turn = None;
+                }
+                self.notify_warning(detail, cx);
+            }
         }
         self.sync_plan_placeholder(cx);
         cx.notify();
+    }
+
+    pub(crate) fn render_aster_plan_has_ready(&self) -> bool {
+        self.aster_in_plan()
+            && !self.turn_in_progress()
+            && !self.aster_switching()
+            && matches!(self.access_mode, ChatAccessMode::WriteController { .. })
+            && self.projected.pending_requests.is_empty()
+            && self.projected.turns.last().is_some_and(|turn| {
+                turn.status == kar::chat::TurnStatus::Completed
+                    && self.aster_planning.dismissed_ready_turn != Some(turn.id)
+            })
     }
 
     /// Grok-Build-aligned Plan Ready execution card above the composer once Aster finishes
@@ -194,6 +213,7 @@ impl KarWorkbench {
     pub(crate) fn render_aster_plan_ready_card(
         &self,
         s: &StudioPalette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.aster_in_plan()
@@ -406,9 +426,23 @@ impl KarWorkbench {
                     .gap(px(6.))
                     .child(
                         soft_button_sm("aster-plan-refine", loc.pick("继续调整", "Refine"), s)
+                            .tip(loc.pick(
+                                "收起预览并在下方输入框输入修改意见",
+                                "Collapse preview and type revision notes below",
+                            ))
                             .on_press(cx, |this, win, cx| {
+                                this.aster_planning.expanded_ready_turn = None;
+                                this.sync_plan_placeholder(cx);
                                 this.composer_editor
                                     .update(cx, |ed, cx| ed.focus(win, cx));
+                                this.notify_toast(
+                                    this.ui_locale.pick(
+                                        "请在下方输入修改意见并发送",
+                                        "Type your revision below and send",
+                                    ),
+                                    cx,
+                                );
+                                cx.notify();
                             }),
                     )
                     .child(
@@ -446,27 +480,50 @@ impl KarWorkbench {
             .gap(px(7.))
             .child(header);
 
-        if expanded {
-            let preview_id = Uuid::new_v5(&turn_id, b"aster-plan-preview");
+        let preview_id = Uuid::new_v5(&turn_id, b"aster-plan-preview");
+        let fold = kui::primitives::ops_surface::Fold::get(
+            SharedString::from(format!("aster-plan-preview-fold-{turn_id}")),
+            expanded,
+            258.,
+            0.18,
+            window,
+            cx,
+        );
+        if fold.mounted() {
             card = card.child(
-                div()
-                    .id("aster-plan-preview-scroll")
-                    .w_full()
-                    .min_w_0()
-                    .border_t_1()
-                    .border_color(s.line_soft)
-                    .pt(px(8.))
-                    .max_h(px(240.))
-                    .overflow_y_scroll()
-                    .px(px(4.))
-                    .child(self.render_assistant_markdown_blocks(
-                        preview_id,
-                        0,
-                        assistant_text,
-                        false,
-                        s,
-                        cx,
-                    )),
+                fold.wrap(
+                    0.,
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .border_t_1()
+                        .border_color(s.line_soft)
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "aster-plan-preview-scroll-{turn_id}"
+                                )))
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(240.))
+                                .overflow_y_scroll()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .py(px(8.))
+                                        .px(px(4.))
+                                        .child(self.render_assistant_markdown_blocks(
+                                            preview_id,
+                                            0,
+                                            assistant_text,
+                                            false,
+                                            s,
+                                            cx,
+                                        )),
+                                ),
+                        ),
+                ),
             );
         }
 

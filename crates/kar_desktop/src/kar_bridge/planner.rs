@@ -78,7 +78,14 @@ pub(super) fn start(
             if active.matches(chat, request) {
                 return Ok(None);
             }
-            bail!("已有计划正在生成");
+            if active.chat == chat {
+                // A newer plan/retry request for the same chat supersedes any lingering task.
+                if let Some(old) = state.planner.take() {
+                    old.cancel();
+                }
+            } else {
+                bail!("已有计划正在生成");
+            }
         }
         ensure!(!topic.trim().is_empty(), "请输入计划主题");
         let launch = match source {

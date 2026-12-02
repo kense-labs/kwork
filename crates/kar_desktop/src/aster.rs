@@ -23,7 +23,7 @@ use crate::{
 
 pub(crate) const ID: &str = "aster";
 const PREFIX: &str = "acp-profile:kwork-aster:";
-const VERSION: &str = "9.3.4";
+const VERSION: &str = "9.3.7";
 
 pub(crate) fn is_aster(id: &str) -> bool {
     id == ID || id.starts_with(PREFIX)
@@ -209,6 +209,13 @@ pub(crate) fn extract_active_goal_from_turns(
                 running,
             });
         } else if let Some(ref mut goal) = latest {
+            // Once a `/goal` is complete, starting any subsequent non-goal task clears the
+            // completed banner (unless the user starts/modifies a new `/goal`).
+            let prompt_trimmed = turn_user_text(turn).map(str::trim).unwrap_or_default();
+            if goal.status == "complete" && !is_goal_status_query(prompt_trimmed) {
+                latest = None;
+                continue;
+            }
             // Subsequent turns in the same session may complete or cancel the active `/goal`.
             if turn.status == kar::chat::TurnStatus::Running {
                 goal.running = true;
@@ -217,13 +224,11 @@ pub(crate) fn extract_active_goal_from_turns(
                 goal.running = false;
                 goal.status = "complete";
                 goal.finished_ms = turn.finished_ms.or(goal.finished_ms);
-            } else if let Some(prompt) = turn_user_text(turn).map(str::trim) {
-                if prompt.eq_ignore_ascii_case("/goal clear") {
-                    latest = None;
-                } else if prompt.eq_ignore_ascii_case("/goal pause") {
-                    goal.running = false;
-                    goal.status = "paused";
-                }
+            } else if prompt_trimmed.eq_ignore_ascii_case("/goal clear") {
+                latest = None;
+            } else if prompt_trimmed.eq_ignore_ascii_case("/goal pause") {
+                goal.running = false;
+                goal.status = "paused";
             }
         }
     }
@@ -443,13 +448,41 @@ async fn metadata(binary: &Path, workspace: &Path) -> Result<Value> {
     result.context("内置运行环境初始化超时")?
 }
 
-fn catalog_models(catalog: &Value) -> Vec<ProviderModelOption> {
+fn acl_provider_slug_for_model(model_id: &str, description: Option<&str>) -> Option<String> {
+    if let Some(desc) = description
+        && let Some(rest) = desc.trim().strip_prefix("From Aster ACL provider ")
+    {
+        let slug = rest.trim().to_ascii_lowercase();
+        if !slug.is_empty() {
+            return Some(slug);
+        }
+    }
+    model_id
+        .split_once('/')
+        .map(|(slug, _)| slug.trim().to_ascii_lowercase())
+        .filter(|slug| !slug.is_empty())
+}
+
+fn catalog_models(catalog: &Value, workspace: &Path) -> Vec<ProviderModelOption> {
+    let unconfigured = crate::node_runtime::unconfigured_builtin_provider_slugs(Some(workspace));
+    catalog_models_filtering(catalog, &unconfigured)
+}
+
+fn catalog_models_filtering(
+    catalog: &Value,
+    unconfigured_providers: &std::collections::HashSet<String>,
+) -> Vec<ProviderModelOption> {
     catalog["availableModels"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| {
             let id = row["modelId"].as_str()?;
+            if let Some(slug) = acl_provider_slug_for_model(id, row["description"].as_str())
+                && unconfigured_providers.contains(&slug)
+            {
+                return None;
+            }
             Some(ProviderModelOption {
                 id: id.into(),
                 label: row["name"].as_str().unwrap_or(id).into(),
@@ -464,7 +497,7 @@ fn catalog_models(catalog: &Value) -> Vec<ProviderModelOption> {
 pub(crate) async fn read_models(workspace: &Path) -> Result<Vec<ProviderModelOption>> {
     let binary = find_binary().context("Built-in runtime is unavailable")?;
     let meta = metadata(&binary, workspace).await?;
-    Ok(catalog_models(&meta["modelState"]))
+    Ok(catalog_models(&meta["modelState"], workspace))
 }
 
 pub(crate) async fn probe(engine: Option<&Engine>, workspace: &Path) -> ProviderStatusInfo {
@@ -495,7 +528,7 @@ pub(crate) async fn probe(engine: Option<&Engine>, workspace: &Path) -> Provider
             provider.auth = ProviderAuthState::Unknown {
                 note: "模型认证由本地配置管理".into(),
             };
-            provider.models = catalog_models(catalog);
+            provider.models = catalog_models(catalog, workspace);
             provider.model_catalog = ModelCatalogState::Available;
         }
         Err(err) => {
@@ -507,24 +540,24 @@ pub(crate) async fn probe(engine: Option<&Engine>, workspace: &Path) -> Provider
     provider
 }
 
-// Digests published in the official aster-acp-v9.3.4 release SHA256SUMS.
+// Digests published in the official aster-acp-v9.3.7 release SHA256SUMS.
 fn release() -> Option<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some((
             "macos.tar.gz",
-            "9d90cd84d8c21baf936c1c8b4fbad4b03c2c14c688bc9118c49af83fc0608fff",
+            "f2dfde4d081dfc17d0fd9b8f6f26dfc204c9b1668e9974a98960b6a1a8ce9473",
         )),
         ("linux", "aarch64") => Some((
             "linux-musl-arm64.tar.gz",
-            "390625d5d0f82bc1683634bbf77ef87b082e0122da3a2ef656b69f9b119759e9",
+            "f3b6960d02e8276a348b86a1117b7d03a84c474757c96011750da88ffe30cad2",
         )),
         ("linux", "x86_64") => Some((
             "linux-musl.tar.gz",
-            "be3f131e512669a4305b180ade157c862add049f75000855d7d0c07d8d51d97f",
+            "542d029d34a649ce78b1e60bd74805670d9935fabbb9865e85c4d71b303178e7",
         )),
         ("windows", "x86_64") => Some((
             "windows.zip",
-            "07945ebe06c2e0116734d19eb99680615345d3866e7618fb76f85fff0fe0a5cc",
+            "04d49d6df3673d46868a22a2e46d63d068f7fbc214fb17ed5fd14cf2e3a76768",
         )),
         _ => None,
     }
@@ -1605,7 +1638,7 @@ mod tests {
         turn.status = TurnStatus::Completed;
         turn.finished_ms = Some(9000);
         turn.items.push(TimelineItem {
-            source: root_agent,
+            source: root_agent.clone(),
             item: Item::Message {
                 role: Role::Assistant,
                 text: "已全部完成。\n目标已完成".into(),
@@ -1613,9 +1646,81 @@ mod tests {
                 complete: true,
             },
         });
-        let done = extract_active_goal_from_turns(&[turn]).expect("completed goal");
+        let done = extract_active_goal_from_turns(&[turn.clone()]).expect("completed goal");
         assert_eq!(done.status, "complete");
         assert!(!done.running);
         assert_eq!(done.finished_ms, Some(9000));
+
+        // Once the user starts a subsequent non-goal task, the completed goal disappears.
+        let next_task: ChatTurn = serde_json::from_value(json!({
+            "id": Uuid::new_v4(),
+            "status": "completed",
+            "started_ms": 12000,
+            "finished_ms": 14000,
+            "items": [TimelineItem {
+                source: root_agent.clone(),
+                item: Item::Message {
+                    role: Role::User,
+                    text: "帮我检查一下 README".into(),
+                    provider_id: None,
+                    complete: true,
+                },
+            }]
+        }))
+        .expect("deserialize next non-goal turn");
+        assert!(extract_active_goal_from_turns(&[turn.clone(), next_task.clone()]).is_none());
+
+        // Unless the user explicitly modifies/restarts the goal with `/goal`.
+        let modified_goal: ChatTurn = serde_json::from_value(json!({
+            "id": Uuid::new_v4(),
+            "status": "running",
+            "started_ms": 16000,
+            "finished_ms": null,
+            "items": [TimelineItem {
+                source: root_agent,
+                item: Item::Message {
+                    role: Role::User,
+                    text: "/goal 优化文档并补齐测试".into(),
+                    provider_id: None,
+                    complete: true,
+                },
+            }]
+        }))
+        .expect("deserialize modified goal turn");
+        let resumed = extract_active_goal_from_turns(&[turn, next_task, modified_goal])
+            .expect("modified goal reappears");
+        assert_eq!(resumed.objective, "优化文档并补齐测试");
+        assert_eq!(resumed.status, "active");
+        assert!(resumed.running);
+    }
+
+    #[test]
+    fn catalog_models_hides_unconfigured_acl_providers() {
+        let catalog = json!({
+            "currentModelId": "deepseek/deepseek-flash",
+            "availableModels": [
+                {
+                    "modelId": "zhipu/glm-5.3",
+                    "name": "zhipu/GLM-5.3",
+                    "description": "From Aster ACL provider zhipu"
+                },
+                {
+                    "modelId": "deepseek/deepseek-flash",
+                    "name": "deepseek/DeepSeek Flash",
+                    "description": "From Aster ACL provider deepseek"
+                }
+            ]
+        });
+
+        let both_unconfigured: std::collections::HashSet<String> =
+            ["zhipu".to_owned(), "deepseek".to_owned()].into();
+        assert!(catalog_models_filtering(&catalog, &both_unconfigured).is_empty());
+
+        let only_zhipu_unconfigured: std::collections::HashSet<String> =
+            ["zhipu".to_owned()].into();
+        let visible = catalog_models_filtering(&catalog, &only_zhipu_unconfigured);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "deepseek/deepseek-flash");
+        assert!(visible[0].is_default);
     }
 }

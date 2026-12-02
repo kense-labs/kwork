@@ -87,12 +87,27 @@ pub struct TextShimmer {
     glide_seconds: f32,
     label_at: Option<Instant>,
 }
+/// GPUI's `shape_line` asserts that single-line labels never contain line breaks.
+fn sanitize_single_line(text: impl Into<SharedString>) -> SharedString {
+    let text = text.into();
+    if !text.contains(['\n', '\r']) {
+        return text;
+    }
+    let collapsed = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    SharedString::from(collapsed)
+}
+
 impl TextShimmer {
     pub fn new(text: impl Into<SharedString>, cx: &App) -> Self {
         Self {
             font_size: FONT,
             highlight_strength: 1.,
-            text: text.into(),
+            text: sanitize_single_line(text),
             previous: "".into(),
             exit_at: None,
             active: true,
@@ -216,7 +231,7 @@ impl TextShimmer {
         }
     }
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        let text = text.into();
+        let text = sanitize_single_line(text);
         if text != self.text {
             self.previous = self.text.clone();
             let now = cx.background_executor().now();
@@ -398,5 +413,12 @@ mod tests {
         assert_eq!(sweep_t(0.12 + 1.8 + 0.2, 1.8), 0.);
         assert!((glide_duration(1.8, 0.9) - 0.09).abs() < 0.0001);
         assert_eq!(glide_duration(1.8, 0.2), 0.42);
+    }
+
+    #[test]
+    fn sanitize_single_line_strips_newlines() {
+        let out = super::sanitize_single_line("帮我想想\n\n修改要求\r\n你要让我选一下呀");
+        assert!(!out.contains('\n') && !out.contains('\r'));
+        assert_eq!(out.as_ref(), "帮我想想 · 修改要求 · 你要让我选一下呀");
     }
 }

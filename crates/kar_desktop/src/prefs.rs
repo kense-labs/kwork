@@ -38,8 +38,7 @@ impl SidebarMode {
     pub fn next_cycle(self) -> Self {
         match self {
             Self::Expanded => Self::Rail,
-            Self::Rail => Self::Hidden,
-            Self::Hidden => Self::Expanded,
+            Self::Rail | Self::Hidden => Self::Expanded,
         }
     }
 }
@@ -642,18 +641,23 @@ impl Default for DesktopPreferences {
 impl DesktopPreferences {
     /// Resolves the initial sidebar display mode, honoring `sidebar_mode` first
     /// and falling back cleanly to legacy `sidebar_open` when migrating.
+    /// Desktop never collapses completely to `Hidden` (`0pt`); legacy `Hidden` / `false`
+    /// migrates cleanly to the Grok-style compact icon `Rail`.
     pub fn effective_sidebar_mode(&self, default_expanded: bool) -> SidebarMode {
         if let Some(mode) = self.sidebar_mode {
-            return mode;
+            return match mode {
+                SidebarMode::Hidden => SidebarMode::Rail,
+                other => other,
+            };
         }
         match self.sidebar_open {
             Some(true) => SidebarMode::Expanded,
-            Some(false) => SidebarMode::Hidden,
+            Some(false) => SidebarMode::Rail,
             None => {
                 if default_expanded {
                     SidebarMode::Expanded
                 } else {
-                    SidebarMode::Hidden
+                    SidebarMode::Rail
                 }
             }
         }
@@ -1123,14 +1127,6 @@ pub const KEYBINDING_COMMANDS: &[KeybindingDef] = &[
         default_chord: "cmd+shift+a",
     },
     KeybindingDef {
-        id: "settings.skills_mcp",
-        category_zh: "设置直达",
-        category_en: "Settings Pages",
-        label_zh: "打开设置 · 技能与 MCP",
-        label_en: "Settings · Skills & MCP",
-        default_chord: "cmd+shift+m",
-    },
-    KeybindingDef {
         id: "settings.usage",
         category_zh: "设置直达",
         category_en: "Settings Pages",
@@ -1381,7 +1377,7 @@ mod tests {
         )
         .unwrap();
         let legacy = DesktopPreferences::load(dir.path());
-        assert_eq!(legacy.effective_sidebar_mode(true), SidebarMode::Hidden);
+        assert_eq!(legacy.effective_sidebar_mode(true), SidebarMode::Rail);
 
         let mut rail_prefs = legacy;
         rail_prefs.sidebar_mode = Some(SidebarMode::Rail);
@@ -1391,7 +1387,7 @@ mod tests {
         let reloaded = DesktopPreferences::load(dir.path());
         assert_eq!(reloaded.effective_sidebar_mode(false), SidebarMode::Rail);
         assert_eq!(SidebarMode::Expanded.next_cycle(), SidebarMode::Rail);
-        assert_eq!(SidebarMode::Rail.next_cycle(), SidebarMode::Hidden);
+        assert_eq!(SidebarMode::Rail.next_cycle(), SidebarMode::Expanded);
         assert_eq!(SidebarMode::Hidden.next_cycle(), SidebarMode::Expanded);
     }
 }

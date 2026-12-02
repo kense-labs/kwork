@@ -1,12 +1,14 @@
 //! Real GitHub account authentication, profile sync, cached avatar rendering, and
 //! private (`0o600`) local persistence for Kwork Settings -> Account.
 
+use std::ffi::OsStr;
+use std::io::{Read, Seek, Write, copy};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{Image, ImageFormat};
 use kui::primitives::pro_icons::pro_symbol;
 use serde::{Deserialize, Serialize};
@@ -236,6 +238,161 @@ fn detect_gpui_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
+pub const GH_CLI_VERSION: &str = "2.106.0";
+static GH_PROVISION_LOCK: Mutex<()> = Mutex::new(());
+
+fn gh_bin_name() -> &'static str {
+    if cfg!(windows) { "gh.exe" } else { "gh" }
+}
+
+pub(crate) fn managed_gh_bin_dir() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| {
+        home.join(".local/share/kwork/runtimes/gh")
+            .join(GH_CLI_VERSION)
+            .join("bin")
+    })
+}
+
+/// Official GitHub CLI v2.106.0 release archive, SHA-256 digest (from `gh_2.106.0_checksums.txt`),
+/// and whether the archive is `.zip` (true) or `.tar.gz` (false).
+fn gh_release_artifact() -> Option<(&'static str, &'static str, bool)> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Some((
+            "gh_2.106.0_macOS_arm64.zip",
+            "22b2b723dfbc69b6022b1b08604ff51c0db5aa8b6774b4ced1a47b8413a995d6",
+            true,
+        )),
+        ("macos", "x86_64") => Some((
+            "gh_2.106.0_macOS_amd64.zip",
+            "f43a04a5ffe0717e2e39d7591cbc50db24c6c38d09d0ea4998be27cd197758e3",
+            true,
+        )),
+        ("linux", "aarch64") => Some((
+            "gh_2.106.0_linux_arm64.tar.gz",
+            "5e8a0c51e1a8345f36bd0b8bb88604b6a5388df16f3ab3e3b9b6d794fa223a67",
+            false,
+        )),
+        ("linux", "x86_64") => Some((
+            "gh_2.106.0_linux_amd64.tar.gz",
+            "a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033",
+            false,
+        )),
+        ("windows", "x86_64") => Some((
+            "gh_2.106.0_windows_amd64.zip",
+            "d406f442ca0baa3d3e9c695e9cded1aa48e67dad3294b8947e5ab84f980b4844",
+            true,
+        )),
+        _ => None,
+    }
+}
+
+/// Ensure GitHub CLI (`gh`) is available on `augmented_path_os()`; if missing, download,
+/// SHA-256-verify, and atomically install the official binary under
+/// `~/.local/share/kwork/runtimes/gh/<version>/bin/`.
+pub(crate) fn ensure_gh_cli_installed() -> Result<PathBuf> {
+    let _guard = GH_PROVISION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = crate::node_runtime::find_program_in_path(
+        gh_bin_name(),
+        &crate::kar_bridge::augmented_path_os(),
+    ) {
+        return Ok(existing);
+    }
+    let bin_dir = managed_gh_bin_dir().context("未找到用户主目录")?;
+    let target_bin = bin_dir.join(gh_bin_name());
+    if crate::node_runtime::is_executable_file(&target_bin) {
+        return Ok(target_bin);
+    }
+
+    let (archive_name, expected_sha256, is_zip) = gh_release_artifact()
+        .context("当前系统架构暂不支持自动下载 GitHub CLI，请手动安装 `gh`")?;
+    std::fs::create_dir_all(&bin_dir)?;
+
+    let url = format!(
+        "https://github.com/cli/cli/releases/download/v{GH_CLI_VERSION}/{archive_name}"
+    );
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(90)))
+        .build()
+        .new_agent();
+    let resp = agent
+        .get(&url)
+        .call()
+        .map_err(|e| anyhow::anyhow!("下载 GitHub CLI 失败：{e}"))?;
+    let mut reader = resp.into_body().into_reader().take(64 << 20);
+    let mut archive = tempfile::tempfile()?;
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+        archive.write_all(&buf[..n])?;
+    }
+    let actual: String = digest
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    ensure!(actual == expected_sha256, "GitHub CLI 安装包 SHA-256 校验失败");
+
+    archive.rewind()?;
+    let mut output = tempfile::NamedTempFile::new_in(&bin_dir)?;
+    let mut found = false;
+    let expected_name = OsStr::new(gh_bin_name());
+    if is_zip {
+        let mut zip = zip::ZipArchive::new(archive)?;
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i)?;
+            if entry.is_file()
+                && let Ok(entry_name) = entry.name()
+            {
+                let p = Path::new(entry_name.as_ref());
+                let in_bin = p
+                    .parent()
+                    .and_then(|par| par.file_name())
+                    .is_some_and(|dir| dir == OsStr::new("bin"));
+                if in_bin && p.file_name() == Some(expected_name) {
+                    copy(&mut entry, &mut output)?;
+                    found = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+        for entry in tar.entries()? {
+            let mut file = entry?;
+            if file.header().entry_type().is_file() {
+                let p = file.path()?.into_owned();
+                let in_bin = p
+                    .parent()
+                    .and_then(|par| par.file_name())
+                    .is_some_and(|dir| dir == OsStr::new("bin"));
+                if in_bin && p.file_name() == Some(expected_name) {
+                    copy(&mut file, &mut output)?;
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    ensure!(found, "GitHub CLI 安装包中缺少可执行文件");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        output
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    }
+    output.as_file().sync_all()?;
+    output.persist(&target_bin)?;
+    Ok(target_bin)
+}
+
 /// Probe whether the GitHub CLI (`gh`) is installed on PATH.
 pub fn probe_gh_cli_installed() -> bool {
     Command::new("gh")
@@ -268,13 +425,54 @@ pub fn read_gh_cli_token() -> Option<String> {
     None
 }
 
+/// Strip ANSI CSI/OSC escape sequences so colored CLI output parses cleanly.
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() || ch == '~' {
+                        break;
+                    }
+                }
+            } else if matches!(chars.peek(), Some(']')) {
+                chars.next();
+                while let Some(ch) = chars.next() {
+                    if ch == '\x07' || (ch == '\x1b' && chars.peek() == Some(&'\\')) {
+                        if ch == '\x1b' {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Parse a GitHub one-time device code (`XXXX-XXXX`) and verification URL from `gh auth login --web` output.
 pub fn parse_gh_device_prompt(output: &str) -> Option<GitHubDevicePrompt> {
+    let stripped = if output.contains('\x1b') {
+        std::borrow::Cow::Owned(strip_ansi_escapes(output))
+    } else {
+        std::borrow::Cow::Borrowed(output)
+    };
     let mut code: Option<String> = None;
     let mut uri: Option<String> = None;
 
-    for token in output.split_whitespace() {
-        let clean = token.trim_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | '!' | '"' | '\''));
+    for token in stripped.split_whitespace() {
+        let clean = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | '.' | ':' | ';' | '!' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '{' | '}' | '`'
+            )
+        });
         if uri.is_none() && clean.starts_with("https://github.com/login/device") {
             uri = Some(clean.to_owned());
         }
@@ -520,6 +718,20 @@ Press Enter to open https://github.com/login/device in your browser... ";
 
         assert!(parse_gh_device_prompt("no code here 12345").is_none());
         assert!(parse_gh_device_prompt("lower-case abcd-1234").is_none());
+
+        // Real `gh v2.106.0` non-TTY output wraps the code in parentheses.
+        let v2106 = "\n! One-time code (6D03-5B4A) copied to clipboard\n\
+Open this URL to continue in your web browser: https://github.com/login/device\n";
+        let parsed2 = parse_gh_device_prompt(v2106).expect("gh 2.106 parenthesized device prompt");
+        assert_eq!(parsed2.user_code, "6D03-5B4A");
+        assert_eq!(parsed2.verification_uri, "https://github.com/login/device");
+
+        // ANSI colored output must also parse cleanly.
+        let ansi = "! One-time code \x1b[1;33m(9F8E-7D6C)\x1b[0m copied to clipboard\n\
+Open: \x1b[4mhttps://github.com/login/device\x1b[0m";
+        let parsed3 = parse_gh_device_prompt(ansi).expect("ANSI device prompt");
+        assert_eq!(parsed3.user_code, "9F8E-7D6C");
+        assert_eq!(parsed3.verification_uri, "https://github.com/login/device");
     }
 
     #[test]
@@ -715,5 +927,19 @@ Press Enter to open https://github.com/login/device in your browser... ";
         assert_eq!(check_repo_starred(&base, "ok-tok", KWORK_GITHUB_REPO).await, Some(true));
 
         server.abort();
+    }
+
+    #[test]
+    fn managed_gh_cli_artifact_has_valid_sha256_and_managed_path() {
+        if let Some((archive, sha256, _is_zip)) = gh_release_artifact() {
+            assert!(archive.contains(GH_CLI_VERSION));
+            assert_eq!(sha256.len(), 64);
+            assert!(sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        if let Some(dir) = managed_gh_bin_dir() {
+            let s = dir.to_string_lossy();
+            assert!(s.contains("runtimes/gh"));
+            assert!(s.contains(GH_CLI_VERSION));
+        }
     }
 }

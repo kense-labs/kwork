@@ -80,6 +80,9 @@ pub(crate) fn extra_user_bin_dirs(home: &Path) -> Vec<PathBuf> {
     if let Some(managed) = managed_node_bin_dir() {
         out.push(managed);
     }
+    if let Some(managed_gh) = crate::github_auth::managed_gh_bin_dir() {
+        out.push(managed_gh);
+    }
     #[cfg(target_os = "macos")]
     {
         out.push(PathBuf::from(
@@ -344,6 +347,175 @@ fn parse_quoted_acl_field(line: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
+/// Returns `true` when an `api_key` string is empty or a known starter/template placeholder
+/// (such as Aster's default `"替换为你的密钥"` or `"sk-..."`).
+pub(crate) fn is_placeholder_api_key(key: &str) -> bool {
+    let k = key.trim();
+    if k.is_empty() {
+        return true;
+    }
+    let lower = k.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "sk-..."
+            | "sk-xxx"
+            | "sk-xxxx"
+            | "sk-your-key"
+            | "sk-your-api-key"
+            | "sk-placeholder"
+            | "your-api-key"
+            | "your_api_key"
+            | "your api key"
+            | "api-key"
+            | "api_key"
+            | "api_key_here"
+            | "replace-with-your-key"
+            | "replace_with_your_key"
+            | "replace_me"
+            | "changeme"
+            | "placeholder"
+            | "todo"
+            | "xxx"
+            | "none"
+            | "null"
+    ) {
+        return true;
+    }
+    if k.contains("替换为")
+        || k.contains("你的密钥")
+        || k.contains("请填写")
+        || k.contains("填写你的")
+        || (k.starts_with('<') && k.ends_with('>'))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_local_provider_base_url(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    lower.starts_with("http://localhost")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://[::1]")
+        || lower.starts_with("http://0.0.0.0")
+}
+
+/// Parse provider blocks from an Aster ACL file and return `(configured_slugs, unconfigured_slugs)`.
+///
+/// A provider block is considered configured if it has a non-placeholder `api_key`, a set
+/// non-placeholder `api_key_env`, or targets a local loopback `base_url` without a placeholder key.
+pub(crate) fn parse_builtin_acl_provider_states(
+    raw: &str,
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    #[derive(Default)]
+    struct ProviderEntry {
+        base_url: String,
+        api_key: Option<String>,
+        api_key_env: Option<String>,
+    }
+
+    let mut providers: std::collections::BTreeMap<String, ProviderEntry> =
+        std::collections::BTreeMap::new();
+    let mut current_slug: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("providers") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('"')
+                && let Some(end) = rest.find('"')
+            {
+                let slug = rest[..end].trim().to_ascii_lowercase();
+                if !slug.is_empty() {
+                    providers.entry(slug.clone()).or_default();
+                    current_slug = Some(slug);
+                }
+            }
+            continue;
+        }
+        if let Some(slug) = current_slug.as_ref() {
+            let entry = providers.entry(slug.clone()).or_default();
+            if let Some(url) = parse_quoted_acl_field(trimmed, "base_url") {
+                entry.base_url = url;
+            } else if let Some(key) = parse_quoted_acl_field(trimmed, "api_key") {
+                entry.api_key = Some(key);
+            } else if let Some(env_name) = parse_quoted_acl_field(trimmed, "api_key_env") {
+                entry.api_key_env = Some(env_name);
+            }
+        }
+    }
+
+    let mut configured = std::collections::HashSet::new();
+    let mut unconfigured = std::collections::HashSet::new();
+    for (slug, entry) in providers {
+        let has_literal_key = entry
+            .api_key
+            .as_deref()
+            .is_some_and(|k| !is_placeholder_api_key(k));
+        let has_placeholder_key = entry
+            .api_key
+            .as_deref()
+            .is_some_and(is_placeholder_api_key);
+        let has_env_key = entry.api_key_env.as_deref().is_some_and(|env_name| {
+            let name = env_name.trim();
+            !name.is_empty()
+                && std::env::var(name)
+                    .ok()
+                    .is_some_and(|val| !is_placeholder_api_key(&val))
+        });
+        let local_keyless = !has_placeholder_key
+            && entry.api_key.is_none()
+            && entry.api_key_env.is_none()
+            && is_local_provider_base_url(&entry.base_url);
+
+        if has_literal_key || has_env_key || local_keyless {
+            configured.insert(slug);
+        } else {
+            unconfigured.insert(slug);
+        }
+    }
+    (configured, unconfigured)
+}
+
+/// Collect ACL provider slugs that appear in `~/.aster/config.acl` (or `<workspace>/.aster/config.acl`)
+/// without a configured API key. Providers that are configured in either file are excluded.
+pub(crate) fn unconfigured_builtin_provider_slugs(
+    workspace: Option<&Path>,
+) -> std::collections::HashSet<String> {
+    let mut configured = std::collections::HashSet::new();
+    let mut unconfigured = std::collections::HashSet::new();
+    let mut paths = Vec::new();
+    if let Some(p) = crate::aster::config_path() {
+        paths.push(p);
+    }
+    if let Some(ws) = workspace {
+        let ws_cfg = ws.join(".aster/config.acl");
+        if !paths.contains(&ws_cfg) {
+            paths.push(ws_cfg);
+        }
+    }
+    for path in paths {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let (cfg, uncfg) = parse_builtin_acl_provider_states(&raw);
+            configured.extend(cfg);
+            unconfigured.extend(uncfg);
+        }
+    }
+    for slug in configured {
+        unconfigured.remove(&slug);
+    }
+    unconfigured
+}
+
 fn parse_builtin_acl_text(raw: &str) -> Option<(BuiltinModelConfigSnapshot, Option<String>)> {
     let mut default_model = None;
     let mut first_slug = None;
@@ -386,7 +558,7 @@ fn parse_builtin_acl_text(raw: &str) -> Option<(BuiltinModelConfigSnapshot, Opti
                 entry.0 = url;
             } else if let Some(key) = parse_quoted_acl_field(trimmed, "api_key") {
                 let k = key.trim();
-                if !k.is_empty() && k != "sk-..." {
+                if !is_placeholder_api_key(k) {
                     entry.1 = Some(k.to_owned());
                 }
             } else if let Some(rest) = trimmed.strip_prefix("models") {
@@ -641,5 +813,46 @@ mod tests {
         let (snap2, key2) = parse_builtin_acl_text(&raw2).unwrap();
         assert_eq!(snap2.model_id, "deepseek-reasoner");
         assert_eq!(key2.as_deref(), Some("sk-test-123456"));
+    }
+
+    #[test]
+    fn placeholder_api_keys_mark_acl_providers_unconfigured() {
+        assert!(is_placeholder_api_key(""));
+        assert!(is_placeholder_api_key("替换为你的密钥"));
+        assert!(is_placeholder_api_key("sk-..."));
+        assert!(is_placeholder_api_key("YOUR_API_KEY"));
+        assert!(is_placeholder_api_key("<insert-key>"));
+        assert!(!is_placeholder_api_key("sk-live-9876543210"));
+
+        let starter = r#"
+default_model = "deepseek/deepseek-flash"
+
+providers "zhipu" {
+  base_url = "https://open.bigmodel.cn/api/paas/v4"
+  api_key = "替换为你的密钥"
+  models "glm-5.3" { name = "GLM-5.3" }
+}
+
+providers "deepseek" {
+  base_url = "https://api.deepseek.com"
+  api_key = "替换为你的密钥"
+  models "deepseek-flash" { name = "DeepSeek Flash" }
+}
+
+providers "ollama" {
+  base_url = "http://127.0.0.1:11434/v1"
+  models "qwen3" {}
+}
+"#;
+        let (configured, unconfigured) = parse_builtin_acl_provider_states(starter);
+        assert!(unconfigured.contains("zhipu"));
+        assert!(unconfigured.contains("deepseek"));
+        assert!(configured.contains("ollama"));
+        assert!(!configured.contains("zhipu"));
+        assert!(!configured.contains("deepseek"));
+
+        let (snap, key) = parse_builtin_acl_text(starter).unwrap();
+        assert!(!snap.has_api_key);
+        assert!(key.is_none());
     }
 }

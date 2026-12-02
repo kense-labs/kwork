@@ -4,21 +4,19 @@ use crate::ui_primitives::{DIVIDER_HIT_WIDTH, FOLDED_GRIP_HIT_WIDTH, HEADER_H};
 
 pub(super) const SIDEBAR_MIN: f32 = 192.;
 const SIDEBAR_MAX: f32 = 480.;
-/// Dragging the sidebar divider below this width snaps into the `86pt` Mini Icon Rail.
+/// Dragging the sidebar divider below this width snaps into the compact Icon Rail.
 pub(super) const SIDEBAR_RAIL_SNAP_MAX: f32 = 140.;
-/// Dragging the sidebar divider below this width hides the sidebar completely (`0pt`).
-pub(super) const SIDEBAR_HIDE_SNAP_MAX: f32 = 32.;
-/// Dragging right from the `86pt` Mini Icon Rail past this width expands back to full sidebar.
+/// Dragging right from the compact Icon Rail past this width expands back to full sidebar.
 pub(super) const SIDEBAR_EXPAND_FROM_RAIL_MIN: f32 = 124.;
 
 /// Pure decision function mapping a sidebar divider drag endpoint to the resulting `SidebarMode`.
+/// Desktop sidebars never collapse completely to `Hidden` (`0pt`); dragging left always settles
+/// in the Grok-style compact icon `Rail`.
 pub(super) fn classify_sidebar_drag_target(
     started_in_rail: bool,
     raw_width: f32,
 ) -> SidebarMode {
-    if raw_width < SIDEBAR_HIDE_SNAP_MAX {
-        SidebarMode::Hidden
-    } else if started_in_rail {
+    if started_in_rail {
         if raw_width >= SIDEBAR_EXPAND_FROM_RAIL_MIN {
             SidebarMode::Expanded
         } else {
@@ -168,17 +166,9 @@ impl KarWorkbench {
                     SIDEBAR_RAIL_SNAP_MAX
                 };
                 if !settle && value < rail_snap_threshold {
-                    let preview_w = if value < SIDEBAR_HIDE_SNAP_MAX {
-                        0.
-                    } else {
-                        SIDEBAR_RAIL_W
-                    };
-                    self.sidebar_mode = if preview_w > 0. {
-                        SidebarMode::Rail
-                    } else {
-                        SidebarMode::Hidden
-                    };
-                    self.sidebar_open = self.sidebar_mode.is_visible();
+                    let preview_w = SIDEBAR_RAIL_W;
+                    self.sidebar_mode = SidebarMode::Rail;
+                    self.sidebar_open = true;
                     self.sidebar_anim.reset(preview_w);
                     if let Some(document) = document_width {
                         let usable = (span.extent - preview_w - SHEET_GUTTER).max(1.);
@@ -652,15 +642,15 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_drag_snaps_between_expanded_rail_and_hidden_detents() {
-        // Dragging from Expanded: >=140 stays Expanded, 32..140 snaps to Rail, <32 hides
+    fn sidebar_drag_snaps_between_expanded_and_rail_detents_without_hiding() {
+        // Dragging from Expanded: >=140 stays Expanded, anything below snaps to Rail (never Hidden)
         assert_eq!(classify_sidebar_drag_target(false, 220.), SidebarMode::Expanded);
         assert_eq!(classify_sidebar_drag_target(false, 139.), SidebarMode::Rail);
         assert_eq!(classify_sidebar_drag_target(false, 72.), SidebarMode::Rail);
-        assert_eq!(classify_sidebar_drag_target(false, 31.), SidebarMode::Hidden);
-        // Dragging from Rail: >=124 expands, 32..124 stays Rail, <32 hides
+        assert_eq!(classify_sidebar_drag_target(false, 0.), SidebarMode::Rail);
+        // Dragging from Rail: >=124 expands, anything below stays Rail (never Hidden)
         assert_eq!(classify_sidebar_drag_target(true, 130.), SidebarMode::Expanded);
         assert_eq!(classify_sidebar_drag_target(true, 96.), SidebarMode::Rail);
-        assert_eq!(classify_sidebar_drag_target(true, 20.), SidebarMode::Hidden);
+        assert_eq!(classify_sidebar_drag_target(true, 20.), SidebarMode::Rail);
     }
 }

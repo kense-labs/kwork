@@ -118,7 +118,11 @@ impl MarkdownDocView {
         });
 
         let headings = extract_markdown_headings(&initial_text);
-        let default_mode = MarkdownViewMode::Split;
+        let default_mode = if file_path.is_some() {
+            MarkdownViewMode::Preview
+        } else {
+            MarkdownViewMode::Split
+        };
 
         Self {
             file_path,

@@ -19,6 +19,10 @@ pub(super) struct SlashPicker {
 }
 
 impl SlashPicker {
+    pub(crate) fn is_open_for(&self, text: &str) -> bool {
+        self.query(text).is_some()
+    }
+
     fn query<'a>(&self, text: &'a str) -> Option<&'a str> {
         if self.dismissed {
             return None;
@@ -315,17 +319,6 @@ const LOCAL: &[LocalEntry] = &[
         &[],
     ),
     LocalEntry::new(
-        LocalSlash::Skills,
-        "/skills",
-        ("技能", "Skills"),
-        (
-            "查看工作区中的智能体技能",
-            "Browse skills in this workspace",
-        ),
-        ProIcon::Tasks,
-        &[],
-    ),
-    LocalEntry::new(
         LocalSlash::Handoff,
         "/handoff",
         ("交接对话", "Hand off chat"),
@@ -497,7 +490,7 @@ impl KarWorkbench {
 
     fn slash_choices(&self, query: &str) -> Vec<Choice> {
         let goal =
-            self.can_set_chat_goal() && !self.creating_chat_goal() && self.queued_prompt.is_none();
+            self.can_set_chat_goal() && !self.creating_chat_goal() && self.queued_prompts.is_empty();
         let session = self.session_commands.as_ref().filter(|(id, _)| {
             self.projected.chat_id == Some(*id)
                 && matches!(self.access_mode, ChatAccessMode::WriteController { chat_id } if chat_id == *id)
@@ -654,7 +647,7 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.can_set_chat_goal() || self.queued_prompt.is_some() || self.creating_chat_goal() {
+        if !self.can_set_chat_goal() || !self.queued_prompts.is_empty() || self.creating_chat_goal() {
             self.notify_warning(
                 self.ui_locale.pick(
                     "当前会话无法设置目标",
