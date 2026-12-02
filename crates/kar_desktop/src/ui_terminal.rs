@@ -1433,6 +1433,14 @@ impl KarWorkbench {
         if cmd.is_empty() {
             return None;
         }
+        self.terminal_cmd_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        Some(self.enqueue_terminal_command(cmd, None, cx))
+    }
+
+    pub(crate) fn enqueue_terminal_command(
+        &mut self, cmd: String, cargo_args: Option<Vec<String>>, cx: &mut Context<Self>,
+    ) -> Uuid {
         let cwd = self.effective_workspace_dir();
         let id = Uuid::new_v4();
         let started_at = chrono::Local::now().format("%H:%M:%S").to_string();
@@ -1451,15 +1459,12 @@ impl KarWorkbench {
             let discarded = self.terminal_runs.remove(oldest);
             self.cargo_task_diagnostics.remove(&discarded.id);
         }
-        self.terminal_cmd_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
-        self.bridge.send(KarCommand::RunWorkspaceCommand {
-            id,
-            cwd,
-            command: cmd,
+        self.bridge.send(match cargo_args {
+            Some(args) => KarCommand::RunCargoCommand { id, cwd, command: cmd, args },
+            None => KarCommand::RunWorkspaceCommand { id, cwd, command: cmd },
         });
         cx.notify();
-        Some(id)
+        id
     }
 
     pub fn submit_terminal_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1486,7 +1491,11 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_command_stream(true, s, window, cx)
+        if self.debugger_visible() {
+            self.render_debugger(s, cx)
+        } else {
+            self.render_command_stream(true, s, window, cx)
+        }
     }
 
     fn render_command_stream(

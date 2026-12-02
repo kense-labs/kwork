@@ -6,6 +6,7 @@
 
 mod aster_plan;
 mod cargo_tasks;
+mod debug;
 mod commands;
 mod chat_goal;
 mod hardware;
@@ -884,6 +885,7 @@ pub struct KarWorkbench {
     pub terminal_runs: Vec<TerminalRunRecord>,
     pub(crate) cargo_task_diagnostics: BTreeMap<Uuid, Vec<BuildDiagnostic>>,
     pub(crate) reveal_cargo_task: bool,
+    debugger: debug::DebugWorkbench,
     pub(crate) terminal_cmd_input: Entity<Input>,
     pub skills_sheet_open: bool,
     pub workspace_inventory: WorkspaceInventorySnapshot,
@@ -2072,6 +2074,7 @@ impl KarWorkbench {
             terminal_runs: Vec::new(),
             cargo_task_diagnostics: BTreeMap::new(),
             reveal_cargo_task: false,
+            debugger: debug::DebugWorkbench::default(),
             terminal_cmd_input,
             skills_sheet_open: config.open_skills_sheet,
             workspace_inventory: crate::studio_hub::seed_local_workspace_inventory(
@@ -3791,7 +3794,9 @@ impl KarWorkbench {
             "cargo_check" => self.start_cargo_task(cargo_tasks::CargoTask::Check, window, cx),
             "cargo_build" => self.start_cargo_task(cargo_tasks::CargoTask::Build, window, cx),
             "cargo_test" => self.start_cargo_task(cargo_tasks::CargoTask::Test, window, cx),
-            "cargo_run" => self.start_cargo_task(cargo_tasks::CargoTask::Run, window, cx),
+            "cargo_run" => self.run_cargo_target(cx),
+            "cargo_targets" => self.open_cargo_targets(cx),
+            "debug_start" => self.debug_or_continue(cx),
             "rust_language" => self.toggle_rust_language(cx),
             "usage_analytics" => self.open_settings(SettingsTab::Usage, cx),
             "handoff_chat" => self.toggle_handoff_sheet(cx),
@@ -4796,6 +4801,7 @@ impl KarWorkbench {
                     run.running = false;
                     run.exit_code = Some(exit_code);
                 }
+                self.debug_build_finished(id, exit_code, cx);
                 self.bridge.send(KarCommand::RefreshGitWorkspace {
                     workspace: self.effective_workspace_dir(),
                 });
@@ -4822,6 +4828,11 @@ impl KarWorkbench {
                 self.source_saved(workspace, rel_path, text, result, cx);
             }
             KarBridgeEvent::RustLanguage(event) => self.on_rust_language(event, cx),
+            KarBridgeEvent::CargoTargetsLoaded { workspace, result } => {
+                self.cargo_targets_loaded(workspace, result, cx);
+            }
+            KarBridgeEvent::DebuggerConnected { id, control } => self.debugger_connected(id, control),
+            KarBridgeEvent::Debugger { id, update } => self.debugger_update(id, update, window, cx),
             KarBridgeEvent::WorkspaceInventoryUpdated(inventory) => {
                 if inventory.belongs_to(&self.effective_workspace_dir(), self.active_or_selected_runtime_id()) {
                     self.code_block_cache.retain(|key, _| !key.starts_with("skill-md-"));
@@ -7650,6 +7661,12 @@ impl KarWorkbench {
             && !ev.is_held && !self.command_palette_open
         {
             self.start_cargo_task(cargo_tasks::CargoTask::Build, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if !cmd && !ev.keystroke.modifiers.alt && !ev.is_held && !self.command_palette_open
+            && self.handle_debug_key(key, shift, cx)
+        {
             cx.stop_propagation();
             return;
         }
@@ -10512,12 +10529,30 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         id: "cargo_run",
-        label: "运行 Cargo 默认目标",
-        label_en: "Run default Cargo target",
+        label: "运行 Cargo 目标",
+        label_en: "Run Cargo target",
         section: "工作区",
         shortcut: "",
         icon: ProIcon::Play,
         keywords: "rust cargo run launch 运行 启动",
+    },
+    PaletteItem {
+        id: "cargo_targets",
+        label: "选择 Cargo 运行目标",
+        label_en: "Select Cargo launch target",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::List,
+        keywords: "rust cargo target bin example 目标 项目 包",
+    },
+    PaletteItem {
+        id: "debug_start",
+        label: "开始或继续调试",
+        label_en: "Start or continue debugging",
+        section: "工作区",
+        shortcut: "F5",
+        icon: ProIcon::Bolt,
+        keywords: "debug lldb dap cargo breakpoint 调试 断点",
     },
     PaletteItem {
         id: "rust_language",

@@ -1,0 +1,703 @@
+//! LLDB's stdio Debug Adapter Protocol connection for local launch sessions.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    io::BufReader,
+    process::{Child, ChildStdin, Command},
+    sync::mpsc,
+    task::JoinHandle,
+    time,
+};
+use uuid::Uuid;
+
+use crate::{
+    ide_protocol::{read_message, write_message},
+    kar_bridge::{KarBridgeEvent, augmented_path_os},
+};
+
+type Breakpoints = BTreeMap<PathBuf, Vec<u32>>;
+
+#[derive(Clone, Debug)]
+pub struct DebugControl(async_channel::Sender<DebugAction>);
+
+impl DebugControl {
+    pub(crate) fn send(&self, action: DebugAction) -> bool {
+        self.0.try_send(action).is_ok()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum DebugAction {
+    Continue,
+    Pause,
+    Next,
+    StepIn,
+    StepOut,
+    Thread(i64),
+    Frame(i64),
+    Expand(i64),
+    Breakpoints { path: PathBuf, lines: Vec<u32> },
+    Stop,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct DebugThread {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct DebugFrame {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    pub(crate) line: u32,
+    pub(crate) column: u32,
+    source: Option<DebugSource>,
+}
+
+impl DebugFrame {
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.source.as_ref()?.path.as_deref()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct DebugSource {
+    path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugVariable {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) variables_reference: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DebugPause {
+    pub(crate) reason: String,
+    pub(crate) threads: Vec<DebugThread>,
+    pub(crate) thread: Option<i64>,
+    pub(crate) frames: Vec<DebugFrame>,
+    pub(crate) frame: Option<i64>,
+    pub(crate) scopes: Vec<(String, Vec<DebugVariable>)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum DebugUpdate {
+    Running,
+    Paused(DebugPause),
+    Children(i64, Vec<DebugVariable>),
+    Breakpoints(PathBuf, Vec<(u32, bool)>),
+    Output(String),
+    Warning(String),
+    Finished(Result<Option<i64>, String>),
+}
+
+pub(crate) fn start(
+    id: Uuid,
+    workspace: PathBuf,
+    program: PathBuf,
+    breakpoints: Breakpoints,
+    events: async_channel::Sender<KarBridgeEvent>,
+) -> DebugControl {
+    let (sender, actions) = async_channel::bounded(64);
+    tokio::spawn(async move {
+        let result = run(id, &workspace, &program, breakpoints, actions, &events)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        emit(&events, id, DebugUpdate::Finished(result)).await;
+    });
+    DebugControl(sender)
+}
+
+async fn emit(events: &async_channel::Sender<KarBridgeEvent>, id: Uuid, update: DebugUpdate) {
+    let _ = events.send(KarBridgeEvent::Debugger { id, update }).await;
+}
+
+async fn adapter() -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let result = Command::new("/usr/bin/xcrun")
+            .args(["-f", "lldb-dap"])
+            .output()
+            .await;
+        if let Ok(output) = result
+            && output.status.success()
+        {
+            let path = String::from_utf8(output.stdout)?;
+            if !path.trim().is_empty() {
+                return Ok(PathBuf::from(path.trim()));
+            }
+        }
+    }
+    Ok(PathBuf::from("lldb-dap"))
+}
+
+struct Connection {
+    child: Child,
+    writer: ChildStdin,
+    reader: JoinHandle<()>,
+    incoming: mpsc::Receiver<std::io::Result<Value>>,
+    sequence: u64,
+    queued: VecDeque<Value>,
+    responses: BTreeMap<u64, Value>,
+}
+
+impl Connection {
+    async fn open(workspace: &Path) -> Result<Self> {
+        let adapter = adapter().await?;
+        let mut child = Command::new(&adapter)
+            .current_dir(workspace)
+            .env("PATH", augmented_path_os())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "Could not start {}. Install LLDB with lldb-dap.",
+                    adapter.display()
+                )
+            })?;
+        let writer = child.stdin.take().context("Missing LLDB input")?;
+        let mut stdout = BufReader::new(child.stdout.take().context("Missing LLDB output")?);
+        let (sender, incoming) = mpsc::channel(32);
+        // Reading partial headers must survive selecting a UI command in the actor.
+        let reader = tokio::spawn(async move {
+            loop {
+                match read_message(&mut stdout).await {
+                    Ok(Some(message)) => {
+                        if sender.send(Ok(message)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = sender.send(Err(error)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            writer,
+            reader,
+            incoming,
+            sequence: 0,
+            queued: VecDeque::new(),
+            responses: BTreeMap::new(),
+        })
+    }
+
+    fn next_sequence(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    async fn send(&mut self, command: &str, arguments: Value) -> Result<u64> {
+        let seq = self.next_sequence();
+        write_message(
+            &mut self.writer,
+            &json!({
+                "seq": seq, "type": "request", "command": command, "arguments": arguments,
+            }),
+        )
+        .await?;
+        Ok(seq)
+    }
+
+    async fn receive(&mut self, message: Value) -> Result<()> {
+        match message["type"].as_str() {
+            Some("event") => {
+                ensure!(
+                    self.queued.len() < 4096,
+                    "LLDB produced too many unhandled events"
+                );
+                self.queued.push_back(message);
+            }
+            Some("response") => {
+                if let Some(id) = message["request_seq"].as_u64() {
+                    self.responses.insert(id, message);
+                }
+            }
+            Some("request") => {
+                let seq = self.next_sequence();
+                write_message(
+                    &mut self.writer,
+                    &json!({
+                        "seq": seq, "type": "response", "success": false,
+                        "request_seq": message["seq"], "command": message["command"],
+                        "message": "The local debug console does not support this adapter request.",
+                    }),
+                )
+                .await?;
+            }
+            _ => bail!("Unrecognized message from LLDB"),
+        }
+        Ok(())
+    }
+
+    fn response(&mut self, id: u64) -> Option<Result<Value>> {
+        self.responses.remove(&id).map(|message| {
+            if message["success"] == true {
+                Ok(message["body"].clone())
+            } else {
+                Err(anyhow!(
+                    "{}: {}",
+                    message["command"].as_str().unwrap_or("LLDB"),
+                    message["message"].as_str().unwrap_or("request failed")
+                ))
+            }
+        })
+    }
+
+    async fn receive_one(&mut self) -> Result<()> {
+        let message = self.incoming.recv().await.context("LLDB exited")??;
+        self.receive(message).await
+    }
+
+    async fn wait_reply(&mut self, id: u64) -> Result<Value> {
+        time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(reply) = self.response(id) {
+                    return reply;
+                }
+                self.receive_one().await?;
+            }
+        })
+        .await
+        .context("LLDB did not answer the request")?
+    }
+
+    async fn request(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        let id = self.send(name, arguments).await?;
+        self.wait_reply(id).await
+    }
+
+    async fn launch(
+        &mut self,
+        program: &Path,
+        workspace: &Path,
+        breakpoints: Breakpoints,
+    ) -> Result<Vec<(PathBuf, Vec<(u32, bool)>)>> {
+        self.request(
+            "initialize",
+            json!({
+                "adapterID":"lldb", "clientID":"kwrok", "pathFormat":"path",
+                "linesStartAt1":true, "columnsStartAt1":true, "supportsRunInTerminalRequest":false,
+            }),
+        )
+        .await?;
+        // LLDB can wait for configurationDone before replying to launch.
+        let launch = self
+            .send(
+                "launch",
+                json!({
+                    "program": program, "cwd": workspace, "stopOnEntry": false,
+                    "disableASLR": false, "console": "internalConsole",
+                }),
+            )
+            .await?;
+        let mut replied = false;
+        time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(result) = self.response(launch) {
+                    result?;
+                    replied = true;
+                }
+                if let Some(index) = self
+                    .queued
+                    .iter()
+                    .position(|message| message["event"] == "initialized")
+                {
+                    self.queued.remove(index);
+                    return Ok::<(), anyhow::Error>(());
+                }
+                self.receive_one().await?;
+            }
+        })
+        .await
+        .context("LLDB did not initialize the program")??;
+
+        let mut verified = Vec::new();
+        for (path, lines) in breakpoints {
+            let states = self.breakpoints(&path, lines).await?;
+            verified.push((path, states));
+        }
+        self.request("configurationDone", json!({})).await?;
+        if !replied {
+            self.wait_reply(launch).await?;
+        }
+        Ok(verified)
+    }
+
+    async fn breakpoints(&mut self, path: &Path, lines: Vec<u32>) -> Result<Vec<(u32, bool)>> {
+        let requested: Vec<_> = lines.iter().map(|line| json!({"line": line})).collect();
+        let reply = self
+            .request(
+                "setBreakpoints",
+                json!({
+                    "source":{"path":path}, "breakpoints":requested,
+                }),
+            )
+            .await?;
+        let states = reply["breakpoints"]
+            .as_array()
+            .context("LLDB omitted breakpoint statuses")?;
+        Ok(lines
+            .into_iter()
+            .zip(states)
+            .map(|(line, state)| (line, state["verified"] == true))
+            .collect())
+    }
+
+    async fn variables(&mut self, reference: i64) -> Result<Vec<DebugVariable>> {
+        let reply = self
+            .request(
+                "variables",
+                json!({"variablesReference":reference, "start":0, "count":100}),
+            )
+            .await?;
+        list(reply, "variables", 100)
+    }
+
+    async fn frame(&mut self, paused: &mut DebugPause, id: i64) -> Result<()> {
+        let reply = self.request("scopes", json!({"frameId":id})).await?;
+        let mut scopes = Vec::new();
+        if let Some(list) = reply["scopes"].as_array() {
+            for scope in list
+                .iter()
+                .filter(|scope| scope["expensive"] != true)
+                .take(4)
+            {
+                if let (Some(name), Some(reference)) =
+                    (scope["name"].as_str(), scope["variablesReference"].as_i64())
+                {
+                    scopes.push((name.to_owned(), self.variables(reference).await?));
+                }
+            }
+        }
+        paused.frame = Some(id);
+        paused.scopes = scopes;
+        Ok(())
+    }
+
+    async fn thread(&mut self, paused: &mut DebugPause, id: i64) -> Result<()> {
+        let reply = self
+            .request(
+                "stackTrace",
+                json!({"threadId":id, "startFrame":0, "levels":40}),
+            )
+            .await?;
+        paused.thread = Some(id);
+        paused.frames = list(reply, "stackFrames", 40)?;
+        paused.frame = None;
+        paused.scopes.clear();
+        if let Some(frame) = paused.frames.first() {
+            self.frame(paused, frame.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn close(mut self) {
+        self.reader.abort();
+        let _ = self.child.kill().await;
+    }
+}
+
+fn list<T: serde::de::DeserializeOwned>(reply: Value, name: &str, limit: usize) -> Result<Vec<T>> {
+    reply[name]
+        .as_array()
+        .context("LLDB omitted a response list")?
+        .iter()
+        .take(limit)
+        .map(|item| serde_json::from_value(item.clone()).map_err(Into::into))
+        .collect()
+}
+
+async fn run(
+    id: Uuid,
+    workspace: &Path,
+    program: &Path,
+    breakpoints: Breakpoints,
+    actions: async_channel::Receiver<DebugAction>,
+    events: &async_channel::Sender<KarBridgeEvent>,
+) -> Result<Option<i64>> {
+    let mut connection = Connection::open(workspace).await?;
+    let result = session(
+        &mut connection,
+        id,
+        workspace,
+        program,
+        breakpoints,
+        actions,
+        events,
+    )
+    .await;
+    connection.close().await;
+    result
+}
+
+async fn session(
+    connection: &mut Connection,
+    id: Uuid,
+    workspace: &Path,
+    program: &Path,
+    breakpoints: Breakpoints,
+    actions: async_channel::Receiver<DebugAction>,
+    events: &async_channel::Sender<KarBridgeEvent>,
+) -> Result<Option<i64>> {
+    for (path, states) in connection.launch(program, workspace, breakpoints).await? {
+        emit(events, id, DebugUpdate::Breakpoints(path, states)).await;
+    }
+    emit(events, id, DebugUpdate::Running).await;
+    let mut paused = None;
+    let mut exit = None;
+    loop {
+        if let Some(event) = connection.queued.pop_front() {
+            match event["event"].as_str() {
+                Some("output") => {
+                    if let Some(output) = event["body"]["output"].as_str() {
+                        emit(events, id, DebugUpdate::Output(output.to_owned())).await;
+                    }
+                }
+                Some("stopped") => {
+                    let threads = list(
+                        connection.request("threads", json!({})).await?,
+                        "threads",
+                        100,
+                    )?;
+                    let mut state = DebugPause {
+                        reason: event["body"]["reason"]
+                            .as_str()
+                            .unwrap_or("paused")
+                            .to_owned(),
+                        threads,
+                        ..DebugPause::default()
+                    };
+                    if let Some(thread) = event["body"]["threadId"]
+                        .as_i64()
+                        .or_else(|| state.threads.first().map(|t| t.id))
+                        && let Err(error) = connection.thread(&mut state, thread).await
+                    {
+                        emit(events, id, DebugUpdate::Warning(error.to_string())).await;
+                    }
+                    emit(events, id, DebugUpdate::Paused(state.clone())).await;
+                    paused = Some(state);
+                }
+                Some("exited") => exit = event["body"]["exitCode"].as_i64(),
+                Some("terminated") => return Ok(exit),
+                _ => {}
+            }
+            continue;
+        }
+        tokio::select! {
+            action = actions.recv() => {
+                match action {
+                    Err(_) | Ok(DebugAction::Stop) => {
+                        connection.request("disconnect", json!({"terminateDebuggee":true})).await?;
+                        return Ok(exit);
+                    }
+                    Ok(action) => match control(connection, action, &mut paused).await {
+                        Ok(Some(update)) => emit(events, id, update).await,
+                        Ok(None) => {},
+                        Err(error) => emit(events, id, DebugUpdate::Warning(format!("{error:#}"))).await,
+                    }
+                }
+            }
+            message = connection.incoming.recv() => {
+                match message {
+                    Some(message) => connection.receive(message?).await?,
+                    None if exit.is_some() => return Ok(exit),
+                    None => bail!("LLDB exited unexpectedly"),
+                }
+            }
+        }
+    }
+}
+
+async fn control(
+    connection: &mut Connection,
+    action: DebugAction,
+    paused: &mut Option<DebugPause>,
+) -> Result<Option<DebugUpdate>> {
+    let update = match action {
+        DebugAction::Continue | DebugAction::Next | DebugAction::StepIn | DebugAction::StepOut => {
+            let Some(thread) = paused.as_ref().and_then(|state| state.thread) else {
+                return Ok(None);
+            };
+            let name = match action {
+                DebugAction::Continue => "continue",
+                DebugAction::Next => "next",
+                DebugAction::StepIn => "stepIn",
+                _ => "stepOut",
+            };
+            connection
+                .request(name, json!({"threadId": thread}))
+                .await?;
+            *paused = None;
+            DebugUpdate::Running
+        }
+        DebugAction::Pause => {
+            let response = connection.request("threads", json!({})).await?;
+            let thread = response["threads"][0]["id"]
+                .as_i64()
+                .context("No running thread is available")?;
+            connection
+                .request("pause", json!({"threadId":thread}))
+                .await?;
+            return Ok(None);
+        }
+        DebugAction::Thread(thread) => {
+            let Some(state) = paused.as_mut() else {
+                return Ok(None);
+            };
+            connection.thread(state, thread).await?;
+            DebugUpdate::Paused(state.clone())
+        }
+        DebugAction::Frame(frame) => {
+            let Some(state) = paused.as_mut() else {
+                return Ok(None);
+            };
+            connection.frame(state, frame).await?;
+            DebugUpdate::Paused(state.clone())
+        }
+        DebugAction::Expand(reference) if paused.is_some() => {
+            DebugUpdate::Children(reference, connection.variables(reference).await?)
+        }
+        DebugAction::Breakpoints { path, lines } => {
+            let states = connection.breakpoints(&path, lines).await?;
+            DebugUpdate::Breakpoints(path, states)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(update))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn next_debug_update(
+        receiver: &async_channel::Receiver<KarBridgeEvent>,
+    ) -> Result<DebugUpdate> {
+        loop {
+            if let KarBridgeEvent::Debugger { update, .. } = receiver.recv().await? {
+                if let DebugUpdate::Finished(Err(error)) = &update {
+                    bail!("{error}");
+                }
+                return Ok(update);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires local Cargo and an LLDB installation with launch permission"]
+    async fn live_cargo_debug_hits_breakpoint_steps_and_reads_locals() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        std::fs::create_dir(root.join("src"))?;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"debug_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )?;
+        let source = root.join("src/main.rs");
+        std::fs::write(
+            &source,
+            "fn main() {\n    let probe_value = std::hint::black_box(7i32);\n    let probe_result = probe_value.wrapping_add(1);\n    std::hint::black_box(probe_result);\n    println!(\"{probe_result}\");\n}\n",
+        )?;
+        let targets = crate::cargo_project::targets(&root).await?;
+        ensure!(targets.len() == 1 && targets[0].source == source);
+        let output = Command::new("cargo")
+            .args(["build", "--offline", "--target-dir", "artifact"])
+            .args(targets[0].arguments())
+            .env("PATH", augmented_path_os())
+            .current_dir(&root)
+            .output()
+            .await?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let program = root
+            .join("artifact/debug")
+            .join(format!("debug_probe{}", std::env::consts::EXE_SUFFIX));
+        let (events, receiver) = async_channel::unbounded();
+        let debug = start(
+            Uuid::new_v4(),
+            root,
+            program,
+            BTreeMap::from([(source.clone(), vec![3])]),
+            events,
+        );
+        time::timeout(Duration::from_secs(45), async {
+            let mut verified = false;
+            loop {
+                match next_debug_update(&receiver).await? {
+                    DebugUpdate::Breakpoints(path, states) => {
+                        verified |= path == source && states == vec![(3, true)];
+                    }
+                    DebugUpdate::Paused(paused) => {
+                        ensure!(verified);
+                        ensure!(
+                            paused.frames.first().is_some_and(|frame| frame.path()
+                                == Some(&source)
+                                && frame.line == 3)
+                        );
+                        ensure!(
+                            paused
+                                .scopes
+                                .iter()
+                                .flat_map(|(_, variables)| variables)
+                                .any(|variable| variable.name == "probe_value"
+                                    && variable.value == "7"),
+                            "Expected initialized local variable, received {:?}",
+                            paused.scopes
+                        );
+                        break;
+                    }
+                    DebugUpdate::Finished(exit) => {
+                        bail!("Program exited before the breakpoint: {exit:?}")
+                    }
+                    _ => {}
+                }
+            }
+            ensure!(debug.send(DebugAction::Next));
+            loop {
+                match next_debug_update(&receiver).await? {
+                    DebugUpdate::Paused(paused) => {
+                        ensure!(paused.frames.first().is_some_and(|frame| frame.line == 4));
+                        break;
+                    }
+                    DebugUpdate::Finished(exit) => {
+                        bail!("Program exited before stepping: {exit:?}")
+                    }
+                    _ => {}
+                }
+            }
+            ensure!(debug.send(DebugAction::Continue));
+            loop {
+                if let DebugUpdate::Finished(result) = next_debug_update(&receiver).await? {
+                    ensure!(result == Ok(Some(0)));
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+        Ok(())
+    }
+}

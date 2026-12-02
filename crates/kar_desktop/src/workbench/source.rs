@@ -6,7 +6,9 @@ use std::{
 };
 
 use gpui::*;
-use gpui_kit::component::input::{EditorState, InputEvent, Position, RopeExt};
+use gpui_kit::component::input::{
+    EditorState, GutterDecorationCollection, InputEvent, Position, RopeExt,
+};
 
 use super::{KarWorkbench, RightPaneSurface, WorkspaceLayoutMode, cargo_tasks::SourceLocation};
 use crate::{kar_bridge::KarCommand, studio_hub::WorkspaceFilePreview};
@@ -28,6 +30,7 @@ pub(super) type SourceKey = (PathBuf, PathBuf);
 
 pub(super) struct SourceDocument {
     pub(super) editor: Entity<EditorState>,
+    pub(super) breakpoint_markers: GutterDecorationCollection,
     pub(super) language_sync: Option<Task<()>>,
     disk_text: String,
     saved_text: String,
@@ -156,9 +159,10 @@ impl KarWorkbench {
             .as_ref()
             .is_some_and(|location| location.path == path)
             && let Some(location) = self.pending_source_navigation.take()
-            && let Some(editor) = self.source_editor(path)
+            && let Some(document) = self.source_documents.get_mut(&self.source_key(path))
         {
-            editor.update(cx, |editor, cx| {
+            document.diff = false;
+            document.editor.update(cx, |editor, cx| {
                 let text = editor.text();
                 let row = location.line.min(text.lines_len().saturating_sub(1));
                 let column = if location.utf16_column {
@@ -173,6 +177,7 @@ impl KarWorkbench {
                 };
                 editor.set_cursor_position(Position::new(row as u32, column as u32), window, cx);
             });
+            cx.notify();
         }
     }
 
@@ -212,13 +217,18 @@ impl KarWorkbench {
                     cx.notify();
                 }
             }
+            this.track_edited_breakpoints(&change_key, cx);
             this.sync_rust_document(&change_key, cx);
+        });
+        let breakpoint_markers = editor.update(cx, |editor, cx| {
+            editor.create_gutter_decorations_collection(Vec::new(), cx)
         });
         self.connect_rust_document(&key, &editor, cx);
         self.source_documents.insert(
-            key,
+            key.clone(),
             SourceDocument {
                 editor,
+                breakpoint_markers,
                 language_sync: None,
                 disk_text: preview.content.clone(),
                 saved_text: text,
@@ -230,6 +240,7 @@ impl KarWorkbench {
                 _changes: changes,
             },
         );
+        self.paint_breakpoints(&key, cx);
     }
 
     pub(super) fn switch_source_workspaces(&mut self, previous: PathBuf, workspace: &Path) {

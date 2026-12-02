@@ -14,7 +14,6 @@ pub(super) enum CargoTask {
     Check,
     Build,
     Test,
-    Run,
 }
 
 impl CargoTask {
@@ -23,7 +22,6 @@ impl CargoTask {
             Self::Check => "cargo check --workspace --color never --message-format=json",
             Self::Build => "cargo build --workspace --color never --message-format=json",
             Self::Test => "cargo test --workspace --color never --message-format=json",
-            Self::Run => "cargo run --color never --message-format=json",
         }
     }
 }
@@ -43,7 +41,7 @@ pub(crate) struct BuildDiagnostic {
     pub(crate) location: SourceLocation,
 }
 
-fn workspace_relative(workspace: &Path, file: &str) -> Option<PathBuf> {
+pub(super) fn workspace_relative(workspace: &Path, file: &str) -> Option<PathBuf> {
     let file = Path::new(file);
     let path = if file.is_absolute() {
         file.strip_prefix(workspace).ok()?
@@ -93,6 +91,20 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) {
         let root = self.effective_workspace_dir();
+        if !self.can_start_cargo_task(&root, cx) {
+            return;
+        }
+        if let Some(id) = self.run_terminal_command_str(task.command(), window, cx) {
+            self.cargo_task_diagnostics.insert(id, Vec::new());
+            self.reveal_cargo_task = true;
+            self.show_terminal_instead_of_debugger();
+            self.main_stage_view = MainStageView::Conversation;
+            self.set_bottom_terminal_open(true, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn can_start_cargo_task(&mut self, root: &Path, cx: &mut Context<Self>) -> bool {
         let loc = self.ui_locale;
         if !root.join("Cargo.toml").is_file() {
             self.notify_warning(
@@ -102,7 +114,7 @@ impl KarWorkbench {
                 ),
                 cx,
             );
-            return;
+            return false;
         }
         if self.terminal_runs.iter().any(|run| {
             run.cwd == root && run.running && self.cargo_task_diagnostics.contains_key(&run.id)
@@ -114,9 +126,9 @@ impl KarWorkbench {
                 ),
                 cx,
             );
-            return;
+            return false;
         }
-        if self.source_workspace_has_unsaved_files(&root) {
+        if self.source_workspace_has_unsaved_files(root) {
             self.notify_warning(
                 loc.pick(
                     "请先保存工作区源码，再运行 Cargo 任务。",
@@ -124,15 +136,9 @@ impl KarWorkbench {
                 ),
                 cx,
             );
-            return;
+            return false;
         }
-        if let Some(id) = self.run_terminal_command_str(task.command(), window, cx) {
-            self.cargo_task_diagnostics.insert(id, Vec::new());
-            self.reveal_cargo_task = true;
-            self.main_stage_view = MainStageView::Conversation;
-            self.set_bottom_terminal_open(true, cx);
-            cx.notify();
-        }
+        true
     }
 
     pub(super) fn cargo_task_output(&mut self, id: Uuid, chunk: String) -> String {
@@ -158,7 +164,11 @@ impl KarWorkbench {
                     .or_else(|| message["message"].as_str().map(|text| format!("{text}\n")))
                     .unwrap_or(chunk)
             }
-            Some("compiler-artifact" | "build-script-executed" | "build-finished") => String::new(),
+            Some("compiler-artifact") => {
+                self.debug_artifact(id, &event);
+                String::new()
+            }
+            Some("build-script-executed" | "build-finished") => String::new(),
             _ => chunk,
         }
     }

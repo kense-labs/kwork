@@ -321,6 +321,14 @@ pub enum KarCommand {
         cwd: PathBuf,
         command: String,
     },
+    RunCargoCommand { id: Uuid, cwd: PathBuf, command: String, args: Vec<String> },
+    LoadCargoTargets { workspace: PathBuf },
+    StartDebugger {
+        id: Uuid,
+        workspace: PathBuf,
+        program: PathBuf,
+        breakpoints: std::collections::BTreeMap<PathBuf, Vec<u32>>,
+    },
     /// Stop a running workspace shell command in the integrated Right-Dock Terminal.
     KillWorkspaceCommand {
         id: Uuid,
@@ -667,6 +675,12 @@ pub enum KarBridgeEvent {
         result: Result<Option<WorkspaceFilePreview>, String>,
     },
     RustLanguage(crate::rust_language::RustLanguageEvent),
+    CargoTargetsLoaded {
+        workspace: PathBuf,
+        result: Result<Vec<crate::cargo_project::CargoTarget>, String>,
+    },
+    DebuggerConnected { id: Uuid, control: crate::debugger::DebugControl },
+    Debugger { id: Uuid, update: crate::debugger::DebugUpdate },
     WorkspaceInventoryUpdated(WorkspaceInventorySnapshot),
     GlobalSearchResults {
         workspace: PathBuf,
@@ -5527,7 +5541,12 @@ async fn worker_loop(
                     let _ = evt_tx.send(event).await;
                 });
             }
-            KarCommand::RunWorkspaceCommand { id, cwd, command } => {
+            command @ (KarCommand::RunWorkspaceCommand { .. } | KarCommand::RunCargoCommand { .. }) => {
+                let (id, cwd, command, cargo_args) = match command {
+                    KarCommand::RunWorkspaceCommand { id, cwd, command } => (id, cwd, command, None),
+                    KarCommand::RunCargoCommand { id, cwd, command, args } => (id, cwd, command, Some(args)),
+                    _ => unreachable!(),
+                };
                 let evt_tx = state.evt_tx.clone();
                 let (kill_tx, mut kill_rx) = watch::channel(false);
                 state.running_terminals.insert(id, kill_tx);
@@ -5540,12 +5559,17 @@ async fn worker_loop(
                 );
                 tokio::spawn(async move {
                     use tokio::io::{AsyncBufReadExt, BufReader};
-                    let shell = if cfg!(unix) { "/bin/zsh" } else { "cmd" };
-                    let shell_flag = if cfg!(unix) { "-lc" } else { "/C" };
-                    let mut child_cmd = tokio::process::Command::new(shell);
+                    let mut child_cmd = if let Some(args) = cargo_args {
+                        let mut process = tokio::process::Command::new("cargo");
+                        process.args(args);
+                        process
+                    } else {
+                        let (shell, flag) = if cfg!(unix) { ("/bin/zsh", "-lc") } else { ("cmd", "/C") };
+                        let mut process = tokio::process::Command::new(shell);
+                        process.args([flag, &command]);
+                        process
+                    };
                     child_cmd
-                        .arg(shell_flag)
-                        .arg(&command)
                         .current_dir(&cwd)
                         .env("PATH", augmented_path_os())
                         .env("GIT_TERMINAL_PROMPT", "0")
@@ -5808,6 +5832,17 @@ async fn worker_loop(
             }
             KarCommand::StartRustLanguageServer { workspace } => {
                 crate::rust_language::start(workspace, state.evt_tx.clone());
+            }
+            KarCommand::LoadCargoTargets { workspace } => {
+                let events = state.evt_tx.clone();
+                tokio::spawn(async move {
+                    let result = crate::cargo_project::targets(&workspace).await.map_err(|error| format!("{error:#}"));
+                    let _ = events.send(KarBridgeEvent::CargoTargetsLoaded { workspace, result }).await;
+                });
+            }
+            KarCommand::StartDebugger { id, workspace, program, breakpoints } => {
+                let control = crate::debugger::start(id, workspace, program, breakpoints, state.evt_tx.clone());
+                state.emit(KarBridgeEvent::DebuggerConnected { id, control });
             }
             KarCommand::ProbeWorkspaceInventory {
                 workspace,

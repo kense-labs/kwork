@@ -1423,6 +1423,14 @@ impl KarWorkbench {
                         .disabled(!dirty || saving)
                         .on_press(cx, move |wb, _, cx| wb.save_workspace_source(&save_path, cx)),
                 )
+                .child(
+                    Tactile::ghost("toggle-source-breakpoint", s)
+                        .size(px(28.)).justify_center()
+                        .aria(loc.pick("切换当前行断点 · F9", "Toggle breakpoint on current line · F9"))
+                        .tip(loc.pick("切换当前行断点 · F9", "Toggle breakpoint on current line · F9"))
+                        .child(div().size(px(8.)).rounded_full().bg(s.pro.red_ink))
+                        .on_press(cx, |wb, _, cx| wb.toggle_source_breakpoint(cx)),
+                )
                 .when_some(rust_language, |bar, (label, busy)| bar.child(
                     Tactile::ghost("rust-language-server", s)
                         .size(px(28.))
