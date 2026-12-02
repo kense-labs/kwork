@@ -386,6 +386,7 @@ pub enum KarCommand {
     GlobalSearch {
         workspace: PathBuf,
         query: String,
+        files_only: bool,
     },
     /// Recompute token, prompt cache, and account quota analytics across `ChatStore`.
     RefreshUsageAnalytics {
@@ -5996,9 +5997,16 @@ async fn worker_loop(
                 });
                 inventory_probes.insert(scope, probe);
             }
-            KarCommand::GlobalSearch { workspace, query } => {
-                let engine = state.project_engine(&workspace);
+            KarCommand::GlobalSearch { workspace, query, files_only } => {
                 let evt_tx = state.evt_tx.clone();
+                if files_only {
+                    tokio::task::spawn_blocking(move || {
+                        let hits = crate::studio_hub::run_global_search(&workspace, None, &query, 16);
+                        let _ = evt_tx.send_blocking(KarBridgeEvent::GlobalSearchResults { workspace, query, hits });
+                    });
+                    continue;
+                }
+                let engine = state.project_engine(&workspace);
                 let titles = state.chat_list_cache.iter().map(|(id, (_, _, entry))| (*id, entry.title.clone())).collect();
                 tokio::spawn(async move {
                     let result = match engine {

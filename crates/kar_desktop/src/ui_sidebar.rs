@@ -274,6 +274,7 @@ impl KarWorkbench {
         let now_ms = now_epoch_ms();
         let active_chat_id = self.current_chat_id();
         let has_query = expand_t >= 0.45 && !self.sidebar_filter.trim().is_empty();
+        let split_navigation = expand_t >= 0.62;
         let query = self.sidebar_filter.trim().to_lowercase();
         let docs_shown = self.layout_mode != WorkspaceLayoutMode::ChatFocus;
 
@@ -559,7 +560,13 @@ impl KarWorkbench {
                     .text_size(s.font_size(FS_META))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(s.muted)
-                    .child(if has_query { loc.pick("搜索结果", "Search results") } else { loc.pick("对话", "Chats") }),
+                    .child(if has_query {
+                        loc.pick("搜索结果", "Search results")
+                    } else if grouped {
+                        loc.pick("项目", "Projects")
+                    } else {
+                        loc.pick("对话", "Chats")
+                    }),
             )
             .child(self.sidebar_project_picker(&folders, &parents, &s, window, cx));
 
@@ -1443,11 +1450,14 @@ impl KarWorkbench {
             .overflow_y_scroll()
             .px(px(8.))
             .pb(px(8.))
-            .when(!has_query, |d| d.child(navigation))
-            .child(threads_section);
+            .when(!has_query && !split_navigation, |d| d.child(navigation))
+            .child(threads_section)
+            .when(split_navigation && !has_query && grouped, |d| {
+                d.child(self.render_sidebar_recents(active_chat_id, &running_threads, now_ms, &s, window, cx))
+            });
 
         let has_running_task = self.sidebar_open && self.has_running_task();
-        div()
+        let root = div()
             .track_focus(&self.sidebar_focus)
             .relative()
             .size_full()
@@ -1456,13 +1466,132 @@ impl KarWorkbench {
             .overflow_hidden()
             .border_r_1()
             .border_color(s.line)
-            .child(sidebar_texture(&s, width, has_running_task, window, cx))
-            .child(top_bar)
-            .when_some(rail_expand_slot, |col, slot| col.child(slot))
-            .child(search_bar)
-            .child(body_scroll)
-            .child(settings_footer)
+            .bg(s.stage)
+            .when(!split_navigation, |root| root.child(sidebar_texture(&s, width, has_running_task, window, cx)))
+            .child(top_bar);
+        if !split_navigation {
+            return root
+                .when_some(rail_expand_slot, |col, slot| col.child(slot))
+                .child(div().flex().justify_center().pb(px(4.)).child(self.render_desktop_mode_switch(true, &s, cx)))
+                .child(search_bar)
+                .child(body_scroll)
+                .child(settings_footer)
+                .into_any_element();
+        }
+
+        let rail_button = |id, icon, label, selected| icon_button_sm(id, icon, label, &s)
+            .size(px(31.)).lit(selected);
+        let rail_more = menu_host(
+            rail_button("kwork-sidebar-more", ProIcon::MoreHorizontal, loc.pick("更多操作", "More actions"), self.open_menu == Some(Menu::SidebarMore))
+                .on_press(cx, |this, _, cx| this.toggle_menu(Menu::SidebarMore, cx)),
+            self.render_sidebar_more_menu(docs_selected, browser_selected && !self.settings_open, git_selected && !self.settings_open, &s, cx),
+        );
+        let rail = div().w(px(46.)).flex_none().h_full().flex().flex_col().items_center().gap(px(6.))
+            .py(px(6.)).border_r_1().border_color(s.line_soft).bg(s.tray.opacity(0.55))
+            .child(rail_button("kwork-sidebar-home", ProIcon::Home, loc.pick("聊天工作台", "Chat workspace"), in_conv)
+                .on_press(cx, |this, _, cx| {
+                    this.close_all_overlays(cx);
+                    this.main_stage_view = MainStageView::Conversation;
+                    cx.notify();
+                }))
+            .child(rail_button("kwork-sidebar-inbox", ProIcon::Inbox, loc.pick("收件箱", "Inbox"), self.main_stage_view == MainStageView::TasksInbox)
+                .on_press(cx, |this, _, cx| this.open_tasks_inbox_stage(cx)))
+            .child(rail_button("kwork-sidebar-automations", ProIcon::Calendar, loc.pick("自动化任务", "Automations"), self.main_stage_view == MainStageView::Automations)
+                .on_press(cx, |this, _, cx| this.open_automations_stage(cx)))
+            .child(rail_button("kwork-sidebar-plugins", ProIcon::Grid, loc.pick("插件市场", "Plugin Marketplace"), self.main_stage_view == MainStageView::Plugins)
+                .on_press(cx, |this, _, cx| this.open_plugins_stage(cx)))
+            .child(rail_more)
+            .child(div().w(px(24.)).h(px(1.)).bg(s.line_soft).my(px(3.)))
+            .child(rail_button("kwork-sidebar-prs", ProIcon::GitBranch, "Pull Requests", self.main_stage_view == MainStageView::PullRequests)
+                .on_press(cx, |this, _, cx| this.open_prs_stage(cx)))
+            .child(rail_button("kwork-sidebar-issues", ProIcon::Tasks, "Issues", self.main_stage_view == MainStageView::Issues)
+                .on_press(cx, |this, _, cx| this.open_issues_stage(cx)))
+            .child(div().flex_1())
+            .child(rail_button("kwork-sidebar-settings", ProIcon::Settings, loc.pick("设置", "Settings"), self.settings_open)
+                .on_press(cx, |this, _, cx| this.toggle_settings(SettingsTab::General, cx)));
+        let header = div().flex().items_center().flex_none().h(px(38.)).px(px(9.)).gap(px(3.))
+            .child(self.render_desktop_mode_switch(false, &s, cx))
+            .child(div().flex_1().min_w_0())
+            .child(icon_button_sm("kwork-sidebar-search", ProIcon::Search, loc.pick("搜索对话", "Search threads"), &s)
+                .lit(self.sidebar_show_search || has_query)
+                .on_press(cx, |this, window, cx| {
+                    if this.sidebar_show_search || !this.sidebar_filter.is_empty() {
+                        this.sidebar_show_search = false;
+                        this.sidebar_search.update(cx, |editor, cx| editor.set_value("", window, cx));
+                    } else {
+                        this.sidebar_show_search = true;
+                        this.sidebar_search.update(cx, |editor, cx| editor.focus(window, cx));
+                    }
+                    cx.notify();
+                }));
+        let shortcuts = div().flex().flex_col().flex_none().gap(px(1.)).px(px(8.)).pb(px(3.))
+            .child(Tactile::ghost("kwork-sidebar-new-chat", &s).w_full().h(px(31.)).px(px(8.)).gap(px(8.)).justify_start()
+                .aria(loc.pick("新建对话", "New chat"))
+                .child(pro_icon(ProIcon::NewChat, ICON, s.text))
+                .child(loc.pick("新建对话", "New chat"))
+                .on_press(cx, |this, window, cx| {
+                    if let Some(root) = this.prefs.active_project_filter.clone() {
+                        this.select_project_and_new_chat(root, window, cx);
+                    } else {
+                        this.start_new_chat(window, cx);
+                    }
+                }))
+            .child(Tactile::ghost("kwork-sidebar-agent-space", &s).w_full().h(px(31.)).px(px(8.)).gap(px(8.)).justify_start()
+                .aria(loc.pick("智能体空间", "Agent Space")).lit(self.main_stage_view == MainStageView::AgentSpace)
+                .child(pro_icon(ProIcon::Users, ICON, s.text))
+                .child(loc.pick("智能体空间", "Agent Space"))
+                .on_press(cx, |this, _, cx| this.open_agent_space_stage(cx)));
+        root.child(div().flex().flex_1().min_h_0()
+            .child(rail)
+            .child(div().flex().flex_col().flex_1().min_w_0().min_h_0()
+                .child(header)
+                .when(self.sidebar_show_search || has_query, |content| content.child(search_bar))
+                .when(!has_query, |content| content.child(shortcuts))
+                .child(body_scroll)))
             .into_any_element()
+    }
+
+    fn render_sidebar_recents(
+        &self,
+        active: Option<uuid::Uuid>,
+        running: &BTreeSet<uuid::Uuid>,
+        now_ms: u64,
+        s: &StudioPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        let expanded = self.prefs.sidebar_recents_open;
+        let mut section = div().id("kwork-sidebar-recent").mt(px(9.)).flex().flex_col()
+            .child(Tactile::ghost("sidebar-toggle-recent", s).w_full().h(px(28.)).px(px(8.)).gap(px(4.))
+                .justify_start().expanded(expanded).aria(loc.pick("最近对话", "Recent chats"))
+                .text_color(s.muted).text_size(px(FS_META)).font_weight(FontWeight::MEDIUM)
+                .child(loc.pick("最近", "Recent"))
+                .child(pro_icon(if expanded { ProIcon::ChevronDown } else { ProIcon::ChevronRight }, 11., s.muted))
+                .on_press(cx, |this, _, cx| {
+                    this.prefs.sidebar_recents_open = !this.prefs.sidebar_recents_open;
+                    this.save_prefs();
+                    cx.notify();
+                }));
+        if expanded {
+            let mut entries = self.chat_list.iter().filter(|entry| {
+                !self.deferred_delete_chat.as_ref().is_some_and(|(id, _, _)| *id == entry.info.id)
+            }).collect::<Vec<_>>();
+            entries.sort_by_key(|entry| std::cmp::Reverse(entry.last_activity_ms.unwrap_or(0)));
+            if entries.is_empty() {
+                section = section.child(div().px(px(9.)).py(px(4.)).text_size(px(FS_META)).text_color(s.muted)
+                    .child(loc.pick("暂无最近对话", "No recent chats")));
+            }
+            // Keep the independently repeated rows out of the project selection indicator.
+            let recent_sensor = pro_selection_sensor();
+            for entry in entries.into_iter().take(10) {
+                section = section.child(self.render_sidebar_thread_card(
+                    running.contains(&entry.info.id), entry.clone(), "recent", active, now_ms, true, None,
+                    &recent_sensor, s, window, cx,
+                ));
+            }
+        }
+        section.into_any_element()
     }
 
     /// Compact agent-logo thread tiles rendered below the navigation icons when the sidebar

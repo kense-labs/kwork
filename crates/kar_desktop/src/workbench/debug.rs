@@ -176,6 +176,18 @@ impl KarWorkbench {
         )
     }
 
+    pub(super) fn run_ide_project(&mut self, cx: &mut Context<Self>) {
+        if self.prefers_klang_project() {
+            self.start_k_task(super::klang::KTask::Run, cx);
+            return;
+        }
+        if let Some(system) = self.workspace_project_system() {
+            self.discover_targets(system, Some(Launch::Run), cx);
+        } else {
+            self.missing_build_manifest(cx);
+        }
+    }
+
     pub(super) fn build_selected_workspace(&mut self, cx: &mut Context<Self>) {
         if self.prefers_klang_project() {
             self.start_k_task(super::klang::KTask::Build, cx);

@@ -1499,7 +1499,7 @@ impl KarWorkbench {
     ) -> AnyElement {
         if self.test_explorer_visible() {
             self.render_test_explorer(s, cx)
-        } else if self.windows_build_visible() {
+        } else if !self.ide_active() && self.windows_build_visible() {
             self.render_windows_build(s, cx)
         } else if self.debugger_visible() {
             self.render_debugger(s, cx)

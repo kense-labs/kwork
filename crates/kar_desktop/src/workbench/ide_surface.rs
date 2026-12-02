@@ -1,0 +1,882 @@
+//! Local development mode inside the Kwork window.
+
+use std::path::{Path, PathBuf};
+
+use gpui::{prelude::*, *};
+use kui::primitives::pro_icons::{ProIcon, pro_icon};
+
+use super::{KarWorkbench, MainStageView, RightPaneSurface};
+use crate::{
+    kar_bridge::KarCommand,
+    prefs::DesktopMode,
+    ui_motion::{Tactile, icon_button_sm, primary_button_sm, render_toast, soft_button_sm},
+    ui_primitives::{FS_META, StudioPalette, macos_traffic_pad, titlebar_row, ui_font},
+};
+
+struct ConversationSurface {
+    stage: MainStageView,
+    dock: RightPaneSurface,
+    terminal_open: bool,
+}
+
+#[derive(Default)]
+pub(super) struct IdeSurface {
+    conversation: Option<ConversationSurface>,
+    active_file: Option<PathBuf>,
+    pub(super) show_changes: bool,
+    sidebar_hidden: bool,
+}
+
+impl KarWorkbench {
+    pub(crate) fn ide_active(&self) -> bool {
+        self.desktop_mode == DesktopMode::Ide
+    }
+
+    pub(crate) fn set_desktop_mode(
+        &mut self,
+        mode: DesktopMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if mode == self.desktop_mode {
+            return;
+        }
+        self.close_all_overlays(cx);
+        self.close_command_palette(window, cx);
+        self.focus_handle.focus(window, cx);
+        self.toast = None;
+        self.hide_all_browser_webviews();
+
+        match mode {
+            DesktopMode::Ide => {
+                self.ide_surface.conversation = Some(ConversationSurface {
+                    stage: self.main_stage_view,
+                    dock: self.right_surface.clone(),
+                    terminal_open: self.bottom_terminal_open,
+                });
+                if self
+                    .prefs
+                    .ide_workspace
+                    .as_ref()
+                    .is_none_or(|path| !path.is_dir())
+                {
+                    // Start from the configured local project, independently of the selected chat or its worktree.
+                    self.prefs.ide_workspace = Some(self.config.workspace_dir.clone());
+                }
+                self.desktop_mode = mode;
+                self.sync_workspace_panels(window, cx);
+                self.activate_ide_editor();
+                self.bottom_terminal_open = self.prefs.ide_panel_open;
+                self.refresh_ide_files(cx);
+            }
+            DesktopMode::Kwork => {
+                if let RightPaneSurface::CodeFile(path) = &self.right_surface {
+                    self.ide_surface.active_file = Some(path.clone());
+                }
+                self.desktop_mode = mode;
+                self.sync_workspace_panels(window, cx);
+                if let Some(previous) = self.ide_surface.conversation.take() {
+                    self.main_stage_view = previous.stage;
+                    self.right_surface = previous.dock;
+                    self.bottom_terminal_open = previous.terminal_open;
+                }
+            }
+        }
+        self.bottom_terminal_anim.duration(
+            if self.bottom_terminal_open {
+                self.bottom_terminal_h
+            } else {
+                0.
+            },
+            0.,
+            cx,
+        );
+        self.pty_needs_focus = false;
+        self.prefs.desktop_mode = mode;
+        self.save_prefs();
+        cx.notify();
+    }
+
+    fn activate_ide_editor(&mut self) {
+        self.right_surface = self
+            .ide_surface
+            .active_file
+            .as_ref()
+            .filter(|path| self.open_code_tabs.contains_key(*path))
+            .cloned()
+            .or_else(|| self.code_tab_order.last().cloned())
+            .map_or(RightPaneSurface::Files, RightPaneSurface::CodeFile);
+    }
+
+    pub(super) fn open_ide_folder(
+        &mut self,
+        directory: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.ide_active() {
+            return;
+        }
+        let Ok(directory) = directory.canonicalize() else {
+            self.notify_warning(
+                self.ui_locale
+                    .pick("打不开这个文件夹。", "Could not open this folder."),
+                cx,
+            );
+            return;
+        };
+        if !directory.is_dir() {
+            return;
+        }
+        if self.prefs.ide_workspace.as_ref() != Some(&directory) {
+            self.prefs.ide_workspace = Some(directory);
+            self.ide_surface.active_file = None;
+            self.ide_surface.show_changes = false;
+            self.sync_workspace_panels(window, cx);
+            self.activate_ide_editor();
+            self.save_prefs();
+        }
+        self.refresh_ide_files(cx);
+        cx.notify();
+    }
+
+    pub(super) fn pick_ide_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(self.ui_locale.pick("打开项目", "Open Project").into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(directory) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.open_ide_folder(directory, window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_ide_files(&self, _cx: &mut Context<Self>) {
+        let workspace = self.effective_workspace_dir();
+        self.bridge.send(KarCommand::RefreshWorkspaceTree {
+            workspace: workspace.clone(),
+            show_hidden: self.tree_show_hidden,
+        });
+        self.bridge
+            .send(KarCommand::RefreshGitWorkspace { workspace });
+    }
+
+    pub(super) fn open_ide_file_view(&mut self, cx: &mut Context<Self>) {
+        self.ide_surface.sidebar_hidden = false;
+        self.ide_surface.show_changes = false;
+        self.refresh_ide_files(cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_ide_git_view(&mut self, cx: &mut Context<Self>) {
+        self.ide_surface.show_changes = true;
+        self.git_sub_mode = super::GitSubMode::Changes;
+        self.refresh_ide_files(cx);
+        cx.notify();
+    }
+
+    pub(super) fn show_ide_terminal(&mut self, cx: &mut Context<Self>) {
+        self.hide_test_explorer();
+        self.show_terminal_instead_of_debugger();
+        self.windows_build_form = None;
+        self.set_bottom_terminal_open(true, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn render_desktop_mode_switch(
+        &self,
+        compact: bool,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        if compact {
+            let (mode, label, icon) = if self.ide_active() {
+                (
+                    DesktopMode::Kwork,
+                    loc.pick("切换到 Kwork", "Switch to Kwork"),
+                    ProIcon::Thread,
+                )
+            } else {
+                (
+                    DesktopMode::Ide,
+                    loc.pick("切换到 IDE", "Switch to IDE"),
+                    ProIcon::Code,
+                )
+            };
+            return icon_button_sm("desktop-mode-compact", icon, label, s)
+                .on_press(cx, move |this, window, cx| {
+                    this.set_desktop_mode(mode, window, cx)
+                })
+                .into_any_element();
+        }
+        div()
+            .id("desktop-mode-selector")
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(8.))
+            .bg(s.soft)
+            .children(
+                [(DesktopMode::Kwork, "Kwork"), (DesktopMode::Ide, "IDE")].map(|(mode, label)| {
+                    let active = self.desktop_mode == mode;
+                    Tactile::ghost(("desktop-mode", mode as usize), s)
+                        .h(px(24.))
+                        .px(px(8.))
+                        .radius(6.)
+                        .lit(active)
+                        .lit_fill(s.card)
+                        .aria(if mode == DesktopMode::Ide {
+                            loc.pick("切换到 IDE", "Switch to IDE")
+                        } else {
+                            loc.pick("切换到 Kwork", "Switch to Kwork")
+                        })
+                        .text_size(px(12.))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active { s.ink } else { s.muted })
+                        .child(label)
+                        .on_press(cx, move |this, window, cx| {
+                            this.set_desktop_mode(mode, window, cx)
+                        })
+                }),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn handle_ide_keyboard(
+        &mut self,
+        key: &str,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.command_palette_open {
+            return false;
+        }
+        match (key, shift) {
+            ("k" | "p", false) => self.toggle_command_palette(window, cx),
+            ("o", false) => self.pick_ide_folder(window, cx),
+            ("s", false) => {
+                if let Some(source) = self.active_source_path() {
+                    self.save_workspace_source(&source, cx);
+                }
+            }
+            ("s", true) => self.save_all_workspace_sources(cx),
+            ("w", false) => {
+                if let RightPaneSurface::CodeFile(path) = self.right_surface.clone() {
+                    self.request_ide_close_tab(&path, window, cx);
+                }
+            }
+            ("j", false) | ("t", true) => self.toggle_bottom_terminal(cx),
+            (",", false) => self.toggle_settings(crate::ui_settings::SettingsTab::General, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn request_ide_close_tab(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_workspace_code_tab(path, window, cx);
+    }
+
+    pub(super) fn render_ide_surface(
+        &mut self,
+        s: &StudioPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        let width = f32::from(window.viewport_size().width);
+        let height = f32::from(window.viewport_size().height);
+        let compact = width < 720.;
+        let workspace = self.effective_workspace_dir();
+        let project = workspace
+            .file_name()
+            .unwrap_or(workspace.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let valid = workspace.is_dir();
+        let branch = self.git_snapshot.current_branch.clone();
+        let editor_file = match &self.right_surface {
+            RightPaneSurface::CodeFile(path) => Some(path.clone()),
+            _ => None,
+        };
+        let nav_visible = !self.ide_surface.sidebar_hidden;
+        let explorer_w = if compact {
+            (width * 0.34).clamp(130., 194.)
+        } else {
+            242.
+        };
+        let body = if self.ide_surface.show_changes {
+            self.render_git_workbench_body(
+                width - if nav_visible { explorer_w + 44. } else { 44. },
+                s,
+                window,
+                cx,
+            )
+        } else if let Some(path) = &editor_file {
+            self.render_workspace_code_tab_body(
+                path,
+                width - if nav_visible { explorer_w + 44. } else { 44. },
+                s,
+                window,
+                cx,
+            )
+        } else {
+            self.render_ide_start(valid, &project, s, cx)
+        };
+
+        let toolbar = titlebar_row(window)
+            .pl(px(macos_traffic_pad(window)))
+            .pr(px(12.))
+            .gap(px(9.))
+            .border_b_1()
+            .border_color(s.line_soft)
+            .bg(s.tray)
+            .child(self.render_desktop_mode_switch(false, s, cx))
+            .child(div().w(px(1.)).h(px(18.)).flex_none().bg(s.line_soft))
+            .child(if compact {
+                icon_button_sm(
+                    "ide-choose-project",
+                    ProIcon::Folder,
+                    loc.pick("打开本地文件夹", "Open local folder"),
+                    s,
+                )
+                .on_press(cx, |this, window, cx| this.pick_ide_folder(window, cx))
+                .into_any_element()
+            } else {
+                Tactile::ghost("ide-choose-project", s)
+                    .h(px(27.))
+                    .px(px(8.))
+                    .gap(px(7.))
+                    .max_w(px(240.))
+                    .aria(loc.pick("打开本地文件夹", "Open local folder"))
+                    .child(pro_icon(ProIcon::Folder, 14., s.muted))
+                    .child(div().min_w_0().truncate().child(project.clone()))
+                    .child(pro_icon(ProIcon::ChevronDown, 11., s.muted))
+                    .on_press(cx, |this, window, cx| this.pick_ide_folder(window, cx))
+                    .into_any_element()
+            })
+            .child(div().flex_1().min_w_0())
+            .child(
+                icon_button_sm(
+                    "ide-command-palette",
+                    ProIcon::Search,
+                    loc.pick("搜索命令和文件 · ⌘P", "Search commands and files · ⌘P"),
+                    s,
+                )
+                .on_press(cx, |this, window, cx| {
+                    this.toggle_command_palette(window, cx)
+                }),
+            )
+            .child(
+                icon_button_sm(
+                    "ide-build",
+                    ProIcon::Bolt,
+                    loc.pick("构建 · F6", "Build · F6"),
+                    s,
+                )
+                .disabled(!valid)
+                .on_press(cx, |this, _, cx| this.build_selected_workspace(cx)),
+            )
+            .child(
+                icon_button_sm(
+                    "ide-debug",
+                    ProIcon::Activity,
+                    loc.pick("调试 · F5", "Debug · F5"),
+                    s,
+                )
+                .disabled(!valid)
+                .on_press(cx, |this, _, cx| this.debug_or_continue(cx)),
+            )
+            .child(if compact {
+                icon_button_sm("ide-run", ProIcon::Play, loc.pick("运行", "Run"), s)
+                    .disabled(!valid)
+                    .on_press(cx, |this, _, cx| this.run_ide_project(cx))
+                    .into_any_element()
+            } else {
+                primary_button_sm("ide-run", loc.pick("运行", "Run"), s)
+                    .disabled(!valid)
+                    .on_press(cx, |this, _, cx| this.run_ide_project(cx))
+                    .into_any_element()
+            });
+
+        let rail = div()
+            .w(px(44.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(5.))
+            .py(px(8.))
+            .bg(s.tray)
+            .border_r_1()
+            .border_color(s.line_soft)
+            .child(
+                icon_button_sm(
+                    "ide-activity-files",
+                    ProIcon::Folder,
+                    loc.pick("项目文件", "Project files"),
+                    s,
+                )
+                .lit(nav_visible && !self.ide_surface.show_changes)
+                .on_press(cx, |this, _, cx| {
+                    if this.ide_surface.show_changes {
+                        this.open_ide_file_view(cx);
+                    } else {
+                        this.ide_surface.sidebar_hidden = !this.ide_surface.sidebar_hidden;
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                icon_button_sm(
+                    "ide-activity-changes",
+                    ProIcon::GitBranch,
+                    loc.pick("Git 更改", "Git changes"),
+                    s,
+                )
+                .lit(self.ide_surface.show_changes)
+                .on_press(cx, |this, _, cx| {
+                    if this.ide_surface.show_changes {
+                        this.open_ide_file_view(cx);
+                    } else {
+                        this.open_ide_git_view(cx);
+                    }
+                }),
+            )
+            .child(
+                icon_button_sm(
+                    "ide-activity-tests",
+                    ProIcon::Check,
+                    loc.pick("测试资源管理器", "Test Explorer"),
+                    s,
+                )
+                .lit(self.test_explorer_visible() && self.bottom_terminal_open)
+                .on_press(cx, |this, window, cx| this.open_test_explorer(window, cx)),
+            )
+            .child(
+                icon_button_sm(
+                    "ide-activity-terminal",
+                    ProIcon::Terminal,
+                    loc.pick("本地终端", "Local terminal"),
+                    s,
+                )
+                .on_press(cx, |this, _, cx| this.show_ide_terminal(cx)),
+            )
+            .child(div().flex_1())
+            .child(
+                icon_button_sm(
+                    "ide-activity-settings",
+                    ProIcon::Settings,
+                    loc.pick("设置", "Settings"),
+                    s,
+                )
+                .on_press(cx, |this, _, cx| {
+                    this.toggle_settings(crate::ui_settings::SettingsTab::General, cx)
+                }),
+            );
+
+        let explorer = nav_visible.then(|| {
+            let explorer_header = div()
+                .h(px(36.))
+                .flex_none()
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(FS_META))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(loc.pick("项目文件", "Project files")),
+                )
+                .child(
+                    icon_button_sm(
+                        "ide-refresh-tree",
+                        ProIcon::Refresh,
+                        loc.pick("刷新文件", "Refresh files"),
+                        s,
+                    )
+                    .on_press(cx, |this, _, cx| this.refresh_ide_files(cx)),
+                );
+            let mut column = div()
+                .w(px(explorer_w))
+                .h_full()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .bg(s.stage)
+                .border_r_1()
+                .border_color(s.line_soft)
+                .child(explorer_header);
+            if valid {
+                column = column.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .text_size(px(FS_META))
+                        .text_color(s.muted)
+                        .child(pro_icon(ProIcon::Folder, 12., s.muted))
+                        .child(div().truncate().child(project.clone())),
+                );
+                if let Some(tree) = self.workspace_tree_view.clone() {
+                    column = column.child(div().flex_1().min_h_0().overflow_hidden().child(tree));
+                }
+            }
+            column
+        });
+
+        let mut tabs = div()
+            .id("ide-editor-tabs")
+            .w_full()
+            .h(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(5.))
+            .overflow_x_scroll()
+            .border_b_1()
+            .border_color(s.line_soft)
+            .bg(s.tray);
+        for (index, path) in self.code_tab_order.iter().enumerate() {
+            let active = !self.ide_surface.show_changes && editor_file.as_ref() == Some(path);
+            let dirty = self.source_is_dirty(path);
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            let (open, close) = (path.clone(), path.clone());
+            tabs = tabs.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(30.))
+                    .items_center()
+                    .gap(px(1.))
+                    .rounded(px(6.))
+                    .when(active, |tab| {
+                        tab.bg(s.card).border_b_1().border_color(s.primary)
+                    })
+                    .child(
+                        Tactile::ghost(("ide-editor-tab", index), s)
+                            .h(px(28.))
+                            .px(px(8.))
+                            .gap(px(6.))
+                            .max_w(px(205.))
+                            .aria(path.display().to_string())
+                            .child(pro_icon(
+                                ProIcon::Code,
+                                13.,
+                                if active { s.primary } else { s.muted },
+                            ))
+                            .child(div().truncate().text_size(px(FS_META)).child(name.clone()))
+                            .when(dirty, |tab| {
+                                tab.child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(5.))
+                                        .rounded_full()
+                                        .bg(s.pro.amber_ink),
+                                )
+                            })
+                            .on_press(cx, move |this, window, cx| {
+                                this.ide_surface.show_changes = false;
+                                this.open_workspace_code_tab(open.clone(), cx);
+                                this.focus_source_editor(&open, window, cx);
+                            }),
+                    )
+                    .child(
+                        icon_button_sm(
+                            ("ide-close-tab", index),
+                            ProIcon::Close,
+                            format!("{} {name}", loc.pick("关闭", "Close")),
+                            s,
+                        )
+                        .on_press(cx, move |this, window, cx| {
+                            this.request_ide_close_tab(&close, window, cx)
+                        }),
+                    ),
+            );
+        }
+        if self.ide_surface.show_changes {
+            tabs = tabs.child(
+                div()
+                    .px(px(9.))
+                    .text_size(px(FS_META))
+                    .child(loc.pick("Git 更改", "Git changes")),
+            );
+        }
+
+        let mut main = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .when(
+                self.ide_surface.show_changes || !self.code_tab_order.is_empty(),
+                |column| column.child(tabs),
+            )
+            .child(div().flex_1().min_h_0().overflow_hidden().child(body));
+        if self.bottom_terminal_open {
+            let drawer = self.render_bottom_terminal_drawer(s, window, cx);
+            let drawer_height = self.bottom_terminal_h.min((height - 124.).max(135.));
+            main = main.child(
+                div()
+                    .h(px(drawer_height))
+                    .flex_none()
+                    .overflow_hidden()
+                    .border_t_1()
+                    .border_color(s.line_soft)
+                    .child(drawer),
+            );
+        }
+        let status = div()
+            .flex_none()
+            .h(px(26.))
+            .px(px(10.))
+            .gap(px(10.))
+            .flex()
+            .items_center()
+            .border_t_1()
+            .border_color(s.line_soft)
+            .bg(s.tray)
+            .text_size(px(FS_META))
+            .text_color(s.muted)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().size(px(5.)).rounded_full().bg(s.pro.green_ink))
+                    .child(loc.pick("本机", "Local")),
+            )
+            .when_some(branch, |bar, branch| {
+                bar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(pro_icon(ProIcon::GitBranch, 11., s.muted))
+                        .child(branch),
+                )
+            })
+            .child(div().flex_1().min_w_0())
+            .when_some(editor_file, |bar, path| {
+                bar.child(div().min_w_0().truncate().child(path.display().to_string()))
+            })
+            .child(
+                icon_button_sm(
+                    "ide-toggle-panel",
+                    ProIcon::PanelBottom,
+                    loc.pick("显示或隐藏底部面板", "Show or hide bottom panel"),
+                    s,
+                )
+                .lit(self.bottom_terminal_open)
+                .on_press(cx, |this, _, cx| this.toggle_bottom_terminal(cx)),
+            );
+
+        let palette = self.render_command_palette_modal(s, window, cx);
+        let settings = self.render_settings_modal(s, window, cx);
+        let toast = render_toast(self.toast.as_ref(), s, window, cx);
+        div()
+            .id("kwork-ide-root")
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .bg(s.surface)
+            .font_family(ui_font(cx))
+            .text_color(s.ink)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_global_key))
+            .child(toolbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(rail)
+                    .children(explorer)
+                    .child(main),
+            )
+            .child(status)
+            .when_some(kantor_ui::overlay::menu_shield(window), |root, shield| {
+                root.child(shield)
+            })
+            .child(palette)
+            .child(settings)
+            .child(self.branch_dialog.clone())
+            .child(self.quick_edit_dialog.clone())
+            .child(toast)
+            .into_any_element()
+    }
+
+    fn render_ide_start(
+        &self,
+        valid: bool,
+        project: &str,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        let title = if valid {
+            project.to_owned()
+        } else {
+            loc.pick("打开本地项目", "Open a local project").to_owned()
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .pb(px(36.))
+            .px(px(20.))
+            .gap(px(16.))
+            .child(
+                div()
+                    .size(px(56.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(16.))
+                    .bg(s.soft)
+                    .child(pro_icon(ProIcon::Code, 26., s.primary)),
+            )
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap(px(7.))
+                    .when(valid, |row| {
+                        row.child(
+                            primary_button_sm(
+                                "ide-start-find",
+                                loc.pick("查找文件   ⌘P", "Find a file   ⌘P"),
+                                s,
+                            )
+                            .on_press(cx, |this, window, cx| {
+                                this.toggle_command_palette(window, cx)
+                            }),
+                        )
+                    })
+                    .child(
+                        soft_button_sm(
+                            "ide-start-open",
+                            loc.pick("打开文件夹…", "Open folder…"),
+                            s,
+                        )
+                        .on_press(cx, |this, window, cx| this.pick_ide_folder(window, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        kar_bridge::KarBridgeEvent, studio_hub::workspace_preview, workbench::WorkbenchConfig,
+    };
+
+    #[::core::prelude::v1::test]
+    fn switching_modes_uses_an_independent_local_folder_and_preserves_unsaved_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let chat_root = temp.path().join("chat");
+        let ide_root = temp.path().join("development");
+        std::fs::create_dir(&chat_root).unwrap();
+        std::fs::create_dir(&ide_root).unwrap();
+        let chat_root = chat_root.canonicalize().unwrap();
+        let ide_root = ide_root.canonicalize().unwrap();
+        let path = PathBuf::from("main.k");
+        std::fs::write(ide_root.join(&path), "fn main() {}").unwrap();
+        let config = WorkbenchConfig {
+            workspace_dir: chat_root.clone(),
+            chat_dir: temp.path().join("chats"),
+            docs_dir: temp.path().join("docs"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let (view, window) =
+            app.add_window_view(|window, cx| KarWorkbench::new(config, window, cx));
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.prefs.ide_workspace = Some(ide_root.clone());
+                wb.main_stage_view = MainStageView::AgentSpace;
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                assert_eq!(wb.effective_workspace_dir(), ide_root);
+                assert!(!wb.can_prompt_from_palette());
+                assert!(
+                    !wb.filtered_palette_items()
+                        .iter()
+                        .any(|item| item.id == "windows_build")
+                );
+                let mut preview =
+                    workspace_preview(&ide_root, path.clone(), "fn main() {}".into(), false);
+                preview.editable = true;
+                wb.on_bridge_event(
+                    KarBridgeEvent::WorkspaceFileLoaded {
+                        workspace: ide_root.clone(),
+                        preview,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(wb.active_source_path(), Some(path.clone()));
+                wb.source_editor(&path).unwrap().update(cx, |editor, cx| {
+                    editor.replace_all("fn main() { print(42) }", window, cx);
+                });
+            })
+        });
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                assert!(wb.source_is_dirty(&path));
+                wb.set_desktop_mode(DesktopMode::Kwork, window, cx);
+                assert_eq!(wb.effective_workspace_dir(), chat_root);
+                assert_eq!(wb.main_stage_view, MainStageView::AgentSpace);
+                assert!(wb.source_editor(&path).is_none());
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                assert_eq!(wb.active_source_path(), Some(path.clone()));
+                assert!(wb.source_is_dirty(&path));
+            })
+        });
+    }
+}

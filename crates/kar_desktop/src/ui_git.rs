@@ -1404,7 +1404,7 @@ impl KarWorkbench {
                             }),
                     )),
             )
-            .when(is_web_previewable, |bar| {
+            .when(is_web_previewable && !self.ide_active(), |bar| {
                 bar.child(
                     crate::ui_motion::soft_button_sm(
                         "code-preview-in-browser",
@@ -1462,7 +1462,7 @@ impl KarWorkbench {
                 ))
             })
             .child(copy)
-            .child(
+            .when(!self.ide_active(), |bar| bar.child(
                 Tactile::ghost("code-pin-to-chat", s)
                     .flex_none()
                     .h(px(28.))
@@ -1484,7 +1484,7 @@ impl KarWorkbench {
                             this.pin_code_file_to_composer(&preview, win, cx);
                         }
                     }),
-            );
+            ));
 
         div()
             .size_full()

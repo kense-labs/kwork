@@ -15,6 +15,14 @@ use crate::{types::ProviderModelOption, ui_primitives::UiLocale};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub(crate) enum DesktopMode {
+    #[default]
+    Kwork,
+    Ide,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SidebarMode {
     #[default]
     Expanded,
@@ -442,6 +450,10 @@ pub fn all_approval_modes() -> Vec<ApprovalMode> {
 #[serde(default)]
 pub struct DesktopPreferences {
     // 1. Persisted workspace shell state
+    pub(crate) desktop_mode: DesktopMode,
+    pub(crate) ide_workspace: Option<PathBuf>,
+    pub(crate) ide_panel_open: bool,
+    pub(crate) sidebar_recents_open: bool,
     pub sidebar_open: Option<bool>,
     pub sidebar_mode: Option<SidebarMode>,
     pub thread_details_open: bool,
@@ -565,6 +577,10 @@ impl Default for DesktopPreferences {
     fn default() -> Self {
         Self {
             sidebar_open: None,
+            desktop_mode: DesktopMode::Kwork,
+            ide_workspace: None,
+            ide_panel_open: false,
+            sidebar_recents_open: false,
             sidebar_mode: None,
             thread_details_open: true,
             tree_show_hidden: false,

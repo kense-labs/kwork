@@ -7,6 +7,7 @@
 mod aster_plan;
 mod build_tasks;
 mod debug;
+mod ide_surface;
 mod commands;
 mod chat_goal;
 mod hardware;
@@ -72,7 +73,7 @@ use crate::{
     },
     kar_bridge::{ChatCreateFailure, KarBridgeEvent, KarBridgeHandle, KarCommand, LocalChatDestination, ProjectedChatState},
     office_host::{OfficeEditorView, OfficeTab, clean_doc_para_text, materialize_coedit_demo_files},
-    prefs::SidebarMode,
+    prefs::{DesktopMode, SidebarMode},
     remote_link::{PeerRole, QueueCopyError, RemoteAction, RemoteExtendedSnapshot, RemoteHostTelemetry, now_epoch_ms},
     schedules::{ScheduleCadence, ScheduleRegistry, ScheduleRunOutcome, ScheduledTask, workflow},
     studio_hub::{
@@ -664,6 +665,7 @@ pub struct KarWorkbench {
     pub(crate) inline_sidebar_reveal: f32,
     /// Current inline sidebar width in logical points (`0`, `86`, or `sidebar_width`).
     pub(crate) inline_sidebar_width: f32,
+    pub(crate) sidebar_show_search: bool,
     /// Latched constant `WKWebView` & chat/stage layout widths during animated sidebar/dock
     /// transitions so neither WebKit nor CoreText/Markdown reflows mid-flight at 120 Hz.
     browser_slide_pinned_w: Option<f32>,
@@ -890,6 +892,8 @@ pub struct KarWorkbench {
     pub(crate) build_task_diagnostics: BTreeMap<Uuid, build_tasks::BuildTaskDiagnostics>,
     pub(crate) reveal_build_task: bool,
     debugger: debug::DebugWorkbench,
+    desktop_mode: DesktopMode,
+    ide_surface: ide_surface::IdeSurface,
     test_explorer: test_explorer::TestExplorer,
     windows_build_form: Option<windows_build::WindowsBuildForm>,
     pub(crate) terminal_cmd_input: Entity<Input>,
@@ -1182,6 +1186,7 @@ impl KarWorkbench {
                         this.bridge.send(KarCommand::GlobalSearch {
                             workspace: this.effective_workspace_dir(),
                             query: q,
+                            files_only: this.ide_active(),
                         });
                     }
                     cx.notify();
@@ -1894,6 +1899,7 @@ impl KarWorkbench {
             browser_full_animated_target: false,
             inline_sidebar_reveal: (initial_sidebar_w / sidebar_width.max(1.)).clamp(0., 1.),
             inline_sidebar_width: initial_sidebar_w,
+            sidebar_show_search: false,
             browser_slide_pinned_w: None,
             chat_slide_pinned_w: None,
             canonical_path_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -2082,6 +2088,8 @@ impl KarWorkbench {
             build_task_diagnostics: BTreeMap::new(),
             reveal_build_task: false,
             debugger: debug::DebugWorkbench::default(),
+            desktop_mode: DesktopMode::Kwork,
+            ide_surface: ide_surface::IdeSurface::default(),
             test_explorer: test_explorer::TestExplorer::default(),
             windows_build_form: None,
             terminal_cmd_input,
@@ -2187,6 +2195,9 @@ impl KarWorkbench {
             caffeinate_guard: crate::forge_devices_voice::CaffeinateGuard::new(),
         };
 
+        if this.prefs.desktop_mode == DesktopMode::Ide {
+            this.set_desktop_mode(DesktopMode::Ide, window, cx);
+        }
         if config.open_office_gallery {
             this.bridge.send(KarCommand::RefreshWorkspaceTree {
                 workspace: config.workspace_dir.clone(),
@@ -2545,7 +2556,7 @@ impl KarWorkbench {
     }
 
     pub fn set_bottom_terminal_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if open && self.right_surface == RightPaneSurface::Terminal && self.layout_mode != WorkspaceLayoutMode::ChatFocus {
+        if open && !self.ide_active() && self.right_surface == RightPaneSurface::Terminal && self.layout_mode != WorkspaceLayoutMode::ChatFocus {
             self.set_layout_mode(WorkspaceLayoutMode::ChatFocus, cx);
         }
         if open {
@@ -2553,7 +2564,11 @@ impl KarWorkbench {
         }
         if self.bottom_terminal_open != open {
             self.bottom_terminal_open = open;
-            self.prefs.bottom_terminal_open = open;
+            if self.ide_active() {
+                self.prefs.ide_panel_open = open;
+            } else {
+                self.prefs.bottom_terminal_open = open;
+            }
             self.save_prefs();
             self.bottom_terminal_anim.duration(
                 if open { self.bottom_terminal_h } else { 0. },
@@ -3678,7 +3693,13 @@ impl KarWorkbench {
             self.global_search_hits.clear();
             self.cmd_selected_ix = 0;
             self.cmd_scroll.set_offset(point(px(0.), px(0.)));
+            let placeholder = if self.ide_active() {
+                self.ui_locale.pick("搜索命令和本地文件…", "Search commands and local files…")
+            } else {
+                self.ui_locale.pick("搜索命令、文件和对话…", "Search commands, files, and threads…")
+            };
             self.cmd_query_editor.update(cx, |ed, cx| {
+                ed.set_placeholder(placeholder);
                 ed.set_value("", window, cx);
                 ed.focus(window, cx);
             });
@@ -3714,6 +3735,15 @@ impl KarWorkbench {
         PALETTE_ITEMS
             .iter()
             .filter(|item|item.id!="side_question" || self.supports_side_question())
+            .filter(|item| !self.ide_active() || matches!(item.id,
+                "pick_workspace" | "save_doc" | "files_dock" | "git_workbench" | "terminal_dock" |
+                "build_project" | "debug_start" | "test_explorer" | "toggle_theme" | "open_settings" |
+                "cargo_check" | "cargo_build" | "cargo_test" | "cargo_targets" | "cargo_run" |
+                "cmake_targets" | "cmake_build" | "cmake_test" | "cmake_run" |
+                "dotnet_projects" | "dotnet_build" | "dotnet_test" | "dotnet_run" |
+                "rust_language" | "cpp_language" | "csharp_language" | "k_language" |
+                "k_entry" | "k_check" | "k_build" | "k_run" | "k_run_native" | "k_test"
+            ))
             .filter(|item| {
                 item.label.to_lowercase().contains(&q)
                     || item.label_en.to_lowercase().contains(&q)
@@ -3724,7 +3754,7 @@ impl KarWorkbench {
     }
 
     fn can_prompt_from_palette(&self) -> bool {
-        self.access_mode.is_writable() || matches!(self.access_mode, ChatAccessMode::NoneSelected)
+        !self.ide_active() && (self.access_mode.is_writable() || matches!(self.access_mode, ChatAccessMode::NoneSelected))
     }
 
     fn confirm_selected_palette_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4861,7 +4891,7 @@ impl KarWorkbench {
                 self.attach_source_editor(&preview, window, cx);
                 self.open_code_tabs.insert(rel.clone(), preview);
                 self.right_surface = RightPaneSurface::CodeFile(rel.clone());
-                if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
+                if !self.ide_active() && self.layout_mode == WorkspaceLayoutMode::ChatFocus {
                     self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
                 }
                 self.focus_source_editor(&rel, window, cx);
@@ -4892,7 +4922,11 @@ impl KarWorkbench {
             }
             KarBridgeEvent::GlobalSearchResults { workspace, query, hits } => {
                 if workspace == self.panel_workspace && self.cmd_query.trim() == query.trim() {
-                    self.global_search_hits = hits;
+                    self.global_search_hits = if self.ide_active() {
+                        hits.into_iter().filter(|hit| !matches!(hit, GlobalSearchHit::ChatMessage { .. })).collect()
+                    } else {
+                        hits
+                    };
                 }
             }
             KarBridgeEvent::UsageAnalyticsUpdated(analytics) => {
@@ -5656,6 +5690,9 @@ impl KarWorkbench {
     /// Active workspace directory: returns the chat's isolated Git Worktree (or chat workspace)
     /// when a local chat is open, otherwise `self.config.workspace_dir`.
     pub fn effective_workspace_dir(&self) -> PathBuf {
+        if self.ide_active() {
+            return self.prefs.ide_workspace.clone().unwrap_or_else(|| self.config.workspace_dir.clone());
+        }
         if let Some(cid) = self.current_chat_id()
             && let Some(wt) = self.project_registry.worktree_for(cid)
         {
@@ -5685,18 +5722,22 @@ impl KarWorkbench {
         self.git_staged_limit = 32;
         self.git_unstaged_limit = 32;
         let workspace = self.effective_workspace_dir();
-        self.sync_workspace_inventory(&workspace);
+        if !self.ide_active() {
+            self.sync_workspace_inventory(&workspace);
+        }
         if workspace == self.panel_workspace {
             return;
         }
 
-        for provider in &mut self.providers {
-            if provider.catalog_workspace.as_ref().is_some_and(|(path, _)| path != &workspace) {
-                provider.clear_model_catalog();
+        if !self.ide_active() {
+            for provider in &mut self.providers {
+                if provider.catalog_workspace.as_ref().is_some_and(|(path, _)| path != &workspace) {
+                    provider.clear_model_catalog();
+                }
             }
-        }
-        if matches!(self.access_mode, ChatAccessMode::NoneSelected) {
-            self.request_model_catalog(&self.selected_runtime);
+            if matches!(self.access_mode, ChatAccessMode::NoneSelected) {
+                self.request_model_catalog(&self.selected_runtime);
+            }
         }
 
         let previous = std::mem::replace(&mut self.panel_workspace, workspace.clone());
@@ -6727,6 +6768,10 @@ impl KarWorkbench {
     }
 
     pub fn pick_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ide_active() {
+            self.pick_ide_folder(window, cx);
+            return;
+        }
         self.open_menu = None;
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -6777,7 +6822,7 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(
+        if self.ide_active() || matches!(
             self.access_mode,
             ChatAccessMode::HttpReadOnly { .. } | ChatAccessMode::RemoteController { .. }
         ) {
@@ -7720,6 +7765,10 @@ impl KarWorkbench {
             return;
         }
 
+        if self.ide_active() && !cmd {
+            return;
+        }
+
         // Codex-style follow-up suggestion: pressing Enter or Tab when the composer is empty
         // materializes the muted ghost suggestion into real editable text in the composer.
         if !cmd
@@ -7787,6 +7836,14 @@ impl KarWorkbench {
                     return;
                 }
             }
+        }
+
+        if self.ide_active() {
+            if cmd && self.handle_ide_keyboard(key, shift, window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
         }
 
         let matched_cmd = crate::prefs::KEYBINDING_COMMANDS
@@ -9329,6 +9386,10 @@ impl KarWorkbench {
     }
 
     pub fn open_git_workbench_tab(&mut self, cx: &mut Context<Self>) {
+        if self.ide_active() {
+            self.open_ide_git_view(cx);
+            return;
+        }
         self.dismiss_compact_sidebar(cx);
         self.close_all_overlays(cx);
         self.main_stage_view = MainStageView::Conversation;
@@ -9344,6 +9405,10 @@ impl KarWorkbench {
     }
 
     pub fn open_files_dock_tab(&mut self, cx: &mut Context<Self>) {
+        if self.ide_active() {
+            self.open_ide_file_view(cx);
+            return;
+        }
         self.dismiss_compact_sidebar(cx);
         self.close_all_overlays(cx);
         self.main_stage_view = MainStageView::Conversation;
@@ -9362,6 +9427,10 @@ impl KarWorkbench {
     }
 
     pub fn open_terminal_dock_tab(&mut self, cx: &mut Context<Self>) {
+        if self.ide_active() {
+            self.show_ide_terminal(cx);
+            return;
+        }
         self.dismiss_compact_sidebar(cx);
         self.set_bottom_terminal_open(false, cx);
         self.close_all_overlays(cx);
@@ -9380,12 +9449,15 @@ impl KarWorkbench {
     }
 
     pub fn open_workspace_code_tab(&mut self, rel_path: PathBuf, cx: &mut Context<Self>) {
+        if self.ide_active() {
+            self.ide_surface.show_changes = false;
+        }
         if self.pending_source_navigation.as_ref().is_some_and(|location| location.path != rel_path) {
             self.pending_source_navigation = None;
         }
         if self.open_code_tabs.contains_key(&rel_path) {
             self.right_surface = RightPaneSurface::CodeFile(rel_path);
-            if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
+            if !self.ide_active() && self.layout_mode == WorkspaceLayoutMode::ChatFocus {
                 self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
             }
             cx.notify();
@@ -9403,6 +9475,10 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.ide_active() {
+            self.open_workspace_code_tab(rel_path, cx);
+            return;
+        }
         let ws = self.effective_workspace_dir();
         let abs = if rel_path.is_absolute() {
             rel_path.clone()
@@ -9547,9 +9623,13 @@ impl KarWorkbench {
 impl Render for KarWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_frame_count = self.render_frame_count.wrapping_add(1);
-        if let Some(screen) = self.onboarding_view(window, cx) {
+        if !self.ide_active() && let Some(screen) = self.onboarding_view(window, cx) {
             self.hide_all_browser_webviews();
-            return screen;
+            let s = StudioPalette::get(cx);
+            return div().relative().size_full().child(screen)
+                .child(div().absolute().top(px(4.)).left(px(crate::ui_primitives::macos_traffic_pad(window)))
+                    .child(self.render_desktop_mode_switch(false, &s, cx)))
+                .into_any_element();
         }
         let overlay_open = self.settings_open
             || self.handoff_sheet_open
@@ -9574,6 +9654,10 @@ impl Render for KarWorkbench {
         if self.deferred_delete_chat.is_some() {
             window.request_animation_frame();
             self.poll_deferred_delete_chat(cx);
+        }
+
+        if self.ide_active() {
+            return self.render_ide_surface(&s, window, cx);
         }
 
         // Keep both working panes usable when an already-split window is resized.
@@ -10346,6 +10430,10 @@ impl Render for KarWorkbench {
                 )
             })
             .children(right_toggle)
+            .when(!self.sidebar_open && !video_fs, |root| {
+                root.child(div().absolute().left(px(crate::ui_primitives::macos_traffic_pad(window))).top(px(toggle_top)).occlude()
+                    .child(self.render_desktop_mode_switch(true, &s, cx)))
+            })
             .when(video_fs, |d| {
                 let fs_backing = self
                     .browser

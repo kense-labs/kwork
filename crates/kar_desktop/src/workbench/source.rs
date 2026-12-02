@@ -124,7 +124,7 @@ impl KarWorkbench {
         let RightPaneSurface::CodeFile(path) = &self.right_surface else {
             return None;
         };
-        (self.layout_mode != WorkspaceLayoutMode::ChatFocus && self.source_editor(path).is_some())
+        ((self.ide_active() || self.layout_mode != WorkspaceLayoutMode::ChatFocus) && self.source_editor(path).is_some())
             .then(|| path.clone())
     }
 
