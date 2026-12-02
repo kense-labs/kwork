@@ -20,6 +20,7 @@ pub mod hardware;
 pub mod forge_devices_voice;
 pub mod github_auth;
 mod ide_language;
+mod ide_files;
 mod ide_navigation;
 mod ide_refactor;
 mod ide_project;

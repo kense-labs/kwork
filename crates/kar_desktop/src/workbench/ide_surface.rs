@@ -7,6 +7,7 @@ use kui::primitives::pro_icons::{ProIcon, pro_icon};
 
 use super::{KarWorkbench, MainStageView, RightPaneSurface};
 use crate::{
+    ide_files::EntryKind,
     ide_navigation::NavigationMode,
     kar_bridge::KarCommand,
     prefs::DesktopMode,
@@ -31,6 +32,7 @@ pub(super) struct IdeSurface {
     pub(super) rename: super::refactor::SymbolRename,
     pub(super) problems: super::problems::Problems,
     pub(super) formatting: Option<Task<()>>,
+    pub(super) explorer: super::file_explorer::IdeFileExplorer,
 }
 
 impl KarWorkbench {
@@ -52,6 +54,7 @@ impl KarWorkbench {
         self.close_launch_profiles();
         self.ide_surface.rename.reset();
         self.ide_surface.formatting = None;
+        self.ide_surface.explorer.form = None;
         self.focus_handle.focus(window, cx);
         self.toast = None;
         self.hide_all_browser_webviews();
@@ -147,6 +150,7 @@ impl KarWorkbench {
             self.close_launch_profiles();
             self.ide_surface.rename.reset();
             self.ide_surface.formatting = None;
+            self.ide_surface.explorer.form = None;
             self.ide_surface.active_file = None;
             self.ide_surface.show_changes = false;
             self.sync_workspace_panels(window, cx);
@@ -179,7 +183,8 @@ impl KarWorkbench {
         .detach();
     }
 
-    fn refresh_ide_files(&self, _cx: &mut Context<Self>) {
+    pub(super) fn refresh_ide_files(&mut self, cx: &mut Context<Self>) {
+        self.refresh_ide_explorer(cx);
         let workspace = self.effective_workspace_dir();
         self.bridge.send(KarCommand::RefreshWorkspaceTree {
             workspace: workspace.clone(),
@@ -294,6 +299,7 @@ impl KarWorkbench {
         }
         match (key, shift) {
             ("k" | "p", false) => self.toggle_command_palette(window, cx),
+            ("n", false) => self.open_ide_create_entry(EntryKind::File, window, cx),
             ("f", true) => self.open_ide_search(window, cx),
             ("m", true) => self.open_ide_problems(cx),
             ("o", false) => self.pick_ide_folder(window, cx),
@@ -337,6 +343,9 @@ impl KarWorkbench {
             .to_string_lossy()
             .into_owned();
         let valid = workspace.is_dir();
+        if valid {
+            self.ensure_ide_explorer(&workspace, window, cx);
+        }
         let branch = self.git_snapshot.current_branch.clone();
         let editor_file = match &self.right_surface {
             RightPaneSurface::CodeFile(path) => Some(path.clone()),
@@ -583,63 +592,8 @@ impl KarWorkbench {
         } else if navigation_visible {
             Some(self.render_code_navigation(explorer_w, s, cx))
         } else {
-            nav_visible.then(|| {
-                let explorer_header = div()
-                    .h(px(36.))
-                    .flex_none()
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(FS_META))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(loc.pick("项目文件", "Project files")),
-                    )
-                    .child(
-                        icon_button_sm(
-                            "ide-refresh-tree",
-                            ProIcon::Refresh,
-                            loc.pick("刷新文件", "Refresh files"),
-                            s,
-                        )
-                        .on_press(cx, |this, _, cx| this.refresh_ide_files(cx)),
-                    );
-                let mut column = div()
-                    .w(px(explorer_w))
-                    .h_full()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .bg(s.stage)
-                    .border_r_1()
-                    .border_color(s.line_soft)
-                    .child(explorer_header);
-                if valid {
-                    column = column.child(
-                        div()
-                            .px(px(10.))
-                            .py(px(6.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .text_size(px(FS_META))
-                            .text_color(s.muted)
-                            .child(pro_icon(ProIcon::Folder, 12., s.muted))
-                            .child(div().truncate().child(project.clone())),
-                    );
-                    if let Some(tree) = self.workspace_tree_view.clone() {
-                        column =
-                            column.child(div().flex_1().min_h_0().overflow_hidden().child(tree));
-                    }
-                }
-                column.into_any_element()
-            })
+            nav_visible
+                .then(|| self.render_ide_explorer(&workspace, &project, valid, explorer_w, s, cx))
         };
 
         let mut tabs = div()
@@ -801,6 +755,7 @@ impl KarWorkbench {
 
         let palette = self.render_command_palette_modal(s, window, cx);
         let rename = self.render_symbol_rename(width, height, s, cx);
+        let create_entry = self.render_ide_create_entry(width, s, cx);
         let settings = self.render_settings_modal(s, window, cx);
         let toast = render_toast(self.toast.as_ref(), s, window, cx);
         div()
@@ -831,6 +786,7 @@ impl KarWorkbench {
             })
             .child(palette)
             .child(rename)
+            .child(create_entry)
             .child(settings)
             .child(self.branch_dialog.clone())
             .child(self.quick_edit_dialog.clone())

@@ -6801,6 +6801,7 @@ dependencies = [
  "async-channel",
  "axum",
  "base64 0.22.1",
+ "cap-std",
  "chrono",
  "cpal",
  "docs_engine",

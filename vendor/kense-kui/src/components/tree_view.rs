@@ -2,8 +2,8 @@
 use crate::primitives::{
     family::{Paint, Slide, disabled_motion},
     glyph::{Glyph, transformed},
-    pro_icons::{ProIcon, pro_icon},
     nav::*,
+    pro_icons::{ProIcon, pro_icon},
 };
 use gpui::{prelude::*, *};
 use std::collections::BTreeSet;
@@ -12,6 +12,7 @@ pub struct TreeNode {
     pub name: SharedString,
     pub children: Vec<TreeNode>,
     icon: ProIcon,
+    folder: bool,
 }
 impl TreeNode {
     pub fn new(
@@ -19,12 +20,17 @@ impl TreeNode {
         name: impl Into<SharedString>,
         children: Vec<Self>,
     ) -> Self {
-        let icon = if children.is_empty() { ProIcon::PageDoc } else { ProIcon::Folder };
+        let icon = if children.is_empty() {
+            ProIcon::PageDoc
+        } else {
+            ProIcon::Folder
+        };
         Self {
             id: id.into(),
             name: name.into(),
             children,
             icon,
+            folder: false,
         }
     }
 
@@ -32,9 +38,20 @@ impl TreeNode {
         self.icon = icon;
         self
     }
+
+    /// Display a directory before its children have been loaded.
+    pub fn folder(mut self) -> Self {
+        self.folder = true;
+        self.icon = ProIcon::Folder;
+        self
+    }
 }
 pub struct TreeSelected(pub SharedString);
 pub struct TreeActivated(pub SharedString);
+pub struct TreeExpansionChanged {
+    pub id: SharedString,
+    pub expanded: bool,
+}
 struct RowEntrance {
     alpha: Slide,
     offset: Slide,
@@ -64,6 +81,7 @@ struct Entry {
 }
 impl EventEmitter<TreeSelected> for TreeView {}
 impl EventEmitter<TreeActivated> for TreeView {}
+impl EventEmitter<TreeExpansionChanged> for TreeView {}
 impl TreeView {
     pub fn new(nodes: Vec<TreeNode>, cx: &App) -> Self {
         Self {
@@ -95,6 +113,25 @@ impl TreeView {
         self
     }
 
+    pub fn replace_nodes(&mut self, nodes: Vec<TreeNode>, cx: &mut Context<Self>) {
+        self.nodes = nodes;
+        cx.notify();
+    }
+
+    pub fn reveal(
+        &mut self,
+        id: SharedString,
+        ancestors: Vec<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.expanded.extend(ancestors);
+        self.select(id, cx);
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
     fn visible(&self) -> Vec<Entry> {
         fn walk(
             nodes: &[TreeNode],
@@ -109,7 +146,7 @@ impl TreeView {
                     name: node.name.clone(),
                     icon: node.icon,
                     depth,
-                    branch: !node.children.is_empty(),
+                    branch: node.folder || !node.children.is_empty(),
                     parent: parent.cloned(),
                 });
                 if expanded.contains(&node.id) {
@@ -121,11 +158,16 @@ impl TreeView {
         walk(&self.nodes, 0, None, &self.expanded, &mut out);
         out
     }
-    fn toggle(&mut self, id: &SharedString) {
-        if !self.expanded.remove(id) {
+    fn toggle(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        let expanded = !self.expanded.remove(id);
+        if expanded {
             self.expanded.insert(id.clone());
             self.opened = Some(id.clone());
         }
+        cx.emit(TreeExpansionChanged {
+            id: id.clone(),
+            expanded,
+        });
     }
     fn select(&mut self, id: SharedString, cx: &mut Context<Self>) {
         if self.selected.as_ref() != Some(&id) {
@@ -137,7 +179,7 @@ impl TreeView {
 
     fn activate(&mut self, id: SharedString, branch: bool, cx: &mut Context<Self>) {
         if branch {
-            self.toggle(&id);
+            self.toggle(&id, cx);
         }
         self.select(id.clone(), cx);
         cx.emit(TreeActivated(id));
@@ -159,16 +201,22 @@ impl TreeView {
             "down" => selected.map_or(0, |i| (i + 1).min(visible.len() - 1)),
             "home" => 0,
             "end" => visible.len() - 1,
-            "left" if self.expanded.remove(&it.id) => i,
+            "left" if self.expanded.contains(&it.id) => {
+                self.toggle(&it.id, cx);
+                i
+            }
             "left" => visible
                 .iter()
                 .position(|e| Some(&e.id) == it.parent.as_ref())
                 .unwrap_or(i),
             "right" if it.branch && !self.expanded.contains(&it.id) => {
-                self.toggle(&it.id);
+                self.toggle(&it.id, cx);
                 i
             }
-            "right" if it.branch => i + 1,
+            "right" if it.branch => visible
+                .get(i + 1)
+                .filter(|child| child.parent.as_ref() == Some(&it.id))
+                .map_or(i, |_| i + 1),
             "enter" | "space" => {
                 self.activate(it.id.clone(), it.branch, cx);
                 cx.stop_propagation();
@@ -195,7 +243,13 @@ impl Render for TreeView {
             .relative()
             .track_focus(&self.focus)
             .tab_stop(true)
-            .map(|d| if full_w { d.w_full() } else { d.w(fit(w, 390.)) })
+            .map(|d| {
+                if full_w {
+                    d.w_full()
+                } else {
+                    d.w(fit(w, 390.))
+                }
+            })
             .on_key_down(cx.listener(|s, e, _, cx| s.key(e, cx)));
         let visible = self.visible();
         let opened = visible

@@ -6,6 +6,7 @@
 
 mod aster_plan;
 mod build_tasks;
+mod file_explorer;
 mod debug;
 mod ide_surface;
 mod commands;
@@ -3743,10 +3744,10 @@ impl KarWorkbench {
         PALETTE_ITEMS
             .iter()
             .filter(|item|item.id!="side_question" || self.supports_side_question())
-            .filter(|item| !matches!(item.id, "ide_search" | "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format") || self.ide_active())
+            .filter(|item| !matches!(item.id, "ide_search" | "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" | "ide_new_file" | "ide_new_folder") || self.ide_active())
             .filter(|item| !self.ide_active() || matches!(item.id,
                 "pick_workspace" | "save_doc" | "files_dock" | "git_workbench" | "terminal_dock" | "ide_search" |
-                "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" |
+                "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" | "ide_new_file" | "ide_new_folder" |
                 "build_project" | "debug_start" | "launch_profiles" | "test_explorer" | "toggle_theme" | "open_settings" |
                 "cargo_check" | "cargo_build" | "cargo_test" | "cargo_targets" | "cargo_run" |
                 "cmake_targets" | "cmake_build" | "cmake_test" | "cmake_run" |
@@ -3820,6 +3821,8 @@ impl KarWorkbench {
             "ide_symbol_rename" => self.open_symbol_rename(window, cx),
             "ide_problems" => self.open_ide_problems(cx),
             "ide_format" => self.format_ide_source(window, cx),
+            "ide_new_file" => self.open_ide_create_entry(crate::ide_files::EntryKind::File, window, cx),
+            "ide_new_folder" => self.open_ide_create_entry(crate::ide_files::EntryKind::Directory, window, cx),
             "pick_attachment" => self.pick_attachments(window, cx),
             "open_file" => self.pick_documents(window, cx),
             "save_doc" => {
@@ -7765,6 +7768,13 @@ impl KarWorkbench {
         if self.any_dialog_open(cx) {
             return;
         }
+        if self.ide_surface.explorer.form.is_some() {
+            if ev.keystroke.key == "escape" {
+                self.close_ide_create_entry(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.ide_surface.rename.is_open() {
             if ev.keystroke.key == "escape" {
                 self.close_symbol_rename(window, cx);
@@ -10874,6 +10884,24 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: if cfg!(target_os = "macos") { "⌥⇧F" } else { "Alt+Shift+F" },
         icon: ProIcon::Code,
         keywords: "format document source indentation 格式化 代码 缩进",
+    },
+    PaletteItem {
+        id: "ide_new_file",
+        label: "新建项目文件",
+        label_en: "New project file",
+        section: "工作区",
+        shortcut: if cfg!(target_os = "macos") { "⌘N" } else { "Ctrl+N" },
+        icon: ProIcon::NewChat,
+        keywords: "create file source 新建 文件",
+    },
+    PaletteItem {
+        id: "ide_new_folder",
+        label: "新建项目文件夹",
+        label_en: "New project folder",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::FolderPlus,
+        keywords: "create folder directory 新建 目录 文件夹",
     },
     PaletteItem {
         id: "test_explorer",
