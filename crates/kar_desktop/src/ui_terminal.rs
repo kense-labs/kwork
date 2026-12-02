@@ -1443,7 +1443,7 @@ impl KarWorkbench {
     ) -> Uuid {
         let id = self.register_terminal_run(cwd.clone(), cmd.clone(), cx);
         self.bridge.send(match invocation {
-            Some((program, args)) => KarCommand::RunBuildCommand { id, cwd, command: cmd, program, args },
+            Some((program, args)) => KarCommand::RunBuildCommand { id, cwd, command: cmd, program, args, env: Default::default() },
             None => KarCommand::RunWorkspaceCommand { id, cwd, command: cmd },
         });
         id

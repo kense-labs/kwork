@@ -21,6 +21,7 @@ pub mod forge_devices_voice;
 pub mod github_auth;
 mod ide_language;
 mod ide_project;
+mod launch_profiles;
 mod ide_protocol;
 pub mod kar_bridge;
 mod kremote;

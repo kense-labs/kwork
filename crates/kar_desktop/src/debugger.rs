@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::{
     ide_protocol::{read_message, write_message},
     kar_bridge::{KarBridgeEvent, augmented_path_os},
+    launch_profiles::ResolvedLaunch,
 };
 
 type Breakpoints = BTreeMap<PathBuf, Vec<u32>>;
@@ -117,6 +118,8 @@ pub struct DebugTarget {
     pub(crate) program: PathBuf,
     pub(crate) adapter: DebugAdapter,
     pub(crate) cwd: Option<PathBuf>,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
 }
 
 impl DebugTarget {
@@ -125,7 +128,32 @@ impl DebugTarget {
             program,
             adapter,
             cwd: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn with_launch(mut self, launch: ResolvedLaunch) -> Self {
+        self.cwd = Some(launch.cwd);
+        self.args = launch.args;
+        self.env = launch.env;
+        self
+    }
+    fn adapter_arguments(&self) -> Result<Vec<String>> {
+        if self.adapter != DebugAdapter::NetCoreDbg || !cfg!(unix) {
+            return Ok(self.args.clone());
+        }
+        // NetCoreDbg builds a command line for the Unix CLR's dbgshim. It skips
+        // empty strings, surrounds most arguments with double quotes, and
+        // does not escape embedded quotes.
+        self.args.iter().enumerate().map(|(index, value)| {
+            ensure!(
+                !value.ends_with('\\') || !value.chars().any(|ch| ch.is_ascii_whitespace()),
+                "NetCoreDbg cannot launch argument {} because it contains whitespace and ends with a backslash. Change the argument to debug this profile.",
+                index + 1
+            );
+            Ok(if value.is_empty() { "\"\"".into() } else { value.replace('"', "\\\"") })
+        }).collect()
     }
 }
 
@@ -349,6 +377,7 @@ impl Connection {
             DebugAdapter::NetCoreDbg => "coreclr",
         };
         let cwd = target.cwd.as_deref().unwrap_or(workspace);
+        let args = target.adapter_arguments()?;
         self.request(
             "initialize",
             json!({
@@ -364,6 +393,7 @@ impl Connection {
                 "launch",
                 json!({
                     "program": target.program, "cwd": cwd, "stopOnEntry": false,
+                    "args": args, "env": target.env,
                     "disableASLR": false, "console": "internalConsole",
                 }),
             )
@@ -715,7 +745,17 @@ mod tests {
         let source = root.join("src/main.rs");
         std::fs::write(
             &source,
-            "fn main() {\n    let probe_value = std::hint::black_box(7i32);\n    let probe_result = probe_value.wrapping_add(1);\n    std::hint::black_box(probe_result);\n    println!(\"{probe_result}\");\n}\n",
+            concat!(
+                "fn main() {\n",
+                "    assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), [\"file name.txt\", \"\"]);\n",
+                "    assert_eq!(std::env::var(\"KWORK_LAUNCH_TEST\").unwrap(), \"debug=local\");\n",
+                "    assert_eq!(std::fs::read_to_string(\"marker.txt\").unwrap(), \"ok\");\n",
+                "    let probe_value = std::hint::black_box(7i32);\n",
+                "    let probe_result = probe_value.wrapping_add(1);\n",
+                "    std::hint::black_box(probe_result);\n",
+                "    println!(\"{probe_result}\");\n",
+                "}\n",
+            ),
         )?;
         let targets = crate::cargo_project::targets(&root).await?;
         ensure!(targets.len() == 1 && targets[0].source == source);
@@ -734,7 +774,7 @@ mod tests {
         let program = root
             .join("artifact/debug")
             .join(format!("debug_probe{}", std::env::consts::EXE_SUFFIX));
-        assert_debug_sequence(root, program, source, DebugAdapter::Lldb, 3).await
+        assert_debug_sequence(root, program, source, DebugAdapter::Lldb, 6).await
     }
 
     #[tokio::test]
@@ -747,14 +787,21 @@ mod tests {
             &source,
             concat!(
                 "import std;\n",
+                "import os;\n",
                 "fn main() {\n",
+                "    var token: u8[>..] = [];\n",
+                "    assert(env(\"KWORK_LAUNCH_TEST\", token) && token.len == 11);\n",
+                "    let input = args();\n",
+                "    assert(input.len == 3 && input[1].len == 13 && input[2].len == 0);\n",
+                "    var marker: u8[>..] = [];\n",
+                "    assert(read_file(\"marker.txt\", marker) && marker.len == 2);\n",
                 "    let probe_value = 7;\n",
                 "    let result = probe_value + 1;\n",
                 "    print(result);\n",
                 "}\n",
             ),
         )?;
-        assert_debug_sequence(root, source.clone(), source, DebugAdapter::Klang, 4).await
+        assert_debug_sequence(root, source.clone(), source, DebugAdapter::Klang, 11).await
     }
 
     #[tokio::test]
@@ -772,7 +819,19 @@ mod tests {
         )?;
         std::fs::write(
             &source,
-            "using System;\nclass Probe {\n    public static void Main() {\n        int probe_value = 7;\n        int result = probe_value + 1;\n        Console.WriteLine(result);\n    }\n}\n",
+            concat!(
+                "using System;\n",
+                "class Probe {\n",
+                "    public static void Main(string[] args) {\n",
+                "        if (args.Length != 2 || args[0] != \"file name.txt\" || args[1] != \"\") throw new Exception(\"arguments\");\n",
+                "        if (Environment.GetEnvironmentVariable(\"KWORK_LAUNCH_TEST\") != \"debug=local\") throw new Exception(\"environment\");\n",
+                "        if (System.IO.File.ReadAllText(\"marker.txt\") != \"ok\") throw new Exception(\"working directory\");\n",
+                "        int probe_value = 7;\n",
+                "        int result = probe_value + 1;\n",
+                "        Console.WriteLine(result);\n",
+                "    }\n",
+                "}\n",
+            ),
         )?;
         let model =
             dotnet_project::discover(&root, None, Some(&source), Configuration::Debug).await?;
@@ -792,7 +851,7 @@ mod tests {
             target.assembly.clone(),
             source,
             DebugAdapter::NetCoreDbg,
-            5,
+            8,
         )
         .await
     }
@@ -804,11 +863,20 @@ mod tests {
         adapter: DebugAdapter,
         line: u32,
     ) -> Result<()> {
+        let cwd = root.join("launch data");
+        std::fs::create_dir(&cwd)?;
+        std::fs::write(cwd.join("marker.txt"), "ok")?;
+        let options = crate::launch_profiles::LaunchOptions::from_fields(
+            r#""file name.txt" """#,
+            "launch data",
+            "KWORK_LAUNCH_TEST=debug=local",
+        )?
+        .resolve(&root, &root)?;
         let (events, receiver) = async_channel::unbounded();
         let debug = start(
             Uuid::new_v4(),
             root,
-            DebugTarget::new(program, adapter),
+            DebugTarget::new(program, adapter).with_launch(options),
             BTreeMap::from([(source.clone(), vec![line])]),
             events,
         );
@@ -824,9 +892,14 @@ mod tests {
                     }
                     DebugUpdate::Paused(paused) => {
                         ensure!(verified);
-                        ensure!(paused.frames.first().is_some_and(|frame| frame.path()
-                            == Some(&source)
-                            && frame.line == line));
+                        ensure!(
+                            paused.frames.first().is_some_and(|frame| frame.path()
+                                == Some(&source)
+                                && frame.line == line),
+                            "Expected breakpoint at line {line}, stopped by {} at {:?}",
+                            paused.reason,
+                            paused.frames.first()
+                        );
                         ensure!(
                             paused
                                 .scopes

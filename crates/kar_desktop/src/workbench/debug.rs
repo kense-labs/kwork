@@ -1,6 +1,7 @@
 //! Project launch targets and local debugging in the workbench drawer.
 
 mod dotnet;
+mod profiles;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,6 +31,7 @@ use crate::{
     },
     dotnet_project::{DotnetInventory, DotnetTarget},
     kar_bridge::KarCommand,
+    launch_profiles::{ResolvedLaunch, TargetId, relative_target},
     ui_motion::{Tactile, icon_button_sm, soft_button_sm},
     ui_primitives::{FS_META, FS_UI, StudioPalette, mono_font},
 };
@@ -47,6 +49,7 @@ enum LaunchTarget {
     Cargo(CargoTarget),
     Cmake(CmakeTarget),
     Dotnet(DotnetTarget),
+    K(PathBuf),
 }
 
 impl LaunchTarget {
@@ -54,6 +57,13 @@ impl LaunchTarget {
         match self {
             Self::Cargo(target) => target.label(),
             Self::Cmake(target) => target.name.clone(),
+            Self::K(entry) => format!(
+                "K · {}",
+                entry
+                    .file_name()
+                    .unwrap_or(entry.as_os_str())
+                    .to_string_lossy()
+            ),
             Self::Dotnet(target) => format!(
                 "{} · {}",
                 target
@@ -71,6 +81,7 @@ impl LaunchTarget {
             Self::Cargo(_) => ProjectSystem::Cargo,
             Self::Cmake(_) => ProjectSystem::Cmake,
             Self::Dotnet(_) => ProjectSystem::Dotnet,
+            Self::K(_) => ProjectSystem::K,
         }
     }
 
@@ -83,18 +94,50 @@ impl LaunchTarget {
             (Self::Dotnet(a), Self::Dotnet(b)) => {
                 a.project == b.project && a.framework == b.framework
             }
+            (Self::K(a), Self::K(b)) => a == b,
             _ => false,
+        }
+    }
+
+    fn identity(&self, root: &Path) -> TargetId {
+        match self {
+            Self::Cargo(target) => TargetId::Cargo {
+                package: relative_target(root, &target.package_dir),
+                name: target.name.clone(),
+                example: target.example,
+            },
+            Self::Cmake(target) => TargetId::Cmake {
+                name: target.name.clone(),
+            },
+            Self::Dotnet(target) => TargetId::Dotnet {
+                project: relative_target(root, &target.project),
+                framework: target.framework.clone(),
+            },
+            Self::K(entry) => TargetId::K {
+                entry: relative_target(root, entry),
+            },
+        }
+    }
+
+    fn default_cwd<'a>(&'a self, root: &'a Path) -> &'a Path {
+        match self {
+            Self::Dotnet(target) => &target.working_directory,
+            _ => root,
         }
     }
 }
 
 enum AfterBuild {
-    Debug {
-        cargo: Option<CargoTarget>,
-        program: Option<DebugTarget>,
-    },
-    Run(PathBuf),
+    Launch(PendingProgram),
     Test(PathBuf),
+}
+
+struct PendingProgram {
+    cargo: Option<CargoTarget>,
+    program: Option<PathBuf>,
+    adapter: DebugAdapter,
+    debug: bool,
+    launch: ResolvedLaunch,
 }
 
 enum Execution {
@@ -133,6 +176,8 @@ pub(super) struct DebugWorkbench {
     children: BTreeMap<i64, Vec<DebugVariable>>,
     output: String,
     message: Option<String>,
+    profile_editor: Option<profiles::ProfileEditor>,
+    profile_request: Option<ProjectKey>,
 }
 
 impl KarWorkbench {
@@ -170,6 +215,9 @@ impl KarWorkbench {
     }
 
     fn workspace_project_system(&self) -> Option<ProjectSystem> {
+        if self.prefers_klang_project() {
+            return Some(ProjectSystem::K);
+        }
         ProjectSystem::detect(
             &self.effective_workspace_dir(),
             self.active_source_path().as_deref(),
@@ -189,14 +237,11 @@ impl KarWorkbench {
     }
 
     pub(super) fn build_selected_workspace(&mut self, cx: &mut Context<Self>) {
-        if self.prefers_klang_project() {
-            self.start_k_task(super::klang::KTask::Build, cx);
-            return;
-        }
         match self.workspace_project_system() {
             Some(ProjectSystem::Cargo) => self.start_cargo_task(CargoTask::Build, cx),
             Some(ProjectSystem::Cmake) => self.build_cmake(false, cx),
             Some(ProjectSystem::Dotnet) => self.build_dotnet(false, cx),
+            Some(ProjectSystem::K) => self.start_k_task(super::klang::KTask::Build, cx),
             None => self.missing_build_manifest(cx),
         }
     }
@@ -207,8 +252,6 @@ impl KarWorkbench {
             if self.debugger.paused.is_some() {
                 self.send_debug_action(DebugAction::Continue, cx);
             }
-        } else if self.prefers_klang_project() {
-            self.debug_k_project(cx);
         } else if let Some(system) = self.workspace_project_system() {
             self.discover_targets(system, Some(Launch::Debug), cx);
         } else {
@@ -248,21 +291,39 @@ impl KarWorkbench {
         }
         self.open_debugger(cx);
         let key = (root.clone(), system);
+        if intent.is_some()
+            || self
+                .debugger
+                .profile_request
+                .as_ref()
+                .is_some_and(|request| request != &key)
+        {
+            self.debugger.profile_request = None;
+        }
         self.debugger.next = intent;
         self.debugger.inventory = Some(key.clone());
         self.debugger.targets.clear();
         self.debugger.message = None;
+        self.debugger.profile_editor = None;
+        if system == ProjectSystem::K {
+            if let Some(entry) = self.require_k_entry(&root, cx) {
+                self.targets_loaded(key, Ok(vec![LaunchTarget::K(entry)]), Some(0), cx);
+            }
+            return;
+        }
         if self.debugger.loading.insert(key) {
             self.bridge.send(match system {
+                ProjectSystem::K => unreachable!("K targets are resolved from their entry file"),
                 ProjectSystem::Cargo => KarCommand::LoadCargoTargets { workspace: root },
                 ProjectSystem::Cmake => KarCommand::ConfigureCmake { workspace: root },
                 ProjectSystem::Dotnet => {
                     let active_source = self.active_source_path().map(|path| root.join(path));
+                    let saved = self.saved_dotnet_settings(&root);
                     let settings = self
                         .debugger
                         .dotnet_settings
                         .entry(root.clone())
-                        .or_default();
+                        .or_insert(saved);
                     self.debugger.dotnet = None;
                     KarCommand::LoadDotnetProjects {
                         workspace: root,
@@ -340,6 +401,13 @@ impl KarWorkbench {
             .selected
             .get(&key)
             .and_then(|prior| targets.iter().find(|current| prior.matches(current)))
+            .or_else(|| {
+                let saved = self.prefs.launch_profiles.get(&key.0)?;
+                targets.iter().find(|target| {
+                    let identity = target.identity(&key.0);
+                    saved.startup_targets.get(&identity.toolchain()) == Some(&identity)
+                })
+            })
             .or_else(|| preferred.and_then(|index| targets.get(index)))
             .cloned();
         if let Some(target) = selected.clone() {
@@ -382,6 +450,11 @@ impl KarWorkbench {
             LaunchTarget::Cargo(target) => self.launch_cargo_target(target, intent, cx),
             LaunchTarget::Cmake(target) => self.start_cmake_task(Some(target), intent, cx),
             LaunchTarget::Dotnet(target) => self.launch_dotnet_target(target, intent, cx),
+            LaunchTarget::K(entry) => match intent {
+                Launch::Run => self.start_k_task(super::klang::KTask::Run, cx),
+                Launch::Debug => self.debug_k_project(entry, cx),
+                Launch::Build | Launch::Test => {}
+            },
         }
     }
 
@@ -392,17 +465,26 @@ impl KarWorkbench {
         {
             return;
         }
-        let (verb, after) = match intent {
-            Launch::Run => ("run", None),
-            Launch::Debug => (
-                "build",
-                Some(AfterBuild::Debug {
-                    cargo: Some(target.clone()),
-                    program: None,
-                }),
-            ),
-            Launch::Build | Launch::Test => return,
+        if !matches!(intent, Launch::Run | Launch::Debug) {
+            return;
+        }
+        let identity = LaunchTarget::Cargo(target.clone()).identity(&root);
+        let debug = matches!(intent, Launch::Debug);
+        let after = if debug || self.active_launch_options(&root, &identity).is_some() {
+            let Some(launch) = self.resolve_launch(&root, &identity, &root, cx) else {
+                return;
+            };
+            Some(AfterBuild::Launch(PendingProgram {
+                cargo: Some(target.clone()),
+                program: None,
+                adapter: DebugAdapter::Lldb,
+                launch,
+                debug,
+            }))
+        } else {
+            None
         };
+        let verb = if after.is_some() { "build" } else { "run" };
         let arguments = [verb, "--color", "never", "--message-format=json"]
             .into_iter()
             .map(OsString::from)
@@ -418,7 +500,8 @@ impl KarWorkbench {
         self.debugger.next = None;
         if let Some(after) = after {
             self.begin_launch_build(id, root, after, cx);
-        } else {
+        }
+        if !debug {
             self.show_build_terminal(cx);
         }
     }
@@ -442,12 +525,21 @@ impl KarWorkbench {
             |name| format!("CMake · Build {name}"),
         );
         let args = cmake_project::build_arguments(&build, name);
+        let debug = matches!(intent, Launch::Debug);
         let after = match (intent, target) {
-            (Launch::Run, Some(target)) => Some(AfterBuild::Run(target.program)),
-            (Launch::Debug, Some(target)) => Some(AfterBuild::Debug {
-                cargo: None,
-                program: Some(DebugTarget::new(target.program, DebugAdapter::Lldb)),
-            }),
+            (Launch::Run | Launch::Debug, Some(target)) => {
+                let identity = LaunchTarget::Cmake(target.clone()).identity(&root);
+                let Some(launch) = self.resolve_launch(&root, &identity, &root, cx) else {
+                    return;
+                };
+                Some(AfterBuild::Launch(PendingProgram {
+                    cargo: None,
+                    program: Some(target.program),
+                    adapter: DebugAdapter::Lldb,
+                    launch,
+                    debug,
+                }))
+            }
             (Launch::Test, None) => Some(AfterBuild::Test(build)),
             (Launch::Build, None) => None,
             _ => return,
@@ -455,13 +547,11 @@ impl KarWorkbench {
         let id =
             self.enqueue_build_task(BuildOutput::CompilerText, label, "cmake".into(), args, cx);
         self.debugger.next = None;
-        match after {
-            Some(after @ AfterBuild::Debug { .. }) => self.begin_launch_build(id, root, after, cx),
-            Some(after) => {
-                self.begin_launch_build(id, root, after, cx);
-                self.show_build_terminal(cx);
-            }
-            None => self.show_build_terminal(cx),
+        if let Some(after) = after {
+            self.begin_launch_build(id, root, after, cx);
+        }
+        if !debug {
+            self.show_build_terminal(cx);
         }
     }
 
@@ -474,9 +564,21 @@ impl KarWorkbench {
         id: Uuid,
         root: PathBuf,
         program: PathBuf,
+        launch: ResolvedLaunch,
         cx: &mut Context<Self>,
     ) {
-        self.begin_launch_build(id, root, AfterBuild::Run(program), cx);
+        self.begin_launch_build(
+            id,
+            root,
+            AfterBuild::Launch(PendingProgram {
+                cargo: None,
+                program: Some(program),
+                adapter: DebugAdapter::Lldb,
+                launch,
+                debug: false,
+            }),
+            cx,
+        );
     }
 
     fn begin_launch_build(
@@ -503,10 +605,11 @@ impl KarWorkbench {
         let Some(Execution::Building {
             id: building,
             after:
-                AfterBuild::Debug {
+                AfterBuild::Launch(PendingProgram {
                     cargo: Some(target),
                     program,
-                },
+                    ..
+                }),
             ..
         }) = self.debugger.execution.as_mut()
         else {
@@ -521,7 +624,7 @@ impl KarWorkbench {
                 .is_some_and(|kinds| kinds.iter().any(|item| item == kind))
             && let Some(path) = artifact["executable"].as_str()
         {
-            *program = Some(DebugTarget::new(path.into(), DebugAdapter::Lldb));
+            *program = Some(path.into());
         }
     }
 
@@ -554,22 +657,6 @@ impl KarWorkbench {
             }
         } else {
             match after {
-                AfterBuild::Run(program) => {
-                    let label = format!(
-                        "Run {}",
-                        program
-                            .file_name()
-                            .unwrap_or(program.as_os_str())
-                            .to_string_lossy()
-                    );
-                    self.enqueue_terminal_command(
-                        workspace,
-                        label,
-                        Some((program, Vec::new())),
-                        cx,
-                    );
-                    self.reveal_build_task = true;
-                }
                 AfterBuild::Test(build) => {
                     let args = vec![
                         "--test-dir".into(),
@@ -585,45 +672,69 @@ impl KarWorkbench {
                     );
                     self.reveal_build_task = true;
                 }
-                AfterBuild::Debug {
+                AfterBuild::Launch(PendingProgram {
                     program: Some(program),
+                    adapter,
+                    debug,
+                    launch,
                     ..
-                } => {
-                    self.start_debug_adapter(id, workspace, program);
+                }) => {
+                    if debug {
+                        self.start_debug_adapter(
+                            id,
+                            workspace,
+                            DebugTarget::new(program, adapter).with_launch(launch),
+                        );
+                    } else {
+                        let label = format!(
+                            "{} {}",
+                            loc.pick("运行", "Run"),
+                            program
+                                .file_name()
+                                .unwrap_or(program.as_os_str())
+                                .to_string_lossy()
+                        );
+                        let (executable, args) = if adapter == DebugAdapter::NetCoreDbg {
+                            (PathBuf::from("dotnet"), vec![program.into_os_string()])
+                        } else {
+                            (program, Vec::new())
+                        };
+                        self.enqueue_profile_program(
+                            workspace, executable, label, args, launch, cx,
+                        );
+                    }
                 }
-                AfterBuild::Debug { program: None, .. } => {
-                    self.debugger.message = Some(
-                        loc.pick(
-                            "构建未返回可调试的可执行文件。",
-                            "The build did not return a debuggable executable.",
-                        )
-                        .into(),
+                AfterBuild::Launch(_) => {
+                    let text = loc.pick(
+                        "构建未返回可运行的可执行文件。",
+                        "The build did not return an executable.",
                     );
+                    self.debugger.message = Some(text.into());
+                    self.notify_warning(text, cx);
                 }
             }
         }
         cx.notify();
     }
 
-    fn debug_k_project(&mut self, cx: &mut Context<Self>) {
+    fn debug_k_project(&mut self, program: PathBuf, cx: &mut Context<Self>) {
         let root = self.effective_workspace_dir();
         if !self.can_start_build_task(&root, None, cx) {
             return;
         }
-        let Some(program) = self.require_k_entry(&root, cx) else {
+        let identity = LaunchTarget::K(program.clone()).identity(&root);
+        let Some(launch) = self.resolve_launch(&root, &identity, &root, cx) else {
             return;
         };
         self.debugger.output.clear();
         self.debugger.message = None;
         self.debugger.paused = None;
         self.debugger.verified.clear();
-        self.debugger.inventory = None;
-        self.debugger.targets.clear();
         self.debugger.next = None;
         self.start_debug_adapter(
             Uuid::new_v4(),
             root,
-            DebugTarget::new(program, DebugAdapter::Klang),
+            DebugTarget::new(program, DebugAdapter::Klang).with_launch(launch),
         );
         self.open_debugger(cx);
     }
@@ -917,9 +1028,13 @@ impl KarWorkbench {
 
     pub(super) fn show_terminal_instead_of_debugger(&mut self) {
         self.debugger.visible = false;
+        self.close_launch_profiles();
     }
 
     pub(crate) fn render_debugger(&self, s: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(editor) = self.render_launch_profile_editor(s, cx) {
+            return editor;
+        }
         let loc = self.ui_locale;
         let workspace = self.effective_workspace_dir();
         let idle = self.debugger.execution.is_none();
@@ -1009,6 +1124,23 @@ impl KarWorkbench {
                     selected.clone(),
                     cx,
                 ))
+                .child(
+                    icon_button_sm(
+                        "configure-run-target",
+                        ProIcon::Sliders,
+                        loc.pick("启动配置", "Launch profiles"),
+                        s,
+                    )
+                    .disabled(selected.is_none())
+                    .on_press(cx, {
+                        let selected = selected.clone();
+                        move |this, window, cx| {
+                            if let Some(target) = selected.clone() {
+                                this.edit_launch_profiles(target, window, cx);
+                            }
+                        }
+                    }),
+                )
                 .child(
                     icon_button_sm(
                         "reload-project-targets",
@@ -1135,13 +1267,16 @@ impl KarWorkbench {
                         .lit(selected)
                         .aria(target.label())
                         .child(div().min_w_0().truncate().child(target.label()))
-                        .on_press(cx, move |this, _, cx| {
+                        .on_press(cx, move |this, window, cx| {
                             if root == this.effective_workspace_dir() {
+                                this.remember_launch_target(&root, target.identity(&root));
                                 this.debugger
                                     .selected
                                     .insert((root.clone(), target.system()), target.clone());
                                 if let Some(intent) = this.debugger.next.take() {
                                     this.launch_target(target.clone(), intent, cx);
+                                } else {
+                                    this.open_requested_launch_profile(window, cx);
                                 }
                                 cx.notify();
                             }

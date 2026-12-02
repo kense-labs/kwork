@@ -13,7 +13,8 @@ use tokio::{process::Command, time};
 
 use crate::kar_bridge::augmented_path_os;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Configuration {
     #[default]
     Debug,

@@ -331,7 +331,14 @@ pub enum KarCommand {
         workspace: PathBuf,
         job: crate::test_explorer::Job,
     },
-    RunBuildCommand { id: Uuid, cwd: PathBuf, command: String, program: PathBuf, args: Vec<std::ffi::OsString> },
+    RunBuildCommand {
+        id: Uuid,
+        cwd: PathBuf,
+        command: String,
+        program: PathBuf,
+        args: Vec<std::ffi::OsString>,
+        env: std::collections::BTreeMap<String, String>,
+    },
     LoadCargoTargets { workspace: PathBuf },
     ConfigureCmake { workspace: PathBuf },
     LoadDotnetProjects {
@@ -5575,9 +5582,9 @@ async fn worker_loop(
                 });
             }
             command @ (KarCommand::RunWorkspaceCommand { .. } | KarCommand::RunBuildCommand { .. }) => {
-                let (id, cwd, command, invocation) = match command {
-                    KarCommand::RunWorkspaceCommand { id, cwd, command } => (id, cwd, command, None),
-                    KarCommand::RunBuildCommand { id, cwd, command, program, args } => (id, cwd, command, Some((program, args))),
+                let (id, cwd, command, invocation, env) = match command {
+                    KarCommand::RunWorkspaceCommand { id, cwd, command } => (id, cwd, command, None, Default::default()),
+                    KarCommand::RunBuildCommand { id, cwd, command, program, args, env } => (id, cwd, command, Some((program, args)), env),
                     _ => unreachable!(),
                 };
                 let evt_tx = state.evt_tx.clone();
@@ -5612,6 +5619,7 @@ async fn worker_loop(
                         .env("PATH", augmented_path_os())
                         .env("GIT_TERMINAL_PROMPT", "0")
                         .env("TERM", "dumb")
+                        .envs(env)
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::piped())
                         .kill_on_drop(true);

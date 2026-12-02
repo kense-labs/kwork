@@ -368,12 +368,9 @@ impl KarWorkbench {
                 client,
             } => {
                 if language == Language::K
-                    && let Some(entry) = self
-                        .k_entries
-                        .get(&workspace)
-                        .filter(|entry| entry.is_file())
+                    && let Some(entry) = self.configured_k_entry(&workspace)
                 {
-                    client.configure_k_entry(entry.clone());
+                    client.configure_k_entry(entry);
                 }
                 self.language_servers
                     .insert((workspace.clone(), language), LanguageState::Ready(client));

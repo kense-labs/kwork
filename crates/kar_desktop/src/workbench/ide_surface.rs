@@ -43,6 +43,7 @@ impl KarWorkbench {
         }
         self.close_all_overlays(cx);
         self.close_command_palette(window, cx);
+        self.close_launch_profiles();
         self.focus_handle.focus(window, cx);
         self.toast = None;
         self.hide_all_browser_webviews();
@@ -130,6 +131,7 @@ impl KarWorkbench {
         }
         if self.prefs.ide_workspace.as_ref() != Some(&directory) {
             self.prefs.ide_workspace = Some(directory);
+            self.close_launch_profiles();
             self.ide_surface.active_file = None;
             self.ide_surface.show_changes = false;
             self.sync_workspace_panels(window, cx);
@@ -382,6 +384,33 @@ impl KarWorkbench {
                     this.toggle_command_palette(window, cx)
                 }),
             )
+            .child({
+                let label = loc.pick("启动配置", "Launch profiles");
+                if let Some(name) = self.selected_launch_profile_name().filter(|_| !compact) {
+                    Tactile::ghost("ide-launch-profiles", s)
+                        .h(px(27.))
+                        .px(px(8.))
+                        .gap(px(5.))
+                        .max_w(px(154.))
+                        .aria(format!("{label} · {name}"))
+                        .tip(label)
+                        .child(pro_icon(ProIcon::Sliders, 13., s.muted))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(FS_META))
+                                .child(name.to_owned()),
+                        )
+                        .on_press(cx, |this, window, cx| this.open_launch_profiles(window, cx))
+                        .into_any_element()
+                } else {
+                    icon_button_sm("ide-launch-profiles", ProIcon::Sliders, label, s)
+                        .disabled(!valid)
+                        .on_press(cx, |this, window, cx| this.open_launch_profiles(window, cx))
+                        .into_any_element()
+                }
+            })
             .child(
                 icon_button_sm(
                     "ide-build",

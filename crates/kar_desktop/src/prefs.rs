@@ -459,6 +459,7 @@ pub struct DesktopPreferences {
     pub thread_details_open: bool,
     pub tree_show_hidden: bool,
     pub(crate) windows_build_profiles: BTreeMap<PathBuf, crate::remote_windows::WindowsBuildProfile>,
+    pub(crate) launch_profiles: BTreeMap<PathBuf, crate::launch_profiles::WorkspaceLaunchProfiles>,
     pub bottom_terminal_open: bool,
     #[serde(default = "default_terminal_h")]
     pub bottom_terminal_h: f32,
@@ -585,6 +586,7 @@ impl Default for DesktopPreferences {
             thread_details_open: true,
             tree_show_hidden: false,
             windows_build_profiles: BTreeMap::new(),
+            launch_profiles: BTreeMap::new(),
             bottom_terminal_open: false,
             bottom_terminal_h: default_terminal_h(),
             active_project_filter: None,
@@ -742,13 +744,11 @@ impl DesktopPreferences {
 
     pub fn save(&self, store_dir: &Path) {
         let _ = std::fs::create_dir_all(store_dir);
-        if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let tmp = store_dir.join(format!(".desktop_preferences-{}.tmp", Uuid::new_v4()));
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, Self::file_path(store_dir));
-            } else {
-                let _ = std::fs::remove_file(tmp);
-            }
+        if let Ok(json) = serde_json::to_vec_pretty(self)
+            && let Ok(mut temporary) = tempfile::NamedTempFile::new_in(store_dir)
+            && std::io::Write::write_all(&mut temporary, &json).is_ok()
+        {
+            let _ = temporary.persist(Self::file_path(store_dir));
         }
         self.save_keybindings_json(store_dir);
     }

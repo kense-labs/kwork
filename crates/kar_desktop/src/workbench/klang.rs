@@ -9,10 +9,14 @@ use std::{
 use gpui::Context;
 use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
 
-use super::{KarWorkbench, build_tasks::BuildOutput};
+use super::{
+    KarWorkbench,
+    build_tasks::{BuildOutput, BuildTaskDiagnostics},
+};
 use crate::{
     ide_language::Language,
     ide_project::{default_k_entry, workspace_cache},
+    launch_profiles::{TargetId, Toolchain, relative_target},
 };
 
 pub(super) fn register_grammar() {
@@ -71,11 +75,17 @@ impl KarWorkbench {
             .filter(|path| Language::for_path(path) == Some(Language::K))
     }
 
-    fn k_entry(&self, workspace: &Path) -> Option<PathBuf> {
-        self.k_entries
-            .get(workspace)
-            .filter(|path| path.is_file())
-            .cloned()
+    pub(super) fn configured_k_entry(&self, workspace: &Path) -> Option<PathBuf> {
+        let profiles = self.prefs.launch_profiles.get(workspace)?;
+        let TargetId::K { entry } = profiles.startup_targets.get(&Toolchain::K)? else {
+            return None;
+        };
+        let path = workspace.join(entry);
+        path.is_file().then_some(path)
+    }
+
+    pub(super) fn k_entry(&self, workspace: &Path) -> Option<PathBuf> {
+        self.configured_k_entry(workspace)
             .or_else(|| default_k_entry(workspace))
             .or_else(|| {
                 self.active_k_source()
@@ -98,7 +108,13 @@ impl KarWorkbench {
             return;
         };
         let entry = root.join(&path);
-        self.k_entries.insert(root.clone(), entry.clone());
+        self.remember_launch_target(
+            &root,
+            TargetId::K {
+                entry: path.clone(),
+            },
+        );
+        self.close_launch_profiles();
         self.configure_k_language_entry(&root, entry);
         let name = path.display();
         self.notify_toast(
@@ -134,47 +150,74 @@ impl KarWorkbench {
         if !self.can_start_build_task(&root, None, cx) {
             return;
         }
-        if matches!(task, KTask::RunNative) && self.launch_in_progress() {
+        if matches!(task, KTask::Run | KTask::RunNative) && self.launch_in_progress() {
             return;
         }
         let command = task.command();
-        let mut after_build = None;
         let mut args = vec![OsString::from(command)];
-        let label = if matches!(task, KTask::Test) {
+        if matches!(task, KTask::Test) {
             args.push(".".into());
-            "k test .".to_owned()
-        } else {
-            let Some(entry) = self.require_k_entry(&root, cx) else {
+            self.enqueue_build_task(
+                BuildOutput::CompilerText,
+                "k test .".into(),
+                "k".into(),
+                args,
+                cx,
+            );
+            self.show_build_terminal(cx);
+            return;
+        }
+        let Some(entry) = self.require_k_entry(&root, cx) else {
+            return;
+        };
+        let relative = entry.strip_prefix(&root).unwrap_or(&entry);
+        let label = format!("k {command} {}", relative.display());
+        args.extend([
+            entry.as_os_str().to_owned(),
+            "--color".into(),
+            "never".into(),
+        ]);
+        let target = TargetId::K {
+            entry: relative_target(&root, &entry),
+        };
+        if matches!(task, KTask::Run) && self.active_launch_options(&root, &target).is_some() {
+            let Some(launch) = self.resolve_launch(&root, &target, &root, cx) else {
                 return;
             };
-            let relative = entry.strip_prefix(&root).unwrap_or(&entry);
-            args.extend([
-                entry.as_os_str().to_owned(),
-                "--color".into(),
-                "never".into(),
-            ]);
-            if matches!(task, KTask::Build | KTask::RunNative) {
-                let output = workspace_cache(&entry, "klang");
-                if let Err(error) = std::fs::create_dir_all(&output) {
-                    self.notify_warning(format!("{}: {error}", output.display()), cx);
-                    return;
-                }
-                let mut filename = entry
-                    .file_stem()
-                    .unwrap_or_else(|| "program".as_ref())
-                    .to_owned();
-                filename.push(std::env::consts::EXE_SUFFIX);
-                let program = output.join(filename);
-                if matches!(task, KTask::RunNative) {
-                    after_build = Some(program.clone());
-                }
-                args.extend(["-o".into(), program.into_os_string()]);
+            if !launch.args.is_empty() {
+                args.push("--".into());
             }
-            format!("k {command} {}", relative.display())
-        };
+            let id = self.enqueue_profile_program(root, "k".into(), label, args, launch, cx);
+            self.build_task_diagnostics
+                .insert(id, BuildTaskDiagnostics::new(BuildOutput::CompilerText));
+            self.show_build_terminal(cx);
+            return;
+        }
+
+        let mut follow_up = None;
+        if matches!(task, KTask::Build | KTask::RunNative) {
+            let output = workspace_cache(&entry, "klang");
+            if let Err(error) = std::fs::create_dir_all(&output) {
+                self.notify_warning(format!("{}: {error}", output.display()), cx);
+                return;
+            }
+            let mut filename = entry
+                .file_stem()
+                .unwrap_or_else(|| "program".as_ref())
+                .to_owned();
+            filename.push(std::env::consts::EXE_SUFFIX);
+            let program = output.join(filename);
+            args.extend(["-o".into(), program.as_os_str().to_owned()]);
+            if matches!(task, KTask::RunNative) {
+                let Some(launch) = self.resolve_launch(&root, &target, &root, cx) else {
+                    return;
+                };
+                follow_up = Some((program, launch));
+            }
+        }
         let id = self.enqueue_build_task(BuildOutput::CompilerText, label, "k".into(), args, cx);
-        if let Some(program) = after_build {
-            self.run_after_build(id, root, program, cx);
+        if let Some((program, launch)) = follow_up {
+            self.run_after_build(id, root, program, launch, cx);
         }
         self.show_build_terminal(cx);
     }

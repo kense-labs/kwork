@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 
 use gpui::{prelude::*, *};
 
-use super::{AfterBuild, Launch, LaunchTarget};
+use super::{AfterBuild, Launch, LaunchTarget, PendingProgram};
 use crate::{
-    debugger::{DebugAdapter, DebugTarget},
+    debugger::DebugAdapter,
     dotnet_project::{self, Configuration, DotnetInventory, DotnetTarget},
+    launch_profiles::relative_target,
     ui_motion::{Tactile, soft_button_sm},
     ui_primitives::StudioPalette,
     workbench::{
@@ -16,7 +17,7 @@ use crate::{
     },
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct DotnetSettings {
     pub(super) scope: Option<PathBuf>,
     pub(super) configuration: Configuration,
@@ -27,12 +28,29 @@ impl KarWorkbench {
         &self,
         workspace: &Path,
     ) -> crate::test_explorer::DiscoverySettings {
-        let settings = self.debugger.dotnet_settings.get(workspace);
+        let settings = self
+            .debugger
+            .dotnet_settings
+            .get(workspace)
+            .cloned()
+            .unwrap_or_else(|| self.saved_dotnet_settings(workspace));
         crate::test_explorer::DiscoverySettings {
-            dotnet_scope: settings.and_then(|settings| settings.scope.clone()),
-            configuration: settings
-                .map_or_else(Configuration::default, |settings| settings.configuration),
+            dotnet_scope: settings.scope,
+            configuration: settings.configuration,
         }
+    }
+
+    pub(super) fn saved_dotnet_settings(&self, workspace: &Path) -> DotnetSettings {
+        self.prefs
+            .launch_profiles
+            .get(workspace)
+            .map_or_else(DotnetSettings::default, |saved| DotnetSettings {
+                configuration: saved.dotnet_configuration,
+                scope: saved
+                    .dotnet_scope
+                    .as_ref()
+                    .map(|scope| workspace.join(scope)),
+            })
     }
 
     pub(in crate::workbench) fn open_dotnet_projects(&mut self, cx: &mut Context<Self>) {
@@ -160,48 +178,54 @@ impl KarWorkbench {
             target.framework,
             target.configuration.name()
         );
+        let identity = LaunchTarget::Dotnet(target.clone()).identity(&root);
+        let debug = matches!(intent, Launch::Debug);
+        if !matches!(intent, Launch::Run | Launch::Debug) {
+            return;
+        }
         self.debugger.next = None;
-        match intent {
-            Launch::Run => {
-                let args = dotnet_project::run_arguments(&target);
-                self.enqueue_build_task(
-                    BuildOutput::Dotnet,
-                    format!("dotnet run {description}"),
-                    "dotnet".into(),
-                    args,
-                    cx,
-                );
-                self.show_build_terminal(cx);
-            }
-            Launch::Debug => {
-                let args = dotnet_project::build_arguments(
-                    &target.project,
-                    target.configuration,
-                    Some(&target.framework),
-                );
-                let id = self.enqueue_build_task(
-                    BuildOutput::Dotnet,
-                    format!("dotnet build {description}"),
-                    "dotnet".into(),
-                    args,
-                    cx,
-                );
-                let resolved = DebugTarget {
-                    program: target.assembly,
-                    adapter: DebugAdapter::NetCoreDbg,
-                    cwd: Some(target.working_directory),
-                };
-                self.begin_launch_build(
-                    id,
-                    root,
-                    AfterBuild::Debug {
-                        cargo: None,
-                        program: Some(resolved),
-                    },
-                    cx,
-                );
-            }
-            _ => {}
+        if !debug && self.active_launch_options(&root, &identity).is_none() {
+            let args = dotnet_project::run_arguments(&target);
+            self.enqueue_build_task(
+                BuildOutput::Dotnet,
+                format!("dotnet run {description}"),
+                "dotnet".into(),
+                args,
+                cx,
+            );
+            self.show_build_terminal(cx);
+            return;
+        }
+        let Some(launch) = self.resolve_launch(&root, &identity, &target.working_directory, cx)
+        else {
+            return;
+        };
+        let args = dotnet_project::build_arguments(
+            &target.project,
+            target.configuration,
+            Some(&target.framework),
+        );
+        let id = self.enqueue_build_task(
+            BuildOutput::Dotnet,
+            format!("dotnet build {description}"),
+            "dotnet".into(),
+            args,
+            cx,
+        );
+        self.begin_launch_build(
+            id,
+            root,
+            AfterBuild::Launch(PendingProgram {
+                cargo: None,
+                program: Some(target.assembly),
+                adapter: DebugAdapter::NetCoreDbg,
+                launch,
+                debug,
+            }),
+            cx,
+        );
+        if !debug {
+            self.show_build_terminal(cx);
         }
     }
 
@@ -232,6 +256,12 @@ impl KarWorkbench {
                             .entry(root.clone())
                             .or_default()
                             .configuration = choice;
+                        this.prefs
+                            .launch_profiles
+                            .entry(root.clone())
+                            .or_default()
+                            .dotnet_configuration = choice;
+                        this.save_prefs();
                         let next = this.debugger.next;
                         this.discover_targets(ProjectSystem::Dotnet, next, cx);
                     }
@@ -266,6 +296,12 @@ impl KarWorkbench {
                                 .entry(root.clone())
                                 .or_default()
                                 .scope = Some(scope.clone());
+                            this.prefs
+                                .launch_profiles
+                                .entry(root.clone())
+                                .or_default()
+                                .dotnet_scope = Some(relative_target(&root, &scope));
+                            this.save_prefs();
                             let next = this.debugger.next;
                             this.discover_targets(ProjectSystem::Dotnet, next, cx);
                         }

@@ -96,6 +96,7 @@ pub(super) enum ProjectSystem {
     Cargo,
     Cmake,
     Dotnet,
+    K,
 }
 
 impl ProjectSystem {
@@ -103,7 +104,7 @@ impl ProjectSystem {
         match self {
             Self::Cargo => Some("Cargo.toml"),
             Self::Cmake => Some("CMakeLists.txt"),
-            Self::Dotnet => None,
+            Self::Dotnet | Self::K => None,
         }
     }
 

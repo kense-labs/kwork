@@ -881,7 +881,6 @@ pub struct KarWorkbench {
     other_code_workspaces: BTreeMap<PathBuf, source::WorkspaceCodeTabs>,
     pending_source_navigation: Option<SourceLocation>,
     language_servers: BTreeMap<(PathBuf, crate::ide_language::Language), language::LanguageState>,
-    k_entries: BTreeMap<PathBuf, PathBuf>,
     pub(crate) code_block_cache: BTreeMap<String, Entity<CodeBlock>>,
     pub(crate) patch_review_cache: RefCell<BTreeMap<String, Entity<PatchReview>>>,
     pub(crate) tool_json_viewers: RefCell<BTreeMap<String, Entity<JsonViewer>>>,
@@ -2077,7 +2076,6 @@ impl KarWorkbench {
             other_code_workspaces: BTreeMap::new(),
             pending_source_navigation: None,
             language_servers: BTreeMap::new(),
-            k_entries: BTreeMap::new(),
             code_block_cache: BTreeMap::new(),
             patch_review_cache: RefCell::default(),
             tool_json_viewers: RefCell::default(),
@@ -3737,7 +3735,7 @@ impl KarWorkbench {
             .filter(|item|item.id!="side_question" || self.supports_side_question())
             .filter(|item| !self.ide_active() || matches!(item.id,
                 "pick_workspace" | "save_doc" | "files_dock" | "git_workbench" | "terminal_dock" |
-                "build_project" | "debug_start" | "test_explorer" | "toggle_theme" | "open_settings" |
+                "build_project" | "debug_start" | "launch_profiles" | "test_explorer" | "toggle_theme" | "open_settings" |
                 "cargo_check" | "cargo_build" | "cargo_test" | "cargo_targets" | "cargo_run" |
                 "cmake_targets" | "cmake_build" | "cmake_test" | "cmake_run" |
                 "dotnet_projects" | "dotnet_build" | "dotnet_test" | "dotnet_run" |
@@ -3848,6 +3846,7 @@ impl KarWorkbench {
             "csharp_language" => self.toggle_language(crate::ide_language::Language::Csharp, cx),
             "cmake_run" => self.run_cmake_target(cx),
             "debug_start" => self.debug_or_continue(cx),
+            "launch_profiles" => self.open_launch_profiles(window, cx),
             "rust_language" => self.toggle_language(crate::ide_language::Language::Rust, cx),
             "cpp_language" => self.toggle_language(crate::ide_language::Language::Cpp, cx),
             "k_language" => self.toggle_language(crate::ide_language::Language::K, cx),
@@ -4903,12 +4902,15 @@ impl KarWorkbench {
             KarBridgeEvent::Language(event) => self.on_language(event, cx),
             KarBridgeEvent::DotnetProjectsLoaded { workspace, result } => {
                 self.dotnet_projects_loaded(workspace, result, cx);
+                self.open_requested_launch_profile(window, cx);
             }
             KarBridgeEvent::CmakeConfigured { workspace, result } => {
                 self.cmake_configured(workspace, result, cx);
+                self.open_requested_launch_profile(window, cx);
             }
             KarBridgeEvent::CargoTargetsLoaded { workspace, result } => {
                 self.cargo_targets_loaded(workspace, result, cx);
+                self.open_requested_launch_profile(window, cx);
             }
             KarBridgeEvent::DebuggerConnected { id, control } => self.debugger_connected(id, control),
             KarBridgeEvent::Debugger { id, update } => self.debugger_update(id, update, window, cx),
@@ -10789,6 +10791,15 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: "F6",
         icon: ProIcon::Bolt,
         keywords: "build cargo cmake 构建 编译",
+    },
+    PaletteItem {
+        id: "launch_profiles",
+        label: "启动配置",
+        label_en: "Launch profiles",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Sliders,
+        keywords: "launch run debug arguments environment variables working directory 启动 运行 调试 参数 环境变量",
     },
     PaletteItem {
         id: "debug_start",
