@@ -67,6 +67,7 @@ pdf_engine.workspace = true
 pdf_ui.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 ring.workspace = true
+roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shell-words = "1.1"
@@ -79,6 +80,7 @@ slides_ui.workspace = true
 tar = { version = "0.4", default-features = false }
 tempfile.workspace = true
 tokio.workspace = true
+toml.workspace = true
 zip.workspace = true
 tower = { version = "0.5", features = ["util"] }
 unicode-bidi = "0.3"
@@ -88,6 +90,9 @@ ureq.workspace = true
 url = "2"
 uuid = { workspace = true, features = ["v5"] }
 vt100 = "0.16"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-pre-macos = { version = "0.3.11", features = ["test-support"] }

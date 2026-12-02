@@ -13,7 +13,7 @@ use tokio::{process::Command, time};
 
 use crate::kar_bridge::augmented_path_os;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Configuration {
     #[default]
     Debug,
@@ -203,6 +203,24 @@ async fn solution_projects(workspace: &Path, solution: &Path) -> Result<Vec<Path
             is_project(&path).then(|| base.join(path))
         })
         .collect::<Vec<_>>();
+    projects.sort_unstable();
+    projects.dedup();
+    Ok(projects)
+}
+
+pub(crate) async fn test_projects(workspace: &Path, selected: Option<&Path>) -> Result<Vec<PathBuf>> {
+    let scopes = match selected.filter(|path| path.is_file()) {
+        Some(scope) => vec![scope.to_owned()],
+        None => find_scopes(workspace)?,
+    };
+    let mut projects = Vec::new();
+    for scope in scopes {
+        if is_solution(&scope) {
+            projects.extend(solution_projects(workspace, &scope).await?);
+        } else if is_project(&scope) {
+            projects.push(scope);
+        }
+    }
     projects.sort_unstable();
     projects.dedup();
     Ok(projects)

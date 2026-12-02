@@ -23,6 +23,18 @@ pub(super) struct DotnetSettings {
 }
 
 impl KarWorkbench {
+    pub(in crate::workbench) fn test_discovery_settings(
+        &self,
+        workspace: &Path,
+    ) -> crate::test_explorer::DiscoverySettings {
+        let settings = self.debugger.dotnet_settings.get(workspace);
+        crate::test_explorer::DiscoverySettings {
+            dotnet_scope: settings.and_then(|settings| settings.scope.clone()),
+            configuration: settings
+                .map_or_else(Configuration::default, |settings| settings.configuration),
+        }
+    }
+
     pub(in crate::workbench) fn open_dotnet_projects(&mut self, cx: &mut Context<Self>) {
         self.discover_targets(ProjectSystem::Dotnet, None, cx);
     }

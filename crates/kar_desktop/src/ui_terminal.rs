@@ -1497,7 +1497,9 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.windows_build_visible() {
+        if self.test_explorer_visible() {
+            self.render_test_explorer(s, cx)
+        } else if self.windows_build_visible() {
             self.render_windows_build(s, cx)
         } else if self.debugger_visible() {
             self.render_debugger(s, cx)

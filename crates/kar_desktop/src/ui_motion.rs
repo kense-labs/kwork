@@ -302,6 +302,11 @@ impl Tactile {
         )));
         self
     }
+
+    pub fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
 }
 
 impl Styled for Tactile {

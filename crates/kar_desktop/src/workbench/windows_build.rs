@@ -59,6 +59,7 @@ fn default_project(workspace: &Path) -> Option<PathBuf> {
 
 impl KarWorkbench {
     pub(super) fn open_windows_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hide_test_explorer();
         let workspace = self.effective_workspace_dir();
         let loc = self.ui_locale;
         if !self.windows_build_visible() {

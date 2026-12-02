@@ -36,6 +36,7 @@ pub mod registry;
 pub mod remote_link;
 mod remote_web;
 mod remote_windows;
+mod test_explorer;
 pub mod schedules;
 pub mod studio_hub;
 pub mod types;

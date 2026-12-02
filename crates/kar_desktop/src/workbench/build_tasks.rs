@@ -279,6 +279,7 @@ impl KarWorkbench {
     }
 
     pub(super) fn show_build_terminal(&mut self, cx: &mut Context<Self>) {
+        self.hide_test_explorer();
         self.windows_build_form = None;
         self.show_terminal_instead_of_debugger();
         self.main_stage_view = MainStageView::Conversation;
@@ -306,7 +307,7 @@ impl KarWorkbench {
             );
             return false;
         }
-        if self.terminal_runs.iter().any(|run| {
+        if self.test_explorer_busy(root) || self.terminal_runs.iter().any(|run| {
             run.cwd == root && run.running && self.build_task_diagnostics.contains_key(&run.id)
         }) {
             self.notify_toast(

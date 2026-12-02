@@ -20,6 +20,7 @@ mod resize;
 mod read_receipts;
 mod provider_sign_in;
 mod source;
+mod test_explorer;
 mod windows_build;
 pub(crate) use source::init_source_keys;
 use resize::{Divider, PaneDrag, Span};
@@ -889,6 +890,7 @@ pub struct KarWorkbench {
     pub(crate) build_task_diagnostics: BTreeMap<Uuid, build_tasks::BuildTaskDiagnostics>,
     pub(crate) reveal_build_task: bool,
     debugger: debug::DebugWorkbench,
+    test_explorer: test_explorer::TestExplorer,
     windows_build_form: Option<windows_build::WindowsBuildForm>,
     pub(crate) terminal_cmd_input: Entity<Input>,
     pub skills_sheet_open: bool,
@@ -2080,6 +2082,7 @@ impl KarWorkbench {
             build_task_diagnostics: BTreeMap::new(),
             reveal_build_task: false,
             debugger: debug::DebugWorkbench::default(),
+            test_explorer: test_explorer::TestExplorer::default(),
             windows_build_form: None,
             terminal_cmd_input,
             skills_sheet_open: config.open_skills_sheet,
@@ -3805,6 +3808,7 @@ impl KarWorkbench {
             "cmake_targets" => self.open_cmake_targets(cx),
             "cmake_build" => self.build_cmake(false, cx),
             "build_project" => self.build_selected_workspace(cx),
+            "test_explorer" => self.open_test_explorer(window, cx),
             "cmake_test" => self.build_cmake(true, cx),
             "dotnet_projects" => self.open_dotnet_projects(cx),
             "windows_build" => self.open_windows_build(window, cx),
@@ -4814,6 +4818,9 @@ impl KarWorkbench {
                     task.artifact = Some(path);
                     cx.notify();
                 }
+            }
+            KarBridgeEvent::TestExplorer { id, workspace, update } => {
+                self.test_explorer_update(workspace, id, update, cx);
             }
             KarBridgeEvent::TerminalOutputChunk { id, chunk } => {
                 let chunk = self.build_task_output(id, chunk);
@@ -10622,6 +10629,15 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: "",
         icon: ProIcon::Play,
         keywords: "cmake run cpp c++ launch 运行 启动",
+    },
+    PaletteItem {
+        id: "test_explorer",
+        label: "测试资源管理器",
+        label_en: "Test Explorer",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Check,
+        keywords: "test explorer unit integration discover rerun cargo ctest dotnet klang 测试 发现 重跑",
     },
     PaletteItem {
         id: "windows_build",

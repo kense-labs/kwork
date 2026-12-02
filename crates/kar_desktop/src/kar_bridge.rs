@@ -326,6 +326,11 @@ pub enum KarCommand {
         workspace: PathBuf,
         profile: crate::remote_windows::WindowsBuildProfile,
     },
+    TestExplorer {
+        id: Uuid,
+        workspace: PathBuf,
+        job: crate::test_explorer::Job,
+    },
     RunBuildCommand { id: Uuid, cwd: PathBuf, command: String, program: PathBuf, args: Vec<std::ffi::OsString> },
     LoadCargoTargets { workspace: PathBuf },
     ConfigureCmake { workspace: PathBuf },
@@ -689,6 +694,11 @@ pub enum KarBridgeEvent {
     Language(crate::ide_language::LanguageEvent),
     WindowsBuildSource { id: Uuid, root: String },
     WindowsBuildArtifact { id: Uuid, path: PathBuf },
+    TestExplorer {
+        id: Uuid,
+        workspace: PathBuf,
+        update: crate::test_explorer::Update,
+    },
     DotnetProjectsLoaded {
         workspace: PathBuf,
         result: Result<crate::dotnet_project::DotnetInventory, String>,
@@ -5696,6 +5706,22 @@ async fn worker_loop(
                         }
                     };
                     let _ = events.send(KarBridgeEvent::TerminalCommandFinished { id, exit_code }).await;
+                });
+            }
+            KarCommand::TestExplorer { id, workspace, job } => {
+                let (cancel, mut cancellation) = watch::channel(false);
+                state.running_terminals.retain(|_, sender| sender.receiver_count() > 0);
+                state.running_terminals.insert(id, cancel);
+                let events = state.evt_tx.clone();
+                tokio::spawn(async move {
+                    let (cancelled, error) = tokio::select! {
+                        result = crate::test_explorer::work(&workspace, id, job, &events) => {
+                            (false, result.err().map(|error| format!("{error:#}")))
+                        }
+                        _ = cancellation.changed() => (true, None),
+                    };
+                    let update = crate::test_explorer::Update::Finished { cancelled, error };
+                    let _ = events.send(KarBridgeEvent::TestExplorer { id, workspace, update }).await;
                 });
             }
             KarCommand::KillWorkspaceCommand { id } => {
