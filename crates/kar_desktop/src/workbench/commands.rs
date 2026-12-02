@@ -555,11 +555,18 @@ impl KarWorkbench {
         self.slash.close();
         match cmd {
             Command::Goal => {
-                if existing.is_empty() {
-                    self.composer_editor
-                        .update(cx, |ed, cx| ed.set_value("", window, cx));
+                if self.current_goal().is_some() {
+                    if existing.is_empty() {
+                        self.composer_editor
+                            .update(cx, |ed, cx| ed.set_value("", window, cx));
+                    }
+                    self.open_goal_dialog(window, cx);
+                } else {
+                    self.composer_editor.update(cx, |ed, cx| {
+                        ed.set_value(format!("/goal {existing}"), window, cx);
+                        ed.focus(window, cx);
+                    });
                 }
-                self.open_goal_dialog(window, cx);
             }
             Command::PlanMode => self.enter_planning(existing, false, window, cx),
             Command::Local(action) => {
@@ -692,7 +699,10 @@ impl KarWorkbench {
             Some(Command::Goal) => {
                 let objective = args(text, "/goal").unwrap_or_default();
                 if objective.is_empty() {
-                    self.choose_slash(Command::Goal, window, cx);
+                    self.slash.close();
+                    self.composer_editor
+                        .update(cx, |ed, cx| ed.set_value("", window, cx));
+                    self.open_goal_dialog(window, cx);
                 } else {
                     self.handle_goal_command(objective, window, cx);
                 }

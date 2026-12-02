@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
-    ui_motion::{Tactile, icon_button, soft_button_sm},
+    ui_motion::{Tactile, icon_button, icon_button_sm, soft_button_sm},
     ui_primitives::{
-        FS_CONTROL, FS_META, R_CTRL, grok_amber, grok_amber_border, render_plan_todo_icon,
+        FS_CONTROL, FS_META, FS_TAG, R_CTRL, grok_amber, render_plan_todo_icon, tnum_features,
     },
 };
 use kui::primitives::ops_surface::arrive;
@@ -13,6 +13,7 @@ pub(super) struct AsterPlanning {
     active: Option<(Uuid, bool)>,
     pending: Option<(Uuid, bool, Option<String>)>,
     dismissed_ready_turn: Option<Uuid>,
+    expanded_ready_turn: Option<Uuid>,
 }
 
 impl KarWorkbench {
@@ -75,6 +76,7 @@ impl KarWorkbench {
             return;
         }
         self.aster_planning.dismissed_ready_turn = None;
+        self.aster_planning.expanded_ready_turn = None;
         self.composer_editor.update(cx, |ed, cx| {
             ed.set_value(topic.to_owned(), window, cx);
             ed.focus(window, cx);
@@ -187,9 +189,8 @@ impl KarWorkbench {
         cx.notify();
     }
 
-    /// Interactive Grok-Build-inspired Plan Ready action card above the composer once Aster
-    /// completes a read-only plan turn (`实施计划` / `继续调整` / `退出计划模式`), arriving with
-    /// smooth upward-glide motion.
+    /// Grok-Build-aligned Plan Ready execution card above the composer once Aster finishes
+    /// a read-only plan turn (`查看完整计划` / `复制` / `继续调整` / `实施计划`).
     pub(crate) fn render_aster_plan_ready_card(
         &self,
         s: &StudioPalette,
@@ -222,50 +223,77 @@ impl KarWorkbench {
                 None
             }
         })?;
-        let heading = assistant_text
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .map(|l| l.trim().trim_start_matches('#').trim())
-            .unwrap_or("");
+        let heading = super::planning::plan_proposal_title(assistant_text);
+        let todo_count = super::planning::plan_todo_count(assistant_text);
         let loc = self.ui_locale;
         let amber = grok_amber(s.dark);
-        let amber_border = grok_amber_border(s.dark);
         let amber_cta_ink: Hsla = if s.dark {
             rgb(0x141414).into()
         } else {
             rgb(0xffffff).into()
         };
         let turn_id = turn.id;
+        let expanded = self.aster_planning.expanded_ready_turn == Some(turn_id);
         let has_draft = !self.composer_editor.read(cx).value().trim().is_empty();
-        let card = div()
-            .id(SharedString::from(format!("aster-plan-ready-{turn_id}")))
+        let todo_badge = (todo_count > 0).then(|| {
+            let label = match loc {
+                UiLocale::Zh => format!("{todo_count} 步"),
+                UiLocale::En => {
+                    if todo_count == 1 {
+                        "1 To-do".to_owned()
+                    } else {
+                        format!("{todo_count} To-dos")
+                    }
+                }
+            };
+            div()
+                .flex_none()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded_full()
+                .bg(s.soft)
+                .font_features(tnum_features())
+                .text_size(s.font_size(FS_TAG))
+                .text_color(s.muted)
+                .child(label)
+        });
+        let view_title = heading.to_owned();
+        let view_markdown = assistant_text.to_owned();
+        let copy_markdown = assistant_text.to_owned();
+        let build_tip = if has_draft {
+            loc.pick(
+                "请先发送输入框中的修改意见，或清空后再实施计划",
+                "Send your revision note first, or clear the composer to build",
+            )
+        } else {
+            loc.pick(
+                "切回普通模式并按此计划开始实施",
+                "Switch to Build mode and implement this plan",
+            )
+        };
+
+        let header = div()
             .w_full()
             .min_w_0()
-            .mb(px(6.))
-            .px(px(11.))
-            .py(px(8.))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(amber_border)
-            .bg(s.card)
             .flex()
             .items_center()
-            .gap(px(8.))
-            .child(render_plan_todo_icon(15., amber))
+            .gap(px(6.))
             .child(
-                div()
+                Tactile::ghost("aster-plan-disclosure", s)
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
+                    .h(px(28.))
+                    .px(px(6.))
                     .gap(px(7.))
+                    .aria(loc.pick("展开或收起计划预览", "Toggle plan preview"))
+                    .child(render_plan_todo_icon(15., amber))
                     .child(
                         div()
                             .flex_none()
                             .text_size(s.font_size(FS_META))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(amber)
-                            .child(loc.pick("计划已就绪", "Plan ready")),
+                            .child(loc.pick("已生成计划", "Created Plan")),
                     )
                     .when(!heading.is_empty(), |row| {
                         row.child(
@@ -274,37 +302,30 @@ impl KarWorkbench {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(s.font_size(FS_CONTROL))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(s.ink)
                                 .child(heading.to_owned()),
                         )
-                    }),
-            )
-            .child(
-                soft_button_sm("aster-plan-refine", loc.pick("继续调整", "Refine"), s)
-                    .on_press(cx, |this, win, cx| {
-                        this.composer_editor
-                            .update(cx, |ed, cx| ed.focus(win, cx));
-                    }),
-            )
-            .child(
-                Tactile::ghost("aster-plan-implement", s)
-                    .h(px(27.))
-                    .px(px(11.))
-                    .radius(R_CTRL)
-                    .fills(amber, amber.opacity(0.88))
-                    .ink(amber_cta_ink, amber_cta_ink)
-                    .text_size(s.font_size(FS_META))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .disabled(has_draft)
-                    .aria(loc.pick("实施计划", "Build"))
-                    .tip(loc.pick(
-                        "切回普通模式并按此计划开始实施",
-                        "Switch to Build mode and implement this plan",
+                    })
+                    .when(heading.is_empty(), |row| row.child(div().flex_1()))
+                    .when_some(todo_badge, |row, badge| row.child(badge))
+                    .child(pro_icon(
+                        if expanded {
+                            ProIcon::ChevronDown
+                        } else {
+                            ProIcon::ChevronRight
+                        },
+                        12.,
+                        s.muted,
                     ))
-                    .child(loc.pick("实施计划", "Build"))
-                    .on_press(cx, move |this, win, cx| {
-                        this.implement_aster_plan(turn_id, win, cx);
+                    .on_press(cx, move |this, _, cx| {
+                        this.aster_planning.expanded_ready_turn =
+                            if this.aster_planning.expanded_ready_turn == Some(turn_id) {
+                                None
+                            } else {
+                                Some(turn_id)
+                            };
+                        cx.notify();
                     }),
             )
             .child(
@@ -320,6 +341,137 @@ impl KarWorkbench {
                     cx.notify();
                 }),
             );
+
+        let footer = div()
+            .w_full()
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(s.line_soft)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        Tactile::ghost("aster-plan-view-doc", s)
+                            .h(px(28.))
+                            .px(px(9.))
+                            .radius(R_CTRL)
+                            .gap(px(5.))
+                            .fills(s.soft, s.hover)
+                            .ink(s.text, s.ink)
+                            .text_size(s.font_size(FS_META))
+                            .font_weight(FontWeight::MEDIUM)
+                            .aria(loc.pick("查看完整计划", "View Plan"))
+                            .child(pro_icon(ProIcon::PageDoc, 12.5, s.muted))
+                            .child(loc.pick("查看完整计划", "View Plan"))
+                            .on_press(cx, move |this, win, cx| {
+                                this.open_plan_in_right_dock(
+                                    turn_id,
+                                    &view_title,
+                                    &view_markdown,
+                                    win,
+                                    cx,
+                                );
+                            }),
+                    )
+                    .child(
+                        icon_button_sm(
+                            "aster-plan-copy",
+                            ProIcon::Copy,
+                            loc.pick("复制计划", "Copy plan"),
+                            s,
+                        )
+                        .on_press(cx, move |this, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                copy_markdown.clone(),
+                            ));
+                            this.notify_toast(
+                                this.ui_locale.pick("已复制计划", "Plan copied"),
+                                cx,
+                            );
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        soft_button_sm("aster-plan-refine", loc.pick("继续调整", "Refine"), s)
+                            .on_press(cx, |this, win, cx| {
+                                this.composer_editor
+                                    .update(cx, |ed, cx| ed.focus(win, cx));
+                            }),
+                    )
+                    .child(
+                        Tactile::ghost("aster-plan-implement", s)
+                            .h(px(28.))
+                            .px(px(12.))
+                            .radius(R_CTRL)
+                            .fills(amber, amber.opacity(0.88))
+                            .ink(amber_cta_ink, amber_cta_ink)
+                            .text_size(s.font_size(FS_META))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .disabled(has_draft)
+                            .aria(loc.pick("实施计划", "Build"))
+                            .tip(build_tip)
+                            .child(loc.pick("实施计划", "Build"))
+                            .on_press(cx, move |this, win, cx| {
+                                this.implement_aster_plan(turn_id, win, cx);
+                            }),
+                    ),
+            );
+
+        let mut card = div()
+            .id(SharedString::from(format!("aster-plan-ready-{turn_id}")))
+            .w_full()
+            .min_w_0()
+            .mb(px(6.))
+            .px(px(12.))
+            .py(px(9.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(s.line_soft)
+            .bg(s.card)
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .child(header);
+
+        if expanded {
+            let preview_id = Uuid::new_v5(&turn_id, b"aster-plan-preview");
+            card = card.child(
+                div()
+                    .id("aster-plan-preview-scroll")
+                    .w_full()
+                    .min_w_0()
+                    .border_t_1()
+                    .border_color(s.line_soft)
+                    .pt(px(8.))
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .px(px(4.))
+                    .child(self.render_assistant_markdown_blocks(
+                        preview_id,
+                        0,
+                        assistant_text,
+                        false,
+                        s,
+                        cx,
+                    )),
+            );
+        }
+
+        card = card.child(footer);
+
         Some(
             arrive(
                 card,

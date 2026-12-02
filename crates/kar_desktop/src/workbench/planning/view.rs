@@ -1,18 +1,35 @@
 use super::*;
 use crate::{
-    ui_motion::{Tactile, icon_button},
+    ui_motion::{Tactile, icon_button, icon_button_sm, soft_button_sm},
     ui_primitives::{
-        FS_CONTROL, FS_TAG, R_CTRL, R_SM, grok_amber, grok_amber_bg, grok_amber_border,
-        render_plan_todo_icon,
+        FS_CONTROL, FS_META, FS_TAG, FS_UI, R_CTRL, grok_amber, render_plan_todo_icon,
+        tnum_features,
     },
 };
 
-fn plan_proposal_title(proposal: &str) -> &str {
-    proposal
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .map(|line| line.trim().trim_start_matches('#').trim())
-        .unwrap_or("")
+fn plan_todo_badge(count: usize, loc: UiLocale, s: &StudioPalette) -> Option<Div> {
+    (count > 0).then(|| {
+        let label = match loc {
+            UiLocale::Zh => format!("{count} 步"),
+            UiLocale::En => {
+                if count == 1 {
+                    "1 To-do".to_owned()
+                } else {
+                    format!("{count} To-dos")
+                }
+            }
+        };
+        div()
+            .flex_none()
+            .px(px(6.))
+            .py(px(1.))
+            .rounded_full()
+            .bg(s.soft)
+            .font_features(tnum_features())
+            .text_size(s.font_size(FS_TAG))
+            .text_color(s.muted)
+            .child(label)
+    })
 }
 
 impl KarWorkbench {
@@ -27,6 +44,7 @@ impl KarWorkbench {
         let amber = grok_amber(s.dark);
         let expanded = self.planning.expanded_approvals.contains(&id);
         let title = plan_proposal_title(proposal);
+        let todo_count = plan_todo_count(proposal);
         let status = loc.pick("已确认计划", "Created Plan");
         let mut header = div()
             .w_full()
@@ -50,10 +68,15 @@ impl KarWorkbench {
                     .min_w_0()
                     .truncate()
                     .text_size(s.font_size(FS_CONTROL))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(s.ink)
                     .child(title.to_owned()),
             );
+        } else {
+            header = header.child(div().flex_1());
+        }
+        if let Some(badge) = plan_todo_badge(todo_count, loc, s) {
+            header = header.child(badge);
         }
         header = header.child(pro_icon(
             if expanded {
@@ -66,8 +89,8 @@ impl KarWorkbench {
         ));
         let bar = Tactile::ghost(format!("approved-plan-{id}"), s)
             .w_full()
-            .h(px(34.))
-            .px(px(10.))
+            .h(px(36.))
+            .px(px(11.))
             .aria(format!("{status} {title}"))
             .child(header)
             .on_press(cx, move |wb, _, cx| {
@@ -79,27 +102,80 @@ impl KarWorkbench {
         let mut card = div()
             .min_w_0()
             .w_full()
-            .rounded(px(10.))
+            .rounded(px(12.))
             .border_1()
             .border_color(s.line_soft)
             .bg(s.soft)
             .child(bar);
         if expanded {
             let plan_body = Uuid::new_v5(&id, b"approved-plan");
-            let copy = proposal.to_owned();
-            let label = loc.pick("复制计划", "Copy plan");
+            let view_title = title.to_owned();
+            let view_markdown = proposal.to_owned();
+            let copy_markdown = proposal.to_owned();
             card = card.child(
                 div()
-                    .px(px(10.))
-                    .pb(px(7.))
+                    .w_full()
+                    .min_w_0()
+                    .border_t_1()
+                    .border_color(s.line_soft)
+                    .px(px(11.))
+                    .pt(px(8.))
+                    .pb(px(9.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(self.render_assistant_markdown_blocks(
+                        plan_body, 0, proposal, false, s, cx,
+                    ))
                     .child(
-                        self.render_assistant_markdown_blocks(plan_body, 0, proposal, false, s, cx),
-                    )
-                    .child(
-                        icon_button(format!("copy-approved-plan-{id}"), ProIcon::Copy, label, s)
-                            .on_press(cx, move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                            }),
+                        div()
+                            .w_full()
+                            .pt(px(6.))
+                            .border_t_1()
+                            .border_color(s.line_soft)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Tactile::ghost(format!("view-approved-plan-{id}"), s)
+                                    .h(px(26.))
+                                    .px(px(9.))
+                                    .radius(R_CTRL)
+                                    .gap(px(5.))
+                                    .fills(s.soft, s.hover)
+                                    .ink(s.text, s.ink)
+                                    .text_size(s.font_size(FS_META))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .aria(loc.pick("查看完整计划", "View Plan"))
+                                    .child(pro_icon(ProIcon::PageDoc, 12.5, s.muted))
+                                    .child(loc.pick("查看完整计划", "View Plan"))
+                                    .on_press(cx, move |wb, win, cx| {
+                                        wb.open_plan_in_right_dock(
+                                            id,
+                                            &view_title,
+                                            &view_markdown,
+                                            win,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .child(
+                                icon_button_sm(
+                                    format!("copy-approved-plan-{id}"),
+                                    ProIcon::Copy,
+                                    loc.pick("复制计划", "Copy plan"),
+                                    s,
+                                )
+                                .on_press(cx, move |wb, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_markdown.clone(),
+                                    ));
+                                    wb.notify_toast(
+                                        wb.ui_locale.pick("已复制计划", "Plan copied"),
+                                        cx,
+                                    );
+                                }),
+                            ),
                     ),
             );
         }
@@ -109,7 +185,7 @@ impl KarWorkbench {
     pub(crate) fn render_planning_panel(
         &self,
         _pane_w: f32,
-        window: &Window,
+        window: &mut Window,
         s: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -118,8 +194,6 @@ impl KarWorkbench {
         }
         let loc = self.ui_locale;
         let amber = grok_amber(s.dark);
-        let amber_bg = grok_amber_bg(s.dark);
-        let amber_border = grok_amber_border(s.dark);
         let amber_cta_ink: Hsla = if s.dark {
             rgb(0x141414).into()
         } else {
@@ -135,6 +209,7 @@ impl KarWorkbench {
         let proposal_heading = record
             .map(|p| plan_proposal_title(&p.proposal))
             .unwrap_or("");
+        let todo_count = record.map_or(0, |p| plan_todo_count(&p.proposal));
         let title = match phase {
             _ if question.is_some() => loc.pick("需要你确认", "A question for you"),
             Phase::Working if preview.is_some() => loc.pick("正在起草计划", "Drafting plan"),
@@ -144,18 +219,19 @@ impl KarWorkbench {
             _ => return None,
         };
         let expanded = chat.is_some_and(|id| self.planning.expanded.contains(&id));
-        let mut header = div().w_full().flex().items_center().gap(px(6.));
+        let mut header = div().w_full().min_w_0().flex().items_center().gap(px(6.));
         if phase == Phase::Ready
             && let Some(cid) = chat
         {
             header = header.child(
                 Tactile::ghost("plan-disclosure", s)
+                    .flex_1()
                     .min_w_0()
                     .h(px(28.))
                     .px(px(6.))
                     .gap(px(7.))
                     .aria(title)
-                    .child(render_plan_todo_icon(14.5, amber))
+                    .child(render_plan_todo_icon(15., amber))
                     .child(
                         div()
                             .flex_none()
@@ -167,14 +243,18 @@ impl KarWorkbench {
                     .when(!proposal_heading.is_empty(), |row| {
                         row.child(
                             div()
+                                .flex_1()
                                 .min_w_0()
-                                .max_w(px(260.))
                                 .truncate()
                                 .text_size(s.font_size(FS_CONTROL))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(s.ink)
                                 .child(proposal_heading.to_owned()),
                         )
+                    })
+                    .when(proposal_heading.is_empty(), |row| row.child(div().flex_1()))
+                    .when_some(plan_todo_badge(todo_count, loc, s), |row, badge| {
+                        row.child(badge)
                     })
                     .child(pro_icon(
                         if expanded {
@@ -193,65 +273,43 @@ impl KarWorkbench {
                     }),
             );
         } else {
-            header = header.child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .child(render_plan_todo_icon(14.5, amber))
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(s.font_size(FS_CONTROL))
-                            .text_color(s.ink)
-                            .child(title),
-                    ),
-            );
+            header = header
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(render_plan_todo_icon(14.5, amber))
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(s.font_size(FS_CONTROL))
+                                .text_color(s.ink)
+                                .child(title),
+                        ),
+                )
+                .child(div().flex_1());
         }
         if let Some(questions) = record.and_then(|p| self.planning.questions.get(&p.id))
             && questions.questions.len() > 1
         {
             header = header.child(
                 div()
+                    .flex_none()
                     .px(px(6.))
                     .py(px(1.))
                     .rounded_full()
-                    .bg(amber_bg)
+                    .bg(s.soft)
+                    .font_features(tnum_features())
                     .text_size(s.font_size(FS_TAG))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(amber)
+                    .text_color(s.muted)
                     .child(format!(
                         "{} / {}",
                         questions.answers.len() + 1,
                         questions.questions.len()
                     )),
-            );
-        }
-        header = header.child(div().flex_1());
-        if phase == Phase::Ready
-            && let (Some(cid), Some(p)) = (chat, record)
-        {
-            let id = p.id;
-            let label = loc.pick("实施计划", "Build");
-            header = header.child(
-                Tactile::ghost("implement-reviewed-plan", s)
-                    .h(px(27.))
-                    .px(px(11.))
-                    .radius(R_CTRL)
-                    .fills(amber, amber.opacity(0.88))
-                    .ink(amber_cta_ink, amber_cta_ink)
-                    .text_size(s.font_size(FS_META))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .aria(label)
-                    .child(label)
-                    .disabled(
-                        self.turn_in_progress()
-                            || self.planning.creating.is_some()
-                            || !self.composer_editor.read(cx).value().trim().is_empty(),
-                    )
-                    .on_press(cx, move |wb, _, cx| wb.implement_plan(cid, id, cx)),
             );
         }
         header = header.child(
@@ -269,32 +327,34 @@ impl KarWorkbench {
             .disabled(self.planning.creating.is_some())
             .on_press(cx, |wb, window, cx| wb.exit_plan(window, cx)),
         );
+
         let mut panel = div()
             .id("composer-planning")
             .w_full()
             .min_w_0()
             .mb(px(6.))
-            .px(px(10.))
-            .py(px(7.))
+            .px(px(12.))
+            .py(px(9.))
             .rounded(px(12.))
             .border_1()
-            .border_color(if question.is_some() || phase == Phase::Ready {
-                amber_border
-            } else {
-                s.line_soft
-            })
+            .border_color(s.line_soft)
             .bg(s.card)
             .text_color(s.ink)
             .flex()
             .flex_col()
-            .gap(px(5.))
+            .gap(px(7.))
             .child(header);
-        let height = (f32::from(window.viewport_size().height) * 0.24).clamp(52., 215.);
+
+        let viewport_h = f32::from(window.viewport_size().height);
+        let question_h = (viewport_h * 0.28).clamp(96., 240.);
+        let ready_h = (viewport_h * 0.36).clamp(140., 340.);
+
         if let (Some(q), Some(chat), Some(p)) = (question, chat, record) {
             let id = p.id;
             let mut body = div()
                 .id("plan-questions")
-                .max_h(px(height))
+                .w_full()
+                .max_h(px(question_h))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
@@ -302,6 +362,8 @@ impl KarWorkbench {
                 .gap(px(4.))
                 .child(
                     div()
+                        .px(px(4.))
+                        .pb(px(2.))
                         .text_size(s.font_size(FS_UI))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(s.ink)
@@ -318,29 +380,29 @@ impl KarWorkbench {
                         .w_full()
                         .max_w_full()
                         .h_auto()
-                        .px(px(8.))
-                        .py(px(6.))
+                        .px(px(6.))
+                        .py(px(5.))
                         .gap(px(8.))
                         .items_start()
-                        .rounded(px(R_CTRL))
+                        .radius(6.)
+                        .fills(transparent_black(), s.hover)
                         .text_size(s.font_size(FS_CONTROL))
-                        .ink(s.text, s.ink)
+                        .ink(s.ink, s.ink)
                         .aria(answer.clone())
                         .child(
                             div()
                                 .flex_none()
                                 .mt(px(1.))
-                                .size(px(18.))
-                                .rounded(px(R_SM))
-                                .bg(amber_bg)
+                                .size(px(19.))
+                                .rounded(px(4.))
                                 .border_1()
-                                .border_color(amber_border)
+                                .border_color(s.line_strong)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(amber)
+                                .text_color(s.muted)
                                 .child(letter),
                         )
                         .child(
@@ -349,8 +411,13 @@ impl KarWorkbench {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(answer.clone()))
+                                .gap(px(1.5))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(s.ink)
+                                        .child(answer.clone()),
+                                )
                                 .when_some(option.description.clone(), |row, description| {
                                     row.child(
                                         div()
@@ -365,6 +432,17 @@ impl KarWorkbench {
                         }),
                 );
             }
+            body = body.child(
+                div()
+                    .px(px(6.))
+                    .pt(px(2.))
+                    .text_size(s.font_size(FS_META))
+                    .text_color(s.muted)
+                    .child(loc.pick(
+                        "点击选项作答，或在下方输入框直接键入自定义回答",
+                        "Select an option, or type a custom answer below",
+                    )),
+            );
             panel = panel.child(body);
         } else if let Some((id, text)) = match (phase, record, preview) {
             (Phase::Ready, Some(p), _) if expanded => Some((p.id, p.proposal.as_str())),
@@ -376,10 +454,24 @@ impl KarWorkbench {
                     .id("proposal-scroll")
                     .w_full()
                     .min_w_0()
-                    .max_h(px(height))
+                    .border_t_1()
+                    .border_color(s.line_soft)
+                    .pt(px(8.))
+                    .max_h(px(if phase == Phase::Ready {
+                        ready_h
+                    } else {
+                        question_h
+                    }))
                     .overflow_y_scroll()
-                    .px(px(5.))
-                    .child(self.render_assistant_markdown_blocks(id, 0, text, phase == Phase::Working, s, cx)),
+                    .px(px(4.))
+                    .child(self.render_assistant_markdown_blocks(
+                        id,
+                        0,
+                        text,
+                        phase == Phase::Working,
+                        s,
+                        cx,
+                    )),
             );
         } else if phase == Phase::Interrupted
             && let (Some(p), Some(chat)) = (record, chat)
@@ -396,40 +488,164 @@ impl KarWorkbench {
                 .child(
                     div()
                         .id("planning-error")
-                        .max_h(px(height))
+                        .max_h(px(question_h))
                         .overflow_y_scroll()
                         .text_size(s.font_size(FS_META))
                         .text_color(s.muted)
                         .child(text),
                 )
                 .child(
-                    Tactile::ghost("retry-plan", s)
-                        .h(px(26.))
-                        .text_size(s.font_size(FS_META))
-                        .ink(amber, amber)
-                        .aria(loc.pick("重新规划", "Retry planning"))
-                        .child(loc.pick("重新规划", "Retry planning"))
-                        .on_press(cx, move |wb, _, cx| {
-                            wb.generate_plan(chat, &topic, cx);
-                        }),
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_end()
+                        .child(
+                            soft_button_sm("retry-plan", loc.pick("重新规划", "Retry planning"), s)
+                                .ink(amber, amber)
+                                .on_press(cx, move |wb, _, cx| {
+                                    wb.generate_plan(chat, &topic, cx);
+                                }),
+                        ),
                 );
         } else if phase == Phase::Working
             && let Some(p) = record
         {
+            let status_text = self
+                .planning
+                .progress
+                .get(&p.id)
+                .unwrap_or(&p.topic)
+                .clone();
             panel = panel.child(
                 div()
+                    .px(px(4.))
+                    .min_w_0()
                     .truncate()
-                    .text_size(s.font_size(FS_META))
-                    .text_color(s.muted)
+                    .child(crate::ui_chat::activity::shimmer(
+                        "plan-working-progress".into(),
+                        status_text.into(),
+                        FS_META,
+                        window,
+                        cx,
+                    )),
+            );
+        }
+
+        if phase == Phase::Ready
+            && let (Some(cid), Some(p)) = (chat, record)
+        {
+            let id = p.id;
+            let view_title = proposal_heading.to_owned();
+            let view_markdown = p.proposal.clone();
+            let copy_markdown = p.proposal.clone();
+            let has_draft = !self.composer_editor.read(cx).value().trim().is_empty();
+            let build_disabled =
+                self.turn_in_progress() || self.planning.creating.is_some() || has_draft;
+            let build_label = loc.pick("实施计划", "Build");
+            let build_tip = if has_draft {
+                loc.pick(
+                    "请先发送输入框中的修改意见，或清空后再实施计划",
+                    "Send your revision note first, or clear the composer to build",
+                )
+            } else {
+                loc.pick(
+                    "确认此计划并开始执行代码更改",
+                    "Approve this plan and start implementing changes",
+                )
+            };
+            panel = panel.child(
+                div()
+                    .w_full()
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(s.line_soft)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
                     .child(
-                        self.planning
-                            .progress
-                            .get(&p.id)
-                            .unwrap_or(&p.topic)
-                            .clone(),
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                Tactile::ghost("codex-plan-view-doc", s)
+                                    .h(px(28.))
+                                    .px(px(9.))
+                                    .radius(R_CTRL)
+                                    .gap(px(5.))
+                                    .fills(s.soft, s.hover)
+                                    .ink(s.text, s.ink)
+                                    .text_size(s.font_size(FS_META))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .aria(loc.pick("查看完整计划", "View Plan"))
+                                    .child(pro_icon(ProIcon::PageDoc, 12.5, s.muted))
+                                    .child(loc.pick("查看完整计划", "View Plan"))
+                                    .on_press(cx, move |wb, win, cx| {
+                                        wb.open_plan_in_right_dock(
+                                            id,
+                                            &view_title,
+                                            &view_markdown,
+                                            win,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .child(
+                                icon_button_sm(
+                                    "codex-plan-copy",
+                                    ProIcon::Copy,
+                                    loc.pick("复制计划", "Copy plan"),
+                                    s,
+                                )
+                                .on_press(cx, move |wb, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_markdown.clone(),
+                                    ));
+                                    wb.notify_toast(
+                                        wb.ui_locale.pick("已复制计划", "Plan copied"),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                soft_button_sm(
+                                    "codex-plan-refine",
+                                    loc.pick("继续调整", "Refine"),
+                                    s,
+                                )
+                                .on_press(cx, |wb, win, cx| {
+                                    wb.composer_editor
+                                        .update(cx, |ed, cx| ed.focus(win, cx));
+                                }),
+                            )
+                            .child(
+                                Tactile::ghost("implement-reviewed-plan", s)
+                                    .h(px(28.))
+                                    .px(px(12.))
+                                    .radius(R_CTRL)
+                                    .fills(amber, amber.opacity(0.88))
+                                    .ink(amber_cta_ink, amber_cta_ink)
+                                    .text_size(s.font_size(FS_META))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .aria(build_label)
+                                    .tip(build_tip)
+                                    .child(build_label)
+                                    .disabled(build_disabled)
+                                    .on_press(cx, move |wb, _, cx| wb.implement_plan(cid, id, cx)),
+                            ),
                     ),
             );
         }
+
         Some(
             kui::primitives::ops_surface::arrive(
                 panel,

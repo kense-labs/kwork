@@ -794,4 +794,148 @@ impl KarWorkbench {
             self.dispatch_prompt_id(id, text, None, Vec::new(), cx);
         }
     }
+
+    /// Materialize a plan proposal as `<slug>-<id>.plan.md` and open it side-by-side in the
+    /// Right Dock's native Markdown Studio (matching Grok Build's `View Plan` workflow).
+    pub(crate) fn open_plan_in_right_dock(
+        &mut self,
+        id: Uuid,
+        title: &str,
+        markdown: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = self.config.chat_dir.join("desktop-plans");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.notify_warning(
+                format!(
+                    "{} · {e}",
+                    self.ui_locale
+                        .pick("无法打开计划文档", "Could not open plan document")
+                ),
+                cx,
+            );
+            return;
+        }
+        let slug: String = title
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+            .take(28)
+            .collect();
+        let short_id = &id.simple().to_string()[..8];
+        let filename = if slug.is_empty() {
+            format!("plan-{short_id}.plan.md")
+        } else {
+            format!("{slug}-{short_id}.plan.md")
+        };
+        let path = dir.join(filename);
+        if let Err(e) = kantor_core::fsx::write_atomic(&path, markdown.as_bytes()) {
+            self.notify_warning(
+                format!(
+                    "{} · {e}",
+                    self.ui_locale
+                        .pick("无法写入计划文档", "Could not write plan document")
+                ),
+                cx,
+            );
+            return;
+        }
+        let canonical = path.canonicalize().unwrap_or(path);
+        if let Some(idx) = self.office_tabs.iter().position(|t| {
+            !t.is_demo
+                && t.path(cx)
+                    .map(|p| p.canonicalize().unwrap_or(p) == canonical)
+                    .unwrap_or(false)
+        }) {
+            if !self.office_tabs[idx].is_dirty(cx) {
+                let tab_id = self.office_tabs[idx].id;
+                if let Ok(reloaded) =
+                    OfficeTab::open_file(tab_id, canonical, false, None, window, cx)
+                {
+                    self.office_tabs[idx] = reloaded;
+                }
+            }
+            self.main_stage_view = MainStageView::Conversation;
+            self.ensure_split_visible(window, cx);
+            self.right_surface = RightPaneSurface::Office;
+            self.active_office_tab = Some(idx);
+            self.office_tabs[idx].focus(window, cx);
+            cx.notify();
+        } else {
+            self.open_office_file_tab(canonical, false, None, window, cx);
+        }
+    }
+}
+
+pub(crate) fn plan_proposal_title(proposal: &str) -> &str {
+    if let Some(heading) = proposal.lines().find_map(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .starts_with('#')
+            .then(|| trimmed.trim_start_matches('#').trim())
+            .filter(|s| !s.is_empty())
+    }) {
+        return heading;
+    }
+    proposal
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().trim_start_matches(['#', '*', '-', ' ']).trim())
+        .unwrap_or("")
+}
+
+pub(crate) fn plan_todo_count(proposal: &str) -> usize {
+    let mut in_fence = false;
+    let mut checkboxes = 0usize;
+    let mut numbered = 0usize;
+    for raw in proposal.lines() {
+        let line = raw.trim_start();
+        if line.starts_with("```") || line.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || line.is_empty() {
+            continue;
+        }
+        let after_bullet = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "));
+        if let Some(rest) = after_bullet {
+            let trimmed = rest.trim_start();
+            if trimmed.starts_with("[ ] ")
+                || trimmed.starts_with("[x] ")
+                || trimmed.starts_with("[X] ")
+            {
+                checkboxes += 1;
+                continue;
+            }
+        }
+        let digit_len = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 && digit_len <= 3 {
+            let after_num = &line[digit_len..];
+            if (after_num.starts_with(". ") || after_num.starts_with(") "))
+                && raw.len().saturating_sub(line.len()) < 2
+            {
+                numbered += 1;
+            }
+        }
+    }
+    if checkboxes > 0 { checkboxes } else { numbered }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plan_proposal_title, plan_todo_count};
+
+    #[test]
+    fn extracts_plan_heading_and_step_counts_while_ignoring_code_fences() {
+        let checklist = "Overview line\n\n# Refactor Composer\n- [ ] Update status row\n- [x] Fix tests\n```\n- [ ] ignored in fence\n```\n";
+        assert_eq!(plan_proposal_title(checklist), "Refactor Composer");
+        assert_eq!(plan_todo_count(checklist), 2);
+
+        let numbered = "# Plan Mode Polish\n1. Remove toolbar icon\n2. Upgrade questions\n   1. nested subitem\n3. Add View Plan\n";
+        assert_eq!(plan_proposal_title(numbered), "Plan Mode Polish");
+        assert_eq!(plan_todo_count(numbered), 3);
+    }
 }

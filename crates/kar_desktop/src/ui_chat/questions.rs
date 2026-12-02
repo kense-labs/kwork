@@ -1,10 +1,10 @@
 //! Field values belong to the specific request that owns them.
 use super::decision_question;
 use crate::{
-    ui_motion::{Tactile, primary_button, text_button},
+    ui_motion::{Tactile, text_button},
     ui_primitives::{
-        FS_CONTROL, FS_META, FS_UI, R_CTRL, R_SM, StudioPalette, UiLocale, grok_amber,
-        grok_amber_bg, grok_amber_border,
+        FS_CONTROL, FS_META, FS_UI, R_CTRL, StudioPalette, UiLocale, grok_amber,
+        grok_amber_border,
     },
     workbench::KarWorkbench,
 };
@@ -250,21 +250,52 @@ impl KarWorkbench {
                     && !field.allow_other
                     && !field.options.is_empty())
         };
+        let amber = grok_amber(s.dark);
+        let amber_border = grok_amber_border(s.dark);
+        let amber_cta_ink: Hsla = if s.dark {
+            rgb(0x141414).into()
+        } else {
+            rgb(0xffffff).into()
+        };
+        let multi_question = form.fields.len() > 1;
         for (i, field) in form.fields.iter().enumerate() {
             let selected = &draft.read(cx).choices[i];
+            let freeform_text = draft.read(cx).editors[i]
+                .as_ref()
+                .map(|e| e.read(cx).value().trim().to_owned())
+                .unwrap_or_default();
+            let freeform_active = !freeform_text.is_empty();
             let mut row = div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(5.))
+                .gap(px(4.))
                 .child(
                     div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
                         .text_size(s.font_size(FS_UI))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(s.ink)
-                        .child(field.label.clone()),
+                        .when(multi_question, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(s.muted)
+                                    .child(format!("{}.", i + 1)),
+                            )
+                        })
+                        .child(div().flex_1().min_w_0().child(field.label.clone())),
                 )
                 .when_some(field.description.clone(), |row, desc| {
-                    row.child(div().text_size(s.font_size(FS_META)).text_color(s.muted).child(desc))
+                    row.child(
+                        div()
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.muted)
+                            .child(desc),
+                    )
                 });
             let options: Vec<_> = if field.kind == FieldKind::Boolean {
                 vec![
@@ -284,27 +315,22 @@ impl KarWorkbench {
                     })
                     .collect()
             };
+            let option_count = options.len();
+            let has_any_selection = freeform_active
+                || selected.as_ref().is_some_and(|v| {
+                    v.as_array().map_or(true, |items| !items.is_empty())
+                });
             if !options.is_empty() {
-                let amber = grok_amber(s.dark);
-                let amber_bg = grok_amber_bg(s.dark);
-                let amber_border = grok_amber_border(s.dark);
-                let amber_sel_ink: Hsla = if s.dark {
-                    rgb(0x141414).into()
-                } else {
-                    rgb(0xffffff).into()
-                };
-                let mut buttons = div().w_full().flex().flex_wrap().gap(px(6.));
+                let mut list = div().w_full().flex().flex_col().gap(px(3.));
                 for (j, (label, value, description)) in options.into_iter().enumerate() {
                     let description = description.filter(|hint| {
                         !hint.trim().is_empty() && hint.trim() != label.trim()
                     });
-                    let selected = !(field.kind == FieldKind::Select
-                        && draft.read(cx).editors[i]
-                            .as_ref()
-                            .is_some_and(|e| !e.read(cx).value().is_empty()))
+                    let is_selected = !(field.kind == FieldKind::Select && freeform_active)
                         && selected.as_ref().is_some_and(|x| {
                             x == &value || x.as_array().is_some_and(|items| items.contains(&value))
                         });
+                    let dimmed = has_any_selection && !is_selected;
                     let letter = char::from_u32(('A' as u32) + (j as u32).min(25))
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| (j + 1).to_string());
@@ -312,40 +338,60 @@ impl KarWorkbench {
                     let kind = field.kind;
                     let request = request.clone();
                     let field_id = field.id.clone();
-                    buttons = buttons.child(
+                    list = list.child(
                         Tactile::ghost(SharedString::from(format!("question-choice-{i}-{j}")), s)
-                            .h(px(30.))
-                            .px(px(9.))
-                            .radius(R_CTRL)
-                            .gap(px(6.))
-                            .fills(
-                                if selected { amber_bg } else { s.soft },
-                                if selected { amber_bg } else { s.hover },
-                            )
-                            .outlined(
-                                if selected { amber_border } else { s.line_soft },
-                                amber_border,
-                            )
+                            .w_full()
+                            .max_w_full()
+                            .h_auto()
+                            .px(px(6.))
+                            .py(px(5.))
+                            .radius(6.)
+                            .gap(px(8.))
+                            .items_start()
+                            .fills(transparent_black(), s.hover)
                             .text_size(s.font_size(FS_CONTROL))
-                            .ink(if selected { amber } else { s.text }, s.ink)
-                            .lit(selected)
+                            .ink(if dimmed { s.muted } else { s.ink }, s.ink)
+                            .lit(is_selected)
                             .aria(label.clone())
-                            .when_some(description, |b, hint| b.tip(hint))
                             .child(
                                 div()
                                     .flex_none()
-                                    .size(px(18.))
-                                    .rounded(px(R_SM))
-                                    .bg(if selected { amber } else { amber_bg })
+                                    .mt(px(1.))
+                                    .size(px(19.))
+                                    .rounded(px(4.))
+                                    .bg(if is_selected { amber } else { transparent_black() })
+                                    .border_1()
+                                    .border_color(if is_selected { amber } else { s.line_strong })
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if selected { amber_sel_ink } else { amber })
+                                    .text_color(if is_selected { amber_cta_ink } else { s.muted })
                                     .child(letter),
                             )
-                            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if dimmed { s.muted } else { s.ink })
+                                            .child(label),
+                                    )
+                                    .when_some(description, |col, hint| {
+                                        col.child(
+                                            div()
+                                                .text_size(s.font_size(FS_META))
+                                                .text_color(s.muted)
+                                                .child(hint),
+                                        )
+                                    }),
+                            )
                             .on_press(cx, move |this, win, cx| {
                                 if quick {
                                     let mut values = Map::new();
@@ -382,19 +428,85 @@ impl KarWorkbench {
                             }),
                     );
                 }
-                row = row.child(buttons);
+                row = row.child(list);
             }
             if let Some(editor) = &draft.read(cx).editors[i] {
                 let multi = editor.read(cx).mode == InputMode::Multi;
-                row = row.child(
-                    div()
-                        .w_full()
-                        .h(px(if multi { 58. } else { 32. }))
-                        .px(px(8.))
-                        .rounded(px(R_CTRL))
-                        .bg(s.soft)
-                        .child(editor.clone()),
-                );
+                if option_count > 0 {
+                    let other_letter = char::from_u32(('A' as u32) + (option_count as u32).min(25))
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| (option_count + 1).to_string());
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .px(px(6.))
+                            .py(px(3.))
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .mt(px(6.))
+                                    .size(px(19.))
+                                    .rounded(px(4.))
+                                    .bg(if freeform_active {
+                                        amber
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .border_1()
+                                    .border_color(if freeform_active {
+                                        amber
+                                    } else {
+                                        s.line_strong
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if freeform_active {
+                                        amber_cta_ink
+                                    } else {
+                                        s.muted
+                                    })
+                                    .child(other_letter),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(if multi { 56. } else { 31. }))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .bg(s.soft)
+                                    .border_1()
+                                    .border_color(if freeform_active {
+                                        amber_border
+                                    } else {
+                                        s.line_soft
+                                    })
+                                    .child(editor.clone()),
+                            ),
+                    );
+                } else {
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .h(px(if multi { 58. } else { 32. }))
+                            .px(px(8.))
+                            .rounded(px(R_CTRL))
+                            .bg(s.soft)
+                            .border_1()
+                            .border_color(if freeform_active {
+                                amber_border
+                            } else {
+                                s.line_soft
+                            })
+                            .child(editor.clone()),
+                    );
+                }
             }
             body = body.child(row);
         }
@@ -402,6 +514,7 @@ impl KarWorkbench {
         body.child(
             div()
                 .w_full()
+                .pt(px(2.))
                 .flex()
                 .items_center()
                 .justify_end()
@@ -409,8 +522,17 @@ impl KarWorkbench {
                 .child(skip)
                 .when(!quick, |d| {
                     d.child(
-                        primary_button("decision-submit", confirm_label, s)
+                        Tactile::ghost("decision-submit", s)
+                            .h(px(28.))
+                            .px(px(12.))
+                            .radius(R_CTRL)
+                            .fills(amber, amber.opacity(0.86))
+                            .ink(amber_cta_ink, amber_cta_ink)
+                            .text_size(s.font_size(FS_CONTROL))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .disabled(!ready)
+                            .aria(confirm_label)
+                            .child(confirm_label)
                             .on_press(cx, move |this, _, cx| {
                                 if let Some(values) = draft.read(cx).answers(&form.fields, cx) {
                                     this.submit_question_answer(

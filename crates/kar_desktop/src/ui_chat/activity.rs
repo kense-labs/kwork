@@ -592,7 +592,7 @@ pub(super) fn reasoning_summary(text: &str) -> Option<(&str, &str)> {
         .then_some((heading, body))
 }
 
-pub(super) fn shimmer(
+pub(crate) fn shimmer(
     id: SharedString,
     text: SharedString,
     size: f32,
