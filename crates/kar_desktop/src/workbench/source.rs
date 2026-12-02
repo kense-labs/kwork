@@ -1,0 +1,538 @@
+//! Source documents in the workspace dock. Kar owns disk access and collaborative revisions.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use gpui::*;
+use gpui_kit::component::input::{EditorState, InputEvent, Position, RopeExt};
+
+use super::{KarWorkbench, RightPaneSurface, WorkspaceLayoutMode, cargo_tasks::SourceLocation};
+use crate::{kar_bridge::KarCommand, studio_hub::WorkspaceFilePreview};
+
+pub(crate) fn init_source_keys(cx: &mut App) {
+    use gpui_kit::component::input::{GoToDefinition, Search, ShowCompletions};
+    let source = Some("KwrokSourceEditor");
+    cx.bind_keys([
+        KeyBinding::new("f12", GoToDefinition, source),
+        KeyBinding::new("ctrl-space", ShowCompletions, source),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", Search, source),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f", Search, source),
+    ]);
+}
+
+pub(super) type SourceKey = (PathBuf, PathBuf);
+
+pub(super) struct SourceDocument {
+    pub(super) editor: Entity<EditorState>,
+    pub(super) language_sync: Option<Task<()>>,
+    disk_text: String,
+    saved_text: String,
+    revision: Option<u64>,
+    dirty: bool,
+    saving: bool,
+    diff: bool,
+    error: Option<String>,
+    _changes: Subscription,
+}
+
+#[derive(Default)]
+pub(super) struct WorkspaceCodeTabs {
+    previews: BTreeMap<PathBuf, WorkspaceFilePreview>,
+    order: Vec<PathBuf>,
+}
+
+fn editor_text(text: &str) -> String {
+    if uses_crlf(text) {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn uses_crlf(text: &str) -> bool {
+    text.contains("\r\n")
+        && text
+            .match_indices('\n')
+            .all(|(i, _)| i > 0 && text.as_bytes()[i - 1] == b'\r')
+}
+
+impl KarWorkbench {
+    fn source_key(&self, path: &Path) -> SourceKey {
+        (self.panel_workspace.clone(), path.to_owned())
+    }
+
+    pub(crate) fn source_editor(&self, path: &Path) -> Option<Entity<EditorState>> {
+        self.source_documents
+            .get(&self.source_key(path))
+            .map(|doc| doc.editor.clone())
+    }
+
+    pub(crate) fn focus_source_editor(
+        &self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.source_shows_diff(path)
+            && let Some(editor) = self.source_editor(path)
+        {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
+    }
+
+    pub(crate) fn source_is_dirty(&self, path: &Path) -> bool {
+        self.source_documents
+            .get(&self.source_key(path))
+            .is_some_and(|doc| doc.dirty)
+    }
+
+    pub(crate) fn source_is_saving(&self, path: &Path) -> bool {
+        self.source_documents
+            .get(&self.source_key(path))
+            .is_some_and(|doc| doc.saving)
+    }
+
+    pub(crate) fn source_error(&self, path: &Path) -> Option<&str> {
+        self.source_documents
+            .get(&self.source_key(path))?
+            .error
+            .as_deref()
+    }
+
+    pub(crate) fn source_shows_diff(&self, path: &Path) -> bool {
+        self.source_documents
+            .get(&self.source_key(path))
+            .is_some_and(|doc| doc.diff)
+    }
+
+    pub(crate) fn toggle_source_diff(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let key = self.source_key(path);
+        if let Some(doc) = self.source_documents.get_mut(&key) {
+            doc.diff = !doc.diff;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn active_source_path(&self) -> Option<PathBuf> {
+        let RightPaneSurface::CodeFile(path) = &self.right_surface else {
+            return None;
+        };
+        (self.layout_mode != WorkspaceLayoutMode::ChatFocus && self.source_editor(path).is_some())
+            .then(|| path.clone())
+    }
+
+    pub(super) fn source_workspace_has_unsaved_files(&self, workspace: &Path) -> bool {
+        self.source_documents
+            .iter()
+            .any(|((root, _), doc)| root == workspace && (doc.dirty || doc.saving))
+    }
+
+    pub(crate) fn open_source_at(
+        &mut self,
+        location: SourceLocation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = location.path.clone();
+        self.pending_source_navigation = Some(location);
+        self.open_workspace_code_tab(path.clone(), cx);
+        if self.open_code_tabs.contains_key(&path) {
+            self.place_source_cursor(&path, window, cx);
+        }
+    }
+
+    pub(super) fn place_source_cursor(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .pending_source_navigation
+            .as_ref()
+            .is_some_and(|location| location.path == path)
+            && let Some(location) = self.pending_source_navigation.take()
+            && let Some(editor) = self.source_editor(path)
+        {
+            editor.update(cx, |editor, cx| {
+                let text = editor.text();
+                let row = location.line.min(text.lines_len().saturating_sub(1));
+                let column = if location.utf16_column {
+                    location.column
+                } else {
+                    text.slice_line(row)
+                        .chars()
+                        .take(location.column)
+                        .take_while(|ch| !matches!(ch, '\r' | '\n'))
+                        .map(char::len_utf16)
+                        .sum::<usize>()
+                };
+                editor.set_cursor_position(Position::new(row as u32, column as u32), window, cx);
+            });
+        }
+    }
+
+    pub(super) fn attach_source_editor(
+        &mut self,
+        preview: &WorkspaceFilePreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.source_key(&preview.rel_path);
+        if self.source_documents.contains_key(&key) || !preview.editable {
+            return;
+        }
+        let text = editor_text(&preview.content);
+        let editor = cx.new(|cx| {
+            let language = match preview.language.as_str() {
+                "C#" => "csharp".to_owned(),
+                "C++" => "cpp".to_owned(),
+                language => language.to_ascii_lowercase(),
+            };
+            let mut input = EditorState::new(window, cx)
+                .language(language)
+                .line_number(true)
+                .folding(true);
+            input.set_value(text.clone(), window, cx);
+            input
+        });
+        let change_key = key.clone();
+        let changes = cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            if let Some(doc) = this.source_documents.get_mut(&change_key) {
+                let dirty = !editor.read(cx).text().bytes().eq(doc.saved_text.bytes());
+                if dirty != doc.dirty {
+                    doc.dirty = dirty;
+                    cx.notify();
+                }
+            }
+            this.sync_rust_document(&change_key, cx);
+        });
+        self.connect_rust_document(&key, &editor, cx);
+        self.source_documents.insert(
+            key,
+            SourceDocument {
+                editor,
+                language_sync: None,
+                disk_text: preview.content.clone(),
+                saved_text: text,
+                revision: preview.revision,
+                dirty: false,
+                saving: false,
+                diff: false,
+                error: None,
+                _changes: changes,
+            },
+        );
+    }
+
+    pub(super) fn switch_source_workspaces(&mut self, previous: PathBuf, workspace: &Path) {
+        self.pending_source_navigation = None;
+        let current = WorkspaceCodeTabs {
+            previews: std::mem::take(&mut self.open_code_tabs),
+            order: std::mem::take(&mut self.code_tab_order),
+        };
+        if !current.previews.is_empty() {
+            self.other_code_workspaces.insert(previous, current);
+        }
+        if let Some(restored) = self.other_code_workspaces.remove(workspace) {
+            self.open_code_tabs = restored.previews;
+            self.code_tab_order = restored.order;
+        }
+    }
+
+    pub(crate) fn save_workspace_source(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.save_source_document(self.source_key(path), cx);
+    }
+
+    pub(super) fn save_all_workspace_sources(&mut self, cx: &mut Context<Self>) {
+        let affected: Vec<_> = self
+            .source_documents
+            .iter()
+            .filter(|(_, doc)| doc.dirty && !doc.saving)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in affected {
+            self.save_source_document(key, cx);
+        }
+    }
+
+    fn save_source_document(&mut self, key: SourceKey, cx: &mut Context<Self>) {
+        let Some(doc) = self.source_documents.get_mut(&key) else {
+            return;
+        };
+        if !doc.dirty || doc.saving {
+            return;
+        }
+        let edited = doc.editor.read(cx).value();
+        let text = if uses_crlf(&doc.disk_text) {
+            edited.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            edited.to_string()
+        };
+        doc.saving = true;
+        doc.error = None;
+        self.bridge.send(KarCommand::SaveWorkspaceSource {
+            workspace: key.0,
+            rel_path: key.1,
+            baseline: doc.disk_text.clone(),
+            revision: doc.revision,
+            text,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn source_saved(
+        &mut self,
+        workspace: PathBuf,
+        path: PathBuf,
+        text: String,
+        result: Result<Option<WorkspaceFilePreview>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (workspace.clone(), path.clone());
+        let Some(doc) = self.source_documents.get_mut(&key) else {
+            return;
+        };
+        doc.saving = false;
+        match result {
+            Ok(preview) => {
+                doc.saved_text = editor_text(&text);
+                doc.dirty = !doc
+                    .editor
+                    .read(cx)
+                    .text()
+                    .bytes()
+                    .eq(doc.saved_text.bytes());
+                doc.disk_text = text;
+                if let Some(preview) = preview {
+                    if preview.content == doc.disk_text {
+                        doc.revision = preview.revision;
+                    }
+                    if workspace == self.panel_workspace {
+                        self.open_code_tabs.insert(path.clone(), preview);
+                        self.code_block_cache
+                            .remove(path.to_string_lossy().as_ref());
+                        self.patch_review_cache
+                            .get_mut()
+                            .remove(&format!("tab-patch-{}", path.to_string_lossy()));
+                    } else if let Some(tabs) = self.other_code_workspaces.get_mut(&workspace) {
+                        tabs.previews.insert(path, preview);
+                    }
+                }
+                self.bridge
+                    .send(KarCommand::RefreshGitWorkspace { workspace });
+                self.rust_source_did_save(&key);
+            }
+            Err(error) => {
+                doc.error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn reload_workspace_source(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.source_is_saving(path) {
+            return;
+        }
+        self.confirm_discard_source(path, false, window, cx);
+    }
+
+    pub fn close_workspace_code_tab(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.source_is_saving(path) {
+            self.notify_toast(self.ui_locale.pick("正在保存文件…", "Saving source…"), cx);
+            return;
+        }
+        self.confirm_discard_source(path, true, window, cx);
+    }
+
+    fn confirm_discard_source(
+        &mut self,
+        path: &Path,
+        close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.source_is_dirty(path) {
+            self.discard_source(path, close, cx);
+            return;
+        }
+        let loc = self.ui_locale;
+        let detail = path.display().to_string();
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            loc.pick(
+                "放弃这个文件中尚未保存的改动？",
+                "Discard unsaved changes to this file?",
+            ),
+            Some(&detail),
+            &[
+                loc.pick("继续编辑", "Keep editing"),
+                loc.pick("放弃改动", "Discard changes"),
+            ],
+            cx,
+        );
+        let key = self.source_key(path);
+        cx.spawn_in(window, async move |weak, cx| {
+            if answer.await == Ok(1) {
+                let _ = weak.update_in(cx, |this, _, cx| {
+                    if this.panel_workspace == key.0 && !this.source_is_saving(&key.1) {
+                        this.discard_source(&key.1, close, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn discard_source(&mut self, path: &Path, close: bool, cx: &mut Context<Self>) {
+        let key = self.source_key(path);
+        self.rust_source_did_close(&key);
+        self.source_documents.remove(&key);
+        if close {
+            self.close_code_tab_now(path, cx);
+        } else {
+            self.bridge.send(KarCommand::ReadWorkspaceFile {
+                workspace: self.panel_workspace.clone(),
+                rel_path: path.to_owned(),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Returns true when closing immediately is safe.
+    pub(super) fn confirm_close_source_workbench(
+        &mut self,
+        quit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.source_documents.values().any(|doc| doc.saving) {
+            self.notify_toast(self.ui_locale.pick("正在保存文件…", "Saving source…"), cx);
+            return false;
+        }
+        let count = self
+            .source_documents
+            .values()
+            .filter(|doc| doc.dirty)
+            .count();
+        if count == 0 {
+            return true;
+        }
+        let loc = self.ui_locale;
+        let detail = format!(
+            "{count} {}",
+            loc.pick("个文件有未保存的改动。", "files have unsaved changes.")
+        );
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            loc.pick("关闭工作台？", "Close the workbench?"),
+            Some(&detail),
+            &[
+                loc.pick("继续编辑", "Keep editing"),
+                loc.pick("放弃改动并关闭", "Discard changes and close"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            if answer.await == Ok(1) {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    this.teardown_browser_floating_popup(cx);
+                    if quit {
+                        cx.quit();
+                    } else {
+                        window.remove_window();
+                    }
+                });
+            }
+        })
+        .detach();
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        kar_bridge::KarBridgeEvent, studio_hub::workspace_preview, workbench::WorkbenchConfig,
+    };
+
+    #[::core::prelude::v1::test]
+    fn source_draft_survives_switching_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("first");
+        let next = temp.path().join("second");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&next).unwrap();
+        let root = root.canonicalize().unwrap();
+        let next = next.canonicalize().unwrap();
+        let path = PathBuf::from("src.rs");
+        let mut preview = workspace_preview(&root, path.clone(), "// original\r\n".into(), false);
+        preview.editable = true;
+        let config = WorkbenchConfig {
+            workspace_dir: root.clone(),
+            docs_dir: temp.path().join("docs"),
+            chat_dir: temp.path().join("chats"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let (workbench, window) =
+            app.add_window_view(|window, cx| KarWorkbench::new(config, window, cx));
+        window.update(|window, cx| {
+            let editor = workbench.update(cx, |workbench, cx| {
+                workbench.on_bridge_event(
+                    KarBridgeEvent::WorkspaceFileLoaded {
+                        workspace: root.clone(),
+                        preview,
+                    },
+                    window,
+                    cx,
+                );
+                workbench.source_editor(&path).unwrap()
+            });
+            assert_eq!(editor.read(cx).value().as_ref(), "// original\n");
+            editor.update(cx, |editor, cx| {
+                editor.replace_all("// 自己的修改 🦀\n", window, cx)
+            });
+        });
+        window.update(|window, cx| {
+            workbench.update(cx, |workbench, cx| {
+                assert!(workbench.source_is_dirty(&path));
+                workbench.config.workspace_dir = next.clone();
+                workbench.sync_workspace_panels(window, cx);
+                assert!(workbench.source_editor(&path).is_none());
+                workbench.config.workspace_dir = root.clone();
+                workbench.sync_workspace_panels(window, cx);
+                assert!(workbench.source_is_dirty(&path));
+                assert_eq!(
+                    workbench
+                        .source_editor(&path)
+                        .unwrap()
+                        .read(cx)
+                        .value()
+                        .as_ref(),
+                    "// 自己的修改 🦀\n"
+                );
+            });
+        });
+    }
+}

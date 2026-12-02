@@ -1105,8 +1105,8 @@ pub const KEYBINDING_COMMANDS: &[KeybindingDef] = &[
         id: "office.save",
         category_zh: "代码与文档",
         category_en: "Code & Office",
-        label_zh: "保存当前打开的办公文档",
-        label_en: "Save active Office / PDF document",
+        label_zh: "保存当前文件",
+        label_en: "Save active file",
         default_chord: "cmd+s",
     },
     KeybindingDef {

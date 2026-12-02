@@ -344,6 +344,14 @@ pub enum KarCommand {
         workspace: PathBuf,
         rel_path: PathBuf,
     },
+    SaveWorkspaceSource {
+        workspace: PathBuf,
+        rel_path: PathBuf,
+        baseline: String,
+        revision: Option<u64>,
+        text: String,
+    },
+    StartRustLanguageServer { workspace: PathBuf },
     /// Probe workspace Skills, Slash Commands, MCP Servers & Tools via `kar::inventory`.
     ProbeWorkspaceInventory {
         workspace: PathBuf,
@@ -652,6 +660,13 @@ pub enum KarBridgeEvent {
         exit_code: i32,
     },
     WorkspaceFileLoaded { workspace: PathBuf, preview: WorkspaceFilePreview },
+    WorkspaceSourceSaved {
+        workspace: PathBuf,
+        rel_path: PathBuf,
+        text: String,
+        result: Result<Option<WorkspaceFilePreview>, String>,
+    },
+    RustLanguage(crate::rust_language::RustLanguageEvent),
     WorkspaceInventoryUpdated(WorkspaceInventorySnapshot),
     GlobalSearchResults {
         workspace: PathBuf,
@@ -5774,6 +5789,25 @@ async fn worker_loop(
                     };
                     let _ = evt_tx.send(event).await;
                 });
+            }
+            KarCommand::SaveWorkspaceSource { workspace, rel_path, baseline, revision, text } => {
+                let evt_tx = state.evt_tx.clone();
+                let engine = state.project_engine(&workspace);
+                tokio::spawn(async move {
+                    let result = match engine {
+                        Ok(engine) => match engine.save_source(&rel_path, &baseline, revision, &text).await {
+                            Ok(()) => Ok(engine.read_file(&rel_path).await.ok()),
+                            Err(err) => Err(err.to_string()),
+                        },
+                        Err(err) => Err(err.to_string()),
+                    };
+                    let _ = evt_tx.send(KarBridgeEvent::WorkspaceSourceSaved {
+                        workspace, rel_path, text, result,
+                    }).await;
+                });
+            }
+            KarCommand::StartRustLanguageServer { workspace } => {
+                crate::rust_language::start(workspace, state.evt_tx.clone());
             }
             KarCommand::ProbeWorkspaceInventory {
                 workspace,

@@ -15,6 +15,7 @@ mod engine;
 pub mod hardware;
 pub mod forge_devices_voice;
 pub mod github_auth;
+mod ide_protocol;
 pub mod kar_bridge;
 mod kremote;
 pub mod markdown_doc;
@@ -28,6 +29,7 @@ pub mod qr;
 pub mod registry;
 pub mod remote_link;
 mod remote_web;
+mod rust_language;
 pub mod schedules;
 pub mod studio_hub;
 pub mod types;
@@ -120,6 +122,7 @@ pub fn init_runtime_ui(cx: &mut App) {
     cx.set_global(ui_primitives::ActiveTypography::default());
     ui_chat::init_project_picker_keys(cx);
     workbench::init_palette_keys(cx);
+    workbench::init_source_keys(cx);
     #[cfg(target_os = "macos")]
     cx.set_reduce_motion(
         objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),

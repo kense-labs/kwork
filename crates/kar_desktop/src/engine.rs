@@ -417,24 +417,62 @@ impl Engine {
             })
             .await?;
         };
+        let result = self.request(Method::GET, &self.workspace_file_route(name), None).await?;
+        let text = result["text"].as_str().context("工作台未返回文件内容")?;
+        let cap = text.floor_char_boundary(crate::studio_hub::MAX_EDITABLE_SOURCE_BYTES);
+        let truncated = cap < text.len() || result["truncated"].as_bool().unwrap_or(false);
+        let content = text[..cap].to_owned();
+        let editable = !truncated && result["encoding"] == "utf-8";
+        let revision = result["revision"].as_u64();
+        Ok(tokio::task::spawn_blocking(move || {
+            let mut preview = crate::studio_hub::workspace_preview(&root, relative, content, truncated);
+            preview.editable = editable;
+            preview.revision = revision;
+            preview
+        }).await?)
+    }
+
+    fn workspace_file_route(&self, name: &str) -> String {
         let query = form_urlencoded::Serializer::new(String::new())
             .append_pair("path", name)
             .finish();
-        let result = self
-            .request(
-                Method::GET,
-                &format!("/projects/{}/file?{query}", self.project),
-                None,
-            )
-            .await?;
-        let text = result["text"].as_str().context("工作台未返回文件内容")?;
-        let cap = text.floor_char_boundary(256 * 1024);
-        let truncated = cap < text.len() || result["truncated"].as_bool().unwrap_or(false);
-        let content = text[..cap].to_owned();
-        Ok(tokio::task::spawn_blocking(move || {
-            crate::studio_hub::workspace_preview(&root, relative, content, truncated)
-        })
-        .await?)
+        format!("/projects/{}/file?{query}", self.project)
+    }
+
+    pub(crate) async fn save_source(
+        &self,
+        path: &Path,
+        baseline: &str,
+        revision: Option<u64>,
+        text: &str,
+    ) -> Result<()> {
+        let name = path.to_str().context("The source path is not UTF-8")?;
+        anyhow::ensure!(!path.is_absolute() && path.components().all(|part| matches!(
+            part, std::path::Component::Normal(_)
+        )), "The source path is outside the workspace");
+        anyhow::ensure!(
+            text.len() <= crate::studio_hub::MAX_EDITABLE_SOURCE_BYTES && !text.contains('\0'),
+            "The editor can save up to 1 MiB of UTF-8 source text"
+        );
+        let route = self.workspace_file_route(name);
+        let latest = self.request(Method::GET, &route, None).await?;
+        anyhow::ensure!(
+            latest["text"].as_str() == Some(baseline)
+                && latest["revision"].as_u64() == revision
+                && latest["encoding"] == "utf-8"
+                && latest["truncated"] == false,
+            "The file changed on disk. Copy or review your edits before reloading."
+        );
+        self.request(
+            Method::PUT,
+            &route,
+            Some(serde_json::json!({
+                "text": text,
+                "base_revision": revision,
+                "operation_id": Uuid::new_v4().to_string(),
+            })),
+        ).await?;
+        Ok(())
     }
 
     pub(crate) async fn search(
@@ -563,6 +601,34 @@ fn response_json(bytes: &[u8]) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::studio_hub::GlobalSearchHit;
+
+    #[tokio::test]
+    async fn source_save_preserves_bom_and_rejects_stale_previews() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let relative = Path::new("build.rs");
+        let path = workspace.join(relative);
+        std::fs::write(&path, "\u{feff}// 中文\r\n")?;
+        let engine = Engine::open(ChatStore::open(temp.path().join("chats"))?, &workspace)?;
+        let original = engine.read_file(relative).await?;
+        assert!(original.editable);
+        assert_eq!(original.content, "// 中文\r\n");
+        engine.save_source(relative, &original.content, original.revision, "// updated\r\n").await?;
+        assert_eq!(std::fs::read_to_string(&path)?, "\u{feff}// updated\r\n");
+
+        let saved = engine.read_file(relative).await?;
+        std::fs::write(&path, "// external edit\r\n")?;
+        assert!(engine.save_source(relative, &saved.content, saved.revision, "// stale edit\r\n").await.is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, "// external edit\r\n");
+
+        std::fs::write(&path, b"// \xc4\xe3\xba\xc3\n")?;
+        let legacy = engine.read_file(relative).await?;
+        assert!(!legacy.editable);
+        assert!(engine.save_source(relative, &legacy.content, legacy.revision, "// UTF-8\n").await.is_err());
+        assert_eq!(std::fs::read(&path)?, b"// \xc4\xe3\xba\xc3\n");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn windows_share_a_service_and_project_data_survives_reopen() -> Result<()> {

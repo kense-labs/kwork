@@ -312,7 +312,7 @@ impl KarWorkbench {
                         SharedString::from(format!("{k_str}-close")),
                         label,
                         Some(pro_icon(ProIcon::Code, 13., s.pro.purple).into_any_element()),
-                        false,
+                        self.source_is_dirty(rel_path),
                         false,
                         None,
                     )
@@ -333,7 +333,7 @@ impl KarWorkbench {
                     DockTabKey::Files => wb.close_surface(&RightPaneSurface::Files, cx),
                     DockTabKey::Terminal => wb.close_surface(&RightPaneSurface::Terminal, cx),
                     DockTabKey::Office(tid) => wb.close_office_tab(*tid, win, cx),
-                    DockTabKey::CodeFile(p) => wb.close_workspace_code_tab(p, cx),
+                    DockTabKey::CodeFile(p) => wb.close_workspace_code_tab(p, win, cx),
                 });
 
             let pill_shadow = if is_dragged {
@@ -444,6 +444,7 @@ impl KarWorkbench {
                             }
                             DockTabKey::CodeFile(p) => {
                                 wb.right_surface = RightPaneSurface::CodeFile(p.clone());
+                                wb.focus_source_editor(p, win, cx);
                                 cx.notify();
                             }
                         }
@@ -481,7 +482,7 @@ impl KarWorkbench {
                                 wb.close_surface(&RightPaneSurface::Terminal, cx)
                             }
                             DockTabKey::Office(tid) => wb.close_office_tab(*tid, win, cx),
-                            DockTabKey::CodeFile(p) => wb.close_workspace_code_tab(p, cx),
+                            DockTabKey::CodeFile(p) => wb.close_workspace_code_tab(p, win, cx),
                         }
                         cx.stop_propagation();
                     }),

@@ -26,7 +26,7 @@ OPTIONS:
   --chat-dir <DIR>             Override chat storage ($KAR_CHAT_DIR, otherwise app data or ./.kar-desktop-chats)
   --workspace <DIR>            Default workspace directory for new conversations
   --docs-dir <DIR>             Working copies directory for Office sample documents
-  --open <FILE>                Open a .docx, .xlsx, or .pptx copy in the Office pane (repeatable)
+  --open <FILE>                Open an Office document or a source file in the workspace (repeatable)
   --subscribe-http <URL>       Start in HTTP Read-Only Subscriber mode (GET /snapshot + GET /events)
   --demo-chat                  Start in independent Demo Chat mode (clearly marked 演示数据)
   --brief-demo                 Seed the native GPUI + KUI Interactive Brief showcase card

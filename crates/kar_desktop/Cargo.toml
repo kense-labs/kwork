@@ -47,7 +47,7 @@ flate2 = "1"
 futures.workspace = true
 form_urlencoded = "1"
 gix-quote = "0.6"
-gpui-kit.workspace = true
+gpui-kit = { workspace = true, features = ["tree-sitter", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-csharp", "tree-sitter-rust", "tree-sitter-toml"] }
 image = { workspace = true, features = ["png", "ico", "webp", "jpeg", "gif", "bmp"] }
 kar.workspace = true
 kar-documents.workspace = true
@@ -58,6 +58,7 @@ kantor_ui.workspace = true
 kui.workspace = true
 kwrok_webview.workspace = true
 log.workspace = true
+lsp-types = "0.97"
 markdown = "1.0"
 notify = "8"
 pdf_engine.workspace = true

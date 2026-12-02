@@ -1,0 +1,401 @@
+//! One rust-analyzer process per enabled workspace, outside the UI thread.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow};
+use lsp_types::PublishDiagnosticsParams;
+use serde_json::{Value, json};
+use tokio::{
+    io::BufReader,
+    process::Command,
+    sync::{mpsc, oneshot},
+    time::{self, Instant},
+};
+use url::Url;
+
+use crate::{
+    ide_protocol::{read_message, write_message},
+    kar_bridge::{KarBridgeEvent, augmented_path_os},
+};
+
+#[derive(Clone, Debug)]
+pub struct RustLanguageClient {
+    sender: async_channel::Sender<CommandToServer>,
+}
+
+#[derive(Clone, Debug)]
+pub enum RustLanguageEvent {
+    Ready {
+        workspace: PathBuf,
+        client: RustLanguageClient,
+    },
+    Diagnostics {
+        workspace: PathBuf,
+        path: PathBuf,
+        text: Arc<str>,
+        items: Vec<lsp_types::Diagnostic>,
+    },
+    Stopped {
+        workspace: PathBuf,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+enum CommandToServer {
+    Sync {
+        uri: Url,
+        text: Arc<str>,
+    },
+    Saved {
+        uri: Url,
+    },
+    Close {
+        uri: Url,
+    },
+    Request {
+        uri: Url,
+        text: Arc<str>,
+        method: &'static str,
+        params: Value,
+        reply: oneshot::Sender<Result<Value>>,
+    },
+}
+
+struct Document {
+    text: Arc<str>,
+    version: i32,
+}
+
+impl RustLanguageClient {
+    pub(crate) fn stop(&self) {
+        self.sender.close();
+    }
+
+    pub(crate) fn sync(&self, uri: Url, text: impl Into<Arc<str>>) {
+        let _ = self.sender.try_send(CommandToServer::Sync {
+            uri,
+            text: text.into(),
+        });
+    }
+
+    pub(crate) fn saved(&self, uri: Url) {
+        let _ = self.sender.try_send(CommandToServer::Saved { uri });
+    }
+
+    pub(crate) fn close(&self, uri: Url) {
+        let _ = self.sender.try_send(CommandToServer::Close { uri });
+    }
+
+    pub(crate) async fn request(
+        &self,
+        uri: Url,
+        text: Arc<str>,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(CommandToServer::Request {
+                uri,
+                text,
+                method,
+                params,
+                reply,
+            })
+            .await
+            .map_err(|_| anyhow!("Rust language server has stopped"))?;
+        response
+            .await
+            .context("Rust language server did not answer")?
+    }
+}
+
+pub(crate) fn start(workspace: PathBuf, events: async_channel::Sender<KarBridgeEvent>) {
+    tokio::spawn(async move {
+        let error = run(&workspace, &events)
+            .await
+            .err()
+            .map(|error| format!("{error:#}"));
+        let _ = events
+            .send(KarBridgeEvent::RustLanguage(RustLanguageEvent::Stopped {
+                workspace,
+                error,
+            }))
+            .await;
+    });
+}
+
+async fn run(workspace: &Path, events: &async_channel::Sender<KarBridgeEvent>) -> Result<()> {
+    let uri = Url::from_directory_path(workspace)
+        .map_err(|()| anyhow!("Invalid Cargo workspace path"))?;
+    let name = workspace
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("workspace");
+    let folder = json!({"uri": uri.as_str(), "name": name});
+    let mut child = Command::new("rust-analyzer")
+        .current_dir(workspace)
+        .env("PATH", augmented_path_os())
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Failed to start rust-analyzer. Install it with rustup component add rust-analyzer rust-src")?;
+    let mut writer = child.stdin.take().context("Missing rust-analyzer stdin")?;
+    let mut reader = BufReader::new(
+        child
+            .stdout
+            .take()
+            .context("Missing rust-analyzer stdout")?,
+    );
+    let (send_message, mut messages) = mpsc::channel(32);
+    let read_task = tokio::spawn(async move {
+        loop {
+            match read_message(&mut reader).await {
+                Ok(Some(value)) => {
+                    if send_message.send(Ok(value)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = send_message.send(Err(error)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let session = async {
+        write_message(&mut writer, &request(0, "initialize", json!({
+            "processId": std::process::id(),
+            "rootUri": uri.as_str(),
+            "workspaceFolders": [folder],
+            "clientInfo": {"name": "Kwrok"},
+            "capabilities": {
+                "general": {"positionEncodings": ["utf-16"]},
+                "workspace": {"workspaceFolders": true, "configuration": true},
+                "textDocument": {
+                    "completion": {"completionItem": {"snippetSupport": false}},
+                    "definition": {"linkSupport": true},
+                    "hover": {"contentFormat": ["markdown", "plaintext"]},
+                    "publishDiagnostics": {"versionSupport": true}
+                }
+            }
+        }))).await?;
+        time::timeout(Duration::from_secs(20), async {
+            loop {
+                let message = messages.recv().await.context("rust-analyzer exited during startup")??;
+                if message["id"] == 0 && message.get("method").is_none() {
+                    return into_response(message).map(drop);
+                }
+                if let Some(reply) = server_request(&message, &folder) {
+                    write_message(&mut writer, &reply).await?;
+                }
+            }
+        }).await.context("Timed out starting rust-analyzer")??;
+        write_message(&mut writer, &notification("initialized", json!({}))).await?;
+
+        let (sender, commands) = async_channel::bounded(32);
+        events.send(KarBridgeEvent::RustLanguage(RustLanguageEvent::Ready {
+            workspace: workspace.to_owned(), client: RustLanguageClient { sender },
+        })).await.map_err(|_| anyhow!("The editor is closed"))?;
+
+        let mut documents = HashMap::<Url, Document>::new();
+        let mut pending = HashMap::new();
+        let mut next_id = 1;
+        let mut timer = time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                command = commands.recv() => {
+                    match command {
+                        Ok(CommandToServer::Sync { uri, text }) => sync_document(&mut writer, &mut documents, uri, text).await?,
+                        Ok(CommandToServer::Saved { uri }) => {
+                            if documents.contains_key(&uri) {
+                                write_message(&mut writer, &notification("textDocument/didSave", json!({"textDocument": {"uri": uri.as_str()}}))).await?;
+                            }
+                        }
+                        Ok(CommandToServer::Close { uri }) => {
+                            if documents.remove(&uri).is_some() {
+                                write_message(&mut writer, &notification("textDocument/didClose", json!({"textDocument": {"uri": uri.as_str()}}))).await?;
+                            }
+                        }
+                        Ok(CommandToServer::Request { uri, text, method, params, reply }) => {
+                            if reply.is_closed() { continue; }
+                            sync_document(&mut writer, &mut documents, uri, text).await?;
+                            let id = next_id;
+                            next_id += 1;
+                            write_message(&mut writer, &request(id, method, params)).await?;
+                            pending.insert(id, (reply, Instant::now() + Duration::from_secs(8)));
+                        }
+                        Err(_) => return Ok(()),
+                    }
+                }
+                message = messages.recv() => {
+                    let message = message.context("rust-analyzer exited")??;
+                    if let Some(reply) = server_request(&message, &folder) {
+                        write_message(&mut writer, &reply).await?;
+                    } else if let Some(response_id) = message["id"].as_u64()
+                        && let Some((reply, _)) = pending.remove(&response_id)
+                    {
+                        let result = match message["error"]["code"].as_i64() {
+                            // Rust-analyzer cancels queries while its project snapshot changes.
+                            Some(-32801 | -32800) => Ok(Value::Null),
+                            _ => into_response(message),
+                        };
+                        let _ = reply.send(result);
+                    } else if message["method"] == "textDocument/publishDiagnostics"
+                        && let Ok(params) = serde_json::from_value::<PublishDiagnosticsParams>(message["params"].clone())
+                        && let Ok(resource) = Url::parse(params.uri.as_str())
+                        && let Some(doc) = documents.get(&resource)
+                        && params.version.is_none_or(|version| version == doc.version)
+                        && let Ok(absolute) = resource.to_file_path()
+                        && let Ok(path) = absolute.strip_prefix(workspace)
+                    {
+                        let _ = events.send(KarBridgeEvent::RustLanguage(RustLanguageEvent::Diagnostics {
+                            workspace: workspace.to_owned(), path: path.to_owned(),
+                            text: doc.text.clone(), items: params.diagnostics,
+                        })).await;
+                    }
+                }
+                _ = timer.tick() => {
+                    let now = Instant::now();
+                    pending.retain(|_, (reply, deadline)| !reply.is_closed() && *deadline > now);
+                }
+            }
+        }
+    }.await;
+    read_task.abort();
+    let _ = child.kill().await;
+    session
+}
+
+async fn sync_document(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    documents: &mut HashMap<Url, Document>,
+    uri: Url,
+    text: Arc<str>,
+) -> Result<()> {
+    if let Some(doc) = documents.get_mut(&uri) {
+        if doc.text != text {
+            doc.version += 1;
+            write_message(
+                writer,
+                &notification(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": {"uri": uri.as_str(), "version": doc.version},
+                        "contentChanges": [{"text": &*text}],
+                    }),
+                ),
+            )
+            .await?;
+            doc.text = text;
+        }
+    } else {
+        write_message(writer, &notification("textDocument/didOpen", json!({
+            "textDocument": {"uri": uri.as_str(), "languageId": "rust", "version": 1, "text": &*text}
+        }))).await?;
+        documents.insert(uri, Document { text, version: 1 });
+    }
+    Ok(())
+}
+
+fn request(id: u64, method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0", "id": id, "method": method, "params": params})
+}
+
+fn notification(method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0", "method":method, "params":params})
+}
+
+fn into_response(message: Value) -> Result<Value> {
+    if let Some(error) = message.get("error") {
+        Err(anyhow!(
+            "{}",
+            error["message"]
+                .as_str()
+                .unwrap_or("Rust language server request failed")
+        ))
+    } else {
+        Ok(message["result"].clone())
+    }
+}
+
+fn server_request(message: &Value, folder: &Value) -> Option<Value> {
+    let method = message.get("method")?.as_str()?;
+    let id = message.get("id")?;
+    let result = match method {
+        "workspace/configuration" => json!(
+            message["params"]["items"]
+                .as_array()?
+                .iter()
+                .map(|_| Value::Null)
+                .collect::<Vec<_>>()
+        ),
+        "workspace/workspaceFolders" => json!([folder]),
+        "window/workDoneProgress/create"
+        | "client/registerCapability"
+        | "client/unregisterCapability" => Value::Null,
+        "workspace/applyEdit" => json!({"applied": false}),
+        _ => {
+            return Some(
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not supported"}}),
+            );
+        }
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires rust-analyzer and the Rust standard-library sources"]
+    async fn live_rust_language_resolves_a_symbol_in_another_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().canonicalize()?;
+        std::fs::create_dir(workspace.join("src"))?;
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = \"ide_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )?;
+        let source = "mod support;\nfn main() { support::answer(); }\n";
+        let main = workspace.join("src/main.rs");
+        let support = workspace.join("src/support.rs");
+        std::fs::write(&main, source)?;
+        std::fs::write(
+            &support,
+            "/// Cross-file answer.\npub fn answer() -> u32 { 42 }\n",
+        )?;
+        let uri = Url::from_file_path(&main).expect("temporary source URI");
+        let destination = Url::from_file_path(&support).expect("temporary definition URI");
+        let (events, incoming) = async_channel::unbounded();
+        start(workspace, events);
+        let client = match time::timeout(Duration::from_secs(25), incoming.recv()).await?? {
+            KarBridgeEvent::RustLanguage(RustLanguageEvent::Ready { client, .. }) => client,
+            other => return Err(anyhow!("Unexpected startup event: {other:?}")),
+        };
+        let found = time::timeout(Duration::from_secs(25), async {
+            loop {
+                let reply = client.request(uri.clone(), Arc::from(source), "textDocument/definition", json!({
+                    "textDocument": {"uri": uri.as_str()}, "position": {"line": 1, "character": 22},
+                })).await?;
+                if reply.to_string().contains(destination.as_str()) {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                time::sleep(Duration::from_millis(250)).await;
+            }
+        }).await;
+        client.stop();
+        found??;
+        Ok(())
+    }
+}

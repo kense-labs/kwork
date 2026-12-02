@@ -1267,6 +1267,12 @@ impl KarWorkbench {
                 .into_any_element();
         };
 
+        let editor = self.source_editor(rel_path);
+        let show_diff = self.source_shows_diff(rel_path);
+        let dirty = self.source_is_dirty(rel_path);
+        let saving = self.source_is_saving(rel_path);
+        let save_error = self.source_error(rel_path).map(str::to_owned);
+        let rust_language = self.rust_language_button(rel_path).filter(|_| editor.is_some());
         let key = preview.rel_path.to_string_lossy().into_owned();
         let code_entity = self
             .code_block_cache
@@ -1317,10 +1323,30 @@ impl KarWorkbench {
         let preview_rel_arg = rel_path.display().to_string();
         let loc = self.ui_locale;
         let pin_label = loc.pick("引用到对话", "Add to chat");
-        let copy = copy_text_button(
-            format!("file-preview-copy-{key}"), loc.pick("复制文件内容", "Copy file contents"),
-            code_entity.read(cx).source(), window, cx,
-        );
+        let copy_label = loc.pick("复制文件内容", "Copy file contents");
+        let copy = if let Some(editor) = editor.clone() {
+            Tactile::ghost("copy-editor-source", s)
+                .size(px(28.))
+                .justify_center()
+                .aria(copy_label)
+                .tip(copy_label)
+                .child(pro_icon(ProIcon::Copy, ICON_SM, s.muted))
+                .on_press(cx, move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(editor.read(cx).value().to_string()));
+                    this.notify_toast(loc.pick("已复制文件内容", "Copied file contents"), cx);
+                })
+                .into_any_element()
+        } else {
+            copy_text_button(
+                format!("file-preview-copy-{key}"), copy_label, code_entity.read(cx).source(), window, cx,
+            ).into_any_element()
+        };
+        let save_path = rel_path.clone();
+        let reload_path = rel_path.clone();
+        let diff_path = rel_path.clone();
+        let save_label = if saving { loc.pick("保存中…", "Saving…") } else { loc.pick("保存", "Save") };
+        let diff_label = if show_diff { loc.pick("返回编辑", "Return to editor") } else { loc.pick("查看 Git 差异", "Show Git diff") };
+        let reload_label = loc.pick("从磁盘重载", "Reload from disk");
         let subbar = div()
             .h(px(36.))
             .px(px(14.))
@@ -1362,16 +1388,20 @@ impl KarWorkbench {
                             .text_color(s.ink)
                             .child(preview.rel_path.display().to_string()),
                     )
-                    .when(pane_width >= 450., |row| row.child(
+                    .when(pane_width >= 680., |row| row.child(
                         div()
                             .flex_none()
                             .whitespace_nowrap()
                             .font_features(tnum_features())
                             .text_size(px(FS_META))
                             .text_color(s.muted)
-                            .child(format!("{} {}", preview.total_lines, loc.pick(
-                                "行", if preview.total_lines == 1 { "line" } else { "lines" },
-                            ))),
+                            .child(if editor.is_some() {
+                                if dirty { loc.pick("未保存", "Unsaved") } else { "UTF-8" }
+                            } else if preview.truncated {
+                                loc.pick("部分预览", "Partial preview")
+                            } else {
+                                loc.pick("只读预览", "Read-only preview")
+                            }),
                     )),
             )
             .when(is_web_previewable, |bar| {
@@ -1386,6 +1416,42 @@ impl KarWorkbench {
                         wb.open_url_in_browser(&preview_rel_arg, false, win, cx);
                     }),
                 )
+            })
+            .when(editor.is_some(), |bar| {
+                bar.child(
+                    crate::ui_motion::soft_button_sm("save-workspace-source", save_label, s)
+                        .disabled(!dirty || saving)
+                        .on_press(cx, move |wb, _, cx| wb.save_workspace_source(&save_path, cx)),
+                )
+                .when_some(rust_language, |bar, (label, busy)| bar.child(
+                    Tactile::ghost("rust-language-server", s)
+                        .size(px(28.))
+                        .justify_center()
+                        .aria(label)
+                        .tip(label)
+                        .disabled(busy)
+                        .child(pro_icon(ProIcon::Bolt, ICON_SM, s.muted))
+                        .on_press(cx, |wb, _, cx| wb.toggle_rust_language(cx)),
+                ))
+                .child(
+                    Tactile::ghost("reload-workspace-source", s)
+                        .size(px(28.))
+                        .justify_center()
+                        .aria(reload_label)
+                        .tip(reload_label)
+                        .disabled(saving)
+                        .child(pro_icon(ProIcon::Refresh, ICON_SM, s.muted))
+                        .on_press(cx, move |wb, window, cx| wb.reload_workspace_source(&reload_path, window, cx)),
+                )
+                .when(patch_entity.is_some() || show_diff, |bar| bar.child(
+                    Tactile::ghost("toggle-workspace-source-diff", s)
+                        .size(px(28.))
+                        .justify_center()
+                        .aria(diff_label)
+                        .tip(diff_label)
+                        .child(pro_icon(if show_diff { ProIcon::Code } else { ProIcon::GitBranch }, ICON_SM, s.muted))
+                        .on_press(cx, move |wb, _, cx| wb.toggle_source_diff(&diff_path, cx)),
+                ))
             })
             .child(copy)
             .child(
@@ -1402,7 +1468,11 @@ impl KarWorkbench {
                     .child(pro_icon(ProIcon::Pin, ICON_SM, s.muted))
                     .when(pane_width >= 390., |d| d.child(pin_label))
                     .on_press(cx, move |this, win, cx| {
-                        if let Some(preview) = this.open_code_tabs.get(&file_to_pin).cloned() {
+                        if let Some(mut preview) = this.open_code_tabs.get(&file_to_pin).cloned() {
+                            if let Some(editor) = this.source_editor(&file_to_pin) {
+                                preview.content = editor.read(cx).value().to_string();
+                                preview.total_lines = preview.content.lines().count().max(1);
+                            }
                             this.pin_code_file_to_composer(&preview, win, cx);
                         }
                     }),
@@ -1413,8 +1483,32 @@ impl KarWorkbench {
             .flex()
             .flex_col()
             .child(subbar)
-            .child(
-                div()
+            .when(editor.is_none(), |pane| pane.child(
+                div().px(px(12.)).py(px(6.)).text_size(px(FS_META)).text_color(s.muted)
+                    .child(if preview.truncated {
+                        loc.pick("文件过大，仅显示开头。", "This file is large. Showing its beginning.")
+                    } else {
+                        loc.pick("只读预览。源码编辑支持 UTF-8 文件。", "Read-only preview. Source editing supports UTF-8 files.")
+                    }),
+            ))
+            .when_some(save_error, |pane, error| pane.child(
+                div().px(px(12.)).py(px(6.)).text_size(px(FS_META))
+                    .text_color(s.pro.red_ink).bg(s.pro.red_soft)
+                    .child(format!("{} {error}", loc.pick("保存失败。", "Save failed."))),
+            ))
+            .child(match editor {
+                Some(editor) if !show_diff => div()
+                    .id("kwrok-source-editor")
+                    .key_context("KwrokSourceEditor")
+                    .flex_1().min_h_0().min_w_0().overflow_hidden()
+                    .child(gpui_kit::component::input::Editor::new(&editor)
+                        .size_full()
+                        .appearance(false)
+                        .bordered(false)
+                        .h(relative(1.))
+                        .aria_label(key))
+                    .into_any_element(),
+                editor => div()
                     .id("kar-code-preview-scroll")
                     .w_full()
                     .min_w_0()
@@ -1425,9 +1519,13 @@ impl KarWorkbench {
                     .flex()
                     .flex_col()
                     .gap(px(14.))
+                    .when(patch_entity.is_none() && show_diff, |col| {
+                        col.child(loc.pick("这个文件没有 Git 差异。", "This file has no Git diff."))
+                    })
                     .when_some(patch_entity, |col, patch| col.child(patch))
-                    .child(code_entity),
-            )
+                    .when(editor.is_none(), |col| col.child(code_entity))
+                    .into_any_element(),
+            })
             .into_any_element()
     }
 

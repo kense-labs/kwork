@@ -5,15 +5,20 @@
 //! actions they trigger, and talks to Kar strictly through [`KarBridgeHandle`].
 
 mod aster_plan;
+mod cargo_tasks;
 mod commands;
 mod chat_goal;
 mod hardware;
+mod language;
 pub(crate) use hardware::speech_suffix;
+pub(crate) use cargo_tasks::{BuildDiagnostic, SourceLocation};
 mod slash_actions;
 mod planning;
 mod resize;
 mod read_receipts;
 mod provider_sign_in;
+mod source;
+pub(crate) use source::init_source_keys;
 use resize::{Divider, PaneDrag, Span};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -866,6 +871,10 @@ pub struct KarWorkbench {
     pub(crate) git_commit_input: Entity<Input>,
     pub open_code_tabs: BTreeMap<PathBuf, WorkspaceFilePreview>,
     pub code_tab_order: Vec<PathBuf>,
+    source_documents: BTreeMap<source::SourceKey, source::SourceDocument>,
+    other_code_workspaces: BTreeMap<PathBuf, source::WorkspaceCodeTabs>,
+    pending_source_navigation: Option<SourceLocation>,
+    rust_language_servers: BTreeMap<PathBuf, language::RustLanguageState>,
     pub(crate) code_block_cache: BTreeMap<String, Entity<CodeBlock>>,
     pub(crate) patch_review_cache: RefCell<BTreeMap<String, Entity<PatchReview>>>,
     pub(crate) tool_json_viewers: RefCell<BTreeMap<String, Entity<JsonViewer>>>,
@@ -873,6 +882,8 @@ pub struct KarWorkbench {
     pub(crate) workspace_tree_view: Option<Entity<TreeView>>,
     pub tree_show_hidden: bool,
     pub terminal_runs: Vec<TerminalRunRecord>,
+    pub(crate) cargo_task_diagnostics: BTreeMap<Uuid, Vec<BuildDiagnostic>>,
+    pub(crate) reveal_cargo_task: bool,
     pub(crate) terminal_cmd_input: Entity<Input>,
     pub skills_sheet_open: bool,
     pub workspace_inventory: WorkspaceInventorySnapshot,
@@ -2048,6 +2059,10 @@ impl KarWorkbench {
             git_commit_input,
             open_code_tabs: BTreeMap::new(),
             code_tab_order: Vec::new(),
+            source_documents: BTreeMap::new(),
+            other_code_workspaces: BTreeMap::new(),
+            pending_source_navigation: None,
+            rust_language_servers: BTreeMap::new(),
             code_block_cache: BTreeMap::new(),
             patch_review_cache: RefCell::default(),
             tool_json_viewers: RefCell::default(),
@@ -2055,6 +2070,8 @@ impl KarWorkbench {
             workspace_tree_view: None,
             tree_show_hidden: loaded_prefs.tree_show_hidden,
             terminal_runs: Vec::new(),
+            cargo_task_diagnostics: BTreeMap::new(),
+            reveal_cargo_task: false,
             terminal_cmd_input,
             skills_sheet_open: config.open_skills_sheet,
             workspace_inventory: crate::studio_hub::seed_local_workspace_inventory(
@@ -2174,7 +2191,7 @@ impl KarWorkbench {
         }
 
         for path in &config.open_files {
-            this.open_office_file_tab(path.clone(), false, None, window, cx);
+            this.open_local_file(path.clone(), window, cx);
         }
 
         if let Some(url) = this.config.initial_browser_url.take() {
@@ -2250,11 +2267,14 @@ impl KarWorkbench {
             }
         }).detach();
         let weak_close = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = weak_close.update(cx, |this, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
+            weak_close.update(cx, |this, cx| {
+                if !this.confirm_close_source_workbench(false, window, cx) {
+                    return false;
+                }
                 this.teardown_browser_floating_popup(cx);
-            });
-            true
+                true
+            }).unwrap_or(true)
         });
         cx.on_release(|this, cx| {
             this.teardown_browser_floating_popup(cx);
@@ -3742,7 +3762,13 @@ impl KarWorkbench {
             "pick_workspace" => self.pick_workspace(window, cx),
             "pick_attachment" => self.pick_attachments(window, cx),
             "open_file" => self.pick_documents(window, cx),
-            "save_doc" => self.save_active_document(window, cx),
+            "save_doc" => {
+                if let Some(path) = self.active_source_path() {
+                    self.save_workspace_source(&path, cx);
+                } else {
+                    self.save_active_document(window, cx);
+                }
+            }
             "save_as_doc" => self.prompt_save_as_active_document(window, cx),
             "new_docx" => self.open_blank_office_tab(OfficeKind::Word, window, cx),
             "new_xlsx" => self.open_blank_office_tab(OfficeKind::Excel, window, cx),
@@ -3762,6 +3788,11 @@ impl KarWorkbench {
             "browser_dock" => self.open_browser_dock_tab(cx),
             "files_dock" => self.open_files_dock_tab(cx),
             "terminal_dock" => self.open_terminal_dock_tab(cx),
+            "cargo_check" => self.start_cargo_task(cargo_tasks::CargoTask::Check, window, cx),
+            "cargo_build" => self.start_cargo_task(cargo_tasks::CargoTask::Build, window, cx),
+            "cargo_test" => self.start_cargo_task(cargo_tasks::CargoTask::Test, window, cx),
+            "cargo_run" => self.start_cargo_task(cargo_tasks::CargoTask::Run, window, cx),
+            "rust_language" => self.toggle_rust_language(cx),
             "usage_analytics" => self.open_settings(SettingsTab::Usage, cx),
             "handoff_chat" => self.toggle_handoff_sheet(cx),
             "side_question" => self.toggle_side_question_sheet(cx),
@@ -4744,6 +4775,7 @@ impl KarWorkbench {
                 self.notify_toast(format!("已创建隔离 Worktree `{branch}`"), cx);
             }
             KarBridgeEvent::TerminalOutputChunk { id, chunk } => {
+                let chunk = self.cargo_task_output(id, chunk);
                 if let Some(run) = self.terminal_runs.iter_mut().find(|r| r.id == id) {
                     const MAX_TERM_CHARS: usize = 48_000;
                     run.output.push_str(&chunk);
@@ -4777,12 +4809,19 @@ impl KarWorkbench {
                 if !self.code_tab_order.contains(&rel) {
                     self.code_tab_order.push(rel.clone());
                 }
+                self.attach_source_editor(&preview, window, cx);
                 self.open_code_tabs.insert(rel.clone(), preview);
-                self.right_surface = RightPaneSurface::CodeFile(rel);
+                self.right_surface = RightPaneSurface::CodeFile(rel.clone());
                 if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
                     self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
                 }
+                self.focus_source_editor(&rel, window, cx);
+                self.place_source_cursor(&rel, window, cx);
             }
+            KarBridgeEvent::WorkspaceSourceSaved { workspace, rel_path, text, result } => {
+                self.source_saved(workspace, rel_path, text, result, cx);
+            }
+            KarBridgeEvent::RustLanguage(event) => self.on_rust_language(event, cx),
             KarBridgeEvent::WorkspaceInventoryUpdated(inventory) => {
                 if inventory.belongs_to(&self.effective_workspace_dir(), self.active_or_selected_runtime_id()) {
                     self.code_block_cache.retain(|key, _| !key.starts_with("skill-md-"));
@@ -5603,7 +5642,7 @@ impl KarWorkbench {
         let previous = std::mem::replace(&mut self.panel_workspace, workspace.clone());
         let draft = self.git_commit_input.read(cx).value(cx).to_string();
         if !draft.is_empty() {
-            self.git_drafts.insert(previous, draft);
+            self.git_drafts.insert(previous.clone(), draft);
         }
         let next_draft = self.git_drafts.remove(&workspace).unwrap_or_default();
         self.git_commit_input
@@ -5615,14 +5654,17 @@ impl KarWorkbench {
         self.inline_git_diffs.clear();
         self.workspace_tree.clear();
         self.workspace_tree_view = None;
-        self.open_code_tabs.clear();
-        self.code_tab_order.clear();
+        self.switch_source_workspaces(previous, &workspace);
         self.code_block_cache.clear();
         self.patch_review_cache.get_mut()
             .retain(|key, _| key.starts_with("turn-patch-"));
         if matches!(self.right_surface, RightPaneSurface::CodeFile(_)) {
-            self.files_tab_open = true;
-        self.right_surface = RightPaneSurface::Files;
+            if let Some(path) = self.code_tab_order.last().cloned() {
+                self.right_surface = RightPaneSurface::CodeFile(path);
+            } else {
+                self.files_tab_open = true;
+                self.right_surface = RightPaneSurface::Files;
+            }
         }
         self.global_search_hits.clear();
         self.bridge.send(KarCommand::RefreshGitWorkspace {
@@ -6600,22 +6642,28 @@ impl KarWorkbench {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 for path in paths {
-                    if OfficeKind::for_path(&path).is_some() {
-                        this.open_office_file_tab(path, false, None, window, cx);
-                    } else {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        this.notify_warning(
-                            format!("{name} 不是支持的文稿格式（支持 Word、Excel、PPT、Markdown 与 PDF）"),
-                            cx,
-                        );
-                    }
+                    this.open_local_file(path, window, cx);
                 }
             });
         })
         .detach();
+    }
+
+    fn open_local_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if OfficeKind::for_path(&path).is_some() {
+            self.open_office_file_tab(path, false, None, window, cx);
+        } else if let Ok(absolute) = path.canonicalize()
+            && let Ok(root) = self.effective_workspace_dir().canonicalize()
+            && let Ok(relative) = absolute.strip_prefix(root)
+        {
+            self.main_stage_view = MainStageView::Conversation;
+            self.open_workspace_code_tab(relative.to_owned(), cx);
+        } else {
+            self.notify_warning(self.ui_locale.pick(
+                "要打开这个源码文件，请先选择包含它的工作区。",
+                "Select the workspace containing this source file before opening it.",
+            ), cx);
+        }
     }
 
     pub fn pick_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7598,6 +7646,14 @@ impl KarWorkbench {
             return;
         }
 
+        if key == "f6" && !cmd && !shift && !ev.keystroke.modifiers.alt
+            && !ev.is_held && !self.command_palette_open
+        {
+            self.start_cargo_task(cargo_tasks::CargoTask::Build, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // Codex-style follow-up suggestion: pressing Enter or Tab when the composer is empty
         // materializes the muted ghost suggestion into real editable text in the composer.
         if !cmd
@@ -7621,7 +7677,9 @@ impl KarWorkbench {
         if cmd && key.eq_ignore_ascii_case("q") && !shift && !ks.modifiers.alt {
             match self.prefs.quit_shortcut_mode {
                 crate::prefs::QuitShortcutMode::Immediate => {
-                    cx.quit();
+                    if self.confirm_close_source_workbench(true, window, cx) {
+                        cx.quit();
+                    }
                     return;
                 }
                 crate::prefs::QuitShortcutMode::PressTwice => {
@@ -7629,7 +7687,9 @@ impl KarWorkbench {
                         .quit_pending_since
                         .is_some_and(|t| t.elapsed().as_secs_f32() < 2.2)
                     {
-                        cx.quit();
+                        if self.confirm_close_source_workbench(true, window, cx) {
+                            cx.quit();
+                        }
                     } else {
                         self.quit_pending_since = Some(Instant::now());
                         self.notify_toast(
@@ -7646,7 +7706,9 @@ impl KarWorkbench {
                         .quit_pending_since
                         .is_some_and(|t| t.elapsed().as_millis() >= 650 && t.elapsed().as_secs_f32() < 3.5)
                     {
-                        cx.quit();
+                        if self.confirm_close_source_workbench(true, window, cx) {
+                            cx.quit();
+                        }
                     } else if self.quit_pending_since.is_none_or(|t| t.elapsed().as_secs_f32() >= 3.5) {
                         self.quit_pending_since = Some(Instant::now());
                         self.notify_toast(
@@ -7745,6 +7807,11 @@ impl KarWorkbench {
                     self.open_git_workbench_tab(cx);
                 }
                 "view.open_files" => self.open_files_dock_tab(cx),
+                "office.save" if self.active_source_path().is_some() => {
+                    if let Some(path) = self.active_source_path() {
+                        self.save_workspace_source(&path, cx);
+                    }
+                }
                 "office.save"
                     if self.active_office_tab.is_some()
                         && self.right_surface == RightPaneSurface::Office
@@ -7785,6 +7852,14 @@ impl KarWorkbench {
                 }
                 "o" => {
                     self.pick_documents(window, cx);
+                    true
+                }
+                "s" if self.active_source_path().is_some() => {
+                    if shift {
+                        self.save_all_workspace_sources(cx);
+                    } else if let Some(path) = self.active_source_path() {
+                        self.save_workspace_source(&path, cx);
+                    }
                     true
                 }
                 "s" if shift
@@ -9239,6 +9314,9 @@ impl KarWorkbench {
     }
 
     pub fn open_workspace_code_tab(&mut self, rel_path: PathBuf, cx: &mut Context<Self>) {
+        if self.pending_source_navigation.as_ref().is_some_and(|location| location.path != rel_path) {
+            self.pending_source_navigation = None;
+        }
         if self.open_code_tabs.contains_key(&rel_path) {
             self.right_surface = RightPaneSurface::CodeFile(rel_path);
             if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
@@ -9272,7 +9350,7 @@ impl KarWorkbench {
         }
     }
 
-    pub fn close_workspace_code_tab(&mut self, rel_path: &Path, cx: &mut Context<Self>) {
+    fn close_code_tab_now(&mut self, rel_path: &Path, cx: &mut Context<Self>) {
         self.open_code_tabs.remove(rel_path);
         self.code_tab_order.retain(|p| p != rel_path);
         if self.right_surface == RightPaneSurface::CodeFile(rel_path.to_path_buf()) {
@@ -10406,6 +10484,51 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         keywords: "terminal shell console cargo command 终端 命令行",
     },
     PaletteItem {
+        id: "cargo_check",
+        label: "检查 Cargo 工作区",
+        label_en: "Check Cargo workspace",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Check,
+        keywords: "rust cargo check diagnostics 项目 检查 诊断",
+    },
+    PaletteItem {
+        id: "cargo_build",
+        label: "构建 Cargo 工作区",
+        label_en: "Build Cargo workspace",
+        section: "工作区",
+        shortcut: "F6",
+        icon: ProIcon::Bolt,
+        keywords: "rust cargo build compile 构建 编译",
+    },
+    PaletteItem {
+        id: "cargo_test",
+        label: "测试 Cargo 工作区",
+        label_en: "Test Cargo workspace",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Check,
+        keywords: "rust cargo test 测试",
+    },
+    PaletteItem {
+        id: "cargo_run",
+        label: "运行 Cargo 默认目标",
+        label_en: "Run default Cargo target",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Play,
+        keywords: "rust cargo run launch 运行 启动",
+    },
+    PaletteItem {
+        id: "rust_language",
+        label: "切换 Rust 语言服务",
+        label_en: "Toggle Rust language server",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Code,
+        keywords: "rust-analyzer lsp completion diagnostics 补全 诊断 代码跳转",
+    },
+    PaletteItem {
         id: "office_gallery",
         label: "打开文档库",
         label_en: "Open documents",
@@ -10416,8 +10539,8 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         id: "open_file",
-        label: "打开本地文档…",
-        label_en: "Open document…",
+        label: "打开文件…",
+        label_en: "Open file…",
         section: "文档",
         shortcut: "⌘O",
         icon: ProIcon::PageDoc,
@@ -10425,8 +10548,8 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         id: "save_doc",
-        label: "保存文档",
-        label_en: "Save document",
+        label: "保存当前文件",
+        label_en: "Save active file",
         section: "文档",
         shortcut: "⌘S",
         icon: ProIcon::Check,

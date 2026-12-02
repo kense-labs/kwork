@@ -482,7 +482,13 @@ pub struct WorkspaceFilePreview {
     pub total_lines: usize,
     pub truncated: bool,
     pub diff_hunks: Vec<DiffHunkData>,
+    #[serde(default)]
+    pub(crate) editable: bool,
+    #[serde(default)]
+    pub(crate) revision: Option<u64>,
 }
+
+pub(crate) const MAX_EDITABLE_SOURCE_BYTES: usize = 1024 * 1024;
 
 pub fn read_workspace_file_preview(workspace: &Path, rel_path: &Path) -> Result<WorkspaceFilePreview> {
     let abs = if rel_path.is_absolute() {
@@ -525,6 +531,8 @@ pub(crate) fn workspace_preview(root: &Path, clean_rel: PathBuf, content: String
         total_lines,
         truncated,
         diff_hunks,
+        editable: false,
+        revision: None,
     }
 }
 
@@ -537,6 +545,9 @@ fn detect_language(path: &Path) -> String {
         .as_str()
     {
         "rs" => "Rust",
+        "cs" => "C#",
+        "c" | "h" => "C",
+        "cpp" | "cxx" | "cc" | "hpp" | "hxx" => "C++",
         "toml" => "TOML",
         "md" | "markdown" => "Markdown",
         "json" | "jsonl" => "JSON",
