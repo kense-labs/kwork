@@ -8,6 +8,7 @@ mod aster_plan;
 mod build_tasks;
 mod file_explorer;
 mod debug;
+mod ide_session;
 mod ide_surface;
 mod commands;
 mod chat_goal;
@@ -2294,7 +2295,8 @@ impl KarWorkbench {
         .detach();
 
         let quit_tx = bridge.tx.clone();
-        cx.on_app_quit(move |_, _| {
+        cx.on_app_quit(move |this, cx| {
+            this.checkpoint_ide_session(cx);
             let quit_tx = quit_tx.clone();
             async move {
                 let _ = quit_tx.send(KarCommand::Shutdown).await;
@@ -2307,6 +2309,7 @@ impl KarWorkbench {
                 if !this.confirm_close_source_workbench(false, window, cx) {
                     return false;
                 }
+                this.checkpoint_ide_session(cx);
                 this.teardown_browser_floating_popup(cx);
                 true
             }).unwrap_or(true)
@@ -9585,6 +9588,7 @@ impl KarWorkbench {
 
     fn close_code_tab_now(&mut self, rel_path: &Path, cx: &mut Context<Self>) {
         self.pending_source_reads.remove(rel_path);
+        self.forget_ide_session_tab(rel_path);
         self.open_code_tabs.remove(rel_path);
         self.code_tab_order.retain(|p| p != rel_path);
         if self.right_surface == RightPaneSurface::CodeFile(rel_path.to_path_buf()) {

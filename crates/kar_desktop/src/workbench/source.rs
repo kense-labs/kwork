@@ -40,6 +40,7 @@ pub(super) type SourceKey = (PathBuf, PathBuf);
 pub(super) struct PendingSourceRead {
     id: Uuid,
     mode: DesktopMode,
+    restoring: bool,
 }
 
 pub(super) struct SourceDocument {
@@ -134,21 +135,36 @@ impl KarWorkbench {
     }
 
     pub(super) fn request_workspace_file_read(&mut self, path: PathBuf) {
-        self.start_workspace_file_read(path, self.desktop_mode);
+        self.start_workspace_file_read(path, self.desktop_mode, false);
+    }
+
+    pub(super) fn request_restored_source(&mut self, path: PathBuf) {
+        if !self.pending_ide_read(&path) {
+            self.start_workspace_file_read(path, DesktopMode::Ide, true);
+        }
     }
 
     pub(super) fn ide_pending_source_path(&self) -> Option<&Path> {
         let path = self.ide_surface.active_file.as_deref()?;
+        self.pending_ide_read(path).then_some(path)
+    }
+
+    pub(super) fn pending_ide_read(&self, path: &Path) -> bool {
         self.pending_source_reads
             .get(path)
             .is_some_and(|read| read.mode == DesktopMode::Ide)
-            .then_some(path)
     }
 
-    fn start_workspace_file_read(&mut self, path: PathBuf, mode: DesktopMode) {
+    fn start_workspace_file_read(&mut self, path: PathBuf, mode: DesktopMode, restoring: bool) {
         let id = Uuid::new_v4();
-        self.pending_source_reads
-            .insert(path.clone(), PendingSourceRead { id, mode });
+        self.pending_source_reads.insert(
+            path.clone(),
+            PendingSourceRead {
+                id,
+                mode,
+                restoring,
+            },
+        );
         if !self.ide_entry_rename_pending(&self.panel_workspace, &path) {
             self.bridge.send(KarCommand::ReadWorkspaceFile {
                 workspace: self.panel_workspace.clone(),
@@ -171,16 +187,12 @@ impl KarWorkbench {
             .pending_source_reads
             .iter()
             .filter_map(|(path, pending)| {
-                Some((
-                    path.clone(),
-                    relocated(path, old, destination)?,
-                    pending.mode,
-                ))
+                Some((path.clone(), relocated(path, old, destination)?, *pending))
             })
             .collect::<Vec<_>>();
-        for (previous, next, mode) in moves {
+        for (previous, next, read) in moves {
             self.pending_source_reads.remove(&previous);
-            self.start_workspace_file_read(next, mode);
+            self.start_workspace_file_read(next, read.mode, read.restoring);
         }
     }
 
@@ -208,6 +220,9 @@ impl KarWorkbench {
         match result {
             Ok(preview) => self.workspace_file_loaded(requested, preview, read.mode, window, cx),
             Err(error) => {
+                if read.restoring {
+                    self.forget_ide_session_tab(requested);
+                }
                 if read.mode == DesktopMode::Ide
                     && self.ide_surface.active_file.as_deref() == Some(requested)
                 {
@@ -215,6 +230,13 @@ impl KarWorkbench {
                         (RightPaneSurface::CodeFile(path), DesktopMode::Ide) => Some(path.clone()),
                         _ => None,
                     };
+                    if read.restoring
+                        && self.ide_active()
+                        && self.ide_surface.active_file.is_none()
+                        && let Some(next) = self.code_tab_order.last().cloned()
+                    {
+                        self.open_workspace_code_tab(next, cx);
+                    }
                 }
                 if read.mode == self.desktop_mode {
                     if self
@@ -224,10 +246,17 @@ impl KarWorkbench {
                     {
                         self.pending_source_navigation = None;
                     }
-                    let label = self
-                        .ui_locale
-                        .pick("无法打开文件", "Could not open the file");
-                    self.notify_warning(format!("{label} {} · {error}", requested.display()), cx);
+                    if read.restoring {
+                        cx.notify();
+                    } else {
+                        let label = self
+                            .ui_locale
+                            .pick("无法打开文件", "Could not open the file");
+                        self.notify_warning(
+                            format!("{label} {} · {error}", requested.display()),
+                            cx,
+                        );
+                    }
                 }
             }
         }
@@ -249,6 +278,9 @@ impl KarWorkbench {
             .remove(&format!("tab-patch-{key}"));
         if !self.code_tab_order.contains(&rel) {
             self.code_tab_order.push(rel.clone());
+        }
+        if mode == DesktopMode::Ide {
+            self.sort_restored_ide_tabs();
         }
         self.attach_source_editor(&preview, window, cx);
         self.open_code_tabs.insert(rel.clone(), preview);
@@ -381,6 +413,7 @@ impl KarWorkbench {
             .filter_map(|key| Some((key.clone(), (key.0.clone(), relocated(&key.1, old, new)?))))
             .collect::<Vec<_>>();
         self.relocate_conversation_dock(workspace, old, new);
+        self.relocate_ide_session(workspace, old, new);
         self.relocate_breakpoints(workspace, old, new);
         for (key, destination) in moved {
             let Some(mut doc) = self.source_documents.remove(&key) else {
@@ -651,6 +684,7 @@ impl KarWorkbench {
     pub(super) fn switch_source_workspaces(&mut self, previous: PathBuf, workspace: &Path) {
         self.pending_source_navigation = None;
         self.pending_source_reads.clear();
+        self.ide_surface.restoring_tabs.clear();
         let current = WorkspaceCodeTabs {
             previews: std::mem::take(&mut self.open_code_tabs),
             order: std::mem::take(&mut self.code_tab_order),
@@ -874,6 +908,7 @@ impl KarWorkbench {
         cx.spawn_in(window, async move |weak, cx| {
             if answer.await == Ok(1) {
                 let _ = weak.update_in(cx, |this, window, cx| {
+                    this.checkpoint_ide_session(cx);
                     this.teardown_browser_floating_popup(cx);
                     if quit {
                         cx.quit();
@@ -892,6 +927,93 @@ impl KarWorkbench {
 mod tests {
     use super::*;
     use crate::{studio_hub::workspace_preview, workbench::WorkbenchConfig};
+
+    #[::core::prelude::v1::test]
+    fn ide_projects_reopen_saved_tabs_in_order_and_skip_missing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("project");
+        let other_project = root.join("another");
+        let active = Path::new("src/main.k");
+        let first = Path::new("first.k");
+        let missing = Path::new("missing.k");
+        let closed = Path::new("closed.k");
+        let text = "// header\n// 📁 project\n";
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir(&other_project).unwrap();
+        for path in [first, active, missing, closed] {
+            std::fs::write(workspace.join(path), text).unwrap();
+        }
+        let config = WorkbenchConfig {
+            workspace_dir: workspace.clone(),
+            docs_dir: root.join("docs"),
+            chat_dir: root.join("chats"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let preview = |path: &Path| {
+            let mut preview = workspace_preview(&workspace, path.to_owned(), text.into(), false);
+            preview.editable = true;
+            preview
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let (view, window) =
+            app.add_window_view(|window, cx| KarWorkbench::new(config.clone(), window, cx));
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                for path in [first, active, missing, closed] {
+                    wb.open_workspace_code_tab(path.to_owned(), cx);
+                    let request = wb.pending_source_reads[path].id;
+                    wb.receive_workspace_file_read(
+                        &workspace,
+                        path,
+                        request,
+                        Ok(preview(path)),
+                        window,
+                        cx,
+                    );
+                }
+                wb.close_workspace_code_tab(closed, window, cx);
+                wb.open_workspace_code_tab(active.to_owned(), cx);
+                wb.source_editor(active).unwrap().update(cx, |editor, cx| {
+                    editor.set_cursor_position(Position::new(1, 6), window, cx);
+                });
+                wb.open_ide_folder(other_project.clone(), window, cx);
+                assert!(wb.code_tab_order.is_empty());
+            });
+        });
+        std::fs::remove_file(workspace.join(missing)).unwrap();
+        let (second_view, second_window) = app.add_window_view(|window, cx| {
+            let mut workbench = KarWorkbench::new(config, window, cx);
+            workbench.set_desktop_mode(DesktopMode::Ide, window, cx);
+            workbench.open_ide_folder(workspace.clone(), window, cx);
+            workbench
+        });
+        second_window.update(|window, cx| {
+            second_view.update(cx, |wb, cx| {
+                for path in [active, first] {
+                    if let Some(read) = wb.pending_source_reads.get(path) {
+                        wb.receive_workspace_file_read(
+                            &workspace,
+                            path,
+                            read.id,
+                            Ok(preview(path)),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                assert_eq!(wb.code_tab_order, [first, active]);
+                assert_eq!(wb.active_source_path().as_deref(), Some(active));
+                assert!(!wb.pending_source_reads.contains_key(missing));
+                assert!(!wb.open_code_tabs.contains_key(closed));
+                let position = wb.source_editor(active).unwrap().read(cx).cursor_position();
+                assert_eq!((position.line, position.character), (1, 6));
+            });
+        });
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[::core::prelude::v1::test]

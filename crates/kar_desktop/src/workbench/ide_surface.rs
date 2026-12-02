@@ -26,6 +26,7 @@ struct ConversationSurface {
 pub(super) struct IdeSurface {
     conversation: Option<ConversationSurface>,
     pub(super) active_file: Option<PathBuf>,
+    pub(super) restoring_tabs: Vec<PathBuf>,
     pub(super) show_changes: bool,
     pub(super) sidebar_hidden: bool,
     pub(super) search: super::search::WorkspaceSearch,
@@ -81,6 +82,7 @@ impl KarWorkbench {
                 self.desktop_mode = mode;
                 self.sync_workspace_panels(window, cx);
                 self.activate_ide_editor();
+                self.restore_ide_session(window, cx);
                 self.bottom_terminal_open = self.prefs.ide_panel_open;
                 self.refresh_ide_files(cx);
                 self.refresh_ide_search(cx);
@@ -94,6 +96,7 @@ impl KarWorkbench {
                 {
                     self.ide_surface.active_file = Some(path.clone());
                 }
+                self.checkpoint_ide_session(cx);
                 self.desktop_mode = mode;
                 self.sync_workspace_panels(window, cx);
                 if let Some(previous) = self.ide_surface.conversation.take() {
@@ -163,6 +166,7 @@ impl KarWorkbench {
             return;
         }
         if self.prefs.ide_workspace.as_ref() != Some(&directory) {
+            self.checkpoint_ide_session(cx);
             self.prefs.ide_workspace = Some(directory);
             self.close_launch_profiles();
             self.ide_surface.rename.reset();
@@ -172,6 +176,7 @@ impl KarWorkbench {
             self.ide_surface.show_changes = false;
             self.sync_workspace_panels(window, cx);
             self.activate_ide_editor();
+            self.restore_ide_session(window, cx);
             self.refresh_ide_search(cx);
             self.ide_surface.navigation.suspend();
             self.refresh_code_outline(cx);

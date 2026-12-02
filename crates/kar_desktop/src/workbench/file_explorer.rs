@@ -281,6 +281,40 @@ impl KarWorkbench {
         self.load_ide_directory(PathBuf::new(), cx);
     }
 
+    pub(super) fn reveal_restored_ide_file(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.tree_show_hidden
+            && path
+                .iter()
+                .any(|name| name.as_encoded_bytes().starts_with(b"."))
+        {
+            return;
+        }
+        let workspace = self.panel_workspace.clone();
+        self.ensure_ide_explorer(&workspace, window, cx);
+        let explorer = &mut self.ide_surface.explorer;
+        explorer.reveal = Some(path.to_owned());
+        let mut pending = Vec::new();
+        for directory in path.ancestors().skip(1) {
+            if !directory.as_os_str().is_empty() {
+                explorer.expanded.insert(directory.to_owned());
+            }
+            if !explorer.folders.contains_key(directory)
+                && !explorer.requests.contains_key(directory)
+            {
+                pending.push(directory.to_owned());
+            }
+        }
+        self.update_ide_explorer_tree(cx);
+        for directory in pending {
+            self.load_ide_directory(directory, cx);
+        }
+    }
+
     pub(super) fn refresh_ide_explorer(&mut self, cx: &mut Context<Self>) {
         let workspace = self.effective_workspace_dir();
         let explorer = &self.ide_surface.explorer;
