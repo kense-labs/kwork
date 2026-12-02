@@ -692,7 +692,7 @@ pub enum KarBridgeEvent {
         id: Uuid,
         exit_code: i32,
     },
-    WorkspaceFileLoaded { workspace: PathBuf, preview: WorkspaceFilePreview },
+    WorkspaceFileLoaded { workspace: PathBuf, requested: PathBuf, preview: WorkspaceFilePreview },
     WorkspaceSourceSaved {
         workspace: PathBuf,
         rel_path: PathBuf,
@@ -5897,7 +5897,7 @@ async fn worker_loop(
                         Err(error) => Err(error),
                     };
                     let event = match result {
-                        Ok(preview) => KarBridgeEvent::WorkspaceFileLoaded { workspace, preview },
+                        Ok(preview) => KarBridgeEvent::WorkspaceFileLoaded { workspace, requested: rel_path, preview },
                         Err(error) => KarBridgeEvent::ToastMessage { text: format!("无法打开文件：{error}"), warning: true },
                     };
                     let _ = evt_tx.send(event).await;

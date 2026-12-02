@@ -22,9 +22,10 @@ struct ConversationSurface {
 #[derive(Default)]
 pub(super) struct IdeSurface {
     conversation: Option<ConversationSurface>,
-    active_file: Option<PathBuf>,
+    pub(super) active_file: Option<PathBuf>,
     pub(super) show_changes: bool,
-    sidebar_hidden: bool,
+    pub(super) sidebar_hidden: bool,
+    pub(super) search: super::search::WorkspaceSearch,
 }
 
 impl KarWorkbench {
@@ -69,8 +70,10 @@ impl KarWorkbench {
                 self.activate_ide_editor();
                 self.bottom_terminal_open = self.prefs.ide_panel_open;
                 self.refresh_ide_files(cx);
+                self.refresh_ide_search(cx);
             }
             DesktopMode::Kwork => {
+                self.ide_surface.search.suspend();
                 if let RightPaneSurface::CodeFile(path) = &self.right_surface {
                     self.ide_surface.active_file = Some(path.clone());
                 }
@@ -99,14 +102,15 @@ impl KarWorkbench {
     }
 
     fn activate_ide_editor(&mut self) {
-        self.right_surface = self
+        let selected = self
             .ide_surface
             .active_file
             .as_ref()
             .filter(|path| self.open_code_tabs.contains_key(*path))
             .cloned()
-            .or_else(|| self.code_tab_order.last().cloned())
-            .map_or(RightPaneSurface::Files, RightPaneSurface::CodeFile);
+            .or_else(|| self.code_tab_order.last().cloned());
+        self.ide_surface.active_file.clone_from(&selected);
+        self.right_surface = selected.map_or(RightPaneSurface::Files, RightPaneSurface::CodeFile);
     }
 
     pub(super) fn open_ide_folder(
@@ -136,6 +140,7 @@ impl KarWorkbench {
             self.ide_surface.show_changes = false;
             self.sync_workspace_panels(window, cx);
             self.activate_ide_editor();
+            self.refresh_ide_search(cx);
             self.save_prefs();
         }
         self.refresh_ide_files(cx);
@@ -172,6 +177,7 @@ impl KarWorkbench {
     }
 
     pub(super) fn open_ide_file_view(&mut self, cx: &mut Context<Self>) {
+        self.ide_surface.search.hide();
         self.ide_surface.sidebar_hidden = false;
         self.ide_surface.show_changes = false;
         self.refresh_ide_files(cx);
@@ -179,6 +185,7 @@ impl KarWorkbench {
     }
 
     pub(super) fn open_ide_git_view(&mut self, cx: &mut Context<Self>) {
+        self.ide_surface.search.hide();
         self.ide_surface.show_changes = true;
         self.git_sub_mode = super::GitSubMode::Changes;
         self.refresh_ide_files(cx);
@@ -271,6 +278,7 @@ impl KarWorkbench {
         }
         match (key, shift) {
             ("k" | "p", false) => self.toggle_command_palette(window, cx),
+            ("f", true) => self.open_ide_search(window, cx),
             ("o", false) => self.pick_ide_folder(window, cx),
             ("s", false) => {
                 if let Some(source) = self.active_source_path() {
@@ -317,6 +325,7 @@ impl KarWorkbench {
             _ => None,
         };
         let nav_visible = !self.ide_surface.sidebar_hidden;
+        let search_visible = self.ide_surface.search.visible;
         let explorer_w = if compact {
             (width * 0.34).clamp(130., 194.)
         } else {
@@ -462,15 +471,25 @@ impl KarWorkbench {
                     loc.pick("项目文件", "Project files"),
                     s,
                 )
-                .lit(nav_visible && !self.ide_surface.show_changes)
+                .lit(nav_visible && !self.ide_surface.show_changes && !search_visible)
                 .on_press(cx, |this, _, cx| {
-                    if this.ide_surface.show_changes {
+                    if this.ide_surface.show_changes || this.ide_surface.search.visible {
                         this.open_ide_file_view(cx);
                     } else {
                         this.ide_surface.sidebar_hidden = !this.ide_surface.sidebar_hidden;
                         cx.notify();
                     }
                 }),
+            )
+            .child(
+                icon_button_sm(
+                    "ide-activity-search",
+                    ProIcon::Search,
+                    loc.pick("搜索项目内容", "Search project contents"),
+                    s,
+                )
+                .lit(search_visible)
+                .on_press(cx, |this, window, cx| this.open_ide_search(window, cx)),
             )
             .child(
                 icon_button_sm(
@@ -520,62 +539,67 @@ impl KarWorkbench {
                 }),
             );
 
-        let explorer = nav_visible.then(|| {
-            let explorer_header = div()
-                .h(px(36.))
-                .flex_none()
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(FS_META))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(loc.pick("项目文件", "Project files")),
-                )
-                .child(
-                    icon_button_sm(
-                        "ide-refresh-tree",
-                        ProIcon::Refresh,
-                        loc.pick("刷新文件", "Refresh files"),
-                        s,
+        let explorer = if search_visible {
+            Some(self.render_ide_search(&workspace, explorer_w, s, cx))
+        } else {
+            nav_visible.then(|| {
+                let explorer_header = div()
+                    .h(px(36.))
+                    .flex_none()
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(FS_META))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(loc.pick("项目文件", "Project files")),
                     )
-                    .on_press(cx, |this, _, cx| this.refresh_ide_files(cx)),
-                );
-            let mut column = div()
-                .w(px(explorer_w))
-                .h_full()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .bg(s.stage)
-                .border_r_1()
-                .border_color(s.line_soft)
-                .child(explorer_header);
-            if valid {
-                column = column.child(
-                    div()
-                        .px(px(10.))
-                        .py(px(6.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .text_size(px(FS_META))
-                        .text_color(s.muted)
-                        .child(pro_icon(ProIcon::Folder, 12., s.muted))
-                        .child(div().truncate().child(project.clone())),
-                );
-                if let Some(tree) = self.workspace_tree_view.clone() {
-                    column = column.child(div().flex_1().min_h_0().overflow_hidden().child(tree));
+                    .child(
+                        icon_button_sm(
+                            "ide-refresh-tree",
+                            ProIcon::Refresh,
+                            loc.pick("刷新文件", "Refresh files"),
+                            s,
+                        )
+                        .on_press(cx, |this, _, cx| this.refresh_ide_files(cx)),
+                    );
+                let mut column = div()
+                    .w(px(explorer_w))
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .bg(s.stage)
+                    .border_r_1()
+                    .border_color(s.line_soft)
+                    .child(explorer_header);
+                if valid {
+                    column = column.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .text_size(px(FS_META))
+                            .text_color(s.muted)
+                            .child(pro_icon(ProIcon::Folder, 12., s.muted))
+                            .child(div().truncate().child(project.clone())),
+                    );
+                    if let Some(tree) = self.workspace_tree_view.clone() {
+                        column =
+                            column.child(div().flex_1().min_h_0().overflow_hidden().child(tree));
+                    }
                 }
-            }
-            column
-        });
+                column.into_any_element()
+            })
+        };
 
         let mut tabs = div()
             .id("ide-editor-tabs")
@@ -884,6 +908,7 @@ mod tests {
                 wb.on_bridge_event(
                     KarBridgeEvent::WorkspaceFileLoaded {
                         workspace: ide_root.clone(),
+                        requested: path.clone(),
                         preview,
                     },
                     window,

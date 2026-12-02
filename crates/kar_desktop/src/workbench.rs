@@ -13,6 +13,7 @@ mod chat_goal;
 mod hardware;
 mod klang;
 mod language;
+mod search;
 pub(crate) use hardware::speech_suffix;
 pub(crate) use build_tasks::SourceLocation;
 mod slash_actions;
@@ -2792,6 +2793,7 @@ impl KarWorkbench {
             ed.set_placeholder(search_ph);
             cx.notify();
         });
+        self.localize_ide_search(cx);
         for (editor, placeholder) in [
             (
                 &self.skills_search_editor,
@@ -3737,8 +3739,9 @@ impl KarWorkbench {
         PALETTE_ITEMS
             .iter()
             .filter(|item|item.id!="side_question" || self.supports_side_question())
+            .filter(|item| item.id != "ide_search" || self.ide_active())
             .filter(|item| !self.ide_active() || matches!(item.id,
-                "pick_workspace" | "save_doc" | "files_dock" | "git_workbench" | "terminal_dock" |
+                "pick_workspace" | "save_doc" | "files_dock" | "git_workbench" | "terminal_dock" | "ide_search" |
                 "build_project" | "debug_start" | "launch_profiles" | "test_explorer" | "toggle_theme" | "open_settings" |
                 "cargo_check" | "cargo_build" | "cargo_test" | "cargo_targets" | "cargo_run" |
                 "cmake_targets" | "cmake_build" | "cmake_test" | "cmake_run" |
@@ -3782,9 +3785,11 @@ impl KarWorkbench {
         } else if ix < items.len() + shown_hits.len() {
             let hit = &shown_hits[ix - items.len()];
             match hit {
-                GlobalSearchHit::FilePath { rel_path }
-                | GlobalSearchHit::FileContent { rel_path, .. } => {
+                GlobalSearchHit::FilePath { rel_path } => {
                     self.open_workspace_any_file(rel_path.clone(), window, cx);
+                }
+                GlobalSearchHit::FileContent { rel_path, line, .. } => {
+                    self.open_palette_content_match(rel_path.clone(), *line, window, cx);
                 }
                 GlobalSearchHit::ChatMessage { chat_id, .. } => {
                     self.open_chat(*chat_id, window, cx);
@@ -3804,6 +3809,7 @@ impl KarWorkbench {
             "office_gallery" => self.open_office_gallery_stage(cx),
             "bind_selection" => self.bind_active_selection_to_chat(window, cx),
             "pick_workspace" => self.pick_workspace(window, cx),
+            "ide_search" => self.open_ide_search(window, cx),
             "pick_attachment" => self.pick_attachments(window, cx),
             "open_file" => self.pick_documents(window, cx),
             "save_doc" => {
@@ -3895,6 +3901,24 @@ impl KarWorkbench {
             _ => {}
         }
         cx.notify();
+    }
+
+    fn open_palette_content_match(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ide_active() {
+            self.open_source_at(
+                SourceLocation { path, line: line.saturating_sub(1), column: 0, utf16_column: true },
+                window,
+                cx,
+            );
+        } else {
+            self.open_workspace_any_file(path, window, cx);
+        }
     }
 
     // ── What Kar reports ────────────────────────────────────────────────────
@@ -4882,7 +4906,7 @@ impl KarWorkbench {
                     workspace: self.effective_workspace_dir(),
                 });
             }
-            KarBridgeEvent::WorkspaceFileLoaded { workspace, preview } => {
+            KarBridgeEvent::WorkspaceFileLoaded { workspace, requested, preview } => {
                 if workspace != self.panel_workspace { return; }
                 let rel = preview.rel_path.clone();
                 let key = rel.to_string_lossy().into_owned();
@@ -4893,6 +4917,19 @@ impl KarWorkbench {
                 }
                 self.attach_source_editor(&preview, window, cx);
                 self.open_code_tabs.insert(rel.clone(), preview);
+                if self.ide_active() {
+                    let active = self.ide_surface.active_file.get_or_insert_with(|| rel.clone());
+                    if active != &rel && active != &requested {
+                        cx.notify();
+                        return; // This file finished loading after the user selected another tab.
+                    }
+                    active.clone_from(&rel);
+                }
+                if let Some(location) = self.pending_source_navigation.as_mut()
+                    && location.path == requested
+                {
+                    location.path.clone_from(&rel);
+                }
                 self.right_surface = RightPaneSurface::CodeFile(rel.clone());
                 if !self.ide_active() && self.layout_mode == WorkspaceLayoutMode::ChatFocus {
                     self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
@@ -8430,7 +8467,11 @@ impl KarWorkbench {
                     .text_size(s.font_size(FS_META))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(s.muted)
-                    .child(loc.pick("工作区文件与历史对话命中", "Files and threads")),
+                    .child(if self.ide_active() {
+                        loc.pick("本地文件", "Local files")
+                    } else {
+                        loc.pick("工作区文件与历史对话命中", "Files and threads")
+                    }),
             );
             for (h_ix, hit) in self.global_search_hits.iter().take(12).enumerate() {
                 let hit_active = selected == items.len() + h_ix;
@@ -8468,6 +8509,7 @@ impl KarWorkbench {
                         snippet,
                     } => {
                         let rel = rel_path.clone();
+                        let line = *line;
                         let title = format!("{}:{line}", rel.display());
                         let sub = snippet.clone();
                         list = list.child(
@@ -8484,7 +8526,7 @@ impl KarWorkbench {
                                 )
                                 .on_click(cx.listener(move |this, _, win, cx| {
                                     this.accept_command_palette(win, cx);
-                                    this.open_workspace_any_file(rel.clone(), win, cx);
+                                    this.open_palette_content_match(rel.clone(), line, win, cx);
                                 })),
                         );
                     }
@@ -9457,6 +9499,7 @@ impl KarWorkbench {
     pub fn open_workspace_code_tab(&mut self, rel_path: PathBuf, cx: &mut Context<Self>) {
         if self.ide_active() {
             self.ide_surface.show_changes = false;
+            self.ide_surface.active_file = Some(rel_path.clone());
         }
         if self.pending_source_navigation.as_ref().is_some_and(|location| location.path != rel_path) {
             self.pending_source_navigation = None;
@@ -9509,6 +9552,12 @@ impl KarWorkbench {
             } else {
                 self.right_surface = self.remaining_dock_surface();
             }
+        }
+        if self.ide_active() && self.ide_surface.active_file.as_deref() == Some(rel_path) {
+            self.ide_surface.active_file = match &self.right_surface {
+                RightPaneSurface::CodeFile(path) => Some(path.clone()),
+                _ => None,
+            };
         }
         cx.notify();
     }
@@ -10723,6 +10772,15 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: "",
         icon: ProIcon::Play,
         keywords: "cmake run cpp c++ launch 运行 启动",
+    },
+    PaletteItem {
+        id: "ide_search",
+        label: "在项目中搜索",
+        label_en: "Search in project",
+        section: "工作区",
+        shortcut: if cfg!(target_os = "macos") { "⇧⌘F" } else { "Ctrl+Shift+F" },
+        icon: ProIcon::Search,
+        keywords: "find in files workspace text grep 查找 内容 项目",
     },
     PaletteItem {
         id: "test_explorer",

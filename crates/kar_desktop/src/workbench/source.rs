@@ -3,6 +3,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use gpui::*;
@@ -134,6 +135,14 @@ impl KarWorkbench {
             .any(|((root, _), doc)| root == workspace && (doc.dirty || doc.saving))
     }
 
+    pub(super) fn ide_search_overlays(&self, workspace: &Path, cx: &App) -> BTreeMap<PathBuf, Arc<str>> {
+        self.source_documents
+            .iter()
+            .filter(|((root, _), doc)| root == workspace && (doc.dirty || doc.saving))
+            .map(|((_, path), doc)| (path.clone(), Arc::from(doc.editor.read(cx).text().to_string())))
+            .collect()
+    }
+
     pub(crate) fn open_source_at(
         &mut self,
         location: SourceLocation,
@@ -226,6 +235,9 @@ impl KarWorkbench {
             }
             this.track_edited_breakpoints(&change_key, cx);
             this.sync_language_document(&change_key, cx);
+            if change_key.0 == this.panel_workspace {
+                this.refresh_ide_search(cx);
+            }
         });
         let breakpoint_markers = editor.update(cx, |editor, cx| {
             editor.create_gutter_decorations_collection(Vec::new(), cx)
@@ -423,6 +435,7 @@ impl KarWorkbench {
         let key = self.source_key(path);
         self.language_source_did_close(&key);
         self.source_documents.remove(&key);
+        self.refresh_ide_search(cx);
         if close {
             self.close_code_tab_now(path, cx);
         } else {
@@ -520,6 +533,7 @@ mod tests {
                 workbench.on_bridge_event(
                     KarBridgeEvent::WorkspaceFileLoaded {
                         workspace: root.clone(),
+                        requested: preview.rel_path.clone(),
                         preview,
                     },
                     window,

@@ -654,7 +654,7 @@ mod tests {
                     workspace_preview(&workspace, other.clone(), "fn main() {}".into(), false);
                 preview.editable = true;
                 wb.on_bridge_event(
-                    KarBridgeEvent::WorkspaceFileLoaded { workspace: workspace.clone(), preview },
+                    KarBridgeEvent::WorkspaceFileLoaded { workspace: workspace.clone(), requested: other.clone(), preview },
                     window,
                     cx,
                 );

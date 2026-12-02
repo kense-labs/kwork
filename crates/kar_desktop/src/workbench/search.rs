@@ -1,0 +1,639 @@
+//! Project-wide text search in the local IDE explorer.
+
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use gpui::{prelude::*, *};
+use kui::primitives::{
+    editor::{EditEvent, Editor, InputMode},
+    pro_icons::{ProIcon, pro_icon},
+};
+
+use super::{KarWorkbench, build_tasks::SourceLocation};
+use crate::{
+    ide_search::{self, SearchError, SearchOptions, SearchResults},
+    ui_motion::{Tactile, icon_button_sm},
+    ui_primitives::{FS_META, FS_UI, StudioPalette},
+};
+
+#[derive(Default)]
+pub(super) struct WorkspaceSearch {
+    pub(super) visible: bool,
+    editor: Option<Entity<Editor>>,
+    options: SearchOptions,
+    request: Option<Arc<AtomicBool>>,
+    results: Option<Result<SearchResults, SearchError>>,
+    selected: usize,
+    scroll: ScrollHandle,
+}
+
+impl WorkspaceSearch {
+    pub(super) fn hide(&mut self) {
+        self.visible = false;
+        self.suspend();
+    }
+
+    pub(super) fn suspend(&mut self) {
+        self.cancel();
+        self.results = None;
+    }
+
+    fn cancel(&mut self) {
+        if let Some(previous) = self.request.take() {
+            previous.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for WorkspaceSearch {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl KarWorkbench {
+    pub(super) fn localize_ide_search(&self, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.ide_surface.search.editor {
+            let label = self
+                .ui_locale
+                .pick("搜索项目文件内容", "Search project file contents");
+            editor.update(cx, |editor, cx| {
+                editor.set_label(label);
+                editor.set_placeholder(label);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(super) fn open_ide_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ide_active() {
+            return;
+        }
+        if self.ide_surface.search.editor.is_none() {
+            let label = self
+                .ui_locale
+                .pick("搜索项目文件内容", "Search project file contents");
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::new(label, InputMode::Combobox, window, cx);
+                editor.set_placeholder(label);
+                editor.font_size = FS_UI;
+                editor
+            });
+            cx.subscribe_in(
+                &editor,
+                window,
+                |this, _, event: &EditEvent, window, cx| match *event {
+                    EditEvent::Changed => this.refresh_ide_search(cx),
+                    EditEvent::Navigate(down) => this.move_ide_search_selection(down, cx),
+                    EditEvent::Submitted => {
+                        this.open_ide_search_match(this.ide_surface.search.selected, window, cx);
+                    }
+                    EditEvent::Escape => {
+                        this.open_ide_file_view(cx);
+                        if let Some(path) = this.active_source_path() {
+                            this.focus_source_editor(&path, window, cx);
+                        } else {
+                            this.focus_handle.focus(window, cx);
+                        }
+                    }
+                    _ => {}
+                },
+            )
+            .detach();
+            self.ide_surface.search.editor = Some(editor);
+        }
+        let search = &mut self.ide_surface.search;
+        let was_visible = search.visible;
+        search.visible = true;
+        self.ide_surface.sidebar_hidden = false;
+        self.ide_surface.show_changes = false;
+        if let Some(editor) = &search.editor {
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
+        }
+        if !was_visible {
+            self.refresh_ide_search(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn refresh_ide_search(&mut self, cx: &mut Context<Self>) {
+        if !self.ide_active() || !self.ide_surface.search.visible {
+            return;
+        }
+        let workspace = self.effective_workspace_dir();
+        let search = &mut self.ide_surface.search;
+        search.cancel();
+        search.results = None;
+        search.selected = 0;
+        search.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+        let Some(query) = search
+            .editor
+            .as_ref()
+            .map(|editor| editor.read(cx).value().to_owned())
+            .filter(|query| !query.is_empty())
+        else {
+            return;
+        };
+        let options = search.options;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        search.request = Some(cancelled.clone());
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor.timer(Duration::from_millis(150)).await;
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(overlays) = this.update(cx, |this, cx| this.ide_search_overlays(&workspace, cx))
+            else {
+                return;
+            };
+            let cancel_search = cancelled.clone();
+            let found = executor
+                .spawn(async move {
+                    ide_search::search(&workspace, &query, options, &overlays, &cancel_search)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let search = &mut this.ide_surface.search;
+                if search
+                    .request
+                    .as_ref()
+                    .is_some_and(|request| Arc::ptr_eq(request, &cancelled))
+                {
+                    search.request = None;
+                    search.results = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn move_ide_search_selection(&mut self, down: bool, cx: &mut Context<Self>) {
+        let search = &mut self.ide_surface.search;
+        let Some(Ok(results)) = &search.results else {
+            return;
+        };
+        if results.count == 0 {
+            return;
+        }
+        search.selected = if down {
+            (search.selected + 1) % results.count
+        } else {
+            (search.selected + results.count - 1) % results.count
+        };
+        let mut remaining = search.selected;
+        for (file_index, file) in results.files.iter().enumerate() {
+            if remaining < file.matches.len() {
+                search
+                    .scroll
+                    .scroll_to_item(search.selected + file_index + 1);
+                break;
+            }
+            remaining -= file.matches.len();
+        }
+        cx.notify();
+    }
+
+    fn open_ide_search_match(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let search = &mut self.ide_surface.search;
+        if !search.visible {
+            return;
+        }
+        let Some(Ok(results)) = &search.results else {
+            return;
+        };
+        let Some((path, matched)) = results
+            .files
+            .iter()
+            .flat_map(|file| file.matches.iter().map(|hit| (&file.path, hit)))
+            .nth(index)
+        else {
+            return;
+        };
+        search.selected = index;
+        let location = SourceLocation {
+            path: path.clone(),
+            line: matched.line,
+            column: matched.utf16_column,
+            utf16_column: true,
+        };
+        self.open_source_at(location, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_ide_search(
+        &self,
+        workspace: &Path,
+        width: f32,
+        s: &StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let loc = self.ui_locale;
+        let search = &self.ide_surface.search;
+        let mut options = div()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .px(px(9.))
+            .pb(px(6.));
+        for (index, (mark, label, active)) in [
+            (
+                "Aa",
+                loc.pick("区分大小写", "Match case"),
+                search.options.match_case,
+            ),
+            (
+                "Ab",
+                loc.pick("全词匹配", "Match whole word"),
+                search.options.whole_word,
+            ),
+            (
+                ".*",
+                loc.pick("正则表达式", "Regular expression"),
+                search.options.regex,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            options = options.child(
+                Tactile::ghost(("ide-search-option", index), s)
+                    .h(px(23.))
+                    .px(px(6.))
+                    .text_size(px(FS_META))
+                    .lit(active)
+                    .aria(label)
+                    .tip(label)
+                    .child(mark)
+                    .on_press(cx, move |this, _, cx| {
+                        let options = &mut this.ide_surface.search.options;
+                        let chosen = match index {
+                            0 => &mut options.match_case,
+                            1 => &mut options.whole_word,
+                            _ => &mut options.regex,
+                        };
+                        *chosen = !*chosen;
+                        this.refresh_ide_search(cx);
+                    }),
+            );
+        }
+
+        let status = match &search.results {
+            Some(Ok(result)) if result.count == 0 => {
+                loc.pick("未找到匹配项", "No matches").to_owned()
+            }
+            Some(Ok(result)) if result.truncated => match loc {
+                crate::ui_primitives::UiLocale::Zh => format!("显示前 {} 个匹配项", result.count),
+                crate::ui_primitives::UiLocale::En => {
+                    format!("Showing the first {} matches", result.count)
+                }
+            },
+            Some(Ok(result)) => match loc {
+                crate::ui_primitives::UiLocale::Zh => {
+                    format!("{} 个匹配项 · {} 个文件", result.count, result.files.len())
+                }
+                crate::ui_primitives::UiLocale::En => {
+                    format!("{} matches · {} files", result.count, result.files.len())
+                }
+            },
+            Some(Err(SearchError::Pattern(error))) => {
+                let detail = error.lines().last().unwrap_or(error);
+                format!(
+                    "{} · {detail}",
+                    loc.pick("正则表达式无效", "Invalid regular expression")
+                )
+            }
+            Some(Err(SearchError::PatternTooLong)) => loc
+                .pick("搜索词过长", "Search query is too long")
+                .to_owned(),
+            Some(Err(SearchError::UnreadableWorkspace)) => loc
+                .pick("无法读取项目文件夹", "Could not read the project folder")
+                .to_owned(),
+            None if search.request.is_some() => loc.pick("正在搜索…", "Searching…").to_owned(),
+            None if !workspace.is_dir() => loc
+                .pick("打开本地项目以开始搜索", "Open a local project to search")
+                .to_owned(),
+            None => loc
+                .pick("输入要查找的文本", "Enter the text to find")
+                .to_owned(),
+        };
+        let status = div()
+            .px(px(10.))
+            .pb(px(6.))
+            .flex_none()
+            .text_size(px(FS_META))
+            .text_color(if search.results.as_ref().is_some_and(Result::is_err) {
+                s.pro.red_ink
+            } else {
+                s.muted
+            })
+            .child(status);
+        let mut list = div()
+            .id("ide-search-results")
+            .track_scroll(&search.scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(5.))
+            .pb(px(7.));
+        if let Some(Ok(results)) = &search.results {
+            let mut index = 0;
+            for file in &results.files {
+                let path = file.path.display().to_string();
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(5.))
+                        .py(px(5.))
+                        .text_size(px(FS_META))
+                        .text_color(s.text)
+                        .child(pro_icon(ProIcon::PageDoc, 12., s.muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(path.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(s.muted)
+                                .child(file.matches.len().to_string()),
+                        ),
+                );
+                for matched in &file.matches {
+                    let row = index;
+                    index += 1;
+                    let line_label = (matched.line + 1).to_string();
+                    let aria = format!("{path}:{line_label} · {}", matched.snippet.trim());
+                    let excerpt = StyledText::new(matched.snippet.clone()).with_highlights([(
+                        matched.highlight.clone(),
+                        HighlightStyle {
+                            color: Some(s.primary),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    )]);
+                    list = list.child(
+                        Tactile::ghost(("ide-search-match", row), s)
+                            .w_full()
+                            .h(px(27.))
+                            .px(px(5.))
+                            .gap(px(7.))
+                            .justify_start()
+                            .text_size(px(FS_META))
+                            .lit(search.selected == row)
+                            .aria(aria)
+                            .child(
+                                div()
+                                    .min_w(px(16.))
+                                    .flex_none()
+                                    .text_right()
+                                    .text_color(s.muted)
+                                    .child(line_label),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(excerpt))
+                            .on_press(cx, move |this, window, cx| {
+                                this.open_ide_search_match(row, window, cx)
+                            }),
+                    );
+                }
+            }
+        }
+        div()
+            .w(px(width))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(s.stage)
+            .border_r_1()
+            .border_color(s.line_soft)
+            .child(
+                div()
+                    .h(px(36.))
+                    .flex_none()
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(FS_META))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(loc.pick("项目搜索", "Search in project")),
+                    )
+                    .child(
+                        icon_button_sm(
+                            "ide-search-refresh",
+                            ProIcon::Refresh,
+                            loc.pick("重新搜索", "Search again"),
+                            s,
+                        )
+                        .on_press(cx, |this, _, cx| this.refresh_ide_search(cx)),
+                    ),
+            )
+            .when_some(search.editor.as_ref(), |panel, editor| {
+                panel.child(
+                    div()
+                        .mx(px(9.))
+                        .mb(px(5.))
+                        .min_h(px(29.))
+                        .px(px(6.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(s.line_strong)
+                        .bg(s.surface)
+                        .child(editor.clone()),
+                )
+            })
+            .child(options)
+            .child(status)
+            .child(list)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use crate::{
+        kar_bridge::KarBridgeEvent, prefs::DesktopMode, studio_hub::workspace_preview,
+        workbench::WorkbenchConfig,
+    };
+
+    #[::core::prelude::v1::test]
+    fn ide_search_uses_the_current_unsaved_buffer_and_jumps_to_the_selected_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("project");
+        let other = root.join("another project");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(workspace.join("main.k"), "fn main() {}\n").unwrap();
+        std::fs::write(other.join("other.k"), "new needle\n").unwrap();
+        let config = WorkbenchConfig {
+            workspace_dir: workspace.clone(),
+            chat_dir: root.join("chats"),
+            docs_dir: root.join("docs"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let executor = app.background_executor.clone();
+        let (view, window) =
+            app.add_window_view(|window, cx| KarWorkbench::new(config, window, cx));
+        let (sender, _commands) = async_channel::unbounded();
+        let source = PathBuf::from("main.k");
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.bridge.tx = sender;
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                let mut preview =
+                    workspace_preview(&workspace, source.clone(), "fn main() {}\n".into(), false);
+                preview.editable = true;
+                wb.on_bridge_event(
+                    KarBridgeEvent::WorkspaceFileLoaded {
+                        workspace: workspace.clone(),
+                        requested: source.clone(),
+                        preview,
+                    },
+                    window,
+                    cx,
+                );
+                wb.source_editor(&source).unwrap().update(cx, |editor, cx| {
+                    editor.replace_all("needle\n😀 needle.second\n", window, cx);
+                });
+                assert!(wb.handle_ide_keyboard("f", true, window, cx));
+                wb.ide_surface
+                    .search
+                    .editor
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |editor, cx| {
+                        editor.set_value("obsolete", window, cx);
+                        editor.set_value("needle", window, cx);
+                    });
+            })
+        });
+        window.run_until_parked();
+        executor.advance_clock(Duration::from_millis(200));
+        window.run_until_parked();
+
+        window.update(|_, cx| {
+            view.update(cx, |wb, cx| {
+                let result = wb
+                    .ide_surface
+                    .search
+                    .results
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(result.count, 2);
+                assert_eq!(result.files[0].path, source);
+                assert!(wb.source_is_dirty(&source));
+                wb.open_workspace_code_tab("late.k".into(), cx);
+            });
+        });
+        window.simulate_keystrokes("down enter");
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                let cursor = wb
+                    .source_editor(&source)
+                    .unwrap()
+                    .read(cx)
+                    .cursor_position();
+                assert_eq!((cursor.line, cursor.character), (1, 3));
+                let preview = workspace_preview(&workspace, "late.k".into(), String::new(), false);
+                wb.on_bridge_event(
+                    KarBridgeEvent::WorkspaceFileLoaded {
+                        workspace: workspace.clone(),
+                        requested: "late.k".into(),
+                        preview,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(wb.active_source_path().as_deref(), Some(source.as_path()));
+                let alias = PathBuf::from("alias.k");
+                wb.open_source_at(
+                    SourceLocation {
+                        path: alias.clone(),
+                        line: 0,
+                        column: 1,
+                        utf16_column: true,
+                    },
+                    window,
+                    cx,
+                );
+                let mut preview =
+                    workspace_preview(&workspace, source.clone(), "fn main() {}\n".into(), false);
+                preview.editable = true;
+                wb.on_bridge_event(
+                    KarBridgeEvent::WorkspaceFileLoaded {
+                        workspace: workspace.clone(),
+                        requested: alias,
+                        preview,
+                    },
+                    window,
+                    cx,
+                );
+                let cursor = wb
+                    .source_editor(&source)
+                    .unwrap()
+                    .read(cx)
+                    .cursor_position();
+                assert_eq!((cursor.line, cursor.character), (0, 1));
+                wb.open_ide_folder(other.clone(), window, cx);
+            });
+        });
+        window.run_until_parked();
+        executor.advance_clock(Duration::from_millis(200));
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |wb, _| {
+                let result = wb
+                    .ide_surface
+                    .search
+                    .results
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(result.count, 1);
+                assert_eq!(result.files[0].path, Path::new("other.k"));
+            });
+        });
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.set_desktop_mode(DesktopMode::Kwork, window, cx);
+                assert!(wb.ide_surface.search.results.is_none());
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                assert!(wb.ide_surface.search.visible);
+                assert!(wb.ide_surface.search.request.is_some());
+            });
+        });
+    }
+}

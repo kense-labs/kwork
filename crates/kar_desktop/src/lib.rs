@@ -23,6 +23,7 @@ mod ide_language;
 mod ide_project;
 mod launch_profiles;
 mod ide_protocol;
+mod ide_search;
 pub mod kar_bridge;
 mod kremote;
 pub mod markdown_doc;
