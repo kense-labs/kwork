@@ -131,6 +131,7 @@ impl ProjectSystem {
 #[derive(Clone, Copy)]
 pub(super) enum BuildOutput {
     Cargo,
+    K,
     CompilerText,
     Dotnet,
     WindowsRemote,
@@ -160,6 +161,42 @@ impl BuildTaskDiagnostics {
         {
             self.items.push(item);
         }
+    }
+
+    pub(super) fn local(&self) -> bool {
+        !matches!(self.output, BuildOutput::WindowsRemote)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct KDiagnostic {
+    severity: String,
+    message: String,
+    file: Option<String>,
+    line: Option<usize>,
+    col: Option<usize>,
+    text: String,
+}
+
+impl KDiagnostic {
+    fn source(&self, workspace: &Path) -> Option<BuildDiagnostic> {
+        if !matches!(self.severity.as_str(), "error" | "warning") {
+            return None;
+        }
+        let byte = self.col.unwrap_or(1).saturating_sub(1);
+        let column = self.text.lines().nth(1)
+            .and_then(|source| source.get(..byte))
+            .map_or(0, |prefix| prefix.encode_utf16().count());
+        Some(BuildDiagnostic {
+            message: self.message.clone(),
+            is_warning: self.severity == "warning",
+            location: SourceLocation {
+                path: workspace_relative(workspace, self.file.as_deref()?)?,
+                line: self.line?.checked_sub(1)?,
+                column,
+                utf16_column: true,
+            },
+        })
     }
 }
 
@@ -280,6 +317,7 @@ impl KarWorkbench {
     }
 
     pub(super) fn show_build_terminal(&mut self, cx: &mut Context<Self>) {
+        self.ide_surface.problems.visible = false;
         self.hide_test_explorer();
         self.windows_build_form = None;
         self.show_terminal_instead_of_debugger();
@@ -356,9 +394,19 @@ impl KarWorkbench {
             diagnostics.add(item);
             return chunk;
         }
+        if matches!(diagnostics.output, BuildOutput::K) {
+            let line = chunk.trim();
+            if matches!(line, "[" | "]" | "[]") {
+                return String::new();
+            }
+            if let Ok(record) = serde_json::from_str::<KDiagnostic>(line.trim_end_matches(',')) {
+                diagnostics.add(workspace.and_then(|root| record.source(root)));
+                return format!("{}\n", record.text.trim_end());
+            }
+        }
         let parser = match diagnostics.output {
             BuildOutput::Cargo | BuildOutput::WindowsRemote => None,
-            BuildOutput::CompilerText => {
+            BuildOutput::CompilerText | BuildOutput::K => {
                 Some(text_diagnostic as fn(&Path, &str) -> Option<BuildDiagnostic>)
             }
             BuildOutput::Dotnet => {

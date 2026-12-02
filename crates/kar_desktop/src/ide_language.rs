@@ -113,6 +113,7 @@ pub struct LanguageClient {
     pub(crate) document_symbols: bool,
     pub(crate) references: bool,
     pub(crate) rename: bool,
+    pub(crate) formatting: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -333,6 +334,7 @@ async fn run(
                     "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                     "references": {"dynamicRegistration": false},
                     "rename": {"dynamicRegistration": false, "prepareSupport": false},
+                    "formatting": {"dynamicRegistration": false},
                     "hover": {"contentFormat": ["markdown", "plaintext"]},
                     "publishDiagnostics": {"versionSupport": true},
                     "diagnostic": {"dynamicRegistration": false}
@@ -363,6 +365,7 @@ async fn run(
                 document_symbols: supports("documentSymbolProvider"),
                 references: supports("referencesProvider"),
                 rename: supports("renameProvider"),
+                formatting: supports("documentFormattingProvider"),
             },
         })).await.map_err(|_| anyhow!("The editor is closed"))?;
 

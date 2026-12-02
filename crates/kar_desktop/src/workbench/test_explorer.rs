@@ -64,6 +64,7 @@ enum Run {
 
 impl KarWorkbench {
     pub(super) fn open_test_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ide_surface.problems.visible = false;
         let workspace = self.effective_workspace_dir();
         if !self.test_explorer_visible() {
             let search = cx.new(|cx| {

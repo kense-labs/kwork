@@ -177,6 +177,12 @@ impl KarWorkbench {
             "--color".into(),
             "never".into(),
         ]);
+        let output_mode = if matches!(task, KTask::Check | KTask::Build | KTask::RunNative) {
+            args.extend(["--diagnostics".into(), "json".into()]);
+            BuildOutput::K
+        } else {
+            BuildOutput::CompilerText
+        };
         let target = TargetId::K {
             entry: relative_target(&root, &entry),
         };
@@ -215,7 +221,7 @@ impl KarWorkbench {
                 follow_up = Some((program, launch));
             }
         }
-        let id = self.enqueue_build_task(BuildOutput::CompilerText, label, "k".into(), args, cx);
+        let id = self.enqueue_build_task(output_mode, label, "k".into(), args, cx);
         if let Some((program, launch)) = follow_up {
             self.run_after_build(id, root, program, launch, cx);
         }

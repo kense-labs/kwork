@@ -29,6 +29,8 @@ pub(super) struct IdeSurface {
     pub(super) search: super::search::WorkspaceSearch,
     pub(super) navigation: super::navigation::CodeNavigation,
     pub(super) rename: super::refactor::SymbolRename,
+    pub(super) problems: super::problems::Problems,
+    pub(super) formatting: Option<Task<()>>,
 }
 
 impl KarWorkbench {
@@ -49,6 +51,7 @@ impl KarWorkbench {
         self.close_command_palette(window, cx);
         self.close_launch_profiles();
         self.ide_surface.rename.reset();
+        self.ide_surface.formatting = None;
         self.focus_handle.focus(window, cx);
         self.toast = None;
         self.hide_all_browser_webviews();
@@ -143,6 +146,7 @@ impl KarWorkbench {
             self.prefs.ide_workspace = Some(directory);
             self.close_launch_profiles();
             self.ide_surface.rename.reset();
+            self.ide_surface.formatting = None;
             self.ide_surface.active_file = None;
             self.ide_surface.show_changes = false;
             self.sync_workspace_panels(window, cx);
@@ -204,6 +208,7 @@ impl KarWorkbench {
     }
 
     pub(super) fn show_ide_terminal(&mut self, cx: &mut Context<Self>) {
+        self.ide_surface.problems.visible = false;
         self.hide_test_explorer();
         self.show_terminal_instead_of_debugger();
         self.windows_build_form = None;
@@ -290,6 +295,7 @@ impl KarWorkbench {
         match (key, shift) {
             ("k" | "p", false) => self.toggle_command_palette(window, cx),
             ("f", true) => self.open_ide_search(window, cx),
+            ("m", true) => self.open_ide_problems(cx),
             ("o", false) => self.pick_ide_folder(window, cx),
             ("s", false) => {
                 if let Some(source) = self.active_source_path() {
@@ -324,6 +330,7 @@ impl KarWorkbench {
         let height = f32::from(window.viewport_size().height);
         let compact = width < 720.;
         let workspace = self.effective_workspace_dir();
+        let problems = self.ide_problems(cx);
         let project = workspace
             .file_name()
             .unwrap_or(workspace.as_os_str())
@@ -730,7 +737,11 @@ impl KarWorkbench {
             )
             .child(div().flex_1().min_h_0().overflow_hidden().child(body));
         if self.bottom_terminal_open {
-            let drawer = self.render_bottom_terminal_drawer(s, window, cx);
+            let drawer = if self.ide_surface.problems.visible {
+                self.render_ide_problems(&problems, s, cx)
+            } else {
+                self.render_bottom_terminal_drawer(s, window, cx)
+            };
             let drawer_height = self.bottom_terminal_h.min((height - 124.).max(135.));
             main = main.child(
                 div()
@@ -772,6 +783,7 @@ impl KarWorkbench {
                         .child(branch),
                 )
             })
+            .child(self.render_problem_status(&problems, s, cx))
             .child(div().flex_1().min_w_0())
             .when_some(editor_file, |bar, path| {
                 bar.child(div().min_w_0().truncate().child(path.display().to_string()))

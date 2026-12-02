@@ -303,6 +303,14 @@ impl KarWorkbench {
             if !matches!(event, InputEvent::Change) {
                 return;
             }
+            editor.update(cx, |editor, cx| {
+                if let Some(diagnostics) = editor.diagnostics_mut()
+                    && !diagnostics.is_empty()
+                {
+                    diagnostics.clear();
+                    cx.notify();
+                }
+            });
             if let Some(doc) = this.source_documents.get_mut(&change_key) {
                 let dirty = !editor.read(cx).text().bytes().eq(doc.saved_text.bytes());
                 if dirty != doc.dirty {

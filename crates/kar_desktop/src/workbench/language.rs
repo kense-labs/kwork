@@ -10,7 +10,6 @@ use std::{
 use anyhow::Result;
 use gpui::*;
 use gpui_kit::{
-    base::input::Diagnostic as EditorDiagnostic,
     component::input::{
         CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope, RopeExt,
     },
@@ -403,19 +402,11 @@ impl KarWorkbench {
                         let rope = rope.clone();
                         if let Some(diagnostics) = editor.diagnostics_mut() {
                             diagnostics.reset(&rope);
-                            for item in items {
-                                let mut diagnostic = EditorDiagnostic::new(
-                                    item.range.start..item.range.end,
-                                    item.message,
-                                );
-                                if let Some(severity) = item.severity {
-                                    diagnostic = diagnostic.with_severity(severity);
-                                }
-                                diagnostics.push(diagnostic);
-                            }
+                            diagnostics.extend(items);
                         }
                         cx.notify();
                     });
+                    cx.notify();
                 }
             }
             LanguageEvent::Stopped {

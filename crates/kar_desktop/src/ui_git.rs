@@ -1273,6 +1273,8 @@ impl KarWorkbench {
         let saving = self.source_is_saving(rel_path);
         let save_error = self.source_error(rel_path).map(str::to_owned);
         let language_server = self.language_button(rel_path).filter(|_| editor.is_some());
+        let can_format = editor.is_some() && !show_diff && pane_width >= 440.
+            && self.ide_format_available(rel_path);
         let key = preview.rel_path.to_string_lossy().into_owned();
         let code_entity = self
             .code_block_cache
@@ -1441,6 +1443,13 @@ impl KarWorkbench {
                         .child(pro_icon(ProIcon::Bolt, ICON_SM, s.muted))
                         .on_press(cx, move |wb, _, cx| wb.toggle_language(language, cx)),
                 ))
+                .when(can_format, |bar| {
+                    let label = loc.pick("格式化文档", "Format document");
+                    bar.child(Tactile::ghost("format-workspace-source", s)
+                        .size(px(28.)).justify_center().aria(label).tip(label).disabled(saving)
+                        .child(pro_icon(ProIcon::Code, ICON_SM, s.muted))
+                        .on_press(cx, |wb, window, cx| wb.format_ide_source(window, cx)))
+                })
                 .child(
                     Tactile::ghost("reload-workspace-source", s)
                         .size(px(28.))

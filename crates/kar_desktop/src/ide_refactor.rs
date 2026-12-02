@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -212,40 +213,7 @@ fn plan_file(
     snapshot: Option<WorkspaceFilePreview>,
     edits: Vec<TextEdit>,
 ) -> Result<RenameFile> {
-    let offsets: Vec<_> = std::iter::once(0)
-        .chain(before.match_indices('\n').map(|(index, _)| index + 1))
-        .collect();
-    let mut changes = Vec::with_capacity(edits.len());
-    for edit in edits {
-        let start = byte_offset(&before, &offsets, edit.range.start);
-        let end = byte_offset(&before, &offsets, edit.range.end);
-        let range = match (start, end) {
-            (Some(start), Some(end)) if start <= end => start..end,
-            _ => return Err(anyhow!("Invalid rename range in {}", path.display())),
-        };
-        changes.push((
-            range,
-            edit.range.start.line + 1,
-            editor_text(&edit.new_text),
-        ));
-    }
-    changes.sort_by_key(|(range, _, _)| (range.start, range.end));
-    ensure!(
-        changes
-            .windows(2)
-            .all(|pair| { pair[0].0.end <= pair[1].0.start && pair[0].0.start != pair[1].0.start }),
-        "Overlapping rename edits in {}",
-        path.display()
-    );
-    let mut after = before.to_string();
-    for (range, _, replacement) in changes.iter().rev() {
-        after.replace_range(range.clone(), replacement);
-    }
-    ensure!(
-        after.len() <= MAX_EDITABLE_SOURCE_BYTES && !after.contains('\0'),
-        "The rename would make {} unavailable in the editor",
-        path.display()
-    );
+    let (after, changes) = apply_text_edits(&path, &before, edits)?;
     let rows = changes
         .into_iter()
         .map(|(range, line, to)| RenameRow {
@@ -261,6 +229,67 @@ fn plan_file(
         snapshot,
         rows,
     })
+}
+
+type TextReplacement = (Range<usize>, u32, String);
+
+fn apply_text_edits(
+    path: &Path,
+    before: &str,
+    edits: Vec<TextEdit>,
+) -> Result<(String, Vec<TextReplacement>)> {
+    let offsets: Vec<_> = std::iter::once(0)
+        .chain(before.match_indices('\n').map(|(index, _)| index + 1))
+        .collect();
+    let mut changes = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let start = byte_offset(before, &offsets, edit.range.start);
+        let end = byte_offset(before, &offsets, edit.range.end);
+        let range = match (start, end) {
+            (Some(start), Some(end)) if start <= end => start..end,
+            _ => return Err(anyhow!("Invalid text edit range in {}", path.display())),
+        };
+        changes.push((
+            range,
+            edit.range.start.line + 1,
+            editor_text(&edit.new_text),
+        ));
+    }
+    changes.sort_by_key(|(range, _, _)| (range.start, range.end));
+    ensure!(
+        changes
+            .windows(2)
+            .all(|pair| { pair[0].0.end <= pair[1].0.start && pair[0].0.start != pair[1].0.start }),
+        "Overlapping text edits in {}",
+        path.display()
+    );
+    let mut after = before.to_string();
+    for (range, _, replacement) in changes.iter().rev() {
+        after.replace_range(range.clone(), replacement);
+    }
+    ensure!(
+        after.len() <= MAX_EDITABLE_SOURCE_BYTES && !after.contains('\0'),
+        "The text edits would make {} unavailable in the editor",
+        path.display()
+    );
+    Ok((after, changes))
+}
+
+pub(crate) async fn format_document(
+    client: LanguageClient,
+    path: &Path,
+    uri: Url,
+    text: Arc<str>,
+) -> Result<String> {
+    let params = json!({
+        "textDocument": {"uri": uri.as_str()},
+        "options": {"tabSize": 4, "insertSpaces": true},
+    });
+    let response = client
+        .request(uri, text.clone(), "textDocument/formatting", params)
+        .await?;
+    let edits = serde_json::from_value::<Option<Vec<TextEdit>>>(response)?.unwrap_or_default();
+    apply_text_edits(path, &text, edits).map(|(formatted, _)| formatted)
 }
 
 fn byte_offset(text: &str, starts: &[usize], position: Position) -> Option<usize> {
@@ -385,6 +414,23 @@ mod tests {
                 .starts_with("// unsaved draft\n// external edit\n")
         );
         assert_eq!(renamed[0].rows[0].line, 4);
+        assert!(client.formatting);
+        let source = Arc::<str>::from("import std;\nfn  main( )  {print( \"hi\" );}\n");
+        let uri = Url::from_file_path(workspace.join("main.k")).unwrap();
+        let formatted =
+            format_document(client.clone(), Path::new("main.k"), uri.clone(), source).await?;
+        assert_eq!(formatted, "import std;\nfn main() { print(\"hi\"); }\n");
+        assert_eq!(
+            format_document(
+                client.clone(),
+                Path::new("main.k"),
+                uri,
+                Arc::from(formatted.as_str())
+            )
+            .await?,
+            formatted
+        );
+        assert_eq!(std::fs::read_to_string(workspace.join("main.k"))?, &*main);
         client.stop();
         Ok(())
     }

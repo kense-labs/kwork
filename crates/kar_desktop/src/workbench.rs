@@ -14,6 +14,7 @@ mod hardware;
 mod klang;
 mod language;
 mod navigation;
+mod problems;
 mod refactor;
 mod search;
 pub(crate) use hardware::speech_suffix;
@@ -3742,10 +3743,10 @@ impl KarWorkbench {
         PALETTE_ITEMS
             .iter()
             .filter(|item|item.id!="side_question" || self.supports_side_question())
-            .filter(|item| !matches!(item.id, "ide_search" | "ide_outline" | "ide_references" | "ide_symbol_rename") || self.ide_active())
+            .filter(|item| !matches!(item.id, "ide_search" | "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format") || self.ide_active())
             .filter(|item| !self.ide_active() || matches!(item.id,
                 "pick_workspace" | "save_doc" | "files_dock" | "git_workbench" | "terminal_dock" | "ide_search" |
-                "ide_outline" | "ide_references" | "ide_symbol_rename" |
+                "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" |
                 "build_project" | "debug_start" | "launch_profiles" | "test_explorer" | "toggle_theme" | "open_settings" |
                 "cargo_check" | "cargo_build" | "cargo_test" | "cargo_targets" | "cargo_run" |
                 "cmake_targets" | "cmake_build" | "cmake_test" | "cmake_run" |
@@ -3817,6 +3818,8 @@ impl KarWorkbench {
             "ide_outline" => self.open_code_navigation(crate::ide_navigation::NavigationMode::Outline, cx),
             "ide_references" => self.open_code_navigation(crate::ide_navigation::NavigationMode::References, cx),
             "ide_symbol_rename" => self.open_symbol_rename(window, cx),
+            "ide_problems" => self.open_ide_problems(cx),
+            "ide_format" => self.format_ide_source(window, cx),
             "pick_attachment" => self.pick_attachments(window, cx),
             "open_file" => self.pick_documents(window, cx),
             "save_doc" => {
@@ -7809,6 +7812,14 @@ impl KarWorkbench {
             return;
         }
 
+        if self.ide_active() && key == "f" && shift && !cmd && !ev.is_held
+            && ev.keystroke.modifiers.alt && !self.command_palette_open
+        {
+            self.format_ide_source(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if self.ide_active() && key == "f2" && !cmd && !shift && !ev.is_held
             && !ev.keystroke.modifiers.alt && !self.command_palette_open
         {
@@ -10845,6 +10856,24 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: "F2",
         icon: ProIcon::NewChat,
         keywords: "symbol rename refactor 重命名 符号 重构",
+    },
+    PaletteItem {
+        id: "ide_problems",
+        label: "打开问题面板",
+        label_en: "Show Problems",
+        section: "工作区",
+        shortcut: if cfg!(target_os = "macos") { "⇧⌘M" } else { "Ctrl+Shift+M" },
+        icon: ProIcon::AlertTriangle,
+        keywords: "problem diagnostics compiler warning errors 问题 诊断 构建",
+    },
+    PaletteItem {
+        id: "ide_format",
+        label: "格式化文档",
+        label_en: "Format document",
+        section: "工作区",
+        shortcut: if cfg!(target_os = "macos") { "⌥⇧F" } else { "Alt+Shift+F" },
+        icon: ProIcon::Code,
+        keywords: "format document source indentation 格式化 代码 缩进",
     },
     PaletteItem {
         id: "test_explorer",

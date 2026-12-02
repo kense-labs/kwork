@@ -3,6 +3,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use gpui::{prelude::*, *};
+use gpui_kit::component::input::RopeExt;
 use kui::primitives::editor::{EditEvent, Editor, InputMode};
 use lsp_types::Position;
 
@@ -57,6 +58,118 @@ impl SymbolRename {
 }
 
 impl KarWorkbench {
+    pub(crate) fn ide_format_available(&self, path: &std::path::Path) -> bool {
+        self.ide_active()
+            && self
+                .language_document(&(self.panel_workspace.clone(), path.to_owned()))
+                .is_some_and(|(client, _)| client.formatting)
+    }
+
+    pub(crate) fn format_ide_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ide_active() {
+            return;
+        }
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let loc = self.ui_locale;
+        let workspace = self.panel_workspace.clone();
+        let Some((client, uri)) = self.language_document(&(workspace.clone(), path.clone())) else {
+            self.notify_toast(
+                loc.pick(
+                    "请先为当前文件启用本机语言服务。",
+                    "Enable the local language server for this file first.",
+                ),
+                cx,
+            );
+            return;
+        };
+        if !client.formatting {
+            self.notify_toast(
+                loc.pick(
+                    "当前语言服务的文档格式化不可用。",
+                    "Document formatting is unavailable with the current language server.",
+                ),
+                cx,
+            );
+            return;
+        }
+        if self.source_is_saving(&path) {
+            self.notify_toast(loc.pick("文件正在保存。", "The file is being saved."), cx);
+            return;
+        }
+        let Some(editor) = self.source_editor(&path) else {
+            return;
+        };
+        let before = Arc::<str>::from(editor.read(cx).text().to_string());
+        let target = editor.entity_id();
+        let original = before.clone();
+        let origin = path.clone();
+        let result = cx.background_spawn(async move {
+            crate::ide_refactor::format_document(client, &origin, uri, original).await
+        });
+        self.ide_surface.formatting = Some(cx.spawn_in(window, async move |this, cx| {
+            let formatted = result.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.ide_active() || this.panel_workspace != workspace {
+                    return;
+                }
+                let Some(editor) = this
+                    .source_editor(&path)
+                    .filter(|editor| editor.entity_id() == target)
+                else {
+                    return;
+                };
+                if this.source_is_saving(&path)
+                    || !editor.read(cx).text().bytes().eq(before.bytes())
+                {
+                    this.notify_toast(
+                        loc.pick(
+                            "源码已变化。请重新执行格式化。",
+                            "The source changed. Run formatting again.",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+                match formatted {
+                    Ok(formatted) if formatted != &*before => {
+                        let focused = this.active_source_path().as_ref() == Some(&path);
+                        editor.update(cx, |editor, cx| {
+                            let previous = editor.cursor_position();
+                            editor.replace_all(formatted, window, cx);
+                            if focused {
+                                let line = (previous.line as usize)
+                                    .min(editor.text().lines_len().saturating_sub(1));
+                                let length = editor
+                                    .text()
+                                    .slice_line(line)
+                                    .chars()
+                                    .take_while(|ch| !matches!(ch, '\r' | '\n'))
+                                    .map(char::len_utf16)
+                                    .sum::<usize>();
+                                editor.set_cursor_position(
+                                    Position::new(
+                                        line as u32,
+                                        previous.character.min(length as u32),
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                        this.notify_toast(loc.pick("已格式化文档。", "Document formatted."), cx);
+                    }
+                    Ok(_) => this.notify_toast(
+                        loc.pick("文档格式已符合要求。", "The document is already formatted."),
+                        cx,
+                    ),
+                    Err(error) => this.notify_warning(error.to_string(), cx),
+                }
+            });
+        }));
+    }
+
     pub(super) fn open_symbol_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ide_active() || self.ide_surface.rename.is_open() {
             return;
