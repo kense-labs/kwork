@@ -95,6 +95,29 @@ impl ProjectSortOrder {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub(crate) enum RecentChatFilter {
+    #[default]
+    All,
+    Running,
+    NeedsInput,
+    Unread,
+}
+
+impl RecentChatFilter {
+    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Running, Self::NeedsInput, Self::Unread];
+
+    pub(crate) fn label(self, loc: UiLocale) -> &'static str {
+        match self {
+            Self::All => loc.pick("全部最近对话", "All recent chats"),
+            Self::Running => loc.pick("运行中", "Working"),
+            Self::NeedsInput => loc.pick("待我处理", "Needs input"),
+            Self::Unread => loc.pick("有新回复", "New replies"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum QuitShortcutMode {
     #[default]
     Immediate,
@@ -454,6 +477,7 @@ pub struct DesktopPreferences {
     pub(crate) ide_workspace: Option<PathBuf>,
     pub(crate) ide_panel_open: bool,
     pub(crate) sidebar_recents_open: bool,
+    pub(crate) sidebar_recent_filter: RecentChatFilter,
     pub sidebar_open: Option<bool>,
     pub sidebar_mode: Option<SidebarMode>,
     pub thread_details_open: bool,
@@ -582,6 +606,7 @@ impl Default for DesktopPreferences {
             ide_workspace: None,
             ide_panel_open: false,
             sidebar_recents_open: false,
+            sidebar_recent_filter: RecentChatFilter::All,
             sidebar_mode: None,
             thread_details_open: true,
             tree_show_hidden: false,

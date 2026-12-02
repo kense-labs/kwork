@@ -17,6 +17,7 @@ use kui::{
 };
 
 use crate::{
+    prefs::RecentChatFilter,
     remote_link::now_epoch_ms,
     studio_hub::{project_display_name, project_id_for_path},
     types::{
@@ -186,10 +187,14 @@ fn sidebar_activity_ms(entry: &ChatListEntry) -> u64 {
     entry.last_activity_ms.unwrap_or(entry.info.created_ms)
 }
 
-fn recent_sidebar_chats<'a>(folders: &[SidebarFolder<'a>]) -> Vec<&'a ChatListEntry> {
+fn recent_sidebar_chats<'a>(
+    folders: &[SidebarFolder<'a>],
+    mut include: impl FnMut(&ChatListEntry) -> bool,
+) -> Vec<&'a ChatListEntry> {
     let mut entries: Vec<_> = folders
         .iter()
         .flat_map(|folder| folder.entries.iter().copied())
+        .filter(|entry| include(entry))
         .collect();
     entries.sort_by_key(|entry| std::cmp::Reverse(sidebar_activity_ms(entry)));
     entries.truncate(RECENT_CHAT_LIMIT);
@@ -578,6 +583,15 @@ impl KarWorkbench {
                 folders.sort_by_key(|f| !self.project_registry.is_project_pinned(&f.id));
             }
         }
+        let project_scope_label = self.sidebar_project_scope_label(&folders, &parents);
+        let project_picker = self.sidebar_project_picker(
+            &folders, &parents, &project_scope_label, split_navigation, &s, window, cx,
+        );
+        let (top_project_picker, section_project_picker) = if split_navigation {
+            (Some(project_picker), None)
+        } else {
+            (None, Some(project_picker))
+        };
         let thread_header = div()
             .w_full()
             .h(px(CTRL_H))
@@ -602,14 +616,27 @@ impl KarWorkbench {
                         loc.pick("对话", "Chats")
                     }),
             )
-            .child(self.sidebar_project_picker(&folders, &parents, &s, window, cx));
+            .when(split_navigation && scope.is_some(), |header| {
+                header.child(self.sidebar_project_scope_chip(project_scope_label.clone(), &s, cx))
+            })
+            .children(section_project_picker);
 
         let settled_entries = filter_sidebar_folders(
             &mut folders, scope, &query, &parents, &self.settled_chats, self.projected.info.as_ref(),
         );
-        let recents = (split_navigation && !has_query && grouped).then(|| {
+        let recents = (split_navigation && !has_query).then(|| {
             let entries = if self.prefs.sidebar_recents_open {
-                recent_sidebar_chats(&folders)
+                recent_sidebar_chats(&folders, |entry| {
+                    let running = running_threads.contains(&entry.info.id);
+                    match self.prefs.sidebar_recent_filter {
+                        RecentChatFilter::All => true,
+                        RecentChatFilter::Running => running,
+                        RecentChatFilter::NeedsInput => self
+                            .sidebar_thread_attention(entry, self.sidebar_thread_selected(entry.info.id, active_chat_id))
+                            .needs_user(),
+                        RecentChatFilter::Unread => !running && self.unread_completion(entry).is_some(),
+                    }
+                })
             } else {
                 Vec::new()
             };
@@ -1594,6 +1621,7 @@ impl KarWorkbench {
         let header = div().flex().items_center().flex_none().h(px(38.)).px(px(9.)).gap(px(3.))
             .child(self.render_desktop_mode_switch(false, &s, cx))
             .child(div().flex_1().min_w_0())
+            .children(top_project_picker)
             .child(icon_button_sm("kwork-sidebar-search", ProIcon::Search, loc.pick("搜索对话", "Search threads"), &s)
                 .lit(self.sidebar_show_search || has_query)
                 .on_press(cx, |this, window, cx| {
@@ -1612,13 +1640,7 @@ impl KarWorkbench {
                 .aria(loc.pick("新建对话", "New chat"))
                 .child(pro_icon(ProIcon::NewChat, ICON, s.text))
                 .child(loc.pick("新建对话", "New chat"))
-                .on_press(cx, |this, window, cx| {
-                    if let Some(root) = this.prefs.active_project_filter.clone() {
-                        this.select_project_and_new_chat(root, window, cx);
-                    } else {
-                        this.start_new_chat(window, cx);
-                    }
-                }))
+                .on_press(cx, Self::start_sidebar_chat))
             .child(Tactile::ghost("kwork-sidebar-agent-space", &s).w_full().h(px(31.)).px(px(8.)).gap(px(8.)).justify_start()
                 .aria(loc.pick("智能体空间", "Agent Space")).lit(self.main_stage_view == MainStageView::AgentSpace)
                 .child(pro_icon(ProIcon::Users, ICON, s.text))
@@ -1634,6 +1656,98 @@ impl KarWorkbench {
             .into_any_element()
     }
 
+    fn start_sidebar_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(root) = self.prefs.active_project_filter.clone() {
+            self.select_project_and_new_chat(root, window, cx);
+        } else {
+            self.start_new_chat(window, cx);
+        }
+    }
+
+    fn set_sidebar_recent_filter(&mut self, filter: RecentChatFilter, cx: &mut Context<Self>) {
+        self.prefs.sidebar_recent_filter = filter;
+        self.prefs.sidebar_recents_open = true;
+        self.close_menu(cx);
+        self.save_prefs();
+        cx.notify();
+    }
+
+    fn sidebar_recent_filter(
+        &self,
+        s: &StudioPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let loc = self.ui_locale;
+        let menu = Menu::SidebarRecentFilter;
+        let open = self.open_menu == Some(menu);
+        let filter = self.prefs.sidebar_recent_filter;
+        let current = RecentChatFilter::ALL.iter().position(|&choice| choice == filter).unwrap_or(0);
+        let navigation = window.use_keyed_state("side-recent-filter-options", cx, |_, _| None::<usize>);
+        let trigger_focus = window
+            .use_keyed_state("side-recent-filter-focus", cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        if !open && navigation.read(cx).is_some() {
+            navigation.update(cx, |cursor, _| *cursor = None);
+        }
+        let cursor = *navigation.read(cx);
+        let label = loc.pick("筛选最近对话", "Filter recent chats");
+        let trigger = icon_button_sm(
+            "sidebar-recent-filter",
+            ProIcon::Sliders,
+            format!("{label} · {}", filter.label(loc)),
+            s,
+        )
+        .lit(open || filter != RecentChatFilter::All)
+        .expanded(open)
+        .track_focus(&trigger_focus)
+        .on_press(cx, move |this, window, cx| {
+            trigger_focus.focus(window, cx);
+            this.toggle_menu(menu, cx);
+        });
+        let rows = RecentChatFilter::ALL.into_iter().enumerate().map(|(index, choice)| {
+            let icon = match choice {
+                RecentChatFilter::All => ProIcon::List,
+                RecentChatFilter::Running => ProIcon::Activity,
+                RecentChatFilter::NeedsInput => ProIcon::AlertTriangle,
+                RecentChatFilter::Unread => ProIcon::Inbox,
+            };
+            menu_icon_item(("sidebar-recent-filter", index), icon, choice.label(loc), s)
+                .lit(cursor == Some(index))
+                .when(choice == filter, |row| row.child(menu_check(s)))
+                .on_press(cx, move |this, _, cx| this.set_sidebar_recent_filter(choice, cx))
+                .into_any_element()
+        }).collect();
+        menu_host(trigger, self.render_menu(menu, MenuPlacement::BelowEnd, 184., rows, s, cx))
+            .debug_selector(|| "sidebar-recent-filter-button".into())
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if this.open_menu != Some(menu) || event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let options = RecentChatFilter::ALL;
+                let index = navigation.read(cx).unwrap_or(current);
+                match event.keystroke.key.as_str() {
+                    "escape" => this.close_menu(cx),
+                    "enter" | "space" => this.set_sidebar_recent_filter(options[index], cx),
+                    "up" | "down" | "home" | "end" => {
+                        let next = match event.keystroke.key.as_str() {
+                            "up" => (index + options.len() - 1) % options.len(),
+                            "down" => (index + 1) % options.len(),
+                            "home" => 0,
+                            _ => options.len() - 1,
+                        };
+                        navigation.update(cx, |cursor, _| *cursor = Some(next));
+                        cx.notify();
+                    }
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_sidebar_recents(
         &self,
         entries: Vec<&ChatListEntry>,
@@ -1646,24 +1760,33 @@ impl KarWorkbench {
     ) -> AnyElement {
         let loc = self.ui_locale;
         let expanded = self.prefs.sidebar_recents_open;
-        let mut section = div().id("kwork-sidebar-recent").mt(px(9.)).flex().flex_col()
-            .child(Tactile::ghost("sidebar-toggle-recent", s).w_full().h(px(28.)).px(px(8.)).gap(px(4.))
-                .justify_start().expanded(expanded).aria(loc.pick("最近对话", "Recent chats"))
+        let header = div().w_full().h(px(28.)).flex().items_center().gap(px(2.))
+            .child(Tactile::ghost("sidebar-toggle-recent", s).flex_1().min_w_0().h(px(28.))
+                .px(px(8.)).gap(px(4.)).justify_start()
+                .expanded(expanded).aria(loc.pick("最近对话", "Recent chats"))
                 .text_color(s.muted).text_size(px(FS_META)).font_weight(FontWeight::MEDIUM)
-                .child(loc.pick("最近", "Recent"))
+                .child(div().truncate().child(loc.pick("最近", "Recent")))
                 .child(pro_icon(if expanded { ProIcon::ChevronDown } else { ProIcon::ChevronRight }, 11., s.muted))
                 .on_press(cx, |this, _, cx| {
                     this.prefs.sidebar_recents_open = !this.prefs.sidebar_recents_open;
-                    if matches!(this.open_menu, Some(Menu::RecentThreadActions(_))) {
+                    if matches!(this.open_menu, Some(Menu::RecentThreadActions(_)) | Some(Menu::SidebarRecentFilter)) {
                         this.close_menu(cx);
                     }
                     this.save_prefs();
                     cx.notify();
-                }));
+                }))
+            .child(self.sidebar_recent_filter(s, window, cx))
+            .child(icon_button_sm("sidebar-recent-new-chat", ProIcon::NewChat, loc.pick("新建对话", "New chat"), s)
+                .on_press(cx, Self::start_sidebar_chat));
+        let mut section = div().id("kwork-sidebar-recent").mt(px(9.)).flex().flex_col().child(header);
         if expanded {
             if entries.is_empty() {
-                section = section.child(div().px(px(9.)).py(px(4.)).text_size(px(FS_META)).text_color(s.muted)
-                    .child(loc.pick("暂无最近对话", "No recent chats")));
+                let message = if self.prefs.sidebar_recent_filter == RecentChatFilter::All {
+                    loc.pick("暂无最近对话", "No recent chats")
+                } else {
+                    loc.pick("没有符合筛选条件的对话", "No chats match this filter")
+                };
+                section = section.child(div().px(px(9.)).py(px(4.)).text_size(px(FS_META)).text_color(s.muted).child(message));
             }
             for entry in entries {
                 section = section.child(self.render_sidebar_thread_card(
@@ -1996,6 +2119,24 @@ impl KarWorkbench {
         tiles.into_any_element()
     }
 
+    fn sidebar_thread_selected(&self, chat_id: uuid::Uuid, active: Option<uuid::Uuid>) -> bool {
+        active == Some(chat_id)
+            && matches!(
+                self.access_mode,
+                ChatAccessMode::WriteController { .. }
+                    | ChatAccessMode::LocalReadOnlySubscriber { .. }
+                    | ChatAccessMode::ArchivedReadOnly { .. }
+            )
+    }
+
+    fn sidebar_thread_attention(&self, entry: &ChatListEntry, selected: bool) -> ChatPendingAttention {
+        if selected {
+            ChatPendingAttention::from_requests(&self.projected.pending_requests)
+        } else {
+            entry.pending_attention
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_sidebar_thread_card(
         &self,
@@ -2018,19 +2159,9 @@ impl KarWorkbench {
         };
         let is_settled = self.settled_chats.contains(&chat_id);
         let selected_indicator = nav_sensor.filter(|_| !is_settled);
-        let selected = active_chat_id == Some(chat_id)
-            && matches!(
-                self.access_mode,
-                ChatAccessMode::WriteController { .. }
-                    | ChatAccessMode::LocalReadOnlySubscriber { .. }
-                    | ChatAccessMode::ArchivedReadOnly { .. }
-            );
+        let selected = self.sidebar_thread_selected(chat_id, active_chat_id);
         let unread = !running && self.unread_completion(&entry).is_some();
-        let active_attention = if selected {
-            ChatPendingAttention::from_requests(&self.projected.pending_requests)
-        } else {
-            entry.pending_attention
-        };
+        let active_attention = self.sidebar_thread_attention(&entry, selected);
         let needs_approval = active_attention.needs_user();
         let pinned = self.project_registry.is_pinned(chat_id);
         let has_assoc = self.client_reducer.association_for(&chat_id).is_some();
@@ -2754,15 +2885,52 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.prefs.active_project_filter = root;
+        self.close_menu(cx);
         self.save_prefs();
-        self.open_menu = None;
         cx.notify();
     }
 
+    fn sidebar_project_scope_label(
+        &self,
+        folders: &[SidebarFolder<'_>],
+        parents: &HashMap<PathBuf, String>,
+    ) -> String {
+        let filter_path = self.prefs.active_project_filter.as_deref();
+        folders.iter().find(|folder| Some(folder.root.as_path()) == filter_path)
+            .map(|folder| folder.label(parents))
+            .unwrap_or_else(|| {
+                filter_path.and_then(|path| path.file_name()?.to_str())
+                    .map(project_display_name)
+                    .unwrap_or(self.ui_locale.pick("全部项目", "All projects"))
+                    .to_owned()
+            })
+    }
+
+    fn sidebar_project_scope_chip(&self, scope: String, s: &StudioPalette, cx: &mut Context<Self>) -> Tactile {
+        let loc = self.ui_locale;
+        let label = format!("{} · {scope}", loc.pick("清除项目筛选", "Clear project filter"));
+        Tactile::ghost("side-clear-project-scope", s)
+            .max_w(relative(0.6))
+            .min_w_0()
+            .h(px(CTRL_SM_H))
+            .px(px(6.))
+            .gap(px(4.))
+            .radius(R_CTRL)
+            .aria(label.clone())
+            .tip(label)
+            .ink(s.text, s.ink)
+            .child(div().min_w_0().truncate().text_size(s.font_size(FS_META)).child(scope))
+            .child(div().flex_none().child(pro_icon(ProIcon::Close, 11., s.muted)))
+            .on_press(cx, |this, _, cx| this.set_sidebar_project_filter(None, cx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn sidebar_project_picker(
         &self,
         folders: &[SidebarFolder<'_>],
         parents: &HashMap<PathBuf, String>,
+        scope: &str,
+        icon_only: bool,
         s: &StudioPalette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2770,46 +2938,38 @@ impl KarWorkbench {
         let loc = self.ui_locale;
         let filter_path = self.prefs.active_project_filter.as_deref();
         let active = folders.iter().position(|folder| Some(folder.root.as_path()) == filter_path);
-        let scope = active.map(|i| folders[i].label(parents)).unwrap_or_else(|| {
-            filter_path.and_then(|path| path.file_name()?.to_str())
-                .map(project_display_name).unwrap_or(loc.pick("全部项目", "All projects")).to_owned()
-        });
         let open = self.open_menu == Some(Menu::SidebarFilter);
         let scope_label = format!(
             "{} · {scope}",
             loc.pick("按项目筛选对话", "Filter chats by project")
         );
-        let trigger = Tactile::ghost("side-project-scope", s)
-            .max_w_full()
-            .min_w_0()
-            .h(px(CTRL_SM_H))
-            .px(px(6.))
-            .gap(px(4.))
-            .radius(R_CTRL)
-            .lit(open)
+        let trigger_focus = window
+            .use_keyed_state("side-project-options-focus", cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let trigger = if icon_only {
+            icon_button_sm("side-project-scope", ProIcon::Filter, scope_label, s)
+                .lit(open || filter_path.is_some())
+        } else {
+            Tactile::ghost("side-project-scope", s)
+                .max_w_full()
+                .min_w_0()
+                .h(px(CTRL_SM_H))
+                .px(px(6.))
+                .gap(px(4.))
+                .radius(R_CTRL)
+                .lit(open)
+                .ink(if filter_path.is_some() { s.text } else { s.muted }, s.ink)
+                .aria(scope_label)
+                .child(div().min_w_0().truncate().text_size(s.font_size(FS_META)).child(scope.to_owned()))
+                .child(div().flex_none().child(pro_icon(ProIcon::ChevronDown, 11., s.muted)))
+        }
             .expanded(open)
-            .ink(
-                if filter_path.is_some() {
-                    s.text
-                } else {
-                    s.muted
-                },
-                s.ink,
-            )
-            .aria(scope_label)
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(s.font_size(FS_META))
-                    .child(scope),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .child(pro_icon(ProIcon::ChevronDown, 11., s.muted)),
-            )
-            .on_press(cx, |this, _, cx| this.toggle_menu(Menu::SidebarFilter, cx));
+            .track_focus(&trigger_focus)
+            .on_press(cx, move |this, window, cx| {
+                trigger_focus.focus(window, cx);
+                this.toggle_menu(Menu::SidebarFilter, cx);
+            });
 
         let current = active.map_or(0, |index| index + 1);
         let last = folders.len() + 1;
@@ -2872,13 +3032,14 @@ impl KarWorkbench {
         );
         let paths: Vec<_> = folders.iter().map(|folder| folder.root.clone()).collect();
         menu_host(trigger, menu)
-            .max_w(relative(0.66))
+            .debug_selector(|| "sidebar-project-filter-button".into())
+            .when(!icon_only, |host| host.max_w(relative(0.66)))
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, win, cx| {
                 if this.open_menu != Some(Menu::SidebarFilter) || ev.keystroke.modifiers.modified()
                 {
                     return;
                 }
-                let selected = cursor.unwrap_or(current).min(last);
+                let selected = navigation.read(cx).0.unwrap_or(current).min(last);
                 let next = match ev.keystroke.key.as_str() {
                     "escape" => {
                         this.close_menu(cx);
@@ -3349,12 +3510,70 @@ mod tests {
             "Task 0", "Task 2", "Task 3", "Task 4", "Task 5",
             "Task 10", "Task 11", "Task 12", "Task 13",
         ]);
-        let recent: Vec<_> = recent_sidebar_chats(&folders).iter().map(|entry| entry.title.as_str()).collect();
+        let recent: Vec<_> = recent_sidebar_chats(&folders, |_| true).iter().map(|entry| entry.title.as_str()).collect();
         assert_eq!(recent.len(), RECENT_CHAT_LIMIT);
         assert_eq!(recent.first(), Some(&"Task 0"));
         assert_eq!(recent.last(), Some(&"Task 10"));
         assert!(recent.contains(&"Task 9"));
         assert!(!recent.contains(&"Task 1"));
+        let working = recent_sidebar_chats(&folders, |entry| running.contains(&entry.info.id));
+        assert_eq!(working.iter().map(|entry| entry.title.as_str()).collect::<Vec<_>>(), ["Task 11"]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn expanded_sidebar_filters_are_operable_with_keyboard() {
+        use gpui::{Modifiers, TestAppContext};
+
+        use crate::{
+            prefs::{ProjectSortOrder, RecentChatFilter, SidebarMode},
+            workbench::{Menu, WorkbenchConfig},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let config = WorkbenchConfig {
+            workspace_dir: first.clone(),
+            chat_dir: root.join("chats"),
+            docs_dir: root.join("docs"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let (view, window) = app.add_window_view(|window, cx| {
+            let mut workbench = crate::workbench::KarWorkbench::new(config, window, cx);
+            workbench.prefs.sidebar_project_order = ProjectSortOrder::Manual;
+            workbench.project_registry.ensure_project(&second);
+            workbench.set_sidebar_mode(SidebarMode::Expanded, cx);
+            workbench
+        });
+        window.run_until_parked();
+        let project = window.debug_bounds("sidebar-project-filter-button").unwrap();
+        window.simulate_click(project.center(), Modifiers::default());
+        window.update(|_, cx| {
+            assert_eq!(view.read(cx).open_menu, Some(Menu::SidebarFilter));
+        });
+        window.simulate_keystrokes("home down down enter");
+        window.update(|_, cx| {
+            assert_eq!(view.read(cx).prefs.active_project_filter.as_deref(), Some(second.as_path()));
+        });
+        let recent = window.debug_bounds("sidebar-recent-filter-button").unwrap();
+        window.simulate_click(recent.center(), Modifiers::default());
+        window.update(|_, cx| {
+            assert_eq!(view.read(cx).open_menu, Some(Menu::SidebarRecentFilter));
+        });
+        window.simulate_keystrokes("home down enter");
+        window.update(|_, cx| {
+            let workbench = view.read(cx);
+            assert_eq!(workbench.prefs.sidebar_recent_filter, RecentChatFilter::Running);
+            assert!(workbench.prefs.sidebar_recents_open);
+            assert!(workbench.open_menu.is_none());
+        });
     }
 
     #[test]

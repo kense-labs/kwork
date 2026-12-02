@@ -281,6 +281,11 @@ impl Tactile {
         self
     }
 
+    pub fn track_focus(mut self, focus: &FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
     pub fn role(mut self, role: Role) -> Self {
         self.role = role;
         self
@@ -366,6 +371,7 @@ impl RenderOnce for Tactile {
         let dark_mode = palette.dark;
         let outline_pair = self.outline;
         let elevated = self.elevated && !disabled;
+        let button_focus = self.focus.or(button_focus);
         let show_button_ring = window.last_input_was_keyboard()
             && button_focus
                 .as_ref()
@@ -477,7 +483,7 @@ impl RenderOnce for Tactile {
         let tip_text = self.tip;
 
         root.role(self.role)
-            .when_some(self.focus.or(button_focus), |d, focus| d.track_focus(&focus))
+            .when_some(button_focus, |d, focus| d.track_focus(&focus))
             .when_some(self.selection, |d, selected| {
                 if self.role == Role::RadioButton {
                     d.aria_toggled(selected.into())
