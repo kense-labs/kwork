@@ -114,7 +114,7 @@ const CHAT_MIN_W: f32 = 360.0;
 const AUTO_COLLAPSE_RAIL_WIDTH: f32 = 1040.0;
 const COMPACT_WORKSPACE_WIDTH: f32 = 700.;
 /// Seconds for the rail and the document pane to settle after opening or closing.
-const SHELL_SETTLE: f32 = 0.22;
+const SHELL_SETTLE: f32 = 0.28;
 /// A press this recent on a menu's trigger closed the menu; it must not reopen it.
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -9503,11 +9503,6 @@ impl Render for KarWorkbench {
         } else {
             (target_split.extent - target_split.value).max(1.)
         };
-        let target_chat_w = if !dock_closed && in_conversation_stage {
-            target_split.value.max(1.)
-        } else {
-            target_usable
-        };
 
         // Pin `WKWebView` to a constant >= visible width during ALL animated layout slides AND
         // active divider drags (`full_in_flight`, `sidebar_in_flight`, `dock_in_flight`, `pane_drag`)
@@ -9531,8 +9526,12 @@ impl Render for KarWorkbench {
             None
         };
 
-        // Pin Chat / Stage content layout width during animated sidebar/dock/full-stage slides
-        // so CoreText, Markdown, tables, and card grids perform zero mid-flight re-wrapping.
+        // Pin layout width ONLY during full-stage slide (`full_in_flight`) or heavy non-conversation
+        // grid stages during sidebar slide (`sidebar_in_flight && !in_conversation_stage`).
+        // On the Conversation stage during right-dock expand/collapse (`dock_in_flight`) and sidebar
+        // slide, pass live `chat_w` so the centered chat lane, composer, and header glide silkily in
+        // 1:1 lockstep with the sliding right panel without clipping or end-of-slide snap/teleport.
+        let pin_non_chat_stage = sidebar_in_flight && !in_conversation_stage;
         let pinned_chat_layout_w = if full_in_flight {
             let split_rail = if self.restore_sidebar_after_browser_full {
                 expanded_rail_width
@@ -9547,22 +9546,14 @@ impl Render for KarWorkbench {
                 self.split_anim.get(window, cx),
             );
             split_ref.value.max(1.)
-        } else if sidebar_in_flight || dock_in_flight {
-            let desired = if in_conversation_stage {
-                chat_w.max(target_chat_w).max(1.)
-            } else {
-                usable.max(target_usable).max(1.)
-            };
-            (*self.chat_slide_pinned_w.get_or_insert(desired)).max(if in_conversation_stage {
-                chat_w.max(1.)
-            } else {
-                usable.max(1.)
-            })
+        } else if pin_non_chat_stage {
+            let desired = usable.max(target_usable).max(1.);
+            (*self.chat_slide_pinned_w.get_or_insert(desired)).max(usable.max(1.))
         } else {
             self.chat_slide_pinned_w = None;
             chat_w.max(1.)
         };
-        let stage_avail_w = if sidebar_in_flight && !in_conversation_stage {
+        let stage_avail_w = if pin_non_chat_stage {
             pinned_chat_layout_w
         } else {
             usable
@@ -9661,7 +9652,7 @@ impl Render for KarWorkbench {
                         .overflow_hidden()
                         .child(chat_view),
                 )
-        } else if sidebar_in_flight || dock_in_flight {
+        } else if pin_non_chat_stage {
             div()
                 .relative()
                 .flex_1()
@@ -9673,11 +9664,7 @@ impl Render for KarWorkbench {
                         .left_0()
                         .top_0()
                         .bottom_0()
-                        .w(px(if in_conversation_stage {
-                            pinned_chat_layout_w
-                        } else {
-                            stage_avail_w
-                        }))
+                        .w(px(stage_avail_w))
                         .overflow_hidden()
                         .child(chat_view),
                 )

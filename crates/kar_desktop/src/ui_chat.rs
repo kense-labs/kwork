@@ -290,6 +290,15 @@ impl KarWorkbench {
                 let permission = request.kind == RequestKind::Permission;
                 let cursor = request.cursor.clone();
                 let card = self.render_decision_card(request, pending_count, center_w < 460., &s, window, cx);
+                let animated_card = arrive(
+                    card,
+                    ElementId::Name(
+                        format!("decision-in-{}-{}", cursor.stream_id, cursor.after_seq).into(),
+                    ),
+                    0,
+                    6.,
+                    cx,
+                );
                 let lane = chat_content_lane(center_w, thread_w, window);
                 if permission {
                     // Keep the request reachable while the user reads earlier turns.
@@ -303,10 +312,10 @@ impl KarWorkbench {
                         .max_h(relative(if center_w < 460. { 0.46 } else { 0.38 }))
                         .overflow_y_scroll()
                         .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .child(card);
+                        .child(animated_card);
                     (None, Some(panel))
                 } else {
-                    (Some(lane.flex_none().pb(px(8.)).child(card)), None)
+                    (Some(lane.flex_none().pb(px(8.)).child(animated_card)), None)
                 }
             } else {
                 (None, None)
@@ -2579,6 +2588,7 @@ impl KarWorkbench {
             }))
             .children(composer_status)
             .children(self.render_planning_panel(pane_w, window, s, cx))
+            .children(self.render_aster_plan_ready_card(s, cx))
             .child(
                 div()
                     .relative()
@@ -3973,6 +3983,31 @@ impl KarWorkbench {
         asked.child(user_bubble("queued", &queued.text, None, self.ui_locale, s, window, cx))
     }
 
+    fn composer_mascot_view(
+        &self,
+        pose: MascotStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<AiMascot> {
+        let loc = self.ui_locale;
+        // Keep the animated views as children so their frame notifications stay local.
+        let mascot = window
+            .use_keyed_state("composer-assistant-mascot", cx, |_, cx| {
+                cx.new(|_| {
+                    AiMascot::new(loc.pick("助手", "Assistant"))
+                        .with_size(24.)
+                        .with_status(pose)
+                        .follow_pointer(false)
+                })
+            })
+            .read(cx)
+            .clone();
+        if mascot.read(cx).status() != pose {
+            mascot.update(cx, |view, cx| view.set_status(pose, cx));
+        }
+        mascot
+    }
+
     fn composer_mascot(
         &self,
         activity: composer_activity::Activity,
@@ -4003,22 +4038,15 @@ impl KarWorkbench {
                 loc.pick("正在回复", "Replying").into(),
             ),
         };
-        // Keep the animated views as children so their frame notifications stay local.
-        let mascot = window
-            .use_keyed_state("composer-assistant-mascot", cx, |_, cx| {
-                cx.new(|_| {
-                    AiMascot::new(loc.pick("助手", "Assistant"))
-                        .with_size(24.)
-                        .with_status(pose)
-                        .follow_pointer(false)
-                })
-            })
-            .read(cx)
-            .clone();
-        if mascot.read(cx).status() != pose {
-            mascot.update(cx, |view, cx| view.set_status(pose, cx));
+        (self.composer_mascot_view(pose, window, cx), label)
+    }
+
+    fn current_aster_goal(&self) -> Option<crate::aster::AsterGoalSummary> {
+        let info = self.projected.info.as_ref()?;
+        if !crate::aster::is_aster(&info.runtime) || self.projected.chat_id != Some(info.id) {
+            return None;
         }
-        (mascot, label)
+        crate::aster::extract_active_goal_from_turns(&self.projected.turns)
     }
 
     fn render_composer_status(
@@ -4032,16 +4060,32 @@ impl KarWorkbench {
         use crate::kar_bridge::GoalAction;
 
         let goal = self.current_goal();
-        if activity.is_none() && goal.is_none() {
+        let aster_goal = if goal.is_none() {
+            self.current_aster_goal()
+        } else {
+            None
+        };
+        let draft_raw = self.composer_editor.read(cx).value().to_owned();
+        let draft_goal = if goal.is_none() && aster_goal.is_none() {
+            crate::aster::extract_draft_goal_objective(&draft_raw).map(str::to_owned)
+        } else {
+            None
+        };
+        let has_any_goal = goal.is_some() || aster_goal.is_some() || draft_goal.is_some();
+        let plan_running = self.is_plan_mode_active() && activity.is_some();
+        if activity.is_none() && !has_any_goal {
             return None;
         }
         let loc = self.ui_locale;
+        let amber = crate::ui_primitives::grok_amber(s.dark);
+        let amber_bg = crate::ui_primitives::grok_amber_bg(s.dark);
+        let amber_border = crate::ui_primitives::grok_amber_border(s.dark);
         let width = writing_width * FS_CONTROL / f32::from(s.font_size(FS_CONTROL));
         let mut row = div()
             .id("composer-activity")
             .w_full()
             .min_w_0()
-            .h(px(if goal.is_some() { CTRL_SM_H } else { 24. }))
+            .h(px(if has_any_goal { CTRL_SM_H } else { 24. }))
             .pl(px(6.))
             .mb(px(6.))
             .flex()
@@ -4050,18 +4094,51 @@ impl KarWorkbench {
             .text_size(s.font_size(FS_CONTROL))
             .text_color(s.muted);
 
+        // Always render the animated little bot (`AiMascot`) on the left whenever there is
+        // live activity OR a Goal (Codex, Aster, or live `/goal` draft), so `/goal` status
+        // always sits right beside the little bot (`小bot右侧`)!
         let phase = if let Some(activity) = activity {
             let (mascot, label) = self.composer_mascot(activity, window, cx);
             row = row.child(div().flex_none().size(px(24.)).child(mascot));
             Some(label)
+        } else if has_any_goal {
+            let pose = if goal.is_some_and(|g| g.status == "active")
+                || aster_goal.as_ref().is_some_and(|g| g.running)
+            {
+                MascotStatus::Thinking
+            } else {
+                MascotStatus::Listening
+            };
+            let mascot = self.composer_mascot_view(pose, window, cx);
+            row = row.child(div().flex_none().size(px(24.)).child(mascot));
+            None
         } else {
             None
         };
 
+        let goal_pill = || {
+            div()
+                .flex_none()
+                .h(px(22.))
+                .px(px(7.))
+                .rounded_full()
+                .bg(amber_bg)
+                .border_1()
+                .border_color(amber_border)
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(crate::ui_primitives::render_goal_target_icon(12., amber))
+                .child(
+                    div()
+                        .text_size(s.font_size(FS_TAG))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(amber)
+                        .child("/goal"),
+                )
+        };
+
         if let Some(g) = goal {
-            let amber = crate::ui_primitives::grok_amber(s.dark);
-            let amber_bg = crate::ui_primitives::grok_amber_bg(s.dark);
-            let amber_border = crate::ui_primitives::grok_amber_border(s.dark);
             // The objective yields space first; the state and controls stay reachable.
             if let Some((used, limit)) = g
                 .tokens_used
@@ -4076,27 +4153,7 @@ impl KarWorkbench {
                     s.line_strong,
                 ));
             }
-            row = row.child(
-                div()
-                    .flex_none()
-                    .h(px(22.))
-                    .px(px(7.))
-                    .rounded_full()
-                    .bg(amber_bg)
-                    .border_1()
-                    .border_color(amber_border)
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(crate::ui_primitives::render_goal_target_icon(12., amber))
-                    .child(
-                        div()
-                            .text_size(s.font_size(FS_TAG))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(amber)
-                            .child("/goal"),
-                    ),
-            );
+            row = row.child(goal_pill());
             row = row.child(
                 div()
                     .flex_1()
@@ -4168,7 +4225,111 @@ impl KarWorkbench {
                         }),
                 );
             }
+        } else if let Some(ag) = aster_goal {
+            row = row.child(goal_pill());
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(s.text)
+                    .child(if ag.objective.is_empty() {
+                        loc.pick("持续自治目标模式", "Autonomous goal mode").to_owned()
+                    } else {
+                        ag.objective.clone()
+                    }),
+            );
+            if ag.running
+                && let Some(label) = phase.as_ref()
+            {
+                row = row.child(activity::shimmer(
+                    "composer-activity-label".into(),
+                    label.clone().into(),
+                    FS_META,
+                    window,
+                    cx,
+                ));
+            } else {
+                let status = self.goal_status_label(ag.status);
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .text_size(s.font_size(FS_META))
+                        .text_color(if ag.status == "complete" {
+                            s.pro.green_ink
+                        } else {
+                            s.muted
+                        })
+                        .child(status),
+                );
+            }
+            if ag.running
+                && let Some(turn) = self
+                    .projected
+                    .turns
+                    .last()
+                    .filter(|t| t.status == TurnStatus::Running && t.started_ms > 0)
+            {
+                row = row.child(message_time::live_clock(turn.id, turn.started_ms, window, cx));
+            } else if width >= 520.
+                && let Some(end) = ag.finished_ms
+                && ag.started_ms > 0
+                && end > ag.started_ms
+            {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .font_features(tnum_features())
+                        .text_size(s.font_size(FS_META))
+                        .child(worked_duration(end - ag.started_ms, loc)),
+                );
+            }
+        } else if let Some(draft_obj) = draft_goal {
+            row = row.child(goal_pill());
+            row = row.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if draft_obj.is_empty() { s.muted } else { s.text })
+                    .child(if draft_obj.is_empty() {
+                        loc.pick("目标模式 · 持续推进直至完成", "Goal mode · Keep going until complete")
+                            .to_owned()
+                    } else {
+                        draft_obj
+                    }),
+            );
+            row = row.child(
+                div()
+                    .flex_none()
+                    .text_size(s.font_size(FS_META))
+                    .text_color(amber)
+                    .child(loc.pick("回车启动", "Enter to start")),
+            );
         } else if let Some(label) = phase {
+            if plan_running {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .h(px(22.))
+                        .px(px(7.))
+                        .rounded_full()
+                        .bg(amber_bg)
+                        .border_1()
+                        .border_color(amber_border)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(crate::ui_primitives::render_plan_todo_icon(12., amber))
+                        .child(
+                            div()
+                                .text_size(s.font_size(FS_TAG))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(amber)
+                                .child(loc.pick("计划模式", "Plan")),
+                        ),
+                );
+            }
             let shimmer = activity::shimmer(
                 "composer-activity-label".into(),
                 label.clone().into(),
@@ -4195,7 +4356,7 @@ impl KarWorkbench {
                         .map(|turn| message_time::live_clock(turn.id, turn.started_ms, window, cx)),
                 );
         }
-        Some(row.into_any_element())
+        Some(arrive(row, "composer-status-arrive", 0, 4., cx).into_any_element())
     }
 
     fn render_target_reference(
@@ -5901,6 +6062,9 @@ impl KarWorkbench {
         let card = frosted_card(s)
             .w_full()
             .min_h_0()
+            .when(!permission, |c| {
+                c.border_color(crate::ui_primitives::grok_amber_border(s.dark))
+            })
             .p(px(if compact { 8. } else if permission { 12. } else { 16. }))
             .flex()
             .flex_col()

@@ -120,6 +120,116 @@ fn turn_emitted_terminal_goal_marker(turn: &kar::chat::ChatTurn) -> bool {
     })
 }
 
+/// Summary of an active or recently completed native `/goal` turn in an Aster ACP session,
+/// enabling the composer mascot (`小bot`) status row to display goal progress beside the bot
+/// identically to Codex/DSH goal sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AsterGoalSummary {
+    pub(crate) objective: String,
+    pub(crate) status: &'static str,
+    pub(crate) started_ms: u64,
+    pub(crate) finished_ms: Option<u64>,
+    pub(crate) running: bool,
+}
+
+/// Extract the objective text from a live composer `/goal` draft (e.g. `"/goal"` -> `Some("")`,
+/// `"/goal 优化体验"` -> `Some("优化体验")`, `"/goal set fix"` -> `Some("fix")`).
+pub(crate) fn extract_draft_goal_objective(draft: &str) -> Option<&str> {
+    let trimmed = draft.trim_start();
+    let token_len = trimmed
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(trimmed.len(), |(i, _)| i);
+    if !trimmed[..token_len].eq_ignore_ascii_case("/goal") {
+        return None;
+    }
+    let rest = trimmed[token_len..].trim();
+    if rest.is_empty() {
+        return Some("");
+    }
+    let lower_first = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match lower_first.as_str() {
+        "status" | "inspect" | "pause" | "resume" | "complete" | "clear" | "help" => Some(rest),
+        "set" => Some(rest[3..].trim()),
+        "--budget" => {
+            let after_flag = rest["--budget".len()..].trim_start();
+            let after_num = after_flag
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, tail)| tail.trim());
+            Some(after_num)
+        }
+        _ => Some(rest),
+    }
+}
+
+/// Derive the active/latest native `/goal` state from an Aster conversation's projected turns
+/// so Kwork shows the amber `/goal` badge and objective beside the composer mascot (`小bot`).
+pub(crate) fn extract_active_goal_from_turns(
+    turns: &[kar::chat::ChatTurn],
+) -> Option<AsterGoalSummary> {
+    let mut latest: Option<AsterGoalSummary> = None;
+    for turn in turns {
+        if turn_is_goal_execution(turn) {
+            let prompt = turn_user_text(turn).unwrap_or_default();
+            let objective = extract_draft_goal_objective(prompt)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let running = turn.status == kar::chat::TurnStatus::Running;
+            let status = if running {
+                "active"
+            } else if turn.status == kar::chat::TurnStatus::Completed
+                && turn_emitted_terminal_goal_marker(turn)
+            {
+                let cancelled = turn.items.iter().any(|row| {
+                    matches!(
+                        &row.item,
+                        kar::chat::Item::Message {
+                            role: kar::chat::Role::Assistant,
+                            text,
+                            ..
+                        } if text.contains("目标已取消") || text.contains("Goal cancelled")
+                    )
+                });
+                if cancelled { "paused" } else { "complete" }
+            } else if turn.status == kar::chat::TurnStatus::Failed {
+                "blocked"
+            } else {
+                "active"
+            };
+            latest = Some(AsterGoalSummary {
+                objective,
+                status,
+                started_ms: turn.started_ms,
+                finished_ms: turn.finished_ms,
+                running,
+            });
+        } else if let Some(ref mut goal) = latest {
+            // Subsequent turns in the same session may complete or cancel the active `/goal`.
+            if turn.status == kar::chat::TurnStatus::Running {
+                goal.running = true;
+                goal.status = "active";
+            } else if turn_emitted_terminal_goal_marker(turn) {
+                goal.running = false;
+                goal.status = "complete";
+                goal.finished_ms = turn.finished_ms.or(goal.finished_ms);
+            } else if let Some(prompt) = turn_user_text(turn).map(str::trim) {
+                if prompt.eq_ignore_ascii_case("/goal clear") {
+                    latest = None;
+                } else if prompt.eq_ignore_ascii_case("/goal pause") {
+                    goal.running = false;
+                    goal.status = "paused";
+                }
+            }
+        }
+    }
+    latest
+}
+
 /// Returns `true` when an error message represents the JSON-RPC `-32602 Invalid params` /
 /// `goal.conflict: goal is terminal` refusal emitted by `aster-acp` 9.3.4 once a session's
 /// durable `/goal` finishes.
@@ -1447,5 +1557,65 @@ mod tests {
         bridge.send(crate::kar_bridge::KarCommand::Shutdown);
         server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn aster_goal_extractor_reads_draft_and_turn_lifecycle() {
+        use super::{extract_active_goal_from_turns, extract_draft_goal_objective};
+        use kar::{
+            chat::{ChatTurn, Item, Role, TimelineItem, TurnStatus},
+            observe::Agent,
+        };
+
+        assert_eq!(extract_draft_goal_objective("/goal"), Some(""));
+        assert_eq!(extract_draft_goal_objective("/goal 优化体验"), Some("优化体验"));
+        assert_eq!(extract_draft_goal_objective("/goal set 重构路由"), Some("重构路由"));
+        assert_eq!(
+            extract_draft_goal_objective("/goal --budget 50000 完善测试"),
+            Some("完善测试")
+        );
+        assert_eq!(extract_draft_goal_objective("/goals nope"), None);
+        assert_eq!(extract_draft_goal_objective("普通对话"), None);
+
+        let root_agent = Agent {
+            session_id: None,
+            path: Vec::new(),
+        };
+        let user_item = TimelineItem {
+            source: root_agent.clone(),
+            item: Item::Message {
+                role: Role::User,
+                text: "/goal 持续优化交互体验".into(),
+                provider_id: None,
+                complete: true,
+            },
+        };
+        let mut turn: ChatTurn = serde_json::from_value(json!({
+            "id": Uuid::new_v4(),
+            "started_ms": 1000,
+            "status": "running",
+            "items": [user_item]
+        }))
+        .expect("deserialize running goal turn");
+        let running = extract_active_goal_from_turns(&[turn.clone()]).expect("running goal");
+        assert_eq!(running.objective, "持续优化交互体验");
+        assert_eq!(running.status, "active");
+        assert!(running.running);
+
+        turn.status = TurnStatus::Completed;
+        turn.finished_ms = Some(9000);
+        turn.items.push(TimelineItem {
+            source: root_agent,
+            item: Item::Message {
+                role: Role::Assistant,
+                text: "已全部完成。\n目标已完成".into(),
+                provider_id: None,
+                complete: true,
+            },
+        });
+        let done = extract_active_goal_from_turns(&[turn]).expect("completed goal");
+        assert_eq!(done.status, "complete");
+        assert!(!done.running);
+        assert_eq!(done.finished_ms, Some(9000));
     }
 }

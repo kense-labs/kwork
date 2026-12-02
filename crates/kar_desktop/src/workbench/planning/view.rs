@@ -430,6 +430,22 @@ impl KarWorkbench {
                     ),
             );
         }
-        Some(panel.into_any_element())
+        Some(
+            kui::primitives::ops_surface::arrive(
+                panel,
+                ElementId::Name(
+                    format!(
+                        "plan-panel-in-{}-{:?}",
+                        record.map(|p| p.id).unwrap_or_default(),
+                        question.is_some()
+                    )
+                    .into(),
+                ),
+                0,
+                6.,
+                cx,
+            )
+            .into_any_element(),
+        )
     }
 }

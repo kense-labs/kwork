@@ -1,8 +1,11 @@
 //! Field values belong to the specific request that owns them.
 use super::decision_question;
 use crate::{
-    ui_motion::{primary_button, soft_button, text_button},
-    ui_primitives::{FS_META, FS_UI, R_CTRL, StudioPalette, UiLocale},
+    ui_motion::{Tactile, primary_button, text_button},
+    ui_primitives::{
+        FS_CONTROL, FS_META, FS_UI, R_CTRL, R_SM, StudioPalette, UiLocale, grok_amber,
+        grok_amber_bg, grok_amber_border,
+    },
     workbench::KarWorkbench,
 };
 use gpui::{prelude::*, *};
@@ -282,7 +285,15 @@ impl KarWorkbench {
                     .collect()
             };
             if !options.is_empty() {
-                let mut buttons = div().w_full().flex().flex_wrap().gap(px(5.));
+                let amber = grok_amber(s.dark);
+                let amber_bg = grok_amber_bg(s.dark);
+                let amber_border = grok_amber_border(s.dark);
+                let amber_sel_ink: Hsla = if s.dark {
+                    rgb(0x141414).into()
+                } else {
+                    rgb(0xffffff).into()
+                };
+                let mut buttons = div().w_full().flex().flex_wrap().gap(px(6.));
                 for (j, (label, value, description)) in options.into_iter().enumerate() {
                     let description = description.filter(|hint| {
                         !hint.trim().is_empty() && hint.trim() != label.trim()
@@ -294,51 +305,81 @@ impl KarWorkbench {
                         && selected.as_ref().is_some_and(|x| {
                             x == &value || x.as_array().is_some_and(|items| items.contains(&value))
                         });
+                    let letter = char::from_u32(('A' as u32) + (j as u32).min(25))
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| (j + 1).to_string());
                     let draft = draft.clone();
                     let kind = field.kind;
                     let request = request.clone();
                     let field_id = field.id.clone();
                     buttons = buttons.child(
-                        soft_button(
-                            SharedString::from(format!("question-choice-{i}-{j}")),
-                            label,
-                            s,
-                        )
-                        .lit(selected)
-                        .when_some(description, |b, hint| b.tip(hint))
-                        .on_press(cx, move |this, win, cx| {
-                            if quick {
-                                let mut values = Map::new();
-                                values.insert(field_id.clone(), value.clone());
-                                this.submit_question_answer(
-                                    request.clone(),
-                                    QuestionReply::Submit { values },
-                                    cx,
-                                );
-                            } else {
-                                draft.update(cx, |draft, cx| {
-                                    if kind == FieldKind::MultiSelect {
-                                        let mut items = draft.choices[i]
-                                            .take()
-                                            .and_then(|v| v.as_array().cloned())
-                                            .unwrap_or_default();
-                                        if let Some(index) = items.iter().position(|v| v == &value)
-                                        {
-                                            items.remove(index);
+                        Tactile::ghost(SharedString::from(format!("question-choice-{i}-{j}")), s)
+                            .h(px(30.))
+                            .px(px(9.))
+                            .radius(R_CTRL)
+                            .gap(px(6.))
+                            .fills(
+                                if selected { amber_bg } else { s.soft },
+                                if selected { amber_bg } else { s.hover },
+                            )
+                            .outlined(
+                                if selected { amber_border } else { s.line_soft },
+                                amber_border,
+                            )
+                            .text_size(s.font_size(FS_CONTROL))
+                            .ink(if selected { amber } else { s.text }, s.ink)
+                            .lit(selected)
+                            .aria(label.clone())
+                            .when_some(description, |b, hint| b.tip(hint))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(18.))
+                                    .rounded(px(R_SM))
+                                    .bg(if selected { amber } else { amber_bg })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if selected { amber_sel_ink } else { amber })
+                                    .child(letter),
+                            )
+                            .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                            .on_press(cx, move |this, win, cx| {
+                                if quick {
+                                    let mut values = Map::new();
+                                    values.insert(field_id.clone(), value.clone());
+                                    this.submit_question_answer(
+                                        request.clone(),
+                                        QuestionReply::Submit { values },
+                                        cx,
+                                    );
+                                } else {
+                                    draft.update(cx, |draft, cx| {
+                                        if kind == FieldKind::MultiSelect {
+                                            let mut items = draft.choices[i]
+                                                .take()
+                                                .and_then(|v| v.as_array().cloned())
+                                                .unwrap_or_default();
+                                            if let Some(index) =
+                                                items.iter().position(|v| v == &value)
+                                            {
+                                                items.remove(index);
+                                            } else {
+                                                items.push(value.clone());
+                                            }
+                                            draft.choices[i] = Some(items.into());
                                         } else {
-                                            items.push(value.clone());
+                                            draft.choices[i] = Some(value.clone());
+                                            if let Some(e) = &draft.editors[i] {
+                                                e.update(cx, |e, cx| e.set_value("", win, cx));
+                                            }
                                         }
-                                        draft.choices[i] = Some(items.into());
-                                    } else {
-                                        draft.choices[i] = Some(value.clone());
-                                        if let Some(e) = &draft.editors[i] {
-                                            e.update(cx, |e, cx| e.set_value("", win, cx));
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        }),
+                                        cx.notify();
+                                    });
+                                }
+                            }),
                     );
                 }
                 row = row.child(buttons);

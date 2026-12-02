@@ -109,6 +109,31 @@ fn folder_disambiguators(folders: &[SidebarFolder<'_>]) -> HashMap<PathBuf, Stri
     labels
 }
 
+/// Returns `true` when a chat belongs to a visible, expanded project folder (and expanded section)
+/// so folded/unexpanded folders do not leak their conversations into the collapsed Mini Icon Rail.
+fn entry_visible_in_mini_rail(
+    registry: &crate::studio_hub::ProjectRegistry,
+    folder_id: &str,
+    folder_root: &Path,
+    scope: Option<&Path>,
+) -> bool {
+    if scope.is_some_and(|path| path != folder_root) {
+        return false;
+    }
+    if registry.is_project_hidden(folder_id) {
+        return false;
+    }
+    if registry.is_folder_collapsed(folder_id, false) {
+        return false;
+    }
+    if let Some(sec) = registry.section_for(folder_id)
+        && registry.is_section_collapsed(sec)
+    {
+        return false;
+    }
+    true
+}
+
 /// A search includes settled chats. Outside search they appear only on the settled shelf.
 fn filter_sidebar_folders<'a>(
     folders: &mut Vec<SidebarFolder<'a>>,
@@ -1349,15 +1374,39 @@ impl KarWorkbench {
             pinned: bool,
         }
 
+        let by_root: HashMap<PathBuf, (String, PathBuf)> = self
+            .project_registry
+            .projects
+            .iter()
+            .map(|p| (p.root_path.clone(), (p.id.clone(), p.root_path.clone())))
+            .collect();
+        let scope = self.prefs.active_project_filter.as_deref();
         let mut rail_entries: Vec<RailThreadRow<'_>> = self
             .chat_list
             .iter()
             .filter(|e| {
-                !self.settled_chats.contains(&e.info.id)
-                    && !self
+                if self.settled_chats.contains(&e.info.id)
+                    || self
                         .deferred_delete_chat
                         .as_ref()
                         .is_some_and(|(id, _, _)| *id == e.info.id)
+                {
+                    return false;
+                }
+                let root = self
+                    .project_registry
+                    .project_root_for_chat(&e.info.workspace, e.info.id);
+                let (folder_id, folder_root) = if let Some((id, r)) = by_root.get(root) {
+                    (id.clone(), r.clone())
+                } else {
+                    let canonical = self.cached_canonical_path(root);
+                    let id = by_root
+                        .get(&canonical)
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_else(|| project_id_for_path(&canonical));
+                    (id, canonical)
+                };
+                entry_visible_in_mini_rail(&self.project_registry, &folder_id, &folder_root, scope)
             })
             .map(|entry| {
                 let cid = entry.info.id;
@@ -2991,5 +3040,29 @@ mod tests {
         assert_eq!(mixed.edge, px(140.)..bounds.right());
         assert_eq!((mixed.opacity(0.), mixed.opacity(1.)), (1., 0.));
         assert!(layout("שלום", 120.).is_none());
+    }
+
+    #[test]
+    fn mini_rail_hides_chats_in_collapsed_folders_and_collapsed_sections() {
+        use super::entry_visible_in_mini_rail;
+        use crate::studio_hub::ProjectRegistry;
+        use std::path::Path;
+
+        let mut reg = ProjectRegistry::default();
+        let open_path = Path::new("/tmp/open-proj");
+        let folded_path = Path::new("/tmp/folded-proj");
+        let sec_folded_path = Path::new("/tmp/sec-folded-proj");
+        let open_id = reg.ensure_project(open_path).id.clone();
+        let folded_id = reg.ensure_project(folded_path).id.clone();
+        let sec_folded_id = reg.ensure_project(sec_folded_path).id.clone();
+
+        reg.toggle_folder_collapsed(&folded_id, false);
+        reg.set_project_section(&sec_folded_id, sec_folded_path, Some("Work"));
+        reg.toggle_section_collapsed("Work");
+
+        assert!(entry_visible_in_mini_rail(&reg, &open_id, open_path, None));
+        assert!(!entry_visible_in_mini_rail(&reg, &folded_id, folded_path, None));
+        assert!(!entry_visible_in_mini_rail(&reg, &sec_folded_id, sec_folded_path, None));
+        assert!(!entry_visible_in_mini_rail(&reg, &open_id, open_path, Some(folded_path)));
     }
 }
