@@ -273,6 +273,7 @@ pub enum Menu {
     SidebarMore,
     ProjectFolderActions(Uuid),
     ThreadActions(Uuid),
+    RecentThreadActions(Uuid),
     SidebarDocActions(u64),
     OfficeTabActions(u64),
     DetailsOpenIn,
@@ -306,6 +307,7 @@ impl Menu {
             Self::SidebarMore => "menu-sidebar-more",
             Self::ProjectFolderActions(_) => "menu-sidebar-project-folder",
             Self::ThreadActions(_) => "menu-sidebar-thread-actions",
+            Self::RecentThreadActions(_) => "menu-sidebar-recent-actions",
             Self::SidebarDocActions(_) => "menu-sidebar-doc-actions",
             Self::OfficeTabActions(_) => "menu-office-tab-actions",
             Self::DetailsOpenIn => "menu-details-open-in",
@@ -1138,7 +1140,9 @@ impl KarWorkbench {
                     cx.notify();
                 }
                 EditEvent::Escape if editor.read(cx).value().is_empty() => {
+                    this.sidebar_show_search = false;
                     this.focus_handle.focus(window, cx);
+                    cx.notify();
                 }
                 EditEvent::Escape => {
                     editor.update(cx, |ed, cx| ed.set_value("", window, cx));

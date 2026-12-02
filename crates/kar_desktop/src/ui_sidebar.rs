@@ -45,6 +45,14 @@ use crate::{
 
 const DELETE_CONFIRM_TTL: Duration = Duration::from_secs(3);
 const THREAD_ROW_H: f32 = CTRL_H;
+const PROJECT_CHAT_PREVIEW: usize = 5;
+const RECENT_CHAT_LIMIT: usize = 10;
+
+#[derive(Clone, Copy)]
+enum SidebarThreadRow {
+    Project { nested: bool },
+    Recent,
+}
 
 struct SidebarFolder<'a> {
     id: String,
@@ -134,7 +142,7 @@ fn entry_visible_in_mini_rail(
     true
 }
 
-/// A search includes settled chats. Outside search they appear only on the settled shelf.
+/// Keep settled and archived chats searchable. The normal list leaves them in Settings.
 fn filter_sidebar_folders<'a>(
     folders: &mut Vec<SidebarFolder<'a>>,
     scope: Option<&Path>,
@@ -170,8 +178,34 @@ fn filter_sidebar_folders<'a>(
         });
         !folder.entries.is_empty()
     });
-    shelf.sort_by_key(|entry| std::cmp::Reverse(entry.last_activity_ms.unwrap_or(0)));
+    shelf.sort_by_key(|entry| std::cmp::Reverse(sidebar_activity_ms(entry)));
     shelf
+}
+
+fn sidebar_activity_ms(entry: &ChatListEntry) -> u64 {
+    entry.last_activity_ms.unwrap_or(entry.info.created_ms)
+}
+
+fn recent_sidebar_chats<'a>(folders: &[SidebarFolder<'a>]) -> Vec<&'a ChatListEntry> {
+    let mut entries: Vec<_> = folders
+        .iter()
+        .flat_map(|folder| folder.entries.iter().copied())
+        .collect();
+    entries.sort_by_key(|entry| std::cmp::Reverse(sidebar_activity_ms(entry)));
+    entries.truncate(RECENT_CHAT_LIMIT);
+    entries
+}
+
+fn show_in_project_preview(
+    index: usize,
+    entry: &ChatListEntry,
+    active: Option<uuid::Uuid>,
+    running: &BTreeSet<uuid::Uuid>,
+    projects: &crate::studio_hub::ProjectRegistry,
+) -> bool {
+    let id = entry.info.id;
+    index < PROJECT_CHAT_PREVIEW || active == Some(id) || running.contains(&id)
+        || projects.is_pinned(id) || entry.pending_attention.needs_user()
 }
 
 impl KarWorkbench {
@@ -275,7 +309,7 @@ impl KarWorkbench {
         let active_chat_id = self.current_chat_id();
         let has_query = expand_t >= 0.45 && !self.sidebar_filter.trim().is_empty();
         let split_navigation = expand_t >= 0.62;
-        let query = self.sidebar_filter.trim().to_lowercase();
+        let query = if has_query { self.sidebar_filter.trim().to_lowercase() } else { String::new() };
         let docs_shown = self.layout_mode != WorkspaceLayoutMode::ChatFocus;
 
         if self
@@ -519,7 +553,7 @@ impl KarWorkbench {
             let folder = &mut folders[index];
             folder.last_activity = folder
                 .last_activity
-                .max(entry.last_activity_ms.unwrap_or(0));
+                .max(sidebar_activity_ms(entry));
             folder.entries.push(entry);
         }
         let parents = folder_disambiguators(&folders);
@@ -573,6 +607,14 @@ impl KarWorkbench {
         let settled_entries = filter_sidebar_folders(
             &mut folders, scope, &query, &parents, &self.settled_chats, self.projected.info.as_ref(),
         );
+        let recents = (split_navigation && !has_query && grouped).then(|| {
+            let entries = if self.prefs.sidebar_recents_open {
+                recent_sidebar_chats(&folders)
+            } else {
+                Vec::new()
+            };
+            self.render_sidebar_recents(entries, active_chat_id, &running_threads, now_ms, &s, window, cx)
+        });
         let inbox_attention_count = self.projected.pending_requests.len();
         let mut list_col = div().relative().flex().flex_col().gap(px(1.)).when(
             show_chat_selection,
@@ -591,9 +633,9 @@ impl KarWorkbench {
         // ── Special active Demo / Shared / Remote thread cards ──────────────
         let shared_agent = self.projected.info.as_ref()
             .filter(|info| Some(info.id) == self.access_mode.selected_chat_id());
-        if grouped && matches!(self.access_mode, ChatAccessMode::DemoShowcase) {
+        if grouped && !has_query && matches!(self.access_mode, ChatAccessMode::DemoShowcase) {
             list_col = list_col.child(self.render_demo_showcase_cards(in_conv.then_some(&nav_sensor), &s, cx));
-        } else if grouped && let ChatAccessMode::RemoteController { ref host_name, .. } = self.access_mode {
+        } else if grouped && !has_query && let ChatAccessMode::RemoteController { ref host_name, .. } = self.access_mode {
             list_col = list_col.child(
                 div()
                     .relative()
@@ -640,7 +682,7 @@ impl KarWorkbench {
                             .font_weight(FontWeight::MEDIUM),
                     ),
             );
-        } else if grouped && self.access_mode.is_http_read_only() {
+        } else if grouped && !has_query && self.access_mode.is_http_read_only() {
             list_col = list_col.child(
                 div()
                     .relative()
@@ -673,6 +715,9 @@ impl KarWorkbench {
                 folded.clear();
             });
         }
+        let expanded_project_chats = window.use_keyed_state("sidebar-long-projects", cx, |_, _| {
+            HashSet::<String>::new()
+        });
         let has_results = folders.iter().any(|folder| grouped || !folder.entries.is_empty());
         // Group folders by user-defined sections (`分区`) when showing the full project tree.
         let mut section_buckets: Vec<(Option<String>, Vec<SidebarFolder<'_>>)> = Vec::new();
@@ -932,23 +977,64 @@ impl KarWorkbench {
                         snoozed,
                         self.prefs.sidebar_working_section && !running_threads.contains(&e.info.id),
                         !self.project_registry.is_pinned(e.info.id),
-                        std::cmp::Reverse(e.last_activity_ms.unwrap_or(0)),
+                        std::cmp::Reverse(sidebar_activity_ms(e)),
                     )
                 });
-                for entry in folder.entries {
+                let use_preview = split_navigation && grouped && !has_query;
+                let expanded = expanded_project_chats.read(cx).contains(&folder.id);
+                let mut hidden_by_preview = 0;
+                for (index, entry) in folder.entries.into_iter().enumerate() {
+                    if use_preview && !show_in_project_preview(
+                        index, entry, active_chat_id, &running_threads, &self.project_registry,
+                    ) {
+                        hidden_by_preview += 1;
+                        if !expanded {
+                            continue;
+                        }
+                    }
                     list_col = list_col.child(self.render_sidebar_thread_card(
                         running_threads.contains(&entry.info.id),
                         entry.clone(),
-                        "project",
+                        SidebarThreadRow::Project { nested: split_navigation && grouped },
                         active_chat_id,
                         now_ms,
-                        self.settled_chats.contains(&entry.info.id),
                         Some(&name),
-                        &nav_sensor,
+                        Some(&nav_sensor),
                         &s,
                         window,
                         cx,
                     ));
+                }
+                if hidden_by_preview > 0 {
+                    let label = match (expanded, loc) {
+                        (true, _) => loc.pick("收起旧对话", "Show fewer chats").to_owned(),
+                        (false, crate::ui_primitives::UiLocale::Zh) => format!("再显示 {hidden_by_preview} 条对话"),
+                        (false, _) => format!("Show {hidden_by_preview} more"),
+                    };
+                    let project = folder.id;
+                    let expanded_chats = expanded_project_chats.clone();
+                    list_col = list_col.child(
+                        Tactile::ghost(SharedString::from(format!("side-folder-more-{project}")), &s)
+                            .w_full().h(px(27.)).pl(px(8. + ICON + 8.)).pr(px(8.)).gap(px(4.))
+                            .justify_start().expanded(expanded).text_color(s.muted)
+                            .text_size(s.font_size(FS_META)).aria(format!("{label} · {name}"))
+                            .child(label)
+                            .child(pro_icon(
+                                if expanded { ProIcon::ChevronUp } else { ProIcon::ChevronDown },
+                                ICON_XS, s.muted,
+                            ))
+                            .on_press(cx, move |wb, _, cx| {
+                                if matches!(wb.open_menu, Some(Menu::ThreadActions(_))) {
+                                    wb.close_menu(cx);
+                                }
+                                expanded_chats.update(cx, |open, _| {
+                                    if !open.remove(&project) {
+                                        open.insert(project.clone());
+                                    }
+                                });
+                                cx.notify();
+                            }),
+                    );
                 }
             }
         }
@@ -1089,8 +1175,6 @@ impl KarWorkbench {
             }
             list_col = list_col.child(docs_col);
         }
-
-        let _ = settled_entries;
 
         let nav_row_el = |id, icon_el: AnyElement, label: &'static str, selected, urgent_dot: bool| {
             let icon_slot = div()
@@ -1452,9 +1536,7 @@ impl KarWorkbench {
             .pb(px(8.))
             .when(!has_query && !split_navigation, |d| d.child(navigation))
             .child(threads_section)
-            .when(split_navigation && !has_query && grouped, |d| {
-                d.child(self.render_sidebar_recents(active_chat_id, &running_threads, now_ms, &s, window, cx))
-            });
+            .when_some(recents, |d, section| d.child(section));
 
         let has_running_task = self.sidebar_open && self.has_running_task();
         let root = div()
@@ -1518,6 +1600,7 @@ impl KarWorkbench {
                     if this.sidebar_show_search || !this.sidebar_filter.is_empty() {
                         this.sidebar_show_search = false;
                         this.sidebar_search.update(cx, |editor, cx| editor.set_value("", window, cx));
+                        this.focus_handle.focus(window, cx);
                     } else {
                         this.sidebar_show_search = true;
                         this.sidebar_search.update(cx, |editor, cx| editor.focus(window, cx));
@@ -1545,7 +1628,7 @@ impl KarWorkbench {
             .child(rail)
             .child(div().flex().flex_col().flex_1().min_w_0().min_h_0()
                 .child(header)
-                .when(self.sidebar_show_search || has_query, |content| content.child(search_bar))
+                .when(self.sidebar_show_search || has_query || search_focused, |content| content.child(search_bar))
                 .when(!has_query, |content| content.child(shortcuts))
                 .child(body_scroll)))
             .into_any_element()
@@ -1553,6 +1636,7 @@ impl KarWorkbench {
 
     fn render_sidebar_recents(
         &self,
+        entries: Vec<&ChatListEntry>,
         active: Option<uuid::Uuid>,
         running: &BTreeSet<uuid::Uuid>,
         now_ms: u64,
@@ -1570,24 +1654,21 @@ impl KarWorkbench {
                 .child(pro_icon(if expanded { ProIcon::ChevronDown } else { ProIcon::ChevronRight }, 11., s.muted))
                 .on_press(cx, |this, _, cx| {
                     this.prefs.sidebar_recents_open = !this.prefs.sidebar_recents_open;
+                    if matches!(this.open_menu, Some(Menu::RecentThreadActions(_))) {
+                        this.close_menu(cx);
+                    }
                     this.save_prefs();
                     cx.notify();
                 }));
         if expanded {
-            let mut entries = self.chat_list.iter().filter(|entry| {
-                !self.deferred_delete_chat.as_ref().is_some_and(|(id, _, _)| *id == entry.info.id)
-            }).collect::<Vec<_>>();
-            entries.sort_by_key(|entry| std::cmp::Reverse(entry.last_activity_ms.unwrap_or(0)));
             if entries.is_empty() {
                 section = section.child(div().px(px(9.)).py(px(4.)).text_size(px(FS_META)).text_color(s.muted)
                     .child(loc.pick("暂无最近对话", "No recent chats")));
             }
-            // Keep the independently repeated rows out of the project selection indicator.
-            let recent_sensor = pro_selection_sensor();
-            for entry in entries.into_iter().take(10) {
+            for entry in entries {
                 section = section.child(self.render_sidebar_thread_card(
-                    running.contains(&entry.info.id), entry.clone(), "recent", active, now_ms, true, None,
-                    &recent_sensor, s, window, cx,
+                    running.contains(&entry.info.id), entry.clone(), SidebarThreadRow::Recent,
+                    active, now_ms, None, None, s, window, cx,
                 ));
             }
         }
@@ -1684,7 +1765,7 @@ impl KarWorkbench {
                 !row.attention.needs_user(),
                 !row.running,
                 !row.pinned,
-                std::cmp::Reverse(row.entry.last_activity_ms.unwrap_or(0)),
+                std::cmp::Reverse(sidebar_activity_ms(row.entry)),
             )
         });
 
@@ -1920,18 +2001,23 @@ impl KarWorkbench {
         &self,
         running: bool,
         entry: ChatListEntry,
-        prefix: &'static str,
+        placement: SidebarThreadRow,
         active_chat_id: Option<uuid::Uuid>,
         now_ms: u64,
-        is_settled: bool,
         folder_name: Option<&str>,
-        nav_sensor: &kui::components::pro_chrome::ProSelectionSensor,
+        nav_sensor: Option<&kui::components::pro_chrome::ProSelectionSensor>,
         s: &StudioPalette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let loc = self.ui_locale;
         let chat_id = entry.info.id;
+        let (prefix, nested, menu) = match placement {
+            SidebarThreadRow::Project { nested } => ("project", nested, Menu::ThreadActions(chat_id)),
+            SidebarThreadRow::Recent => ("recent", false, Menu::RecentThreadActions(chat_id)),
+        };
+        let is_settled = self.settled_chats.contains(&chat_id);
+        let selected_indicator = nav_sensor.filter(|_| !is_settled);
         let selected = active_chat_id == Some(chat_id)
             && matches!(
                 self.access_mode,
@@ -1962,12 +2048,11 @@ impl KarWorkbench {
         } else {
             entry.title.clone()
         };
-        let age_txt = localized_relative_age(entry.last_activity_ms, now_ms, loc);
+        let age_txt = localized_relative_age(Some(sidebar_activity_ms(&entry)), now_ms, loc);
         let row_id = SharedString::from(format!("thread-{prefix}-{chat_id}"));
         let row_focus = window.use_keyed_state(row_id.clone(), cx, |_, cx| cx.focus_handle());
         let row_focus = row_focus.read(cx).clone();
         let keyboard = window.last_input_was_keyboard() && row_focus.contains_focused(window, cx);
-        let menu = Menu::ThreadActions(chat_id);
         let menu_open = self.open_menu == Some(menu);
         let show_actions = keyboard || menu_open || window.last_input_was_touch();
         let in_conv = self.main_stage_view == MainStageView::Conversation;
@@ -2003,15 +2088,16 @@ impl KarWorkbench {
             s,
         )
         .aria(row_label)
-        .lit(in_conv && selected && is_settled)
+        .lit(in_conv && selected && selected_indicator.is_none())
         .lit_fill(s.sidebar_selected)
         .w_full()
         .h(px(THREAD_ROW_H))
-        .px(px(8.))
+        .pl(px(if nested { 8. + ICON + 8. } else { 8. }))
+        .pr(px(8.))
         .gap(px(8.))
-        .child(thread_agent_mark(
+        .when(!nested, |row| row.child(thread_agent_mark(
             SharedString::from(format!("thread-agent-{prefix}-{chat_id}")), runtime, s, cx,
-        ))
+        )))
         .child(thread_title(
             SharedString::from(format!("thread-title-{prefix}-{chat_id}")), display_title.clone(), s,
         ))
@@ -2053,13 +2139,13 @@ impl KarWorkbench {
             .relative()
             .w_full()
             .rounded(px(R_CTRL))
-            .when(in_conv && selected && !is_settled, |d| {
-                d.child(pro_mark_selected(nav_sensor))
+            .when_some(selected_indicator.filter(|_| in_conv && selected), |d, sensor| {
+                d.child(pro_mark_selected(sensor))
             })
             .child(main);
         if !running {
             let trigger =
-                Tactile::ghost(SharedString::from(format!("thread-actions-{chat_id}")), s)
+                Tactile::ghost(SharedString::from(format!("thread-actions-{prefix}-{chat_id}")), s)
                     .size(px(CTRL_SM_H))
                     .justify_center()
                     .radius(R_CTRL)
@@ -2084,6 +2170,7 @@ impl KarWorkbench {
                 .child(trigger);
             if menu_open {
                 actions = actions.child(self.render_thread_action_menu(
+                    menu,
                     &entry,
                     display_title,
                     context,
@@ -2102,6 +2189,7 @@ impl KarWorkbench {
     #[allow(clippy::too_many_arguments)]
     fn render_thread_action_menu(
         &self,
+        menu: Menu,
         entry: &ChatListEntry,
         display_title: String,
         context: String,
@@ -2270,7 +2358,7 @@ impl KarWorkbench {
             .into_any_element(),
         );
         self.render_menu(
-            Menu::ThreadActions(chat_id),
+            menu,
             MenuPlacement::BelowEnd,
             220.,
             items,
@@ -3135,8 +3223,17 @@ fn thread_agent_mark(
 
 #[cfg(test)]
 mod tests {
-    use super::TitleOverflow;
+    use super::{ChatListEntry, TitleOverflow};
     use gpui::{Bounds, point, px, size};
+
+    fn chat(title: &str, workspace: &str) -> ChatListEntry {
+        let info = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "runtime": "codex", "protocol": "codex",
+            "native_id": "session", "workspace": workspace, "created_ms": 1,
+            "program": "/test/codex", "approvals": "host"
+        })).unwrap();
+        ChatListEntry::from_info_and_turns_with_title(info, &[], Some(title))
+    }
 
     #[test]
     fn folders_with_the_same_name_show_only_the_distinct_parent_suffix() {
@@ -3166,23 +3263,14 @@ mod tests {
 
     #[test]
     fn project_scope_limits_search_and_settled_rows_without_hiding_empty_folders() {
-        use super::{ChatListEntry, SidebarFolder, filter_sidebar_folders, folder_disambiguators};
+        use super::{SidebarFolder, filter_sidebar_folders, folder_disambiguators};
         use std::{collections::BTreeSet, path::Path};
-        use uuid::Uuid;
-
-        let entry = |title: &str, workspace: &str| {
-            let info = serde_json::from_value(serde_json::json!({
-                "id": Uuid::new_v4(), "runtime": "codex", "protocol": "codex", "native_id": "session",
-                "workspace": workspace, "created_ms": 1, "program": "/test/codex", "approvals": "host"
-            })).unwrap();
-            ChatListEntry::from_info_and_turns_with_title(info, &[], Some(title))
-        };
         let a = "/clients/a/app";
         let b = "/clients/b/app";
         let empty = "/clients/empty";
-        let active = entry("active", a);
-        let old_a = entry("old A", a);
-        let old_b = entry("old B", b);
+        let active = chat("active", a);
+        let old_a = chat("old A", a);
+        let old_b = chat("old B", b);
         let settled = BTreeSet::from([old_a.info.id, old_b.info.id]);
 
         let visible = |scope: Option<&str>, query: &str| {
@@ -3216,6 +3304,57 @@ mod tests {
         assert_eq!(visible(Some(b), "active"), (vec![], vec![]));
         assert_eq!(visible(Some(a), "app"), (vec![], vec![]));
         assert_eq!(visible(None, "app").0.len(), 2);
+    }
+
+    #[test]
+    fn long_projects_keep_important_chats_visible_without_limiting_recents_or_search() {
+        use super::{
+            PROJECT_CHAT_PREVIEW, RECENT_CHAT_LIMIT, SidebarFolder, filter_sidebar_folders,
+            folder_disambiguators, recent_sidebar_chats, show_in_project_preview,
+        };
+        use crate::{studio_hub::ProjectRegistry, types::ChatPendingAttention};
+        use std::{collections::BTreeSet, path::Path};
+
+        let repo = "/projects/kwork";
+        let mut chats: Vec<_> = (0..14).map(|idx| {
+            let mut entry = chat(&format!("Task {idx}"), repo);
+            entry.last_activity_ms = Some((14 - idx) as u64);
+            entry
+        }).collect();
+        chats[0].last_activity_ms = None;
+        chats[0].info.created_ms = 14;
+        chats[10].pending_attention = ChatPendingAttention::Question;
+        let settled = BTreeSet::from([chats[1].info.id]);
+        let running = BTreeSet::from([chats[11].info.id]);
+        let selected = Some(chats[12].info.id);
+        let mut registry = ProjectRegistry::default();
+        registry.pinned_chats.insert(chats[13].info.id);
+
+        let mut folder = SidebarFolder::new("kwork".into(), Path::new(repo), "Kwork");
+        folder.entries.extend(&chats);
+        let mut folders = vec![folder];
+        let parents = folder_disambiguators(&folders);
+        let mut search = vec![SidebarFolder::new("kwork".into(), Path::new(repo), "Kwork")];
+        search[0].entries.extend(&chats);
+        filter_sidebar_folders(&mut search, None, "task 9", &parents, &settled, None);
+        assert_eq!(search[0].entries[0].info.id, chats[9].info.id);
+
+        filter_sidebar_folders(&mut folders, None, "", &parents, &settled, None);
+        let preview: Vec<_> = folders[0].entries.iter().enumerate().filter_map(|(index, entry)| {
+            show_in_project_preview(index, entry, selected, &running, &registry)
+                .then_some(entry.title.as_str())
+        }).collect();
+        assert_eq!(preview.len(), PROJECT_CHAT_PREVIEW + 4);
+        assert_eq!(preview, [
+            "Task 0", "Task 2", "Task 3", "Task 4", "Task 5",
+            "Task 10", "Task 11", "Task 12", "Task 13",
+        ]);
+        let recent: Vec<_> = recent_sidebar_chats(&folders).iter().map(|entry| entry.title.as_str()).collect();
+        assert_eq!(recent.len(), RECENT_CHAT_LIMIT);
+        assert_eq!(recent.first(), Some(&"Task 0"));
+        assert_eq!(recent.last(), Some(&"Task 10"));
+        assert!(recent.contains(&"Task 9"));
+        assert!(!recent.contains(&"Task 1"));
     }
 
     #[test]
