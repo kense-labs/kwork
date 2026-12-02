@@ -7,6 +7,7 @@ use kui::primitives::pro_icons::{ProIcon, pro_icon};
 
 use super::{KarWorkbench, MainStageView, RightPaneSurface};
 use crate::{
+    ide_navigation::NavigationMode,
     kar_bridge::KarCommand,
     prefs::DesktopMode,
     ui_motion::{Tactile, icon_button_sm, primary_button_sm, render_toast, soft_button_sm},
@@ -26,6 +27,7 @@ pub(super) struct IdeSurface {
     pub(super) show_changes: bool,
     pub(super) sidebar_hidden: bool,
     pub(super) search: super::search::WorkspaceSearch,
+    pub(super) navigation: super::navigation::CodeNavigation,
 }
 
 impl KarWorkbench {
@@ -71,9 +73,11 @@ impl KarWorkbench {
                 self.bottom_terminal_open = self.prefs.ide_panel_open;
                 self.refresh_ide_files(cx);
                 self.refresh_ide_search(cx);
+                self.refresh_code_outline(cx);
             }
             DesktopMode::Kwork => {
                 self.ide_surface.search.suspend();
+                self.ide_surface.navigation.suspend();
                 if let RightPaneSurface::CodeFile(path) = &self.right_surface {
                     self.ide_surface.active_file = Some(path.clone());
                 }
@@ -141,6 +145,8 @@ impl KarWorkbench {
             self.sync_workspace_panels(window, cx);
             self.activate_ide_editor();
             self.refresh_ide_search(cx);
+            self.ide_surface.navigation.suspend();
+            self.refresh_code_outline(cx);
             self.save_prefs();
         }
         self.refresh_ide_files(cx);
@@ -178,6 +184,7 @@ impl KarWorkbench {
 
     pub(super) fn open_ide_file_view(&mut self, cx: &mut Context<Self>) {
         self.ide_surface.search.hide();
+        self.ide_surface.navigation.hide();
         self.ide_surface.sidebar_hidden = false;
         self.ide_surface.show_changes = false;
         self.refresh_ide_files(cx);
@@ -186,6 +193,7 @@ impl KarWorkbench {
 
     pub(super) fn open_ide_git_view(&mut self, cx: &mut Context<Self>) {
         self.ide_surface.search.hide();
+        self.ide_surface.navigation.hide();
         self.ide_surface.show_changes = true;
         self.git_sub_mode = super::GitSubMode::Changes;
         self.refresh_ide_files(cx);
@@ -326,6 +334,7 @@ impl KarWorkbench {
         };
         let nav_visible = !self.ide_surface.sidebar_hidden;
         let search_visible = self.ide_surface.search.visible;
+        let navigation_visible = self.ide_surface.navigation.mode.is_some();
         let explorer_w = if compact {
             (width * 0.34).clamp(130., 194.)
         } else {
@@ -471,9 +480,17 @@ impl KarWorkbench {
                     loc.pick("项目文件", "Project files"),
                     s,
                 )
-                .lit(nav_visible && !self.ide_surface.show_changes && !search_visible)
+                .lit(
+                    nav_visible
+                        && !self.ide_surface.show_changes
+                        && !search_visible
+                        && !navigation_visible,
+                )
                 .on_press(cx, |this, _, cx| {
-                    if this.ide_surface.show_changes || this.ide_surface.search.visible {
+                    if this.ide_surface.show_changes
+                        || this.ide_surface.search.visible
+                        || this.ide_surface.navigation.mode.is_some()
+                    {
                         this.open_ide_file_view(cx);
                     } else {
                         this.ide_surface.sidebar_hidden = !this.ide_surface.sidebar_hidden;
@@ -490,6 +507,18 @@ impl KarWorkbench {
                 )
                 .lit(search_visible)
                 .on_press(cx, |this, window, cx| this.open_ide_search(window, cx)),
+            )
+            .child(
+                icon_button_sm(
+                    "ide-activity-outline",
+                    ProIcon::List,
+                    loc.pick("代码导航", "Code navigation"),
+                    s,
+                )
+                .lit(navigation_visible)
+                .on_press(cx, |this, _, cx| {
+                    this.open_code_navigation(NavigationMode::Outline, cx)
+                }),
             )
             .child(
                 icon_button_sm(
@@ -541,6 +570,8 @@ impl KarWorkbench {
 
         let explorer = if search_visible {
             Some(self.render_ide_search(&workspace, explorer_w, s, cx))
+        } else if navigation_visible {
+            Some(self.render_code_navigation(explorer_w, s, cx))
         } else {
             nav_visible.then(|| {
                 let explorer_header = div()

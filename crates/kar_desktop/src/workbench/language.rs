@@ -175,7 +175,7 @@ impl DefinitionProvider for DocumentFeatures {
 }
 
 impl KarWorkbench {
-    fn language_document(&self, key: &SourceKey) -> Option<(LanguageClient, Url)> {
+    pub(super) fn language_document(&self, key: &SourceKey) -> Option<(LanguageClient, Url)> {
         let language = Language::for_path(&key.1)?;
         let uri = Url::from_file_path(key.0.join(&key.1)).ok()?;
         match self.language_servers.get(&(key.0.clone(), language)) {
@@ -385,6 +385,7 @@ impl KarWorkbench {
                 for (key, editor) in open {
                     self.connect_language_document(&key, &editor, cx);
                 }
+                self.code_navigation_server_changed(&workspace, language, cx);
                 cx.notify();
             }
             LanguageEvent::Diagnostics {
@@ -442,6 +443,7 @@ impl KarWorkbench {
                 if let Some(error) = error {
                     self.notify_warning(error, cx);
                 }
+                self.code_navigation_server_changed(&workspace, language, cx);
                 cx.notify();
             }
         }

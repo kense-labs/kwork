@@ -237,6 +237,7 @@ impl KarWorkbench {
             this.sync_language_document(&change_key, cx);
             if change_key.0 == this.panel_workspace {
                 this.refresh_ide_search(cx);
+                this.code_navigation_source_changed(cx);
             }
         });
         let breakpoint_markers = editor.update(cx, |editor, cx| {
@@ -436,6 +437,7 @@ impl KarWorkbench {
         self.language_source_did_close(&key);
         self.source_documents.remove(&key);
         self.refresh_ide_search(cx);
+        self.code_navigation_source_changed(cx);
         if close {
             self.close_code_tab_now(path, cx);
         } else {

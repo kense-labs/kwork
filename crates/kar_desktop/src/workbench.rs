@@ -13,6 +13,7 @@ mod chat_goal;
 mod hardware;
 mod klang;
 mod language;
+mod navigation;
 mod search;
 pub(crate) use hardware::speech_suffix;
 pub(crate) use build_tasks::SourceLocation;
@@ -3739,9 +3740,10 @@ impl KarWorkbench {
         PALETTE_ITEMS
             .iter()
             .filter(|item|item.id!="side_question" || self.supports_side_question())
-            .filter(|item| item.id != "ide_search" || self.ide_active())
+            .filter(|item| !matches!(item.id, "ide_search" | "ide_outline" | "ide_references") || self.ide_active())
             .filter(|item| !self.ide_active() || matches!(item.id,
                 "pick_workspace" | "save_doc" | "files_dock" | "git_workbench" | "terminal_dock" | "ide_search" |
+                "ide_outline" | "ide_references" |
                 "build_project" | "debug_start" | "launch_profiles" | "test_explorer" | "toggle_theme" | "open_settings" |
                 "cargo_check" | "cargo_build" | "cargo_test" | "cargo_targets" | "cargo_run" |
                 "cmake_targets" | "cmake_build" | "cmake_test" | "cmake_run" |
@@ -3810,6 +3812,8 @@ impl KarWorkbench {
             "bind_selection" => self.bind_active_selection_to_chat(window, cx),
             "pick_workspace" => self.pick_workspace(window, cx),
             "ide_search" => self.open_ide_search(window, cx),
+            "ide_outline" => self.open_code_navigation(crate::ide_navigation::NavigationMode::Outline, cx),
+            "ide_references" => self.open_code_navigation(crate::ide_navigation::NavigationMode::References, cx),
             "pick_attachment" => self.pick_attachments(window, cx),
             "open_file" => self.pick_documents(window, cx),
             "save_doc" => {
@@ -4936,6 +4940,7 @@ impl KarWorkbench {
                 }
                 self.focus_source_editor(&rel, window, cx);
                 self.place_source_cursor(&rel, window, cx);
+                self.refresh_code_outline(cx);
             }
             KarBridgeEvent::WorkspaceSourceSaved { workspace, rel_path, text, result } => {
                 self.source_saved(workspace, rel_path, text, result, cx);
@@ -7794,6 +7799,15 @@ impl KarWorkbench {
             return;
         }
 
+        if self.ide_active() && key == "f12" && shift && !cmd && !ev.is_held
+            && !ev.keystroke.modifiers.alt && !self.command_palette_open
+        {
+            self.open_code_navigation(crate::ide_navigation::NavigationMode::References, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
         if key == "f6" && !cmd && !shift && !ev.keystroke.modifiers.alt
             && !ev.is_held && !self.command_palette_open
         {
@@ -9505,9 +9519,13 @@ impl KarWorkbench {
             self.pending_source_navigation = None;
         }
         if self.open_code_tabs.contains_key(&rel_path) {
+            let changed = !matches!(&self.right_surface, RightPaneSurface::CodeFile(active) if active == &rel_path);
             self.right_surface = RightPaneSurface::CodeFile(rel_path);
             if !self.ide_active() && self.layout_mode == WorkspaceLayoutMode::ChatFocus {
                 self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
+            }
+            if changed {
+                self.refresh_code_outline(cx);
             }
             cx.notify();
             return;
@@ -9558,6 +9576,7 @@ impl KarWorkbench {
                 RightPaneSurface::CodeFile(path) => Some(path.clone()),
                 _ => None,
             };
+            self.refresh_code_outline(cx);
         }
         cx.notify();
     }
@@ -10781,6 +10800,24 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: if cfg!(target_os = "macos") { "⇧⌘F" } else { "Ctrl+Shift+F" },
         icon: ProIcon::Search,
         keywords: "find in files workspace text grep 查找 内容 项目",
+    },
+    PaletteItem {
+        id: "ide_outline",
+        label: "文档大纲",
+        label_en: "Document outline",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::List,
+        keywords: "symbols structure declaration navigate 大纲 函数 声明",
+    },
+    PaletteItem {
+        id: "ide_references",
+        label: "查找符号引用",
+        label_en: "Find symbol references",
+        section: "工作区",
+        shortcut: "Shift+F12",
+        icon: ProIcon::Link,
+        keywords: "usage references find symbol 查找引用 使用位置",
     },
     PaletteItem {
         id: "test_explorer",

@@ -171,7 +171,7 @@ fn compile_pattern(query: &str, options: SearchOptions) -> Result<Regex, SearchE
         .map_err(|error| SearchError::Pattern(error.to_string()))
 }
 
-fn read_text(path: &Path) -> Option<String> {
+pub(crate) fn read_text(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
     if file.metadata().ok()?.len() > MAX_EDITABLE_SOURCE_BYTES as u64 {
         return None;

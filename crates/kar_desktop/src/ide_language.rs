@@ -110,6 +110,8 @@ impl Language {
 #[derive(Clone, Debug)]
 pub struct LanguageClient {
     sender: async_channel::Sender<CommandToServer>,
+    pub(crate) document_symbols: bool,
+    pub(crate) references: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -148,8 +150,7 @@ enum CommandToServer {
         path: PathBuf,
     },
     Request {
-        uri: Url,
-        text: Arc<str>,
+        documents: Vec<(Url, Arc<str>)>,
         method: &'static str,
         params: Value,
         reply: oneshot::Sender<Result<Value>>,
@@ -202,11 +203,20 @@ impl LanguageClient {
         method: &'static str,
         params: Value,
     ) -> Result<Value> {
+        self.request_with_documents(vec![(uri, text)], method, params)
+            .await
+    }
+
+    pub(crate) async fn request_with_documents(
+        &self,
+        documents: Vec<(Url, Arc<str>)>,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value> {
         let (reply, response) = oneshot::channel();
         self.sender
             .send(CommandToServer::Request {
-                uri,
-                text,
+                documents,
                 method,
                 params,
                 reply,
@@ -305,6 +315,8 @@ async fn run(
                 "textDocument": {
                     "completion": {"completionItem": {"snippetSupport": false}},
                     "definition": {"linkSupport": true},
+                    "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                    "references": {"dynamicRegistration": false},
                     "hover": {"contentFormat": ["markdown", "plaintext"]},
                     "publishDiagnostics": {"versionSupport": true},
                     "diagnostic": {"dynamicRegistration": false}
@@ -322,13 +334,19 @@ async fn run(
                 }
             }
         }).await.context("Timed out starting language server")??;
-        let diagnostics = initialized["capabilities"]["diagnosticProvider"].as_object();
+        let capabilities = &initialized["capabilities"];
+        let supports = |name: &str| capabilities[name] == true || capabilities[name].is_object();
+        let diagnostics = capabilities["diagnosticProvider"].as_object();
         let diagnostic_identifier = diagnostics.and_then(|provider| provider.get("identifier")).and_then(Value::as_str);
         write_message(&mut writer, &notification("initialized", json!({}))).await?;
 
         let (sender, commands) = async_channel::bounded(32);
         events.send(KarBridgeEvent::Language(LanguageEvent::Ready {
-            workspace: workspace.to_owned(), language, client: LanguageClient { sender },
+            workspace: workspace.to_owned(), language, client: LanguageClient {
+                sender,
+                document_symbols: supports("documentSymbolProvider"),
+                references: supports("referencesProvider"),
+            },
         })).await.map_err(|_| anyhow!("The editor is closed"))?;
 
         let mut documents = HashMap::<Url, Document>::new();
@@ -357,9 +375,11 @@ async fn run(
                                 "settings": {"klang": {"entryFiles": [path]}},
                             }))).await?;
                         }
-                        Ok(CommandToServer::Request { uri, text, method, params, reply }) => {
+                        Ok(CommandToServer::Request { documents: updates, method, params, reply }) => {
                             if reply.is_closed() { continue; }
-                            sync_document(&mut writer, &mut documents, language, uri, text).await?;
+                            for (uri, text) in updates {
+                                sync_document(&mut writer, &mut documents, language, uri, text).await?;
+                            }
                             let id = next_id;
                             next_id += 1;
                             write_message(&mut writer, &request(id, method, params)).await?;
@@ -583,17 +603,20 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the Kense Labs K toolchain"]
     async fn live_klang_lsp_resolves_imported_symbol_and_reports_errors() -> Result<()> {
+        use crate::ide_navigation::{NavigationMode, navigate};
+
         let temp = tempfile::tempdir()?;
         let workspace = temp.path().canonicalize()?;
         let main = workspace.join("main.k");
         let helper = workspace.join("helper.k");
-        let source = "import helper;\nfn main() { let n = helper::answer(); }\n";
+        let source =
+            "import helper;\nfn main() { let n = helper::answer(); let p = helper::answer(); }\n";
         std::fs::write(&main, source)?;
         std::fs::write(&helper, "namespace helper;\nfn answer() -> i32 { 42 }\n")?;
         let uri = Url::from_file_path(main).expect("temporary source URI");
         let destination = Url::from_file_path(helper).expect("temporary definition URI");
         let (events, incoming) = async_channel::unbounded();
-        start(workspace, Language::K, events);
+        start(workspace.clone(), Language::K, events);
         let client = match time::timeout(Duration::from_secs(10), incoming.recv()).await?? {
             KarBridgeEvent::Language(LanguageEvent::Ready { client, .. }) => client,
             other => return Err(anyhow!("Unexpected startup event: {other:?}")),
@@ -613,6 +636,60 @@ mod tests {
             reply.to_string().contains(destination.as_str()),
             "Unexpected K definition: {reply}"
         );
+        let position = lsp_types::Position::new(1, 30);
+        for mode in [NavigationMode::Outline, NavigationMode::References] {
+            anyhow::ensure!(mode.supported(&client), "K did not advertise {mode:?}");
+            let navigation = navigate(
+                mode,
+                client.clone(),
+                workspace.clone(),
+                "main.k".into(),
+                uri.clone(),
+                position,
+                vec![
+                    (uri.clone(), Arc::from(source)),
+                    (
+                        destination.clone(),
+                        Arc::from(
+                            "namespace helper;\n// unsaved note\nfn answer() -> i32 { 42 }\n",
+                        ),
+                    ),
+                ],
+            )
+            .await?;
+            match mode {
+                NavigationMode::Outline => {
+                    anyhow::ensure!(
+                        navigation.items.iter().any(|item| {
+                            item.label == "main"
+                                && item.location.path == Path::new("main.k")
+                                && item.location.line == 1
+                                && item.location.column == 3
+                        }),
+                        "Unexpected outline: {navigation:?}"
+                    );
+                }
+                NavigationMode::References => {
+                    anyhow::ensure!(
+                        navigation
+                            .items
+                            .iter()
+                            .filter(|item| { item.location.path == Path::new("main.k") })
+                            .count()
+                            == 2,
+                        "Unexpected references: {navigation:?}"
+                    );
+                    anyhow::ensure!(
+                        navigation.items.iter().any(|item| {
+                            item.location.path == Path::new("helper.k")
+                                && item.location.line == 2
+                                && item.label.contains("fn answer")
+                        }),
+                        "Expected a declaration in the unsaved helper: {navigation:?}"
+                    );
+                }
+            }
+        }
         let changed = source.replace("answer()", "unknown_probe()");
         client.sync(uri, changed.clone());
         time::timeout(Duration::from_secs(8), async {
