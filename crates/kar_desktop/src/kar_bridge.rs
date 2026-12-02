@@ -381,6 +381,7 @@ pub enum KarCommand {
         rel_path: PathBuf,
         baseline: String,
         revision: Option<u64>,
+        retargeted: bool,
         text: String,
     },
     StartLanguageServer { workspace: PathBuf, language: crate::ide_language::Language },
@@ -5907,12 +5908,12 @@ async fn worker_loop(
                     let _ = evt_tx.send(event).await;
                 });
             }
-            KarCommand::SaveWorkspaceSource { workspace, rel_path, baseline, revision, text } => {
+            KarCommand::SaveWorkspaceSource { workspace, rel_path, baseline, revision, retargeted, text } => {
                 let evt_tx = state.evt_tx.clone();
                 let engine = state.project_engine(&workspace);
                 tokio::spawn(async move {
                     let result = match engine {
-                        Ok(engine) => match engine.save_source(&rel_path, &baseline, revision, &text).await {
+                        Ok(engine) => match engine.save_source(&rel_path, &baseline, revision, retargeted, &text).await {
                             Ok(()) => Ok(engine.read_file(&rel_path).await.ok()),
                             Err(err) => Err(err.to_string()),
                         },

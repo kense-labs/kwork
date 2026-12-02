@@ -444,6 +444,7 @@ impl Engine {
         path: &Path,
         baseline: &str,
         revision: Option<u64>,
+        retargeted: bool,
         text: &str,
     ) -> Result<()> {
         let name = path.to_str().context("The source path is not UTF-8")?;
@@ -456,9 +457,11 @@ impl Engine {
         );
         let route = self.workspace_file_route(name);
         let latest = self.request(Method::GET, &route, None).await?;
+        // A renamed tab still has a valid text baseline, but revisions belong to the path.
+        let current_revision = latest["revision"].as_u64();
         anyhow::ensure!(
             latest["text"].as_str() == Some(baseline)
-                && latest["revision"].as_u64() == revision
+                && (retargeted || current_revision == revision)
                 && latest["encoding"] == "utf-8"
                 && latest["truncated"] == false,
             "The file changed on disk. Copy or review your edits before reloading."
@@ -468,7 +471,7 @@ impl Engine {
             &route,
             Some(serde_json::json!({
                 "text": text,
-                "base_revision": revision,
+                "base_revision": current_revision,
                 "operation_id": Uuid::new_v4().to_string(),
             })),
         ).await?;
@@ -614,19 +617,56 @@ mod tests {
         let original = engine.read_file(relative).await?;
         assert!(original.editable);
         assert_eq!(original.content, "// 中文\r\n");
-        engine.save_source(relative, &original.content, original.revision, "// updated\r\n").await?;
+        engine.save_source(relative, &original.content, original.revision, false, "// updated\r\n").await?;
         assert_eq!(std::fs::read_to_string(&path)?, "\u{feff}// updated\r\n");
 
         let saved = engine.read_file(relative).await?;
         std::fs::write(&path, "// external edit\r\n")?;
-        assert!(engine.save_source(relative, &saved.content, saved.revision, "// stale edit\r\n").await.is_err());
+        assert!(engine.save_source(relative, &saved.content, saved.revision, false, "// stale edit\r\n").await.is_err());
         assert_eq!(std::fs::read_to_string(&path)?, "// external edit\r\n");
 
         std::fs::write(&path, b"// \xc4\xe3\xba\xc3\n")?;
         let legacy = engine.read_file(relative).await?;
         assert!(!legacy.editable);
-        assert!(engine.save_source(relative, &legacy.content, legacy.revision, "// UTF-8\n").await.is_err());
+        assert!(engine.save_source(relative, &legacy.content, legacy.revision, false, "// UTF-8\n").await.is_err());
         assert_eq!(std::fs::read(&path)?, b"// \xc4\xe3\xba\xc3\n");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_renamed_draft_saves_using_the_destination_revision() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let old = Path::new("before.md");
+        std::fs::write(workspace.join(old), "// original\n")?;
+        let engine = Engine::open(ChatStore::open(temp.path().join("chats"))?, &workspace)?;
+        let register = format!("/projects/{}/documents/state?path=before.md", engine.project);
+        engine.request(Method::GET, &register, None).await?;
+        let original = engine.read_file(old).await?;
+        engine
+            .save_source(old, &original.content, original.revision, false, "// saved\n")
+            .await?;
+        let snapshot = engine.read_file(old).await?;
+        let new = crate::ide_files::rename_entry(&workspace, old, "after.md")?;
+        let destination = engine.read_file(&new).await?;
+        assert_ne!(snapshot.revision, destination.revision);
+        assert!(engine
+            .save_source(&new, &snapshot.content, snapshot.revision, false, "// draft\n")
+            .await
+            .is_err());
+        engine
+            .save_source(&new, &snapshot.content, snapshot.revision, true, "// draft\n")
+            .await?;
+        assert!(!workspace.join(old).exists());
+        let path = workspace.join(new);
+        assert_eq!(std::fs::read_to_string(&path)?, "// draft\n");
+        assert!(engine
+            .save_source(Path::new("after.md"), &snapshot.content, snapshot.revision, true, "// stale\n")
+            .await
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, "// draft\n");
         Ok(())
     }
 

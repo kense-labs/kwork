@@ -97,6 +97,9 @@ vt100 = "0.16"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["signal", "process"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui-pre-macos = { version = "0.3.11", features = ["test-support"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString", "NSURL"] }

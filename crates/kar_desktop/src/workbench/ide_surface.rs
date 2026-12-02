@@ -33,6 +33,7 @@ pub(super) struct IdeSurface {
     pub(super) problems: super::problems::Problems,
     pub(super) formatting: Option<Task<()>>,
     pub(super) explorer: super::file_explorer::IdeFileExplorer,
+    pub(super) pending_entry_rename: Option<(PathBuf, PathBuf)>,
 }
 
 impl KarWorkbench {
@@ -756,6 +757,7 @@ impl KarWorkbench {
         let palette = self.render_command_palette_modal(s, window, cx);
         let rename = self.render_symbol_rename(width, height, s, cx);
         let create_entry = self.render_ide_create_entry(width, s, cx);
+        let file_actions = self.render_ide_file_actions(s, cx);
         let settings = self.render_settings_modal(s, window, cx);
         let toast = render_toast(self.toast.as_ref(), s, window, cx);
         div()
@@ -787,6 +789,7 @@ impl KarWorkbench {
             .child(palette)
             .child(rename)
             .child(create_entry)
+            .child(file_actions)
             .child(settings)
             .child(self.branch_dialog.clone())
             .child(self.quick_edit_dialog.clone())

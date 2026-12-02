@@ -13,7 +13,11 @@ use gpui_kit::component::input::{
 };
 
 use super::{KarWorkbench, RightPaneSurface, WorkspaceLayoutMode, build_tasks::SourceLocation};
-use crate::{kar_bridge::KarCommand, studio_hub::WorkspaceFilePreview};
+use crate::{
+    ide_files::relocated,
+    kar_bridge::KarCommand,
+    studio_hub::{WorkspaceFilePreview, detect_language},
+};
 
 pub(crate) fn init_source_keys(cx: &mut App) {
     use gpui_kit::component::input::{GoToDefinition, Search, ShowCompletions};
@@ -37,6 +41,7 @@ pub(super) struct SourceDocument {
     disk_text: String,
     saved_text: String,
     revision: Option<u64>,
+    retargeted: bool,
     dirty: bool,
     saving: bool,
     diff: bool,
@@ -63,6 +68,48 @@ fn uses_crlf(text: &str) -> bool {
         && text
             .match_indices('\n')
             .all(|(i, _)| i > 0 && text.as_bytes()[i - 1] == b'\r')
+}
+
+fn source_grammar(language: &str) -> String {
+    match language {
+        "C#" => {
+            super::language::register_csharp_grammar();
+            "csharp".to_owned()
+        }
+        "C++" => "cpp".to_owned(),
+        "K" => {
+            super::klang::register_grammar();
+            "klang".to_owned()
+        }
+        language => language.to_ascii_lowercase(),
+    }
+}
+
+fn relocate_code_previews(
+    previews: &mut BTreeMap<PathBuf, WorkspaceFilePreview>,
+    order: &mut [PathBuf],
+    workspace: &Path,
+    old: &Path,
+    new: &Path,
+) {
+    for path in order {
+        if let Some(destination) = relocated(path, old, new) {
+            *path = destination;
+        }
+    }
+    let moved = previews
+        .keys()
+        .filter_map(|path| Some((path.clone(), relocated(path, old, new)?)))
+        .collect::<Vec<_>>();
+    for (path, destination) in moved {
+        if let Some(mut preview) = previews.remove(&path) {
+            preview.rel_path.clone_from(&destination);
+            preview.abs_path = workspace.join(&destination);
+            preview.language = detect_language(&destination);
+            preview.diff_hunks.clear();
+            previews.insert(destination, preview);
+        }
+    }
 }
 
 impl KarWorkbench {
@@ -135,6 +182,96 @@ impl KarWorkbench {
         self.source_documents
             .iter()
             .any(|((root, _), doc)| root == workspace && (doc.dirty || doc.saving))
+    }
+
+    pub(super) fn can_relocate_source_paths(
+        &self,
+        workspace: &Path,
+        old: &Path,
+        new: &Path,
+    ) -> bool {
+        let previews = if workspace == self.panel_workspace {
+            Some(&self.open_code_tabs)
+        } else {
+            self.other_code_workspaces
+                .get(workspace)
+                .map(|tabs| &tabs.previews)
+        };
+        !self.source_documents.iter().any(|((root, path), doc)| {
+            root == workspace && ((path.starts_with(old) && doc.saving) || path.starts_with(new))
+        }) && !previews.is_some_and(|tabs| tabs.keys().any(|path| path.starts_with(new)))
+    }
+
+    pub(super) fn relocate_source_paths(
+        &mut self,
+        workspace: &Path,
+        old: &Path,
+        new: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let moved = self
+            .source_documents
+            .keys()
+            .filter(|(root, _)| root == workspace)
+            .filter_map(|key| Some((key.clone(), (key.0.clone(), relocated(&key.1, old, new)?))))
+            .collect::<Vec<_>>();
+        self.relocate_breakpoints(workspace, old, new);
+        for (key, destination) in moved {
+            let Some(mut doc) = self.source_documents.remove(&key) else {
+                continue;
+            };
+            doc.language_sync = None;
+            doc.retargeted = true;
+            doc.error = None;
+            self.language_source_did_close(&key);
+            let language = detect_language(&destination.1);
+            doc.editor.update(cx, |editor, cx| {
+                let lsp = editor.lsp_mut();
+                lsp.completion_provider = None;
+                lsp.hover_provider = None;
+                lsp.definition_provider = None;
+                lsp.show_document = None;
+                if let Some(diagnostics) = editor.diagnostics_mut() {
+                    diagnostics.clear();
+                }
+                editor.set_highlighter(source_grammar(&language), cx);
+            });
+            doc._changes = Self::subscribe_source_changes(&doc.editor, destination.clone(), cx);
+            self.connect_language_document(&destination, &doc.editor, cx);
+            self.source_documents.insert(destination.clone(), doc);
+            self.paint_breakpoints(&destination, cx);
+        }
+        if self.prefs.ide_workspace.as_deref() == Some(workspace)
+            && let Some(path) = self.ide_surface.active_file.as_mut()
+            && let Some(destination) = relocated(path, old, new)
+        {
+            *path = destination;
+        }
+        if workspace == self.panel_workspace {
+            relocate_code_previews(
+                &mut self.open_code_tabs,
+                &mut self.code_tab_order,
+                workspace,
+                old,
+                new,
+            );
+            if let RightPaneSurface::CodeFile(path) = &mut self.right_surface
+                && let Some(destination) = relocated(path, old, new)
+            {
+                *path = destination;
+            }
+            if let Some(location) = self.pending_source_navigation.as_mut()
+                && let Some(destination) = relocated(&location.path, old, new)
+            {
+                location.path = destination;
+            }
+            self.code_block_cache.clear();
+            self.patch_review_cache.get_mut().clear();
+            self.refresh_code_outline(cx);
+            self.refresh_ide_search(cx);
+        } else if let Some(tabs) = self.other_code_workspaces.get_mut(workspace) {
+            relocate_code_previews(&mut tabs.previews, &mut tabs.order, workspace, old, new);
+        }
     }
 
     pub(super) fn ide_search_overlays(
@@ -279,27 +416,44 @@ impl KarWorkbench {
         }
         let text = editor_text(&preview.content);
         let editor = cx.new(|cx| {
-            let language = match preview.language.as_str() {
-                "C#" => {
-                    super::language::register_csharp_grammar();
-                    "csharp".to_owned()
-                }
-                "C++" => "cpp".to_owned(),
-                "K" => {
-                    super::klang::register_grammar();
-                    "klang".to_owned()
-                }
-                language => language.to_ascii_lowercase(),
-            };
             let mut input = EditorState::new(window, cx)
-                .language(language)
+                .language(source_grammar(&preview.language))
                 .line_number(true)
                 .folding(true);
             input.set_value(text.clone(), window, cx);
             input
         });
-        let change_key = key.clone();
-        let changes = cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
+        let changes = Self::subscribe_source_changes(&editor, key.clone(), cx);
+        let breakpoint_markers = editor.update(cx, |editor, cx| {
+            editor.create_gutter_decorations_collection(Vec::new(), cx)
+        });
+        self.connect_language_document(&key, &editor, cx);
+        self.source_documents.insert(
+            key.clone(),
+            SourceDocument {
+                editor,
+                breakpoint_markers,
+                language_sync: None,
+                disk_text: preview.content.clone(),
+                saved_text: text,
+                revision: preview.revision,
+                retargeted: false,
+                dirty: false,
+                saving: false,
+                diff: false,
+                error: None,
+                _changes: changes,
+            },
+        );
+        self.paint_breakpoints(&key, cx);
+    }
+
+    fn subscribe_source_changes(
+        editor: &Entity<EditorState>,
+        change_key: SourceKey,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(editor, move |this, editor, event: &InputEvent, cx| {
             if !matches!(event, InputEvent::Change) {
                 return;
             }
@@ -324,28 +478,7 @@ impl KarWorkbench {
                 this.refresh_ide_search(cx);
                 this.code_navigation_source_changed(cx);
             }
-        });
-        let breakpoint_markers = editor.update(cx, |editor, cx| {
-            editor.create_gutter_decorations_collection(Vec::new(), cx)
-        });
-        self.connect_language_document(&key, &editor, cx);
-        self.source_documents.insert(
-            key.clone(),
-            SourceDocument {
-                editor,
-                breakpoint_markers,
-                language_sync: None,
-                disk_text: preview.content.clone(),
-                saved_text: text,
-                revision: preview.revision,
-                dirty: false,
-                saving: false,
-                diff: false,
-                error: None,
-                _changes: changes,
-            },
-        );
-        self.paint_breakpoints(&key, cx);
+        })
     }
 
     pub(super) fn switch_source_workspaces(&mut self, previous: PathBuf, workspace: &Path) {
@@ -380,6 +513,9 @@ impl KarWorkbench {
     }
 
     fn save_source_document(&mut self, key: SourceKey, cx: &mut Context<Self>) {
+        if self.ide_entry_rename_pending(&key.0, &key.1) {
+            return;
+        }
         let Some(doc) = self.source_documents.get_mut(&key) else {
             return;
         };
@@ -399,6 +535,7 @@ impl KarWorkbench {
             rel_path: key.1,
             baseline: doc.disk_text.clone(),
             revision: doc.revision,
+            retargeted: doc.retargeted,
             text,
         });
         cx.notify();
@@ -430,6 +567,7 @@ impl KarWorkbench {
                 if let Some(preview) = preview {
                     if preview.content == doc.disk_text {
                         doc.revision = preview.revision;
+                        doc.retargeted = false;
                     }
                     if workspace == self.panel_workspace {
                         self.open_code_tabs.insert(path.clone(), preview);

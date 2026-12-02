@@ -6838,6 +6838,7 @@ dependencies = [
  "reqwest",
  "ring",
  "roxmltree 0.21.2",
+ "rustix",
  "serde",
  "serde_json",
  "sheets_engine",

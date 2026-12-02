@@ -48,6 +48,7 @@ impl TreeNode {
 }
 pub struct TreeSelected(pub SharedString);
 pub struct TreeActivated(pub SharedString);
+pub struct TreeContextRequested(pub SharedString, pub Point<Pixels>);
 pub struct TreeExpansionChanged {
     pub id: SharedString,
     pub expanded: bool,
@@ -67,6 +68,7 @@ pub struct TreeView {
     settled_once: bool,
     full_width: bool,
     embedded: bool,
+    context_actions: bool,
     entrances: std::collections::BTreeMap<SharedString, RowEntrance>,
     chevrons: std::collections::BTreeMap<SharedString, Slide>,
 }
@@ -81,6 +83,7 @@ struct Entry {
 }
 impl EventEmitter<TreeSelected> for TreeView {}
 impl EventEmitter<TreeActivated> for TreeView {}
+impl EventEmitter<TreeContextRequested> for TreeView {}
 impl EventEmitter<TreeExpansionChanged> for TreeView {}
 impl TreeView {
     pub fn new(nodes: Vec<TreeNode>, cx: &App) -> Self {
@@ -93,6 +96,7 @@ impl TreeView {
             settled_once: false,
             full_width: false,
             embedded: false,
+            context_actions: false,
             entrances: Default::default(),
             chevrons: Default::default(),
             focus: cx.focus_handle().tab_stop(true),
@@ -113,9 +117,18 @@ impl TreeView {
         self
     }
 
+    pub fn context_actions(mut self) -> Self {
+        self.context_actions = true;
+        self
+    }
+
     pub fn replace_nodes(&mut self, nodes: Vec<TreeNode>, cx: &mut Context<Self>) {
         self.nodes = nodes;
         cx.notify();
+    }
+
+    pub fn replace_expansion(&mut self, ids: impl IntoIterator<Item = SharedString>) {
+        self.expanded = ids.into_iter().collect();
     }
 
     pub fn reveal(
@@ -297,6 +310,7 @@ impl Render for TreeView {
             self.entrances.insert(id.clone(), entrance);
             let open = self.expanded.contains(&id);
             let selected = self.selected.as_ref() == Some(&id);
+            let context_id = id.clone();
             let branch = entry.branch;
             let target = if open { 1. } else { 0. };
             let chevron = self
@@ -336,6 +350,20 @@ impl Render for TreeView {
                             .when(!branch, |b| b.child(div().w(px(12.)).flex_none()))
                             .child(pro_icon(entry.icon, 16., p.secondary))
                             .child(div().flex_1().min_w_0().truncate().child(entry.name))
+                            .when(self.context_actions && live, |row| {
+                                row.on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |tree, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        tree.focus.focus(window, cx);
+                                        tree.select(context_id.clone(), cx);
+                                        cx.emit(TreeContextRequested(
+                                            context_id.clone(),
+                                            event.position,
+                                        ));
+                                    }),
+                                )
+                            })
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if !live {
                                     return;

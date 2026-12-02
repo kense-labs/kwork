@@ -92,17 +92,7 @@ pub(crate) fn create_entry(
     name: &str,
     kind: EntryKind,
 ) -> io::Result<PathBuf> {
-    let path = Path::new(name);
-    // Parse exactly one native file name, including the original whitespace.
-    if name == ".git"
-        || !matches!(path.components().next(), Some(Component::Normal(part)) if part == path.as_os_str())
-        || path.components().count() != 1
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Enter one file or folder name",
-        ));
-    }
+    let path = entry_name(name)?;
     let directory = project_directory(root, parent)?;
     match kind {
         EntryKind::File => {
@@ -111,6 +101,58 @@ pub(crate) fn create_entry(
         EntryKind::Directory => directory.create_dir(path)?,
     }
     Ok(parent.join(path))
+}
+
+fn entry_name(name: &str) -> io::Result<&Path> {
+    let path = Path::new(name);
+    // Parse exactly one native file name, including the original whitespace.
+    if name.eq_ignore_ascii_case(".git")
+        || !matches!(path.components().next(), Some(Component::Normal(part)) if part == path.as_os_str())
+        || path.components().count() != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Enter one file or folder name",
+        ));
+    }
+    Ok(path)
+}
+
+pub(crate) const CAN_RENAME: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
+pub(crate) fn rename_entry(root: &Path, old: &Path, name: &str) -> io::Result<PathBuf> {
+    let new_name = entry_name(name)?;
+    let parent = old.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let old_name = old.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    if old_name.eq_ignore_ascii_case(".git") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let directory = project_directory(root, parent)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        rustix::fs::renameat_with(
+            &directory,
+            old_name,
+            &directory,
+            new_name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?;
+        Ok(parent.join(new_name))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (directory, new_name);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+pub(crate) fn relocated(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    let suffix = path.strip_prefix(old).ok()?;
+    Some(if suffix.as_os_str().is_empty() {
+        new.to_owned()
+    } else {
+        new.join(suffix)
+    })
 }
 
 #[cfg(test)]
@@ -150,6 +192,49 @@ mod tests {
         );
         assert!(!outside.path().join("outside.k").exists());
         assert!(read_directory(root.path(), Path::new("link"), false).is_err());
+        if CAN_RENAME {
+            std::fs::write(outside.path().join("original.k"), "outside")?;
+            assert!(rename_entry(root.path(), Path::new("link/original.k"), "renamed.k").is_err());
+            assert!(outside.path().join("original.k").is_file());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn project_rename_keeps_nested_files_and_refuses_overwrites() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        std::fs::create_dir_all(root.join("src/module/deep"))?;
+        std::fs::write(root.join("src/module/deep/Main.k"), "original")?;
+        std::fs::write(root.join("src/module/deep/existing.k"), "existing")?;
+        let original = Path::new("src/module/deep/Main.k");
+        assert_eq!(
+            rename_entry(root, original, "existing.k")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(rename_entry(root, original, "../Main.k").is_err());
+        assert!(rename_entry(root, original, ".GiT").is_err());
+        let file = rename_entry(root, original, "main.k")?;
+        assert_eq!(file, Path::new("src/module/deep/main.k"));
+        assert!(
+            read_directory(root, file.parent().unwrap(), false)?
+                .iter()
+                .any(|entry| entry.label == "main.k")
+        );
+        let folder = rename_entry(root, Path::new("src/module"), "目录")?;
+        assert_eq!(folder, Path::new("src/目录"));
+        assert_eq!(
+            std::fs::read_to_string(root.join(&folder).join("deep/main.k"))?,
+            "original"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(&folder).join("deep/existing.k"))?,
+            "existing"
+        );
+        assert!(!root.join("src/module").exists());
         Ok(())
     }
 }

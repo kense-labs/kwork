@@ -282,6 +282,7 @@ pub enum Menu {
     RecentThreadActions(Uuid),
     SidebarDocActions(u64),
     OfficeTabActions(u64),
+    IdeFileActions,
     DetailsOpenIn,
     DetailsScripts,
     ChatMore,
@@ -316,6 +317,7 @@ impl Menu {
             Self::RecentThreadActions(_) => "menu-sidebar-recent-actions",
             Self::SidebarDocActions(_) => "menu-sidebar-doc-actions",
             Self::OfficeTabActions(_) => "menu-office-tab-actions",
+            Self::IdeFileActions => "menu-ide-file-actions",
             Self::DetailsOpenIn => "menu-details-open-in",
             Self::DetailsScripts => "menu-details-scripts",
             Self::ChatMore => "menu-chat-more",
@@ -3744,10 +3746,11 @@ impl KarWorkbench {
         PALETTE_ITEMS
             .iter()
             .filter(|item|item.id!="side_question" || self.supports_side_question())
-            .filter(|item| !matches!(item.id, "ide_search" | "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" | "ide_new_file" | "ide_new_folder") || self.ide_active())
+            .filter(|item| !matches!(item.id, "ide_search" | "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" | "ide_new_file" | "ide_new_folder" | "ide_rename_entry") || self.ide_active())
+            .filter(|item| item.id != "ide_rename_entry" || self.can_rename_ide_selection())
             .filter(|item| !self.ide_active() || matches!(item.id,
                 "pick_workspace" | "save_doc" | "files_dock" | "git_workbench" | "terminal_dock" | "ide_search" |
-                "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" | "ide_new_file" | "ide_new_folder" |
+                "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" | "ide_new_file" | "ide_new_folder" | "ide_rename_entry" |
                 "build_project" | "debug_start" | "launch_profiles" | "test_explorer" | "toggle_theme" | "open_settings" |
                 "cargo_check" | "cargo_build" | "cargo_test" | "cargo_targets" | "cargo_run" |
                 "cmake_targets" | "cmake_build" | "cmake_test" | "cmake_run" |
@@ -3823,6 +3826,7 @@ impl KarWorkbench {
             "ide_format" => self.format_ide_source(window, cx),
             "ide_new_file" => self.open_ide_create_entry(crate::ide_files::EntryKind::File, window, cx),
             "ide_new_folder" => self.open_ide_create_entry(crate::ide_files::EntryKind::Directory, window, cx),
+            "ide_rename_entry" => self.open_ide_rename_entry(window, cx),
             "pick_attachment" => self.pick_attachments(window, cx),
             "open_file" => self.pick_documents(window, cx),
             "save_doc" => {
@@ -7793,6 +7797,11 @@ impl KarWorkbench {
         let cmd = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
         let shift = ev.keystroke.modifiers.shift;
         let key = ev.keystroke.key.as_str();
+        if key == "escape" && self.open_menu == Some(Menu::IdeFileActions) {
+            self.close_menu(cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.settings_open
             || self.handoff_sheet_open
             || self.side_question_open
@@ -7833,7 +7842,11 @@ impl KarWorkbench {
         if self.ide_active() && key == "f2" && !cmd && !shift && !ev.is_held
             && !ev.keystroke.modifiers.alt && !self.command_palette_open
         {
-            self.open_symbol_rename(window, cx);
+            if self.focused_ide_file_tree(window, cx) {
+                self.open_ide_rename_entry(window, cx);
+            } else {
+                self.open_symbol_rename(window, cx);
+            }
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -10902,6 +10915,15 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: "",
         icon: ProIcon::FolderPlus,
         keywords: "create folder directory 新建 目录 文件夹",
+    },
+    PaletteItem {
+        id: "ide_rename_entry",
+        label: "重命名项目条目",
+        label_en: "Rename project entry",
+        section: "工作区",
+        shortcut: "F2",
+        icon: ProIcon::Note,
+        keywords: "rename file folder directory 重命名 文件 目录 文件夹",
     },
     PaletteItem {
         id: "test_explorer",

@@ -31,6 +31,64 @@ pub(super) struct ProfileEditor {
 }
 
 impl KarWorkbench {
+    pub(in crate::workbench) fn relocate_launch_paths(
+        &mut self,
+        root: &Path,
+        old: &Path,
+        new: &Path,
+    ) {
+        let Some(profiles) = self.prefs.launch_profiles.get_mut(root) else {
+            return;
+        };
+        let relocate = |path: &mut PathBuf| {
+            let relative = if path.is_absolute() {
+                let Ok(relative) = path.strip_prefix(root) else {
+                    return false;
+                };
+                relative
+            } else {
+                path.as_path()
+            };
+            let Some(destination) = crate::ide_files::relocated(relative, old, new) else {
+                return false;
+            };
+            *path = if path.is_absolute() {
+                root.join(destination)
+            } else {
+                destination
+            };
+            true
+        };
+        let relocate_target = |target: &mut TargetId| match target {
+            TargetId::Cargo { package, .. } => relocate(package),
+            TargetId::K { entry } => relocate(entry),
+            TargetId::Dotnet { project, .. } => relocate(project),
+            TargetId::Cmake { .. } => false,
+        };
+        let mut changed = false;
+        for target in profiles.startup_targets.values_mut() {
+            changed |= relocate_target(target);
+        }
+        for entry in &mut profiles.targets {
+            changed |= relocate_target(&mut entry.target);
+            for options in entry.profiles.values_mut() {
+                if let Some(cwd) = &mut options.cwd {
+                    changed |= relocate(cwd);
+                }
+            }
+        }
+        if let Some(scope) = &mut profiles.dotnet_scope {
+            changed |= relocate(scope);
+        }
+        if changed {
+            self.close_launch_profiles();
+            self.save_prefs();
+            if let Some(entry) = self.configured_k_entry(root) {
+                self.configure_k_language_entry(root, entry);
+            }
+        }
+    }
+
     pub(in crate::workbench) fn open_launch_profiles(
         &mut self,
         window: &mut Window,

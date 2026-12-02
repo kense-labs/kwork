@@ -945,6 +945,29 @@ impl KarWorkbench {
         cx.notify();
     }
 
+    pub(super) fn relocate_breakpoints(&mut self, workspace: &Path, old: &Path, new: &Path) {
+        let moved = self
+            .debugger
+            .breakpoints
+            .keys()
+            .filter(|(root, _)| root == workspace)
+            .filter_map(|key| {
+                let path = crate::ide_files::relocated(&key.1, old, new)?;
+                Some((key.clone(), (key.0.clone(), path)))
+            })
+            .collect::<Vec<_>>();
+        for (key, destination) in moved {
+            self.debugger.verified.remove(&key);
+            if let Some(lines) = self.debugger.breakpoints.remove(&key) {
+                self.debugger
+                    .breakpoints
+                    .entry(destination)
+                    .or_default()
+                    .extend(lines);
+            }
+        }
+    }
+
     pub(super) fn paint_breakpoints(&mut self, key: &SourceKey, cx: &mut Context<Self>) {
         let Some(document) = self.source_documents.get(key) else {
             return;

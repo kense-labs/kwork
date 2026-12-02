@@ -536,7 +536,7 @@ pub(crate) fn workspace_preview(root: &Path, clean_rel: PathBuf, content: String
     }
 }
 
-fn detect_language(path: &Path) -> String {
+pub(crate) fn detect_language(path: &Path) -> String {
     match path
         .extension()
         .and_then(|e| e.to_str())
