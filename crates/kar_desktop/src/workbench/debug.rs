@@ -14,13 +14,15 @@ use uuid::Uuid;
 
 use super::{
     KarWorkbench, MainStageView, SourceLocation,
-    build_tasks::{CargoTask, ProjectSystem, workspace_relative},
+    build_tasks::{BuildOutput, CargoTask, ProjectSystem, workspace_relative},
     source::SourceKey,
 };
 use crate::{
     cargo_project::{CargoTarget, preferred_target as preferred_cargo_target},
     cmake_project::{self, CmakeTarget},
-    debugger::{DebugAction, DebugControl, DebugFrame, DebugPause, DebugUpdate, DebugVariable},
+    debugger::{
+        DebugAction, DebugAdapter, DebugControl, DebugFrame, DebugPause, DebugUpdate, DebugVariable,
+    },
     kar_bridge::KarCommand,
     ui_motion::{Tactile, icon_button_sm, soft_button_sm},
     ui_primitives::{FS_META, FS_UI, StudioPalette, mono_font},
@@ -150,6 +152,10 @@ impl KarWorkbench {
     }
 
     pub(super) fn build_selected_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.prefers_klang_project() {
+            self.start_k_task(super::klang::KTask::Build, cx);
+            return;
+        }
         match self.workspace_project_system() {
             Some(ProjectSystem::Cargo) => self.start_cargo_task(CargoTask::Build, cx),
             Some(ProjectSystem::Cmake) => self.build_cmake(false, cx),
@@ -163,6 +169,8 @@ impl KarWorkbench {
             if self.debugger.paused.is_some() {
                 self.send_debug_action(DebugAction::Continue, cx);
             }
+        } else if self.prefers_klang_project() {
+            self.debug_k_project(cx);
         } else if let Some(system) = self.workspace_project_system() {
             self.discover_targets(system, Some(Launch::Debug), cx);
         } else {
@@ -173,8 +181,8 @@ impl KarWorkbench {
     fn missing_build_manifest(&mut self, cx: &mut Context<Self>) {
         self.notify_warning(
             self.ui_locale.pick(
-                "打开含 Cargo.toml 或 CMakeLists.txt 的工作区以构建项目。",
-                "Open a workspace with Cargo.toml or CMakeLists.txt to build a project.",
+                "打开 Cargo、CMake 或 K 语言项目。",
+                "Open a Cargo, CMake or K project.",
             ),
             cx,
         );
@@ -192,7 +200,8 @@ impl KarWorkbench {
             return;
         }
         if self.debugger.execution.is_some()
-            || (system == ProjectSystem::Cmake && !self.can_start_build_task(&root, system, cx))
+            || (system == ProjectSystem::Cmake
+                && !self.can_start_build_task(&root, Some(system.manifest()), cx))
         {
             return;
         }
@@ -319,7 +328,7 @@ impl KarWorkbench {
     fn launch_cargo_target(&mut self, target: CargoTarget, intent: Launch, cx: &mut Context<Self>) {
         let root = self.effective_workspace_dir();
         if self.debugger.execution.is_some()
-            || !self.can_start_build_task(&root, ProjectSystem::Cargo, cx)
+            || !self.can_start_build_task(&root, Some(ProjectSystem::Cargo.manifest()), cx)
         {
             return;
         }
@@ -345,8 +354,7 @@ impl KarWorkbench {
             if target.example { "--example" } else { "--bin" },
             target.name,
         );
-        let id =
-            self.enqueue_build_task(ProjectSystem::Cargo, label, "cargo".into(), arguments, cx);
+        let id = self.enqueue_build_task(BuildOutput::Cargo, label, "cargo".into(), arguments, cx);
         self.debugger.next = None;
         if let Some(after) = after {
             self.begin_launch_build(id, root, after, cx);
@@ -363,7 +371,7 @@ impl KarWorkbench {
     ) {
         let root = self.effective_workspace_dir();
         if self.debugger.execution.is_some()
-            || !self.can_start_build_task(&root, ProjectSystem::Cmake, cx)
+            || !self.can_start_build_task(&root, Some(ProjectSystem::Cmake.manifest()), cx)
         {
             return;
         }
@@ -384,7 +392,8 @@ impl KarWorkbench {
             (Launch::Build, None) => None,
             _ => return,
         };
-        let id = self.enqueue_build_task(ProjectSystem::Cmake, label, "cmake".into(), args, cx);
+        let id =
+            self.enqueue_build_task(BuildOutput::CompilerText, label, "cmake".into(), args, cx);
         self.debugger.next = None;
         match after {
             Some(after @ AfterBuild::Debug { .. }) => self.begin_launch_build(id, root, after, cx),
@@ -394,6 +403,20 @@ impl KarWorkbench {
             }
             None => self.show_build_terminal(cx),
         }
+    }
+
+    pub(super) fn launch_in_progress(&self) -> bool {
+        self.debugger.execution.is_some()
+    }
+
+    pub(super) fn run_after_build(
+        &mut self,
+        id: Uuid,
+        root: PathBuf,
+        program: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_launch_build(id, root, AfterBuild::Run(program), cx);
     }
 
     fn begin_launch_build(
@@ -506,7 +529,7 @@ impl KarWorkbench {
                     program: Some(program),
                     ..
                 } => {
-                    self.start_debug_adapter(id, workspace, program);
+                    self.start_debug_adapter(id, workspace, program, DebugAdapter::Lldb);
                 }
                 AfterBuild::Debug { program: None, .. } => {
                     self.debugger.message = Some(
@@ -522,7 +545,32 @@ impl KarWorkbench {
         cx.notify();
     }
 
-    fn start_debug_adapter(&mut self, id: Uuid, workspace: PathBuf, program: PathBuf) {
+    fn debug_k_project(&mut self, cx: &mut Context<Self>) {
+        let root = self.effective_workspace_dir();
+        if !self.can_start_build_task(&root, None, cx) {
+            return;
+        }
+        let Some(program) = self.require_k_entry(&root, cx) else {
+            return;
+        };
+        self.debugger.output.clear();
+        self.debugger.message = None;
+        self.debugger.paused = None;
+        self.debugger.verified.clear();
+        self.debugger.inventory = None;
+        self.debugger.targets.clear();
+        self.debugger.next = None;
+        self.start_debug_adapter(Uuid::new_v4(), root, program, DebugAdapter::Klang);
+        self.open_debugger(cx);
+    }
+
+    fn start_debug_adapter(
+        &mut self,
+        id: Uuid,
+        workspace: PathBuf,
+        program: PathBuf,
+        adapter: DebugAdapter,
+    ) {
         let breakpoints = self
             .debugger
             .breakpoints
@@ -541,6 +589,7 @@ impl KarWorkbench {
             id,
             workspace,
             program,
+            adapter,
             breakpoints,
         });
     }
@@ -826,7 +875,7 @@ impl KarWorkbench {
             Some(Execution::Adapter { .. }) if self.debugger.paused.is_some() => {
                 loc.pick("已暂停", "Paused")
             }
-            Some(Execution::Adapter { .. }) => loc.pick("正在启动 LLDB…", "Starting LLDB…"),
+            Some(Execution::Adapter { .. }) => loc.pick("正在启动调试器…", "Starting debugger…"),
             None if loading && system == Some(ProjectSystem::Cmake) => {
                 loc.pick("正在配置 CMake 项目…", "Configuring the CMake project…")
             }

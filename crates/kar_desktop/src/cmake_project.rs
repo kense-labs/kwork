@@ -2,7 +2,6 @@
 
 use std::{
     ffi::OsString,
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -20,23 +19,7 @@ pub struct CmakeTarget {
 }
 
 pub(crate) fn build_directory(workspace: &Path) -> PathBuf {
-    let mut digest = DefaultHasher::new();
-    workspace.hash(&mut digest);
-    let cache = std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::home_dir().map(|home| {
-                if cfg!(target_os = "macos") {
-                    home.join("Library/Caches")
-                } else {
-                    home.join(".cache")
-                }
-            })
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    cache
-        .join("Kwork/cmake")
-        .join(format!("{:016x}", digest.finish()))
+    crate::ide_project::workspace_cache(workspace, "cmake")
 }
 
 pub(crate) fn build_arguments(build: &Path, target: Option<&str>) -> Vec<OsString> {

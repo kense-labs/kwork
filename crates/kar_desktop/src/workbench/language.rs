@@ -1,6 +1,11 @@
 //! Language server features in source tabs.
 
-use std::{path::Path, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Result;
 use gpui::*;
@@ -179,6 +184,7 @@ impl KarWorkbench {
                 match language {
                     Language::Rust => loc.pick("停止 Rust 语言服务", "Stop Rust language server"),
                     Language::Cpp => loc.pick("停止 C/C++ 语言服务", "Stop C/C++ language server"),
+                    Language::K => loc.pick("停止 K 语言服务", "Stop K language server"),
                 },
                 false,
             ),
@@ -191,6 +197,10 @@ impl KarWorkbench {
                     Language::Cpp => loc.pick(
                         "为此工作区启用 C/C++ 语言服务",
                         "Enable C/C++ language features for this workspace",
+                    ),
+                    Language::K => loc.pick(
+                        "为此工作区启用 K 语言服务",
+                        "Enable K language features for this workspace",
                     ),
                 },
                 false,
@@ -318,6 +328,14 @@ impl KarWorkbench {
         }
     }
 
+    pub(super) fn configure_k_language_entry(&self, root: &Path, path: PathBuf) {
+        if let Some(LanguageState::Ready(client)) =
+            self.language_servers.get(&(root.to_owned(), Language::K))
+        {
+            client.configure_k_entry(path);
+        }
+    }
+
     pub(super) fn on_language(&mut self, event: LanguageEvent, cx: &mut Context<Self>) {
         match event {
             LanguageEvent::Ready {
@@ -325,6 +343,14 @@ impl KarWorkbench {
                 language,
                 client,
             } => {
+                if language == Language::K
+                    && let Some(entry) = self
+                        .k_entries
+                        .get(&workspace)
+                        .filter(|entry| entry.is_file())
+                {
+                    client.configure_k_entry(entry.clone());
+                }
                 self.language_servers
                     .insert((workspace.clone(), language), LanguageState::Ready(client));
                 let open: Vec<_> = self

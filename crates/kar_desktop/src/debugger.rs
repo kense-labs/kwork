@@ -104,18 +104,33 @@ pub enum DebugUpdate {
     Finished(Result<Option<i64>, String>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugAdapter {
+    Lldb,
+    Klang,
+}
+
 pub(crate) fn start(
     id: Uuid,
     workspace: PathBuf,
     program: PathBuf,
+    adapter: DebugAdapter,
     breakpoints: Breakpoints,
     events: async_channel::Sender<KarBridgeEvent>,
 ) -> DebugControl {
     let (sender, actions) = async_channel::bounded(64);
     tokio::spawn(async move {
-        let result = run(id, &workspace, &program, breakpoints, actions, &events)
-            .await
-            .map_err(|error| format!("{error:#}"));
+        let result = run(
+            id,
+            &workspace,
+            &program,
+            adapter,
+            breakpoints,
+            actions,
+            &events,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"));
         emit(&events, id, DebugUpdate::Finished(result)).await;
     });
     DebugControl(sender)
@@ -155,9 +170,17 @@ struct Connection {
 }
 
 impl Connection {
-    async fn open(workspace: &Path) -> Result<Self> {
-        let adapter = adapter().await?;
-        let mut child = Command::new(&adapter)
+    async fn open(workspace: &Path, kind: DebugAdapter) -> Result<Self> {
+        let lldb = adapter().await?;
+        let (mut command, hint) = match kind {
+            DebugAdapter::Lldb => (Command::new(lldb), "Install LLDB with lldb-dap."),
+            DebugAdapter::Klang => {
+                let mut command = Command::new("k");
+                command.args(["dap", "--lldb-dap"]).arg(lldb);
+                (command, "Install the Kense Labs K toolchain and LLDB.")
+            }
+        };
+        let mut child = command
             .current_dir(workspace)
             .env("PATH", augmented_path_os())
             .stdin(Stdio::piped())
@@ -165,12 +188,7 @@ impl Connection {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| {
-                format!(
-                    "Could not start {}. Install LLDB with lldb-dap.",
-                    adapter.display()
-                )
-            })?;
+            .with_context(|| format!("Could not start the debug adapter. {hint}"))?;
         let writer = child.stdin.take().context("Missing LLDB input")?;
         let mut stdout = BufReader::new(child.stdout.take().context("Missing LLDB output")?);
         let (sender, incoming) = mpsc::channel(32);
@@ -291,12 +309,14 @@ impl Connection {
         &mut self,
         program: &Path,
         workspace: &Path,
+        kind: DebugAdapter,
         breakpoints: Breakpoints,
     ) -> Result<Vec<(PathBuf, Vec<(u32, bool)>)>> {
         self.request(
             "initialize",
             json!({
-                "adapterID":"lldb", "clientID":"kwrok", "pathFormat":"path",
+                "adapterID": if kind == DebugAdapter::Klang { "klang" } else { "lldb" },
+                "clientID":"kwrok", "pathFormat":"path",
                 "linesStartAt1":true, "columnsStartAt1":true, "supportsRunInTerminalRequest":false,
             }),
         )
@@ -312,7 +332,8 @@ impl Connection {
             )
             .await?;
         let mut replied = false;
-        time::timeout(Duration::from_secs(15), async {
+        let startup_limit = if kind == DebugAdapter::Klang { 120 } else { 20 };
+        time::timeout(Duration::from_secs(startup_limit), async {
             loop {
                 if let Some(result) = self.response(launch) {
                     result?;
@@ -330,7 +351,7 @@ impl Connection {
             }
         })
         .await
-        .context("LLDB did not initialize the program")??;
+        .context("The debugger did not initialize the program")??;
 
         let mut verified = Vec::new();
         for (path, lines) in breakpoints {
@@ -432,21 +453,37 @@ async fn run(
     id: Uuid,
     workspace: &Path,
     program: &Path,
+    adapter: DebugAdapter,
     breakpoints: Breakpoints,
     actions: async_channel::Receiver<DebugAction>,
     events: &async_channel::Sender<KarBridgeEvent>,
 ) -> Result<Option<i64>> {
-    let mut connection = Connection::open(workspace).await?;
+    let mut connection = Connection::open(workspace, adapter).await?;
     let result = session(
         &mut connection,
         id,
         workspace,
         program,
+        adapter,
         breakpoints,
         actions,
         events,
     )
     .await;
+    if result.is_err() {
+        for message in connection.queued.drain(..) {
+            if message["event"] == "output"
+                && let Some(output) = message["body"]["output"].as_str()
+            {
+                emit(events, id, DebugUpdate::Output(output.to_owned())).await;
+            }
+        }
+        let _ = time::timeout(
+            Duration::from_secs(2),
+            connection.request("disconnect", json!({"terminateDebuggee":true})),
+        )
+        .await;
+    }
     connection.close().await;
     result
 }
@@ -456,11 +493,15 @@ async fn session(
     id: Uuid,
     workspace: &Path,
     program: &Path,
+    adapter: DebugAdapter,
     breakpoints: Breakpoints,
     actions: async_channel::Receiver<DebugAction>,
     events: &async_channel::Sender<KarBridgeEvent>,
 ) -> Result<Option<i64>> {
-    for (path, states) in connection.launch(program, workspace, breakpoints).await? {
+    for (path, states) in connection
+        .launch(program, workspace, adapter, breakpoints)
+        .await?
+    {
         emit(events, id, DebugUpdate::Breakpoints(path, states)).await;
     }
     emit(events, id, DebugUpdate::Running).await;
@@ -636,12 +677,43 @@ mod tests {
         let program = root
             .join("artifact/debug")
             .join(format!("debug_probe{}", std::env::consts::EXE_SUFFIX));
+        assert_debug_sequence(root, program, source, DebugAdapter::Lldb, 3).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the Kense Labs K toolchain and LLDB launch permission"]
+    async fn live_klang_debug_uses_source_lines_and_k_locals() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let source = root.join("main.k");
+        std::fs::write(
+            &source,
+            concat!(
+                "import std;\n",
+                "fn main() {\n",
+                "    let probe_value = 7;\n",
+                "    let result = probe_value + 1;\n",
+                "    print(result);\n",
+                "}\n",
+            ),
+        )?;
+        assert_debug_sequence(root, source.clone(), source, DebugAdapter::Klang, 4).await
+    }
+
+    async fn assert_debug_sequence(
+        root: PathBuf,
+        program: PathBuf,
+        source: PathBuf,
+        adapter: DebugAdapter,
+        line: u32,
+    ) -> Result<()> {
         let (events, receiver) = async_channel::unbounded();
         let debug = start(
             Uuid::new_v4(),
             root,
             program,
-            BTreeMap::from([(source.clone(), vec![3])]),
+            adapter,
+            BTreeMap::from([(source.clone(), vec![line])]),
             events,
         );
         time::timeout(Duration::from_secs(45), async {
@@ -649,15 +721,13 @@ mod tests {
             loop {
                 match next_debug_update(&receiver).await? {
                     DebugUpdate::Breakpoints(path, states) => {
-                        verified |= path == source && states == vec![(3, true)];
+                        verified |= path == source && states == vec![(line, true)];
                     }
                     DebugUpdate::Paused(paused) => {
                         ensure!(verified);
-                        ensure!(
-                            paused.frames.first().is_some_and(|frame| frame.path()
-                                == Some(&source)
-                                && frame.line == 3)
-                        );
+                        ensure!(paused.frames.first().is_some_and(|frame| frame.path()
+                            == Some(&source)
+                            && frame.line == line));
                         ensure!(
                             paused
                                 .scopes
@@ -680,7 +750,13 @@ mod tests {
             loop {
                 match next_debug_update(&receiver).await? {
                     DebugUpdate::Paused(paused) => {
-                        ensure!(paused.frames.first().is_some_and(|frame| frame.line == 4));
+                        ensure!(
+                            paused.frames.first().is_some_and(|frame| frame.path()
+                                == Some(&source)
+                                && frame.line == line + 1),
+                            "Unexpected frame after stepping: {:?}",
+                            paused.frames.first()
+                        );
                         break;
                     }
                     DebugUpdate::Finished(exit) => {

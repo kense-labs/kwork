@@ -116,8 +116,14 @@ impl ProjectSystem {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BuildOutput {
+    Cargo,
+    CompilerText,
+}
+
 pub(crate) struct BuildTaskDiagnostics {
-    system: ProjectSystem,
+    output: BuildOutput,
     pub(crate) items: Vec<BuildDiagnostic>,
 }
 
@@ -132,22 +138,30 @@ impl BuildTaskDiagnostics {
     }
 }
 
-fn cmake_diagnostic(workspace: &Path, line: &str) -> Option<BuildDiagnostic> {
+fn text_diagnostic(workspace: &Path, line: &str) -> Option<BuildDiagnostic> {
     let (prefix, level, message) = [": fatal error: ", ": error: ", ": warning: "]
         .into_iter()
         .find_map(|marker| {
             line.split_once(marker)
                 .map(|(prefix, message)| (prefix, marker, message))
         })?;
-    let (prefix, column) = prefix.rsplit_once(':')?;
-    let (file, line) = prefix.rsplit_once(':')?;
+    let (prefix, last_number) = prefix.rsplit_once(':')?;
+    let last_number = last_number.parse::<usize>().ok()?.checked_sub(1)?;
+    let (file, line, column) = match prefix.rsplit_once(':') {
+        Some((file, line)) if line.bytes().all(|byte| byte.is_ascii_digit()) => (
+            file,
+            line.parse::<usize>().ok()?.checked_sub(1)?,
+            last_number,
+        ),
+        _ => (prefix, last_number, 0),
+    };
     Some(BuildDiagnostic {
         message: message.trim_end().to_owned(),
         is_warning: level == ": warning: ",
         location: SourceLocation {
             path: workspace_relative(workspace, file)?,
-            line: line.parse::<usize>().ok()?.checked_sub(1)?,
-            column: column.parse::<usize>().ok()?.checked_sub(1)?,
+            line,
+            column,
             utf16_column: false,
         },
     })
@@ -156,7 +170,7 @@ fn cmake_diagnostic(workspace: &Path, line: &str) -> Option<BuildDiagnostic> {
 impl KarWorkbench {
     pub(super) fn start_cargo_task(&mut self, task: CargoTask, cx: &mut Context<Self>) {
         let root = self.effective_workspace_dir();
-        if !self.can_start_build_task(&root, ProjectSystem::Cargo, cx) {
+        if !self.can_start_build_task(&root, Some(ProjectSystem::Cargo.manifest()), cx) {
             return;
         }
         let command = task.command();
@@ -165,19 +179,13 @@ impl KarWorkbench {
             .skip(1)
             .map(OsString::from)
             .collect();
-        self.enqueue_build_task(
-            ProjectSystem::Cargo,
-            command.into(),
-            "cargo".into(),
-            args,
-            cx,
-        );
+        self.enqueue_build_task(BuildOutput::Cargo, command.into(), "cargo".into(), args, cx);
         self.show_build_terminal(cx);
     }
 
     pub(super) fn enqueue_build_task(
         &mut self,
-        system: ProjectSystem,
+        output: BuildOutput,
         label: String,
         program: PathBuf,
         arguments: Vec<OsString>,
@@ -192,7 +200,7 @@ impl KarWorkbench {
         self.build_task_diagnostics.insert(
             id,
             BuildTaskDiagnostics {
-                system,
+                output,
                 items: Vec::new(),
             },
         );
@@ -210,12 +218,13 @@ impl KarWorkbench {
     pub(super) fn can_start_build_task(
         &mut self,
         root: &Path,
-        system: ProjectSystem,
+        manifest: Option<&str>,
         cx: &mut Context<Self>,
     ) -> bool {
         let loc = self.ui_locale;
-        if !root.join(system.manifest()).is_file() {
-            let name = system.manifest();
+        if let Some(name) = manifest
+            && !root.join(name).is_file()
+        {
             self.notify_warning(
                 loc.pick(
                     &format!("当前工作区没有 {name}。"),
@@ -260,8 +269,8 @@ impl KarWorkbench {
             .iter()
             .find(|run| run.id == id)
             .map(|run| run.cwd.as_path());
-        if diagnostics.system == ProjectSystem::Cmake {
-            diagnostics.add(workspace.and_then(|root| cmake_diagnostic(root, &chunk)));
+        if matches!(diagnostics.output, BuildOutput::CompilerText) {
+            diagnostics.add(workspace.and_then(|root| text_diagnostic(root, &chunk)));
             return chunk;
         }
         let Ok(event) = serde_json::from_str::<Value>(&chunk) else {

@@ -545,6 +545,7 @@ fn detect_language(path: &Path) -> String {
         .as_str()
     {
         "rs" => "Rust",
+        "k" => "K",
         "cs" => "C#",
         "c" | "h" => "C",
         "cpp" | "cxx" | "cc" | "hpp" | "hxx" => "C++",

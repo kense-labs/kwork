@@ -328,6 +328,7 @@ pub enum KarCommand {
         id: Uuid,
         workspace: PathBuf,
         program: PathBuf,
+        adapter: crate::debugger::DebugAdapter,
         breakpoints: std::collections::BTreeMap<PathBuf, Vec<u32>>,
     },
     /// Stop a running workspace shell command in the integrated Right-Dock Terminal.
@@ -5854,8 +5855,8 @@ async fn worker_loop(
                     let _ = events.send(KarBridgeEvent::CargoTargetsLoaded { workspace, result }).await;
                 });
             }
-            KarCommand::StartDebugger { id, workspace, program, breakpoints } => {
-                let control = crate::debugger::start(id, workspace, program, breakpoints, state.evt_tx.clone());
+            KarCommand::StartDebugger { id, workspace, program, adapter, breakpoints } => {
+                let control = crate::debugger::start(id, workspace, program, adapter, breakpoints, state.evt_tx.clone());
                 state.emit(KarBridgeEvent::DebuggerConnected { id, control });
             }
             KarCommand::ProbeWorkspaceInventory {

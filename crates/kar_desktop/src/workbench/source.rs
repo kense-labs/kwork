@@ -196,6 +196,10 @@ impl KarWorkbench {
             let language = match preview.language.as_str() {
                 "C#" => "csharp".to_owned(),
                 "C++" => "cpp".to_owned(),
+                "K" => {
+                    super::klang::register_grammar();
+                    "klang".to_owned()
+                }
                 language => language.to_ascii_lowercase(),
             };
             let mut input = EditorState::new(window, cx)

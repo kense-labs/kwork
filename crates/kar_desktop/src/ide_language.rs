@@ -28,12 +28,14 @@ use crate::{
 pub enum Language {
     Rust,
     Cpp,
+    K,
 }
 
 impl Language {
     pub(crate) fn for_path(path: &Path) -> Option<Self> {
         match path.extension()?.to_str()? {
             "rs" => Some(Self::Rust),
+            "k" | "K" => Some(Self::K),
             "c" | "h" | "cc" | "cpp" | "cxx" | "C" | "hh" | "hpp" | "hxx" | "H" | "inl" | "ixx"
             | "cppm" => Some(Self::Cpp),
             _ => None,
@@ -45,6 +47,7 @@ impl Language {
             Self::Rust => "rust",
             Self::Cpp if uri.path().ends_with(".c") => "c",
             Self::Cpp => "cpp",
+            Self::K => "klang",
         }
     }
 
@@ -52,6 +55,7 @@ impl Language {
         match self {
             Self::Rust => "rust-analyzer",
             Self::Cpp => "clangd",
+            Self::K => "k",
         }
     }
 
@@ -59,6 +63,7 @@ impl Language {
         match self {
             Self::Rust => "Install it with rustup component add rust-analyzer rust-src",
             Self::Cpp => "Install clangd through LLVM or the macOS Command Line Tools",
+            Self::K => "Install the Kense Labs K toolchain and make k available on PATH",
         }
     }
 
@@ -76,6 +81,9 @@ impl Language {
                 flag.push(build);
                 command.arg(flag);
             }
+        }
+        if self == Self::K {
+            command.arg("lsp");
         }
         command
     }
@@ -118,6 +126,9 @@ enum CommandToServer {
     Close {
         uri: Url,
     },
+    ConfigureKEntry {
+        path: PathBuf,
+    },
     Request {
         uri: Url,
         text: Arc<str>,
@@ -150,6 +161,12 @@ impl LanguageClient {
 
     pub(crate) fn close(&self, uri: Url) {
         let _ = self.sender.try_send(CommandToServer::Close { uri });
+    }
+
+    pub(crate) fn configure_k_entry(&self, path: PathBuf) {
+        let _ = self
+            .sender
+            .try_send(CommandToServer::ConfigureKEntry { path });
     }
 
     pub(crate) async fn request(
@@ -206,6 +223,10 @@ async fn run(
         .and_then(|name| name.to_str())
         .unwrap_or("workspace");
     let folder = json!({"uri": uri.as_str(), "name": name});
+    let initialization_options = (language == Language::K)
+        .then(|| crate::ide_project::default_k_entry(workspace))
+        .flatten()
+        .map_or(Value::Null, |entry| json!({"entryFiles": [entry]}));
     let executable = language.executable();
     let mut child = language
         .command(workspace)
@@ -251,6 +272,7 @@ async fn run(
             "rootUri": uri.as_str(),
             "workspaceFolders": [folder],
             "clientInfo": {"name": "Kwrok"},
+            "initializationOptions": initialization_options,
             "capabilities": {
                 "general": {"positionEncodings": ["utf-16"]},
                 "workspace": {"workspaceFolders": true, "configuration": true},
@@ -298,6 +320,11 @@ async fn run(
                             if documents.remove(&uri).is_some() {
                                 write_message(&mut writer, &notification("textDocument/didClose", json!({"textDocument": {"uri": uri.as_str()}}))).await?;
                             }
+                        }
+                        Ok(CommandToServer::ConfigureKEntry { path }) => {
+                            write_message(&mut writer, &notification("workspace/didChangeConfiguration", json!({
+                                "settings": {"klang": {"entryFiles": [path]}},
+                            }))).await?;
                         }
                         Ok(CommandToServer::Request { uri, text, method, params, reply }) => {
                             if reply.is_closed() { continue; }
@@ -470,6 +497,58 @@ mod tests {
         }).await;
         client.stop();
         found??;
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "requires the Kense Labs K toolchain"]
+    async fn live_klang_lsp_resolves_imported_symbol_and_reports_errors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().canonicalize()?;
+        let main = workspace.join("main.k");
+        let helper = workspace.join("helper.k");
+        let source = "import helper;\nfn main() { let n = helper::answer(); }\n";
+        std::fs::write(&main, source)?;
+        std::fs::write(&helper, "namespace helper;\nfn answer() -> i32 { 42 }\n")?;
+        let uri = Url::from_file_path(main).expect("temporary source URI");
+        let destination = Url::from_file_path(helper).expect("temporary definition URI");
+        let (events, incoming) = async_channel::unbounded();
+        start(workspace, Language::K, events);
+        let client = match time::timeout(Duration::from_secs(10), incoming.recv()).await?? {
+            KarBridgeEvent::Language(LanguageEvent::Ready { client, .. }) => client,
+            other => return Err(anyhow!("Unexpected startup event: {other:?}")),
+        };
+        let reply = client
+            .request(
+                uri.clone(),
+                Arc::from(source),
+                "textDocument/definition",
+                json!({
+                    "textDocument": {"uri": uri.as_str()},
+                    "position": {"line": 1, "character": 30},
+                }),
+            )
+            .await?;
+        anyhow::ensure!(
+            reply.to_string().contains(destination.as_str()),
+            "Unexpected K definition: {reply}"
+        );
+        let changed = source.replace("answer()", "unknown_probe()");
+        client.sync(uri, changed.clone());
+        time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let KarBridgeEvent::Language(LanguageEvent::Diagnostics { text, items, .. }) =
+                    incoming.recv().await?
+                    && &*text == changed
+                    && items
+                        .iter()
+                        .any(|item| item.message.contains("unknown_probe"))
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+        client.stop();
         Ok(())
     }
 }
