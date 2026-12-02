@@ -321,8 +321,9 @@ pub enum KarCommand {
         cwd: PathBuf,
         command: String,
     },
-    RunCargoCommand { id: Uuid, cwd: PathBuf, command: String, args: Vec<String> },
+    RunBuildCommand { id: Uuid, cwd: PathBuf, command: String, program: PathBuf, args: Vec<std::ffi::OsString> },
     LoadCargoTargets { workspace: PathBuf },
+    ConfigureCmake { workspace: PathBuf },
     StartDebugger {
         id: Uuid,
         workspace: PathBuf,
@@ -359,7 +360,7 @@ pub enum KarCommand {
         revision: Option<u64>,
         text: String,
     },
-    StartRustLanguageServer { workspace: PathBuf },
+    StartLanguageServer { workspace: PathBuf, language: crate::ide_language::Language },
     /// Probe workspace Skills, Slash Commands, MCP Servers & Tools via `kar::inventory`.
     ProbeWorkspaceInventory {
         workspace: PathBuf,
@@ -674,7 +675,11 @@ pub enum KarBridgeEvent {
         text: String,
         result: Result<Option<WorkspaceFilePreview>, String>,
     },
-    RustLanguage(crate::rust_language::RustLanguageEvent),
+    Language(crate::ide_language::LanguageEvent),
+    CmakeConfigured {
+        workspace: PathBuf,
+        result: Result<Vec<crate::cmake_project::CmakeTarget>, String>,
+    },
     CargoTargetsLoaded {
         workspace: PathBuf,
         result: Result<Vec<crate::cargo_project::CargoTarget>, String>,
@@ -5541,10 +5546,10 @@ async fn worker_loop(
                     let _ = evt_tx.send(event).await;
                 });
             }
-            command @ (KarCommand::RunWorkspaceCommand { .. } | KarCommand::RunCargoCommand { .. }) => {
-                let (id, cwd, command, cargo_args) = match command {
+            command @ (KarCommand::RunWorkspaceCommand { .. } | KarCommand::RunBuildCommand { .. }) => {
+                let (id, cwd, command, invocation) = match command {
                     KarCommand::RunWorkspaceCommand { id, cwd, command } => (id, cwd, command, None),
-                    KarCommand::RunCargoCommand { id, cwd, command, args } => (id, cwd, command, Some(args)),
+                    KarCommand::RunBuildCommand { id, cwd, command, program, args } => (id, cwd, command, Some((program, args))),
                     _ => unreachable!(),
                 };
                 let evt_tx = state.evt_tx.clone();
@@ -5559,8 +5564,8 @@ async fn worker_loop(
                 );
                 tokio::spawn(async move {
                     use tokio::io::{AsyncBufReadExt, BufReader};
-                    let mut child_cmd = if let Some(args) = cargo_args {
-                        let mut process = tokio::process::Command::new("cargo");
+                    let mut child_cmd = if let Some((program, args)) = invocation {
+                        let mut process = tokio::process::Command::new(program);
                         process.args(args);
                         process
                     } else {
@@ -5830,8 +5835,17 @@ async fn worker_loop(
                     }).await;
                 });
             }
-            KarCommand::StartRustLanguageServer { workspace } => {
-                crate::rust_language::start(workspace, state.evt_tx.clone());
+            KarCommand::StartLanguageServer { workspace, language } => {
+                crate::ide_language::start(workspace, language, state.evt_tx.clone());
+            }
+            KarCommand::ConfigureCmake { workspace } => {
+                let events = state.evt_tx.clone();
+                tokio::spawn(async move {
+                    let build = crate::cmake_project::build_directory(&workspace);
+                    let result = crate::cmake_project::configure(&workspace, &build).await
+                        .map_err(|error| format!("{error:#}"));
+                    let _ = events.send(KarBridgeEvent::CmakeConfigured { workspace, result }).await;
+                });
             }
             KarCommand::LoadCargoTargets { workspace } => {
                 let events = state.evt_tx.clone();

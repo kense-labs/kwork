@@ -1,7 +1,8 @@
-//! Cargo launch targets and local debugging in the workbench drawer.
+//! Project launch targets and local debugging in the workbench drawer.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     path::{Path, PathBuf},
 };
 
@@ -12,10 +13,13 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    KarWorkbench, MainStageView, SourceLocation, cargo_tasks::workspace_relative, source::SourceKey,
+    KarWorkbench, MainStageView, SourceLocation,
+    build_tasks::{CargoTask, ProjectSystem, workspace_relative},
+    source::SourceKey,
 };
 use crate::{
-    cargo_project::{CargoTarget, preferred_target},
+    cargo_project::{CargoTarget, preferred_target as preferred_cargo_target},
+    cmake_project::{self, CmakeTarget},
     debugger::{DebugAction, DebugControl, DebugFrame, DebugPause, DebugUpdate, DebugVariable},
     kar_bridge::KarCommand,
     ui_motion::{Tactile, icon_button_sm, soft_button_sm},
@@ -26,14 +30,56 @@ use crate::{
 enum Launch {
     Run,
     Debug,
+    Build,
+    Test,
+}
+
+#[derive(Clone)]
+enum LaunchTarget {
+    Cargo(CargoTarget),
+    Cmake(CmakeTarget),
+}
+
+impl LaunchTarget {
+    fn label(&self) -> String {
+        match self {
+            Self::Cargo(target) => target.label(),
+            Self::Cmake(target) => target.name.clone(),
+        }
+    }
+
+    fn system(&self) -> ProjectSystem {
+        match self {
+            Self::Cargo(_) => ProjectSystem::Cargo,
+            Self::Cmake(_) => ProjectSystem::Cmake,
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Cargo(a), Self::Cargo(b)) => {
+                a.package_id == b.package_id && a.name == b.name && a.example == b.example
+            }
+            (Self::Cmake(a), Self::Cmake(b)) => a.name == b.name,
+            _ => false,
+        }
+    }
+}
+
+enum AfterBuild {
+    Debug {
+        cargo: Option<CargoTarget>,
+        program: Option<PathBuf>,
+    },
+    Run(PathBuf),
+    Test(PathBuf),
 }
 
 enum Execution {
     Building {
         id: Uuid,
         workspace: PathBuf,
-        target: CargoTarget,
-        program: Option<PathBuf>,
+        after: AfterBuild,
         cancelled: bool,
     },
     Adapter {
@@ -45,13 +91,15 @@ enum Execution {
     },
 }
 
+type ProjectKey = (PathBuf, ProjectSystem);
+
 #[derive(Default)]
 pub(super) struct DebugWorkbench {
     visible: bool,
-    inventory: Option<PathBuf>,
-    loading: bool,
-    targets: Vec<CargoTarget>,
-    selected: BTreeMap<PathBuf, CargoTarget>,
+    inventory: Option<ProjectKey>,
+    loading: BTreeSet<ProjectKey>,
+    targets: Vec<LaunchTarget>,
+    selected: BTreeMap<ProjectKey, LaunchTarget>,
     next: Option<Launch>,
     execution: Option<Execution>,
     breakpoints: BTreeMap<SourceKey, BTreeSet<u32>>,
@@ -71,49 +119,95 @@ impl KarWorkbench {
     }
 
     pub(super) fn open_cargo_targets(&mut self, cx: &mut Context<Self>) {
-        self.discover_cargo_targets(None, cx);
+        self.discover_targets(ProjectSystem::Cargo, None, cx);
     }
 
     pub(super) fn run_cargo_target(&mut self, cx: &mut Context<Self>) {
-        self.discover_cargo_targets(Some(Launch::Run), cx);
+        self.discover_targets(ProjectSystem::Cargo, Some(Launch::Run), cx);
+    }
+
+    pub(super) fn open_cmake_targets(&mut self, cx: &mut Context<Self>) {
+        self.discover_targets(ProjectSystem::Cmake, None, cx);
+    }
+
+    pub(super) fn run_cmake_target(&mut self, cx: &mut Context<Self>) {
+        self.discover_targets(ProjectSystem::Cmake, Some(Launch::Run), cx);
+    }
+
+    pub(super) fn build_cmake(&mut self, test: bool, cx: &mut Context<Self>) {
+        self.discover_targets(
+            ProjectSystem::Cmake,
+            Some(if test { Launch::Test } else { Launch::Build }),
+            cx,
+        );
+    }
+
+    fn workspace_project_system(&self) -> Option<ProjectSystem> {
+        ProjectSystem::detect(
+            &self.effective_workspace_dir(),
+            self.active_source_path().as_deref(),
+        )
+    }
+
+    pub(super) fn build_selected_workspace(&mut self, cx: &mut Context<Self>) {
+        match self.workspace_project_system() {
+            Some(ProjectSystem::Cargo) => self.start_cargo_task(CargoTask::Build, cx),
+            Some(ProjectSystem::Cmake) => self.build_cmake(false, cx),
+            None => self.missing_build_manifest(cx),
+        }
     }
 
     pub(super) fn debug_or_continue(&mut self, cx: &mut Context<Self>) {
-        match &self.debugger.execution {
-            None => self.discover_cargo_targets(Some(Launch::Debug), cx),
-            Some(_) => {
-                self.open_debugger(cx);
-                if self.debugger.paused.is_some() {
-                    self.send_debug_action(DebugAction::Continue, cx);
-                }
+        if self.debugger.execution.is_some() {
+            self.open_debugger(cx);
+            if self.debugger.paused.is_some() {
+                self.send_debug_action(DebugAction::Continue, cx);
             }
+        } else if let Some(system) = self.workspace_project_system() {
+            self.discover_targets(system, Some(Launch::Debug), cx);
+        } else {
+            self.missing_build_manifest(cx);
         }
     }
 
-    fn discover_cargo_targets(&mut self, intent: Option<Launch>, cx: &mut Context<Self>) {
+    fn missing_build_manifest(&mut self, cx: &mut Context<Self>) {
+        self.notify_warning(
+            self.ui_locale.pick(
+                "打开含 Cargo.toml 或 CMakeLists.txt 的工作区以构建项目。",
+                "Open a workspace with Cargo.toml or CMakeLists.txt to build a project.",
+            ),
+            cx,
+        );
+    }
+
+    fn discover_targets(
+        &mut self,
+        system: ProjectSystem,
+        intent: Option<Launch>,
+        cx: &mut Context<Self>,
+    ) {
         let root = self.effective_workspace_dir();
-        let loc = self.ui_locale;
-        if !root.join("Cargo.toml").is_file() {
-            self.notify_warning(
-                loc.pick(
-                    "当前工作区没有 Cargo.toml。",
-                    "This workspace has no Cargo.toml.",
-                ),
-                cx,
-            );
+        if !root.join(system.manifest()).is_file() {
+            self.missing_build_manifest(cx);
+            return;
+        }
+        if self.debugger.execution.is_some()
+            || (system == ProjectSystem::Cmake && !self.can_start_build_task(&root, system, cx))
+        {
             return;
         }
         self.open_debugger(cx);
+        let key = (root.clone(), system);
         self.debugger.next = intent;
-        if self.debugger.loading && self.debugger.inventory.as_ref() == Some(&root) {
-            return;
-        }
-        self.debugger.inventory = Some(root.clone());
-        self.debugger.loading = true;
+        self.debugger.inventory = Some(key.clone());
         self.debugger.targets.clear();
         self.debugger.message = None;
-        self.bridge
-            .send(KarCommand::LoadCargoTargets { workspace: root });
+        if self.debugger.loading.insert(key) {
+            self.bridge.send(match system {
+                ProjectSystem::Cargo => KarCommand::LoadCargoTargets { workspace: root },
+                ProjectSystem::Cmake => KarCommand::ConfigureCmake { workspace: root },
+            });
+        }
     }
 
     pub(super) fn cargo_targets_loaded(
@@ -122,15 +216,52 @@ impl KarWorkbench {
         result: Result<Vec<CargoTarget>, String>,
         cx: &mut Context<Self>,
     ) {
-        if self.debugger.inventory.as_ref() != Some(&root) {
+        let active = self.active_source_path().map(|path| root.join(path));
+        let preferred = result
+            .as_ref()
+            .ok()
+            .and_then(|items| preferred_cargo_target(items, active.as_deref()));
+        let targets = result.map(|items| items.into_iter().map(LaunchTarget::Cargo).collect());
+        self.targets_loaded((root, ProjectSystem::Cargo), targets, preferred, cx);
+    }
+
+    pub(super) fn cmake_configured(
+        &mut self,
+        root: PathBuf,
+        result: Result<Vec<CmakeTarget>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let preferred = result.as_ref().ok().and_then(|targets| {
+            if targets.len() == 1 {
+                return Some(0);
+            }
+            let source = root.join(self.active_source_path()?);
+            let mut matching = targets
+                .iter()
+                .enumerate()
+                .filter(|(_, target)| target.sources.contains(&source));
+            let (index, _) = matching.next()?;
+            matching.next().is_none().then_some(index)
+        });
+        let targets = result.map(|items| items.into_iter().map(LaunchTarget::Cmake).collect());
+        self.targets_loaded((root, ProjectSystem::Cmake), targets, preferred, cx);
+    }
+
+    fn targets_loaded(
+        &mut self,
+        key: ProjectKey,
+        result: Result<Vec<LaunchTarget>, String>,
+        preferred: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.debugger.loading.remove(&key);
+        if self.debugger.inventory.as_ref() != Some(&key) {
             return;
         }
-        self.debugger.loading = false;
         let intent = self.debugger.next.take();
-        if root != self.effective_workspace_dir() {
+        if key.0 != self.effective_workspace_dir() {
             return;
         }
-        let loc = self.ui_locale;
         let targets = match result {
             Ok(targets) => targets,
             Err(error) => {
@@ -139,98 +270,172 @@ impl KarWorkbench {
                 return;
             }
         };
-        let active = self.active_source_path().map(|path| root.join(path));
-        let preferred = preferred_target(&targets, active.as_deref());
-        if let Some(previous) = self.debugger.selected.get(&root)
-            && let Some(current) = targets.iter().find(|target| same_target(previous, target))
-        {
-            self.debugger.selected.insert(root.clone(), current.clone());
+        let selected = self
+            .debugger
+            .selected
+            .get(&key)
+            .and_then(|prior| targets.iter().find(|current| prior.matches(current)))
+            .or_else(|| preferred.and_then(|index| targets.get(index)))
+            .cloned();
+        if let Some(target) = selected.clone() {
+            self.debugger.selected.insert(key.clone(), target);
         } else {
-            self.debugger.selected.remove(&root);
-            if let Some(index) = preferred {
-                self.debugger
-                    .selected
-                    .insert(root.clone(), targets[index].clone());
-            }
+            self.debugger.selected.remove(&key);
         }
         self.debugger.targets = targets;
-        if self.debugger.targets.is_empty() {
-            self.debugger.message = Some(
-                loc.pick(
-                    "工作区没有可运行的 Cargo 目标。",
-                    "The workspace has no executable Cargo targets.",
-                )
-                .into(),
-            );
-        } else if let Some(intent) = intent {
-            if let Some(target) = self.debugger.selected.get(&root).cloned() {
-                self.launch_cargo_target(target, intent, cx);
-            } else {
-                self.debugger.next = Some(intent);
+        let loc = self.ui_locale;
+        match intent {
+            Some(intent @ (Launch::Build | Launch::Test)) => {
+                self.start_cmake_task(None, intent, cx);
             }
+            _ if self.debugger.targets.is_empty() => {
+                self.debugger.message = Some(
+                    loc.pick(
+                        "此项目没有可运行的目标。",
+                        "This project has no executable targets.",
+                    )
+                    .into(),
+                );
+            }
+            Some(intent) => {
+                if let Some(target) = selected {
+                    self.launch_target(target, intent, cx);
+                } else {
+                    self.debugger.next = Some(intent);
+                }
+            }
+            None => {}
         }
         cx.notify();
     }
 
+    fn launch_target(&mut self, target: LaunchTarget, intent: Launch, cx: &mut Context<Self>) {
+        match target {
+            LaunchTarget::Cargo(target) => self.launch_cargo_target(target, intent, cx),
+            LaunchTarget::Cmake(target) => self.start_cmake_task(Some(target), intent, cx),
+        }
+    }
+
     fn launch_cargo_target(&mut self, target: CargoTarget, intent: Launch, cx: &mut Context<Self>) {
         let root = self.effective_workspace_dir();
-        if !self.can_start_cargo_task(&root, cx) || self.debugger.execution.is_some() {
+        if self.debugger.execution.is_some()
+            || !self.can_start_build_task(&root, ProjectSystem::Cargo, cx)
+        {
             return;
         }
-        let verb = match intent {
-            Launch::Run => "run",
-            Launch::Debug => "build",
+        let (verb, after) = match intent {
+            Launch::Run => ("run", None),
+            Launch::Debug => (
+                "build",
+                Some(AfterBuild::Debug {
+                    cargo: Some(target.clone()),
+                    program: None,
+                }),
+            ),
+            Launch::Build | Launch::Test => return,
         };
-        let mut arguments = vec![
-            verb.into(),
-            "--color".into(),
-            "never".into(),
-            "--message-format=json".into(),
-        ];
-        arguments.extend(target.arguments());
+        let arguments = [verb, "--color", "never", "--message-format=json"]
+            .into_iter()
+            .map(OsString::from)
+            .chain(target.arguments().into_iter().map(OsString::from))
+            .collect();
         let label = format!(
             "cargo {verb} --package {} {} {}",
             target.package,
             if target.example { "--example" } else { "--bin" },
-            target.name
+            target.name,
         );
-        let id = self.enqueue_terminal_command(label, Some(arguments), cx);
-        self.reveal_cargo_task = true;
-        self.cargo_task_diagnostics.insert(id, Vec::new());
+        let id =
+            self.enqueue_build_task(ProjectSystem::Cargo, label, "cargo".into(), arguments, cx);
         self.debugger.next = None;
-        match intent {
-            Launch::Run => self.debugger.visible = false,
-            Launch::Debug => {
-                self.debugger.output.clear();
-                self.debugger.message = None;
-                self.debugger.paused = None;
-                self.debugger.verified.clear();
-                self.debugger.execution = Some(Execution::Building {
-                    id,
-                    workspace: root,
-                    target,
-                    program: None,
-                    cancelled: false,
-                });
-                self.open_debugger(cx);
-            }
+        if let Some(after) = after {
+            self.begin_launch_build(id, root, after, cx);
+        } else {
+            self.show_build_terminal(cx);
         }
-        cx.notify();
+    }
+
+    fn start_cmake_task(
+        &mut self,
+        target: Option<CmakeTarget>,
+        intent: Launch,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.effective_workspace_dir();
+        if self.debugger.execution.is_some()
+            || !self.can_start_build_task(&root, ProjectSystem::Cmake, cx)
+        {
+            return;
+        }
+        let build = cmake_project::build_directory(&root);
+        let name = target.as_ref().map(|target| target.name.as_str());
+        let label = name.map_or_else(
+            || "CMake · Build".to_owned(),
+            |name| format!("CMake · Build {name}"),
+        );
+        let args = cmake_project::build_arguments(&build, name);
+        let after = match (intent, target) {
+            (Launch::Run, Some(target)) => Some(AfterBuild::Run(target.program)),
+            (Launch::Debug, Some(target)) => Some(AfterBuild::Debug {
+                cargo: None,
+                program: Some(target.program),
+            }),
+            (Launch::Test, None) => Some(AfterBuild::Test(build)),
+            (Launch::Build, None) => None,
+            _ => return,
+        };
+        let id = self.enqueue_build_task(ProjectSystem::Cmake, label, "cmake".into(), args, cx);
+        self.debugger.next = None;
+        match after {
+            Some(after @ AfterBuild::Debug { .. }) => self.begin_launch_build(id, root, after, cx),
+            Some(after) => {
+                self.begin_launch_build(id, root, after, cx);
+                self.show_build_terminal(cx);
+            }
+            None => self.show_build_terminal(cx),
+        }
+    }
+
+    fn begin_launch_build(
+        &mut self,
+        id: Uuid,
+        root: PathBuf,
+        after: AfterBuild,
+        cx: &mut Context<Self>,
+    ) {
+        self.debugger.output.clear();
+        self.debugger.message = None;
+        self.debugger.paused = None;
+        self.debugger.verified.clear();
+        self.debugger.execution = Some(Execution::Building {
+            id,
+            workspace: root,
+            after,
+            cancelled: false,
+        });
+        self.open_debugger(cx);
     }
 
     pub(super) fn debug_artifact(&mut self, id: Uuid, artifact: &Value) {
         let Some(Execution::Building {
             id: building,
-            target,
-            program,
+            after:
+                AfterBuild::Debug {
+                    cargo: Some(target),
+                    program,
+                },
             ..
         }) = self.debugger.execution.as_mut()
         else {
             return;
         };
+        let kind = if target.example { "example" } else { "bin" };
         if id == *building
             && artifact["package_id"] == target.package_id
             && artifact["target"]["name"] == target.name
+            && artifact["target"]["kind"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|item| item == kind))
             && let Some(path) = artifact["executable"].as_str()
         {
             *program = Some(path.into());
@@ -249,7 +454,7 @@ impl KarWorkbench {
         }
         let Some(Execution::Building {
             workspace,
-            program,
+            after,
             cancelled,
             ..
         }) = self.debugger.execution.take()
@@ -258,48 +463,86 @@ impl KarWorkbench {
         };
         let loc = self.ui_locale;
         if cancelled {
-            self.debugger.message = Some(
-                loc.pick("已取消调试构建。", "Debug build cancelled.")
-                    .into(),
-            );
+            self.debugger.message = Some(loc.pick("已取消构建。", "Build cancelled.").into());
         } else if exit_code != 0 {
-            self.debugger.message =
-                Some(loc.pick("调试构建失败。", "The debug build failed.").into());
+            self.debugger.message = Some(loc.pick("构建失败。", "The build failed.").into());
             if workspace == self.effective_workspace_dir() {
-                self.debugger.visible = false;
-                self.reveal_cargo_task = true;
+                self.show_build_terminal(cx);
             }
-        } else if let Some(program) = program {
-            let breakpoints = self
-                .debugger
-                .breakpoints
-                .iter()
-                .filter(|((root, _), _)| root == &workspace)
-                .map(|((_, path), lines)| (workspace.join(path), lines.iter().copied().collect()))
-                .collect();
-            self.debugger.execution = Some(Execution::Adapter {
-                id,
-                workspace: workspace.clone(),
-                control: None,
-                running: false,
-                stopping: false,
-            });
-            self.bridge.send(KarCommand::StartDebugger {
-                id,
-                workspace,
-                program,
-                breakpoints,
-            });
         } else {
-            self.debugger.message = Some(
-                loc.pick(
-                    "Cargo 未返回可调试的可执行文件。",
-                    "Cargo did not return a debuggable executable.",
-                )
-                .into(),
-            );
+            match after {
+                AfterBuild::Run(program) => {
+                    let label = format!(
+                        "Run {}",
+                        program
+                            .file_name()
+                            .unwrap_or(program.as_os_str())
+                            .to_string_lossy()
+                    );
+                    self.enqueue_terminal_command(
+                        workspace,
+                        label,
+                        Some((program, Vec::new())),
+                        cx,
+                    );
+                    self.reveal_build_task = true;
+                }
+                AfterBuild::Test(build) => {
+                    let args = vec![
+                        "--test-dir".into(),
+                        build.into_os_string(),
+                        "--output-on-failure".into(),
+                        "--no-tests=error".into(),
+                    ];
+                    self.enqueue_terminal_command(
+                        workspace,
+                        "CTest".into(),
+                        Some(("ctest".into(), args)),
+                        cx,
+                    );
+                    self.reveal_build_task = true;
+                }
+                AfterBuild::Debug {
+                    program: Some(program),
+                    ..
+                } => {
+                    self.start_debug_adapter(id, workspace, program);
+                }
+                AfterBuild::Debug { program: None, .. } => {
+                    self.debugger.message = Some(
+                        loc.pick(
+                            "构建未返回可调试的可执行文件。",
+                            "The build did not return a debuggable executable.",
+                        )
+                        .into(),
+                    );
+                }
+            }
         }
         cx.notify();
+    }
+
+    fn start_debug_adapter(&mut self, id: Uuid, workspace: PathBuf, program: PathBuf) {
+        let breakpoints = self
+            .debugger
+            .breakpoints
+            .iter()
+            .filter(|((root, _), _)| root == &workspace)
+            .map(|((_, path), lines)| (workspace.join(path), lines.iter().copied().collect()))
+            .collect();
+        self.debugger.execution = Some(Execution::Adapter {
+            id,
+            workspace: workspace.clone(),
+            control: None,
+            running: false,
+            stopping: false,
+        });
+        self.bridge.send(KarCommand::StartDebugger {
+            id,
+            workspace,
+            program,
+            breakpoints,
+        });
     }
 
     pub(super) fn debugger_connected(&mut self, id: Uuid, handle: DebugControl) {
@@ -560,12 +803,22 @@ impl KarWorkbench {
         let loc = self.ui_locale;
         let workspace = self.effective_workspace_dir();
         let idle = self.debugger.execution.is_none();
-        let selected = self.debugger.selected.get(&workspace).cloned();
-        let visible_targets = self.debugger.inventory.as_ref() == Some(&workspace);
+        let project = self
+            .debugger
+            .inventory
+            .as_ref()
+            .filter(|(root, _)| root == &workspace);
+        let system = project
+            .map(|(_, system)| *system)
+            .or_else(|| self.workspace_project_system());
+        let loading = project.is_some_and(|key| self.debugger.loading.contains(key));
+        let selected = project
+            .filter(|_| !loading)
+            .and_then(|key| self.debugger.selected.get(key).cloned());
         let status = match &self.debugger.execution {
             Some(Execution::Building {
                 cancelled: false, ..
-            }) => loc.pick("正在构建调试目标…", "Building debug target…"),
+            }) => loc.pick("正在构建目标…", "Building target…"),
             Some(Execution::Building { .. } | Execution::Adapter { stopping: true, .. }) => {
                 loc.pick("正在停止…", "Stopping…")
             }
@@ -574,9 +827,10 @@ impl KarWorkbench {
                 loc.pick("已暂停", "Paused")
             }
             Some(Execution::Adapter { .. }) => loc.pick("正在启动 LLDB…", "Starting LLDB…"),
-            None if visible_targets && self.debugger.loading => {
-                loc.pick("正在读取 Cargo 目标…", "Loading Cargo targets…")
+            None if loading && system == Some(ProjectSystem::Cmake) => {
+                loc.pick("正在配置 CMake 项目…", "Configuring the CMake project…")
             }
+            None if loading => loc.pick("正在读取 Cargo 目标…", "Loading Cargo targets…"),
             None => loc.pick("运行与调试", "Run and debug"),
         };
         let actionable = self.debugger.paused.is_some();
@@ -589,12 +843,12 @@ impl KarWorkbench {
             })
         );
         let launch_button =
-            |id, label, icon, intent, target: Option<CargoTarget>, cx: &mut Context<Self>| {
+            |id, label, icon, intent, target: Option<LaunchTarget>, cx: &mut Context<Self>| {
                 icon_button_sm(id, icon, label, s)
                     .disabled(!idle || target.is_none())
                     .on_press(cx, move |this, _, cx| {
                         if let Some(target) = target.clone() {
-                            this.launch_cargo_target(target, intent, cx);
+                            this.launch_target(target, intent, cx);
                         }
                     })
             };
@@ -634,12 +888,17 @@ impl KarWorkbench {
                 ))
                 .child(
                     icon_button_sm(
-                        "reload-cargo-targets",
+                        "reload-project-targets",
                         ProIcon::Refresh,
-                        loc.pick("刷新 Cargo 目标", "Refresh Cargo targets"),
+                        loc.pick("刷新项目目标", "Refresh project targets"),
                         s,
                     )
-                    .on_press(cx, |this, _, cx| this.open_cargo_targets(cx)),
+                    .disabled(loading || system.is_none())
+                    .on_press(cx, move |this, _, cx| {
+                        if let Some(system) = system {
+                            this.discover_targets(system, None, cx);
+                        }
+                    }),
                 )
             })
             .when(!idle, |row| {
@@ -734,15 +993,15 @@ impl KarWorkbench {
             .when_some(self.debugger.message.clone(), |content, message| {
                 content.child(div().text_color(s.text).child(message))
             });
-        if idle && visible_targets {
+        if idle && project.is_some() && !loading {
             for (index, target) in self.debugger.targets.iter().enumerate() {
                 let target = target.clone();
                 let selected = selected
                     .as_ref()
-                    .is_some_and(|current| same_target(current, &target));
+                    .is_some_and(|current| current.matches(&target));
                 let root = workspace.clone();
                 content = content.child(
-                    Tactile::ghost(("cargo-launch-target", index), s)
+                    Tactile::ghost(("project-launch-target", index), s)
                         .w_full()
                         .justify_start()
                         .px(px(8.))
@@ -752,9 +1011,11 @@ impl KarWorkbench {
                         .child(div().min_w_0().truncate().child(target.label()))
                         .on_press(cx, move |this, _, cx| {
                             if root == this.effective_workspace_dir() {
-                                this.debugger.selected.insert(root.clone(), target.clone());
+                                this.debugger
+                                    .selected
+                                    .insert((root.clone(), target.system()), target.clone());
                                 if let Some(intent) = this.debugger.next.take() {
-                                    this.launch_cargo_target(target.clone(), intent, cx);
+                                    this.launch_target(target.clone(), intent, cx);
                                 }
                                 cx.notify();
                             }
@@ -897,12 +1158,6 @@ impl KarWorkbench {
         }
         nodes
     }
-}
-
-fn same_target(before: &CargoTarget, after: &CargoTarget) -> bool {
-    before.package_id == after.package_id
-        && before.name == after.name
-        && before.example == after.example
 }
 
 fn debugger_location(workspace: &Path, frame: &DebugFrame) -> Option<SourceLocation> {

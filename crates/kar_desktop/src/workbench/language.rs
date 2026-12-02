@@ -1,4 +1,4 @@
-//! Rust language features in source tabs.
+//! Language server features in source tabs.
 
 use std::{path::Path, rc::Rc, sync::Arc, time::Duration};
 
@@ -18,22 +18,22 @@ use url::Url;
 
 use super::{KarWorkbench, SourceLocation, source::SourceKey};
 use crate::{
+    ide_language::{Language, LanguageClient, LanguageEvent},
     kar_bridge::KarCommand,
-    rust_language::{RustLanguageClient, RustLanguageEvent},
 };
 
-pub(super) enum RustLanguageState {
+pub(super) enum LanguageState {
     Starting,
-    Ready(RustLanguageClient),
+    Ready(LanguageClient),
     Stopping,
 }
 
-struct RustDocumentFeatures {
-    client: RustLanguageClient,
+struct DocumentFeatures {
+    client: LanguageClient,
     uri: Url,
 }
 
-impl RustDocumentFeatures {
+impl DocumentFeatures {
     fn position_params(&self, text: &Rope, offset: usize) -> Value {
         json!({
             "textDocument": {"uri": self.uri.as_str()},
@@ -58,7 +58,7 @@ impl RustDocumentFeatures {
     }
 }
 
-impl CompletionProvider for RustDocumentFeatures {
+impl CompletionProvider for DocumentFeatures {
     fn completions(
         &self,
         text: &Rope,
@@ -92,7 +92,7 @@ impl CompletionProvider for RustDocumentFeatures {
     }
 }
 
-impl HoverProvider for RustDocumentFeatures {
+impl HoverProvider for DocumentFeatures {
     fn hover(
         &self,
         text: &Rope,
@@ -119,7 +119,7 @@ fn location_link(location: Location) -> LocationLink {
     }
 }
 
-impl DefinitionProvider for RustDocumentFeatures {
+impl DefinitionProvider for DocumentFeatures {
     fn definitions(
         &self,
         text: &Rope,
@@ -150,88 +150,96 @@ impl DefinitionProvider for RustDocumentFeatures {
     }
 }
 
-fn rust_document_uri(key: &SourceKey) -> Option<Url> {
-    (key.1.extension().and_then(|ext| ext.to_str()) == Some("rs"))
-        .then(|| Url::from_file_path(key.0.join(&key.1)).ok())
-        .flatten()
-}
-
 impl KarWorkbench {
-    fn rust_client(&self, workspace: &Path) -> Option<RustLanguageClient> {
-        match self.rust_language_servers.get(workspace) {
-            Some(RustLanguageState::Ready(client)) => Some(client.clone()),
+    fn language_document(&self, key: &SourceKey) -> Option<(LanguageClient, Url)> {
+        let language = Language::for_path(&key.1)?;
+        let uri = Url::from_file_path(key.0.join(&key.1)).ok()?;
+        match self.language_servers.get(&(key.0.clone(), language)) {
+            Some(LanguageState::Ready(client)) => Some((client.clone(), uri)),
             _ => None,
         }
     }
 
-    pub(crate) fn rust_language_button(&self, path: &Path) -> Option<(&'static str, bool)> {
-        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-            return None;
-        }
+    pub(crate) fn language_button(&self, path: &Path) -> Option<(&'static str, bool, Language)> {
+        let language = Language::for_path(path)?;
         let loc = self.ui_locale;
-        Some(
-            match self.rust_language_servers.get(&self.panel_workspace) {
-                None => (
-                    loc.pick(
+        let state = self
+            .language_servers
+            .get(&(self.panel_workspace.clone(), language));
+        let (label, busy) = match state {
+            Some(LanguageState::Starting) => (
+                loc.pick("正在启动语言服务…", "Starting language server…"),
+                true,
+            ),
+            Some(LanguageState::Stopping) => (
+                loc.pick("正在停止语言服务…", "Stopping language server…"),
+                true,
+            ),
+            Some(LanguageState::Ready(_)) => (
+                match language {
+                    Language::Rust => loc.pick("停止 Rust 语言服务", "Stop Rust language server"),
+                    Language::Cpp => loc.pick("停止 C/C++ 语言服务", "Stop C/C++ language server"),
+                },
+                false,
+            ),
+            None => (
+                match language {
+                    Language::Rust => loc.pick(
                         "为此工作区启用 Rust 语言服务",
                         "Enable Rust language features for this workspace",
                     ),
-                    false,
-                ),
-                Some(RustLanguageState::Starting) => (
-                    loc.pick("正在启动 Rust 语言服务…", "Starting Rust language server…"),
-                    true,
-                ),
-                Some(RustLanguageState::Ready(_)) => (
-                    loc.pick("停止 Rust 语言服务", "Stop Rust language server"),
-                    false,
-                ),
-                Some(RustLanguageState::Stopping) => (
-                    loc.pick("正在停止 Rust 语言服务…", "Stopping Rust language server…"),
-                    true,
-                ),
-            },
-        )
+                    Language::Cpp => loc.pick(
+                        "为此工作区启用 C/C++ 语言服务",
+                        "Enable C/C++ language features for this workspace",
+                    ),
+                },
+                false,
+            ),
+        };
+        Some((label, busy, language))
     }
 
-    pub(crate) fn toggle_rust_language(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_language(&mut self, language: Language, cx: &mut Context<Self>) {
         let workspace = self.panel_workspace.clone();
+        let key = (workspace.clone(), language);
         let loc = self.ui_locale;
-        match self.rust_language_servers.get(&workspace) {
-            None if workspace.join("Cargo.toml").is_file() => {
-                self.rust_language_servers
-                    .insert(workspace.clone(), RustLanguageState::Starting);
-                self.bridge
-                    .send(KarCommand::StartRustLanguageServer { workspace });
+        match self.language_servers.get(&key) {
+            None if language == Language::Rust && !workspace.join("Cargo.toml").is_file() => {
+                self.notify_warning(
+                    loc.pick(
+                        "当前工作区没有 Cargo.toml。",
+                        "This workspace has no Cargo.toml.",
+                    ),
+                    cx,
+                );
+            }
+            None => {
+                self.language_servers.insert(key, LanguageState::Starting);
+                self.bridge.send(KarCommand::StartLanguageServer {
+                    workspace,
+                    language,
+                });
                 cx.notify();
             }
-            None => self.notify_warning(
-                loc.pick(
-                    "当前工作区没有 Cargo.toml。",
-                    "This workspace has no Cargo.toml.",
-                ),
-                cx,
-            ),
-            Some(RustLanguageState::Ready(client)) => {
+            Some(LanguageState::Ready(client)) => {
                 client.stop();
-                self.rust_language_servers
-                    .insert(workspace, RustLanguageState::Stopping);
+                self.language_servers.insert(key, LanguageState::Stopping);
                 cx.notify();
             }
             _ => {}
         }
     }
 
-    pub(super) fn connect_rust_document(
+    pub(super) fn connect_language_document(
         &mut self,
         key: &SourceKey,
         editor: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let (Some(client), Some(uri)) = (self.rust_client(&key.0), rust_document_uri(key)) else {
+        let Some((client, uri)) = self.language_document(key) else {
             return;
         };
-        let features = Rc::new(RustDocumentFeatures { client, uri });
+        let features = Rc::new(DocumentFeatures { client, uri });
         let weak = cx.weak_entity();
         let root = key.0.clone();
         editor.update(cx, |state, _| {
@@ -282,8 +290,8 @@ impl KarWorkbench {
             .sync(features.uri.clone(), editor.read(cx).value().to_string());
     }
 
-    pub(super) fn sync_rust_document(&mut self, key: &SourceKey, cx: &mut Context<Self>) {
-        let (Some(client), Some(uri)) = (self.rust_client(&key.0), rust_document_uri(key)) else {
+    pub(super) fn sync_language_document(&mut self, key: &SourceKey, cx: &mut Context<Self>) {
+        let Some((client, uri)) = self.language_document(key) else {
             return;
         };
         let Some(document) = self.source_documents.get_mut(key) else {
@@ -298,35 +306,41 @@ impl KarWorkbench {
         }));
     }
 
-    pub(super) fn rust_source_did_save(&self, key: &SourceKey) {
-        if let (Some(client), Some(uri)) = (self.rust_client(&key.0), rust_document_uri(key)) {
+    pub(super) fn language_source_did_save(&self, key: &SourceKey) {
+        if let Some((client, uri)) = self.language_document(key) {
             client.saved(uri);
         }
     }
 
-    pub(super) fn rust_source_did_close(&self, key: &SourceKey) {
-        if let (Some(client), Some(uri)) = (self.rust_client(&key.0), rust_document_uri(key)) {
+    pub(super) fn language_source_did_close(&self, key: &SourceKey) {
+        if let Some((client, uri)) = self.language_document(key) {
             client.close(uri);
         }
     }
 
-    pub(super) fn on_rust_language(&mut self, event: RustLanguageEvent, cx: &mut Context<Self>) {
+    pub(super) fn on_language(&mut self, event: LanguageEvent, cx: &mut Context<Self>) {
         match event {
-            RustLanguageEvent::Ready { workspace, client } => {
-                self.rust_language_servers
-                    .insert(workspace.clone(), RustLanguageState::Ready(client));
+            LanguageEvent::Ready {
+                workspace,
+                language,
+                client,
+            } => {
+                self.language_servers
+                    .insert((workspace.clone(), language), LanguageState::Ready(client));
                 let open: Vec<_> = self
                     .source_documents
                     .iter()
-                    .filter(|((root, _), _)| root == &workspace)
+                    .filter(|((root, path), _)| {
+                        root == &workspace && Language::for_path(path) == Some(language)
+                    })
                     .map(|(key, doc)| (key.clone(), doc.editor.clone()))
                     .collect();
                 for (key, editor) in open {
-                    self.connect_rust_document(&key, &editor, cx);
+                    self.connect_language_document(&key, &editor, cx);
                 }
                 cx.notify();
             }
-            RustLanguageEvent::Diagnostics {
+            LanguageEvent::Diagnostics {
                 workspace,
                 path,
                 text,
@@ -356,10 +370,14 @@ impl KarWorkbench {
                     });
                 }
             }
-            RustLanguageEvent::Stopped { workspace, error } => {
-                self.rust_language_servers.remove(&workspace);
+            LanguageEvent::Stopped {
+                workspace,
+                language,
+                error,
+            } => {
+                self.language_servers.remove(&(workspace.clone(), language));
                 for (key, document) in &mut self.source_documents {
-                    if key.0 == workspace && rust_document_uri(key).is_some() {
+                    if key.0 == workspace && Language::for_path(&key.1) == Some(language) {
                         document.language_sync.take();
                         document.editor.update(cx, |editor, cx| {
                             let lsp = editor.lsp_mut();

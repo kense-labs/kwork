@@ -1435,13 +1435,12 @@ impl KarWorkbench {
         }
         self.terminal_cmd_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
-        Some(self.enqueue_terminal_command(cmd, None, cx))
+        Some(self.enqueue_terminal_command(self.effective_workspace_dir(), cmd, None, cx))
     }
 
     pub(crate) fn enqueue_terminal_command(
-        &mut self, cmd: String, cargo_args: Option<Vec<String>>, cx: &mut Context<Self>,
+        &mut self, cwd: std::path::PathBuf, cmd: String, invocation: Option<(std::path::PathBuf, Vec<std::ffi::OsString>)>, cx: &mut Context<Self>,
     ) -> Uuid {
-        let cwd = self.effective_workspace_dir();
         let id = Uuid::new_v4();
         let started_at = chrono::Local::now().format("%H:%M:%S").to_string();
         self.terminal_runs.push(TerminalRunRecord {
@@ -1457,10 +1456,10 @@ impl KarWorkbench {
             && let Some(oldest) = self.terminal_runs.iter().position(|run| !run.running)
         {
             let discarded = self.terminal_runs.remove(oldest);
-            self.cargo_task_diagnostics.remove(&discarded.id);
+            self.build_task_diagnostics.remove(&discarded.id);
         }
-        self.bridge.send(match cargo_args {
-            Some(args) => KarCommand::RunCargoCommand { id, cwd, command: cmd, args },
+        self.bridge.send(match invocation {
+            Some((program, args)) => KarCommand::RunBuildCommand { id, cwd, command: cmd, program, args },
             None => KarCommand::RunWorkspaceCommand { id, cwd, command: cmd },
         });
         cx.notify();
@@ -1519,8 +1518,8 @@ impl KarWorkbench {
 
         // Default to interactive PTY shell unless user explicitly switches to `命令流` (Tasks).
         let explicit_mode_state = window.use_keyed_state((view_id, 10usize), cx, |_, _| None::<bool>);
-        let reveal_cargo_task = drawer && std::mem::take(&mut self.reveal_cargo_task);
-        if reveal_cargo_task {
+        let reveal_build_task = drawer && std::mem::take(&mut self.reveal_build_task);
+        if reveal_build_task {
             explicit_mode_state.update(cx, |mode, _| *mode = Some(false));
         }
         let in_pty = explicit_mode_state.read(cx).unwrap_or(true);
@@ -1557,7 +1556,7 @@ impl KarWorkbench {
             ScrollHandle::new()
         });
         let scroll = scroll_state.read(cx).clone();
-        if !in_pty && (reveal_cargo_task || scroll.max_offset().y + scroll.offset().y <= px(2.)) {
+        if !in_pty && (reveal_build_task || scroll.max_offset().y + scroll.offset().y <= px(2.)) {
             scroll.scroll_to_bottom();
         }
 
@@ -1831,7 +1830,7 @@ impl KarWorkbench {
                             } else {
                                 this.terminal_runs
                                     .retain(|run| run.cwd != clear_cwd || run.running);
-                                this.cargo_task_diagnostics
+                                this.build_task_diagnostics
                                     .retain(|id, _| this.terminal_runs.iter().any(|run| &run.id == id));
                             }
                             cx.notify();
@@ -2085,8 +2084,8 @@ impl KarWorkbench {
                             .child(run.output.trim_end_matches('\n').to_owned()),
                     );
                 }
-                if let Some(diagnostics) = self.cargo_task_diagnostics.get(&run_id) {
-                    for (index, diagnostic) in diagnostics.iter().enumerate() {
+                if let Some(diagnostics) = self.build_task_diagnostics.get(&run_id) {
+                    for (index, diagnostic) in diagnostics.items.iter().enumerate() {
                         let place = diagnostic.location.clone();
                         let level = if diagnostic.is_warning {
                             loc.pick("警告", "Warning")
@@ -2098,7 +2097,7 @@ impl KarWorkbench {
                             place.path.display(), place.line + 1, place.column + 1, diagnostic.message,
                         );
                         lines = lines.child(
-                            Tactile::ghost((SharedString::from(format!("cargo-diagnostic-{run_id}")), index), s)
+                            Tactile::ghost((SharedString::from(format!("build-diagnostic-{run_id}")), index), s)
                                 .w_full().justify_start().px(px(6.))
                                 .text_color(if diagnostic.is_warning { s.muted } else { s.pro.red_ink })
                                 .aria(description.clone())

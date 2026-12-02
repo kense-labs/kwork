@@ -5,14 +5,14 @@
 //! actions they trigger, and talks to Kar strictly through [`KarBridgeHandle`].
 
 mod aster_plan;
-mod cargo_tasks;
+mod build_tasks;
 mod debug;
 mod commands;
 mod chat_goal;
 mod hardware;
 mod language;
 pub(crate) use hardware::speech_suffix;
-pub(crate) use cargo_tasks::{BuildDiagnostic, SourceLocation};
+pub(crate) use build_tasks::SourceLocation;
 mod slash_actions;
 mod planning;
 mod resize;
@@ -875,7 +875,7 @@ pub struct KarWorkbench {
     source_documents: BTreeMap<source::SourceKey, source::SourceDocument>,
     other_code_workspaces: BTreeMap<PathBuf, source::WorkspaceCodeTabs>,
     pending_source_navigation: Option<SourceLocation>,
-    rust_language_servers: BTreeMap<PathBuf, language::RustLanguageState>,
+    language_servers: BTreeMap<(PathBuf, crate::ide_language::Language), language::LanguageState>,
     pub(crate) code_block_cache: BTreeMap<String, Entity<CodeBlock>>,
     pub(crate) patch_review_cache: RefCell<BTreeMap<String, Entity<PatchReview>>>,
     pub(crate) tool_json_viewers: RefCell<BTreeMap<String, Entity<JsonViewer>>>,
@@ -883,8 +883,8 @@ pub struct KarWorkbench {
     pub(crate) workspace_tree_view: Option<Entity<TreeView>>,
     pub tree_show_hidden: bool,
     pub terminal_runs: Vec<TerminalRunRecord>,
-    pub(crate) cargo_task_diagnostics: BTreeMap<Uuid, Vec<BuildDiagnostic>>,
-    pub(crate) reveal_cargo_task: bool,
+    pub(crate) build_task_diagnostics: BTreeMap<Uuid, build_tasks::BuildTaskDiagnostics>,
+    pub(crate) reveal_build_task: bool,
     debugger: debug::DebugWorkbench,
     pub(crate) terminal_cmd_input: Entity<Input>,
     pub skills_sheet_open: bool,
@@ -2064,7 +2064,7 @@ impl KarWorkbench {
             source_documents: BTreeMap::new(),
             other_code_workspaces: BTreeMap::new(),
             pending_source_navigation: None,
-            rust_language_servers: BTreeMap::new(),
+            language_servers: BTreeMap::new(),
             code_block_cache: BTreeMap::new(),
             patch_review_cache: RefCell::default(),
             tool_json_viewers: RefCell::default(),
@@ -2072,8 +2072,8 @@ impl KarWorkbench {
             workspace_tree_view: None,
             tree_show_hidden: loaded_prefs.tree_show_hidden,
             terminal_runs: Vec::new(),
-            cargo_task_diagnostics: BTreeMap::new(),
-            reveal_cargo_task: false,
+            build_task_diagnostics: BTreeMap::new(),
+            reveal_build_task: false,
             debugger: debug::DebugWorkbench::default(),
             terminal_cmd_input,
             skills_sheet_open: config.open_skills_sheet,
@@ -3791,13 +3791,19 @@ impl KarWorkbench {
             "browser_dock" => self.open_browser_dock_tab(cx),
             "files_dock" => self.open_files_dock_tab(cx),
             "terminal_dock" => self.open_terminal_dock_tab(cx),
-            "cargo_check" => self.start_cargo_task(cargo_tasks::CargoTask::Check, window, cx),
-            "cargo_build" => self.start_cargo_task(cargo_tasks::CargoTask::Build, window, cx),
-            "cargo_test" => self.start_cargo_task(cargo_tasks::CargoTask::Test, window, cx),
+            "cargo_check" => self.start_cargo_task(build_tasks::CargoTask::Check, cx),
+            "cargo_build" => self.start_cargo_task(build_tasks::CargoTask::Build, cx),
+            "cargo_test" => self.start_cargo_task(build_tasks::CargoTask::Test, cx),
             "cargo_run" => self.run_cargo_target(cx),
             "cargo_targets" => self.open_cargo_targets(cx),
+            "cmake_targets" => self.open_cmake_targets(cx),
+            "cmake_build" => self.build_cmake(false, cx),
+            "build_project" => self.build_selected_workspace(cx),
+            "cmake_test" => self.build_cmake(true, cx),
+            "cmake_run" => self.run_cmake_target(cx),
             "debug_start" => self.debug_or_continue(cx),
-            "rust_language" => self.toggle_rust_language(cx),
+            "rust_language" => self.toggle_language(crate::ide_language::Language::Rust, cx),
+            "cpp_language" => self.toggle_language(crate::ide_language::Language::Cpp, cx),
             "usage_analytics" => self.open_settings(SettingsTab::Usage, cx),
             "handoff_chat" => self.toggle_handoff_sheet(cx),
             "side_question" => self.toggle_side_question_sheet(cx),
@@ -4780,7 +4786,7 @@ impl KarWorkbench {
                 self.notify_toast(format!("已创建隔离 Worktree `{branch}`"), cx);
             }
             KarBridgeEvent::TerminalOutputChunk { id, chunk } => {
-                let chunk = self.cargo_task_output(id, chunk);
+                let chunk = self.build_task_output(id, chunk);
                 if let Some(run) = self.terminal_runs.iter_mut().find(|r| r.id == id) {
                     const MAX_TERM_CHARS: usize = 48_000;
                     run.output.push_str(&chunk);
@@ -4827,7 +4833,10 @@ impl KarWorkbench {
             KarBridgeEvent::WorkspaceSourceSaved { workspace, rel_path, text, result } => {
                 self.source_saved(workspace, rel_path, text, result, cx);
             }
-            KarBridgeEvent::RustLanguage(event) => self.on_rust_language(event, cx),
+            KarBridgeEvent::Language(event) => self.on_language(event, cx),
+            KarBridgeEvent::CmakeConfigured { workspace, result } => {
+                self.cmake_configured(workspace, result, cx);
+            }
             KarBridgeEvent::CargoTargetsLoaded { workspace, result } => {
                 self.cargo_targets_loaded(workspace, result, cx);
             }
@@ -7660,7 +7669,7 @@ impl KarWorkbench {
         if key == "f6" && !cmd && !shift && !ev.keystroke.modifiers.alt
             && !ev.is_held && !self.command_palette_open
         {
-            self.start_cargo_task(cargo_tasks::CargoTask::Build, window, cx);
+            self.build_selected_workspace(cx);
             cx.stop_propagation();
             return;
         }
@@ -10514,7 +10523,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "构建 Cargo 工作区",
         label_en: "Build Cargo workspace",
         section: "工作区",
-        shortcut: "F6",
+        shortcut: "",
         icon: ProIcon::Bolt,
         keywords: "rust cargo build compile 构建 编译",
     },
@@ -10546,6 +10555,51 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         keywords: "rust cargo target bin example 目标 项目 包",
     },
     PaletteItem {
+        id: "cmake_targets",
+        label: "配置 CMake 并选择目标",
+        label_en: "Configure CMake and select a target",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::List,
+        keywords: "cmake configure cpp c++ targets 配置 目标",
+    },
+    PaletteItem {
+        id: "cmake_build",
+        label: "构建 CMake 项目",
+        label_en: "Build CMake project",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Bolt,
+        keywords: "cmake build cpp c++ compile 构建 编译",
+    },
+    PaletteItem {
+        id: "cmake_test",
+        label: "运行 CTest 测试",
+        label_en: "Run CTest tests",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Check,
+        keywords: "cmake ctest cpp c++ tests 测试",
+    },
+    PaletteItem {
+        id: "cmake_run",
+        label: "运行 CMake 目标",
+        label_en: "Run CMake target",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Play,
+        keywords: "cmake run cpp c++ launch 运行 启动",
+    },
+    PaletteItem {
+        id: "build_project",
+        label: "构建当前项目",
+        label_en: "Build current project",
+        section: "工作区",
+        shortcut: "F6",
+        icon: ProIcon::Bolt,
+        keywords: "build cargo cmake 构建 编译",
+    },
+    PaletteItem {
         id: "debug_start",
         label: "开始或继续调试",
         label_en: "Start or continue debugging",
@@ -10562,6 +10616,15 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: "",
         icon: ProIcon::Code,
         keywords: "rust-analyzer lsp completion diagnostics 补全 诊断 代码跳转",
+    },
+    PaletteItem {
+        id: "cpp_language",
+        label: "切换 C/C++ 语言服务",
+        label_en: "Toggle C/C++ language server",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Code,
+        keywords: "clangd cpp c++ lsp completion diagnostics 补全 诊断 代码跳转",
     },
     PaletteItem {
         id: "office_gallery",

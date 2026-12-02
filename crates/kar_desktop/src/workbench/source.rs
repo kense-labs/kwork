@@ -10,7 +10,7 @@ use gpui_kit::component::input::{
     EditorState, GutterDecorationCollection, InputEvent, Position, RopeExt,
 };
 
-use super::{KarWorkbench, RightPaneSurface, WorkspaceLayoutMode, cargo_tasks::SourceLocation};
+use super::{KarWorkbench, RightPaneSurface, WorkspaceLayoutMode, build_tasks::SourceLocation};
 use crate::{kar_bridge::KarCommand, studio_hub::WorkspaceFilePreview};
 
 pub(crate) fn init_source_keys(cx: &mut App) {
@@ -218,12 +218,12 @@ impl KarWorkbench {
                 }
             }
             this.track_edited_breakpoints(&change_key, cx);
-            this.sync_rust_document(&change_key, cx);
+            this.sync_language_document(&change_key, cx);
         });
         let breakpoint_markers = editor.update(cx, |editor, cx| {
             editor.create_gutter_decorations_collection(Vec::new(), cx)
         });
-        self.connect_rust_document(&key, &editor, cx);
+        self.connect_language_document(&key, &editor, cx);
         self.source_documents.insert(
             key.clone(),
             SourceDocument {
@@ -339,7 +339,7 @@ impl KarWorkbench {
                 }
                 self.bridge
                     .send(KarCommand::RefreshGitWorkspace { workspace });
-                self.rust_source_did_save(&key);
+                self.language_source_did_save(&key);
             }
             Err(error) => {
                 doc.error = Some(error);
@@ -414,7 +414,7 @@ impl KarWorkbench {
 
     fn discard_source(&mut self, path: &Path, close: bool, cx: &mut Context<Self>) {
         let key = self.source_key(path);
-        self.rust_source_did_close(&key);
+        self.language_source_did_close(&key);
         self.source_documents.remove(&key);
         if close {
             self.close_code_tab_now(path, cx);

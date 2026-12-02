@@ -1,4 +1,4 @@
-//! One rust-analyzer process per enabled workspace, outside the UI thread.
+//! One language server process per enabled language and workspace.
 
 use std::{
     collections::HashMap,
@@ -24,16 +24,74 @@ use crate::{
     kar_bridge::{KarBridgeEvent, augmented_path_os},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Language {
+    Rust,
+    Cpp,
+}
+
+impl Language {
+    pub(crate) fn for_path(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()? {
+            "rs" => Some(Self::Rust),
+            "c" | "h" | "cc" | "cpp" | "cxx" | "C" | "hh" | "hpp" | "hxx" | "H" | "inl" | "ixx"
+            | "cppm" => Some(Self::Cpp),
+            _ => None,
+        }
+    }
+
+    fn language_id(self, uri: &Url) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Cpp if uri.path().ends_with(".c") => "c",
+            Self::Cpp => "cpp",
+        }
+    }
+
+    fn executable(self) -> &'static str {
+        match self {
+            Self::Rust => "rust-analyzer",
+            Self::Cpp => "clangd",
+        }
+    }
+
+    fn install_hint(self) -> &'static str {
+        match self {
+            Self::Rust => "Install it with rustup component add rust-analyzer rust-src",
+            Self::Cpp => "Install clangd through LLVM or the macOS Command Line Tools",
+        }
+    }
+
+    fn command(self, workspace: &Path) -> Command {
+        let mut command = Command::new(self.executable());
+        if self == Self::Cpp {
+            command.args(["--background-index", "--clang-tidy"]);
+            let build = crate::cmake_project::build_directory(workspace);
+            if workspace.join("CMakeLists.txt").is_file()
+                && !workspace.join("compile_commands.json").is_file()
+                && !workspace.join("build/compile_commands.json").is_file()
+                && std::fs::create_dir_all(&build).is_ok()
+            {
+                let mut flag = std::ffi::OsString::from("--compile-commands-dir=");
+                flag.push(build);
+                command.arg(flag);
+            }
+        }
+        command
+    }
+}
+
 #[derive(Clone, Debug)]
-pub struct RustLanguageClient {
+pub struct LanguageClient {
     sender: async_channel::Sender<CommandToServer>,
 }
 
 #[derive(Clone, Debug)]
-pub enum RustLanguageEvent {
+pub enum LanguageEvent {
     Ready {
         workspace: PathBuf,
-        client: RustLanguageClient,
+        language: Language,
+        client: LanguageClient,
     },
     Diagnostics {
         workspace: PathBuf,
@@ -43,6 +101,7 @@ pub enum RustLanguageEvent {
     },
     Stopped {
         workspace: PathBuf,
+        language: Language,
         error: Option<String>,
     },
 }
@@ -73,7 +132,7 @@ struct Document {
     version: i32,
 }
 
-impl RustLanguageClient {
+impl LanguageClient {
     pub(crate) fn stop(&self) {
         self.sender.close();
     }
@@ -110,49 +169,63 @@ impl RustLanguageClient {
                 reply,
             })
             .await
-            .map_err(|_| anyhow!("Rust language server has stopped"))?;
-        response
-            .await
-            .context("Rust language server did not answer")?
+            .map_err(|_| anyhow!("Language server has stopped"))?;
+        response.await.context("Language server did not answer")?
     }
 }
 
-pub(crate) fn start(workspace: PathBuf, events: async_channel::Sender<KarBridgeEvent>) {
+pub(crate) fn start(
+    workspace: PathBuf,
+    language: Language,
+    events: async_channel::Sender<KarBridgeEvent>,
+) {
     tokio::spawn(async move {
-        let error = run(&workspace, &events)
+        let error = run(&workspace, language, &events)
             .await
             .err()
             .map(|error| format!("{error:#}"));
         let _ = events
-            .send(KarBridgeEvent::RustLanguage(RustLanguageEvent::Stopped {
+            .send(KarBridgeEvent::Language(LanguageEvent::Stopped {
                 workspace,
+                language,
                 error,
             }))
             .await;
     });
 }
 
-async fn run(workspace: &Path, events: &async_channel::Sender<KarBridgeEvent>) -> Result<()> {
+async fn run(
+    workspace: &Path,
+    language: Language,
+    events: &async_channel::Sender<KarBridgeEvent>,
+) -> Result<()> {
     let uri = Url::from_directory_path(workspace)
-        .map_err(|()| anyhow!("Invalid Cargo workspace path"))?;
+        .map_err(|()| anyhow!("Invalid language server workspace path"))?;
     let name = workspace
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("workspace");
     let folder = json!({"uri": uri.as_str(), "name": name});
-    let mut child = Command::new("rust-analyzer")
+    let executable = language.executable();
+    let mut child = language
+        .command(workspace)
         .current_dir(workspace)
         .env("PATH", augmented_path_os())
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .context("Failed to start rust-analyzer. Install it with rustup component add rust-analyzer rust-src")?;
-    let mut writer = child.stdin.take().context("Missing rust-analyzer stdin")?;
+        .with_context(|| format!("Failed to start {executable}. {}", language.install_hint()))?;
+    let mut writer = child
+        .stdin
+        .take()
+        .context("Missing language server stdin")?;
     let mut reader = BufReader::new(
         child
             .stdout
             .take()
-            .context("Missing rust-analyzer stdout")?,
+            .context("Missing language server stdout")?,
     );
     let (send_message, mut messages) = mpsc::channel(32);
     let read_task = tokio::spawn(async move {
@@ -191,7 +264,7 @@ async fn run(workspace: &Path, events: &async_channel::Sender<KarBridgeEvent>) -
         }))).await?;
         time::timeout(Duration::from_secs(20), async {
             loop {
-                let message = messages.recv().await.context("rust-analyzer exited during startup")??;
+                let message = messages.recv().await.context("Language server exited during startup")??;
                 if message["id"] == 0 && message.get("method").is_none() {
                     return into_response(message).map(drop);
                 }
@@ -199,12 +272,12 @@ async fn run(workspace: &Path, events: &async_channel::Sender<KarBridgeEvent>) -
                     write_message(&mut writer, &reply).await?;
                 }
             }
-        }).await.context("Timed out starting rust-analyzer")??;
+        }).await.context("Timed out starting language server")??;
         write_message(&mut writer, &notification("initialized", json!({}))).await?;
 
         let (sender, commands) = async_channel::bounded(32);
-        events.send(KarBridgeEvent::RustLanguage(RustLanguageEvent::Ready {
-            workspace: workspace.to_owned(), client: RustLanguageClient { sender },
+        events.send(KarBridgeEvent::Language(LanguageEvent::Ready {
+            workspace: workspace.to_owned(), language, client: LanguageClient { sender },
         })).await.map_err(|_| anyhow!("The editor is closed"))?;
 
         let mut documents = HashMap::<Url, Document>::new();
@@ -215,7 +288,7 @@ async fn run(workspace: &Path, events: &async_channel::Sender<KarBridgeEvent>) -
             tokio::select! {
                 command = commands.recv() => {
                     match command {
-                        Ok(CommandToServer::Sync { uri, text }) => sync_document(&mut writer, &mut documents, uri, text).await?,
+                        Ok(CommandToServer::Sync { uri, text }) => sync_document(&mut writer, &mut documents, language, uri, text).await?,
                         Ok(CommandToServer::Saved { uri }) => {
                             if documents.contains_key(&uri) {
                                 write_message(&mut writer, &notification("textDocument/didSave", json!({"textDocument": {"uri": uri.as_str()}}))).await?;
@@ -228,7 +301,7 @@ async fn run(workspace: &Path, events: &async_channel::Sender<KarBridgeEvent>) -
                         }
                         Ok(CommandToServer::Request { uri, text, method, params, reply }) => {
                             if reply.is_closed() { continue; }
-                            sync_document(&mut writer, &mut documents, uri, text).await?;
+                            sync_document(&mut writer, &mut documents, language, uri, text).await?;
                             let id = next_id;
                             next_id += 1;
                             write_message(&mut writer, &request(id, method, params)).await?;
@@ -238,7 +311,7 @@ async fn run(workspace: &Path, events: &async_channel::Sender<KarBridgeEvent>) -
                     }
                 }
                 message = messages.recv() => {
-                    let message = message.context("rust-analyzer exited")??;
+                    let message = message.context("Language server exited")??;
                     if let Some(reply) = server_request(&message, &folder) {
                         write_message(&mut writer, &reply).await?;
                     } else if let Some(response_id) = message["id"].as_u64()
@@ -258,7 +331,7 @@ async fn run(workspace: &Path, events: &async_channel::Sender<KarBridgeEvent>) -
                         && let Ok(absolute) = resource.to_file_path()
                         && let Ok(path) = absolute.strip_prefix(workspace)
                     {
-                        let _ = events.send(KarBridgeEvent::RustLanguage(RustLanguageEvent::Diagnostics {
+                        let _ = events.send(KarBridgeEvent::Language(LanguageEvent::Diagnostics {
                             workspace: workspace.to_owned(), path: path.to_owned(),
                             text: doc.text.clone(), items: params.diagnostics,
                         })).await;
@@ -279,6 +352,7 @@ async fn run(workspace: &Path, events: &async_channel::Sender<KarBridgeEvent>) -
 async fn sync_document(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     documents: &mut HashMap<Url, Document>,
+    language: Language,
     uri: Url,
     text: Arc<str>,
 ) -> Result<()> {
@@ -300,7 +374,7 @@ async fn sync_document(
         }
     } else {
         write_message(writer, &notification("textDocument/didOpen", json!({
-            "textDocument": {"uri": uri.as_str(), "languageId": "rust", "version": 1, "text": &*text}
+            "textDocument": {"uri": uri.as_str(), "languageId": language.language_id(&uri), "version": 1, "text": &*text}
         }))).await?;
         documents.insert(uri, Document { text, version: 1 });
     }
@@ -321,7 +395,7 @@ fn into_response(message: Value) -> Result<Value> {
             "{}",
             error["message"]
                 .as_str()
-                .unwrap_or("Rust language server request failed")
+                .unwrap_or("Language server request failed")
         ))
     } else {
         Ok(message["result"].clone())
@@ -378,9 +452,9 @@ mod tests {
         let uri = Url::from_file_path(&main).expect("temporary source URI");
         let destination = Url::from_file_path(&support).expect("temporary definition URI");
         let (events, incoming) = async_channel::unbounded();
-        start(workspace, events);
+        start(workspace, Language::Rust, events);
         let client = match time::timeout(Duration::from_secs(25), incoming.recv()).await?? {
-            KarBridgeEvent::RustLanguage(RustLanguageEvent::Ready { client, .. }) => client,
+            KarBridgeEvent::Language(LanguageEvent::Ready { client, .. }) => client,
             other => return Err(anyhow!("Unexpected startup event: {other:?}")),
         };
         let found = time::timeout(Duration::from_secs(25), async {

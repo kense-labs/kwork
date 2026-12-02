@@ -1272,7 +1272,7 @@ impl KarWorkbench {
         let dirty = self.source_is_dirty(rel_path);
         let saving = self.source_is_saving(rel_path);
         let save_error = self.source_error(rel_path).map(str::to_owned);
-        let rust_language = self.rust_language_button(rel_path).filter(|_| editor.is_some());
+        let language_server = self.language_button(rel_path).filter(|_| editor.is_some());
         let key = preview.rel_path.to_string_lossy().into_owned();
         let code_entity = self
             .code_block_cache
@@ -1431,15 +1431,15 @@ impl KarWorkbench {
                         .child(div().size(px(8.)).rounded_full().bg(s.pro.red_ink))
                         .on_press(cx, |wb, _, cx| wb.toggle_source_breakpoint(cx)),
                 )
-                .when_some(rust_language, |bar, (label, busy)| bar.child(
-                    Tactile::ghost("rust-language-server", s)
+                .when_some(language_server, |bar, (label, busy, language)| bar.child(
+                    Tactile::ghost("workspace-language-server", s)
                         .size(px(28.))
                         .justify_center()
                         .aria(label)
                         .tip(label)
                         .disabled(busy)
                         .child(pro_icon(ProIcon::Bolt, ICON_SM, s.muted))
-                        .on_press(cx, |wb, _, cx| wb.toggle_rust_language(cx)),
+                        .on_press(cx, move |wb, _, cx| wb.toggle_language(language, cx)),
                 ))
                 .child(
                     Tactile::ghost("reload-workspace-source", s)
