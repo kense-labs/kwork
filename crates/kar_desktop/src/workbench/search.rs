@@ -478,10 +478,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    use crate::{
-        kar_bridge::KarBridgeEvent, prefs::DesktopMode, studio_hub::workspace_preview,
-        workbench::WorkbenchConfig,
-    };
+    use crate::{prefs::DesktopMode, studio_hub::workspace_preview, workbench::WorkbenchConfig};
 
     #[::core::prelude::v1::test]
     fn ide_search_uses_the_current_unsaved_buffer_and_jumps_to_the_selected_match() {
@@ -514,15 +511,7 @@ mod tests {
                 let mut preview =
                     workspace_preview(&workspace, source.clone(), "fn main() {}\n".into(), false);
                 preview.editable = true;
-                wb.on_bridge_event(
-                    KarBridgeEvent::WorkspaceFileLoaded {
-                        workspace: workspace.clone(),
-                        requested: source.clone(),
-                        preview,
-                    },
-                    window,
-                    cx,
-                );
+                wb.workspace_file_loaded(&source, preview, wb.desktop_mode, window, cx);
                 wb.source_editor(&source).unwrap().update(cx, |editor, cx| {
                     editor.replace_all("needle\n😀 needle.second\n", window, cx);
                 });
@@ -568,15 +557,7 @@ mod tests {
                     .cursor_position();
                 assert_eq!((cursor.line, cursor.character), (1, 3));
                 let preview = workspace_preview(&workspace, "late.k".into(), String::new(), false);
-                wb.on_bridge_event(
-                    KarBridgeEvent::WorkspaceFileLoaded {
-                        workspace: workspace.clone(),
-                        requested: "late.k".into(),
-                        preview,
-                    },
-                    window,
-                    cx,
-                );
+                wb.workspace_file_loaded(Path::new("late.k"), preview, wb.desktop_mode, window, cx);
                 assert_eq!(wb.active_source_path().as_deref(), Some(source.as_path()));
                 let alias = PathBuf::from("alias.k");
                 wb.open_source_at(
@@ -592,15 +573,7 @@ mod tests {
                 let mut preview =
                     workspace_preview(&workspace, source.clone(), "fn main() {}\n".into(), false);
                 preview.editable = true;
-                wb.on_bridge_event(
-                    KarBridgeEvent::WorkspaceFileLoaded {
-                        workspace: workspace.clone(),
-                        requested: alias,
-                        preview,
-                    },
-                    window,
-                    cx,
-                );
+                wb.workspace_file_loaded(&alias, preview, wb.desktop_mode, window, cx);
                 let cursor = wb
                     .source_editor(&source)
                     .unwrap()

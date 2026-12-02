@@ -596,10 +596,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    use crate::{
-        kar_bridge::KarBridgeEvent, prefs::DesktopMode, studio_hub::workspace_preview,
-        workbench::WorkbenchConfig,
-    };
+    use crate::{prefs::DesktopMode, studio_hub::workspace_preview, workbench::WorkbenchConfig};
 
     #[::core::prelude::v1::test]
     fn rename_checks_all_drafts_before_editing_and_keeps_undo() {
@@ -651,12 +648,10 @@ mod tests {
         window.update(|window, cx| {
             view.update(cx, |wb, cx| {
                 wb.set_desktop_mode(DesktopMode::Ide, window, cx);
-                wb.on_bridge_event(
-                    KarBridgeEvent::WorkspaceFileLoaded {
-                        workspace: workspace.clone(),
-                        requested: main.into(),
-                        preview: preview(main, before),
-                    },
+                wb.workspace_file_loaded(
+                    Path::new(main),
+                    preview(main, before),
+                    wb.desktop_mode,
                     window,
                     cx,
                 );

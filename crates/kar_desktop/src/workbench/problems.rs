@@ -353,7 +353,6 @@ mod tests {
     use super::*;
     use crate::{
         ide_language::LanguageEvent,
-        kar_bridge::KarBridgeEvent,
         prefs::DesktopMode,
         studio_hub::workspace_preview,
         workbench::{
@@ -391,15 +390,7 @@ mod tests {
                 wb.set_desktop_mode(DesktopMode::Ide, window, cx);
                 let mut preview = workspace_preview(&workspace, path.clone(), source.into(), false);
                 preview.editable = true;
-                wb.on_bridge_event(
-                    KarBridgeEvent::WorkspaceFileLoaded {
-                        workspace: workspace.clone(),
-                        requested: path.clone(),
-                        preview,
-                    },
-                    window,
-                    cx,
-                );
+                wb.workspace_file_loaded(&path, preview, wb.desktop_mode, window, cx);
                 let record = serde_json::json!({
                     "severity": "error", "message": message, "file": "main.k", "line": 1, "col": 40,
                     "text": format!("main.k:1: error: {message}\n{source}"),

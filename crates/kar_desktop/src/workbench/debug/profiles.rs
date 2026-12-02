@@ -634,10 +634,7 @@ impl KarWorkbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        kar_bridge::KarBridgeEvent, prefs::DesktopMode, studio_hub::workspace_preview,
-        workbench::WorkbenchConfig,
-    };
+    use crate::{prefs::DesktopMode, studio_hub::workspace_preview, workbench::WorkbenchConfig};
 
     #[::core::prelude::v1::test]
     fn saved_k_profile_reaches_run_and_stays_bound_to_its_entry() {
@@ -711,11 +708,7 @@ mod tests {
                 let mut preview =
                     workspace_preview(&workspace, other.clone(), "fn main() {}".into(), false);
                 preview.editable = true;
-                wb.on_bridge_event(
-                    KarBridgeEvent::WorkspaceFileLoaded { workspace: workspace.clone(), requested: other.clone(), preview },
-                    window,
-                    cx,
-                );
+                wb.workspace_file_loaded(&other, preview, wb.desktop_mode, window, cx);
                 wb.select_k_entry(cx);
                 assert_eq!(wb.selected_launch_profile_name(), None);
                 wb.open_launch_profiles(window, cx);

@@ -375,6 +375,7 @@ pub enum KarCommand {
     ReadWorkspaceFile {
         workspace: PathBuf,
         rel_path: PathBuf,
+        request_id: Uuid,
     },
     SaveWorkspaceSource {
         workspace: PathBuf,
@@ -697,7 +698,12 @@ pub enum KarBridgeEvent {
         id: Uuid,
         exit_code: i32,
     },
-    WorkspaceFileLoaded { workspace: PathBuf, requested: PathBuf, preview: WorkspaceFilePreview },
+    WorkspaceFileRead {
+        workspace: PathBuf,
+        requested: PathBuf,
+        request_id: Uuid,
+        result: Result<WorkspaceFilePreview, String>,
+    },
     WorkspaceSourceSaved {
         workspace: PathBuf,
         rel_path: PathBuf,
@@ -5893,7 +5899,7 @@ async fn worker_loop(
                     }
                 });
             }
-            KarCommand::ReadWorkspaceFile { workspace, rel_path } => {
+            KarCommand::ReadWorkspaceFile { workspace, rel_path, request_id } => {
                 let evt_tx = state.evt_tx.clone();
                 let engine = state.project_engine(&workspace);
                 tokio::spawn(async move {
@@ -5901,11 +5907,12 @@ async fn worker_loop(
                         Ok(engine) => engine.read_file(&rel_path).await,
                         Err(error) => Err(error),
                     };
-                    let event = match result {
-                        Ok(preview) => KarBridgeEvent::WorkspaceFileLoaded { workspace, requested: rel_path, preview },
-                        Err(error) => KarBridgeEvent::ToastMessage { text: format!("无法打开文件：{error}"), warning: true },
-                    };
-                    let _ = evt_tx.send(event).await;
+                    let _ = evt_tx.send(KarBridgeEvent::WorkspaceFileRead {
+                        workspace,
+                        requested: rel_path,
+                        request_id,
+                        result: result.map_err(|error| error.to_string()),
+                    }).await;
                 });
             }
             KarCommand::SaveWorkspaceSource { workspace, rel_path, baseline, revision, retargeted, text } => {

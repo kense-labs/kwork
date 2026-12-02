@@ -890,6 +890,7 @@ pub struct KarWorkbench {
     source_documents: BTreeMap<source::SourceKey, source::SourceDocument>,
     other_code_workspaces: BTreeMap<PathBuf, source::WorkspaceCodeTabs>,
     pending_source_navigation: Option<SourceLocation>,
+    pending_source_reads: BTreeMap<PathBuf, source::PendingSourceRead>,
     language_servers: BTreeMap<(PathBuf, crate::ide_language::Language), language::LanguageState>,
     pub(crate) code_block_cache: BTreeMap<String, Entity<CodeBlock>>,
     pub(crate) patch_review_cache: RefCell<BTreeMap<String, Entity<PatchReview>>>,
@@ -2087,6 +2088,7 @@ impl KarWorkbench {
             source_documents: BTreeMap::new(),
             other_code_workspaces: BTreeMap::new(),
             pending_source_navigation: None,
+            pending_source_reads: BTreeMap::new(),
             language_servers: BTreeMap::new(),
             code_block_cache: BTreeMap::new(),
             patch_review_cache: RefCell::default(),
@@ -4923,37 +4925,8 @@ impl KarWorkbench {
                     workspace: self.effective_workspace_dir(),
                 });
             }
-            KarBridgeEvent::WorkspaceFileLoaded { workspace, requested, preview } => {
-                if workspace != self.panel_workspace { return; }
-                let rel = preview.rel_path.clone();
-                let key = rel.to_string_lossy().into_owned();
-                self.code_block_cache.remove(&key);
-                self.patch_review_cache.get_mut().remove(&format!("tab-patch-{key}"));
-                if !self.code_tab_order.contains(&rel) {
-                    self.code_tab_order.push(rel.clone());
-                }
-                self.attach_source_editor(&preview, window, cx);
-                self.open_code_tabs.insert(rel.clone(), preview);
-                if self.ide_active() {
-                    let active = self.ide_surface.active_file.get_or_insert_with(|| rel.clone());
-                    if active != &rel && active != &requested {
-                        cx.notify();
-                        return; // This file finished loading after the user selected another tab.
-                    }
-                    active.clone_from(&rel);
-                }
-                if let Some(location) = self.pending_source_navigation.as_mut()
-                    && location.path == requested
-                {
-                    location.path.clone_from(&rel);
-                }
-                self.right_surface = RightPaneSurface::CodeFile(rel.clone());
-                if !self.ide_active() && self.layout_mode == WorkspaceLayoutMode::ChatFocus {
-                    self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
-                }
-                self.focus_source_editor(&rel, window, cx);
-                self.place_source_cursor(&rel, window, cx);
-                self.refresh_code_outline(cx);
+            KarBridgeEvent::WorkspaceFileRead { workspace, requested, request_id, result } => {
+                self.receive_workspace_file_read(&workspace, &requested, request_id, result, window, cx);
             }
             KarBridgeEvent::WorkspaceSourceSaved { workspace, rel_path, text, result } => {
                 self.source_saved(workspace, rel_path, text, result, cx);
@@ -9563,6 +9536,7 @@ impl KarWorkbench {
     }
 
     pub fn open_workspace_code_tab(&mut self, rel_path: PathBuf, cx: &mut Context<Self>) {
+        let rel_path = self.workspace_source_path(rel_path);
         if self.ide_active() {
             self.ide_surface.show_changes = false;
             self.ide_surface.active_file = Some(rel_path.clone());
@@ -9582,10 +9556,8 @@ impl KarWorkbench {
             cx.notify();
             return;
         }
-        self.bridge.send(KarCommand::ReadWorkspaceFile {
-            workspace: self.effective_workspace_dir(),
-            rel_path,
-        });
+        self.request_workspace_file_read(rel_path);
+        cx.notify();
     }
 
     pub fn open_workspace_any_file(
@@ -9612,6 +9584,7 @@ impl KarWorkbench {
     }
 
     fn close_code_tab_now(&mut self, rel_path: &Path, cx: &mut Context<Self>) {
+        self.pending_source_reads.remove(rel_path);
         self.open_code_tabs.remove(rel_path);
         self.code_tab_order.retain(|p| p != rel_path);
         if self.right_surface == RightPaneSurface::CodeFile(rel_path.to_path_buf()) {

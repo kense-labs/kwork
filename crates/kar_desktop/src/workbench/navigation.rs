@@ -466,10 +466,7 @@ fn symbol_icon(kind: SymbolKind) -> ProIcon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        kar_bridge::KarBridgeEvent, prefs::DesktopMode, studio_hub::workspace_preview,
-        workbench::WorkbenchConfig,
-    };
+    use crate::{prefs::DesktopMode, studio_hub::workspace_preview, workbench::WorkbenchConfig};
 
     #[::core::prelude::v1::test]
     fn shift_f12_opens_references_for_the_current_source_in_ide_mode() {
@@ -496,15 +493,7 @@ mod tests {
                 let mut preview =
                     workspace_preview(&workspace, "main.k".into(), source.into(), false);
                 preview.editable = true;
-                wb.on_bridge_event(
-                    KarBridgeEvent::WorkspaceFileLoaded {
-                        workspace: workspace.clone(),
-                        requested: "main.k".into(),
-                        preview,
-                    },
-                    window,
-                    cx,
-                );
+                wb.workspace_file_loaded(Path::new("main.k"), preview, wb.desktop_mode, window, cx);
             });
         });
         window.simulate_keystrokes("shift-f12");

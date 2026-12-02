@@ -585,6 +585,8 @@ impl KarWorkbench {
             let _ = this.update_in(cx, |wb, window, cx| {
                 if let Some(old) = &rename_from {
                     wb.ide_surface.pending_entry_rename = None;
+                    let destination = done.as_deref().unwrap_or(old);
+                    wb.resume_relocated_source_reads(&workspace, old, destination);
                     if let Ok(path) = &done {
                         wb.relocate_source_paths(&workspace, old, path, cx);
                         wb.relocate_launch_paths(&workspace, old, path);
@@ -967,9 +969,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[::core::prelude::v1::test]
     fn tree_rename_moves_the_active_k_draft_and_its_entry_point() {
-        use crate::{
-            kar_bridge::KarBridgeEvent, launch_profiles::TargetId, studio_hub::workspace_preview,
-        };
+        use crate::{launch_profiles::TargetId, studio_hub::workspace_preview};
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -1003,15 +1003,7 @@ mod tests {
                 let mut preview =
                     workspace_preview(&workspace, original.to_owned(), baseline.to_owned(), false);
                 preview.editable = true;
-                wb.on_bridge_event(
-                    KarBridgeEvent::WorkspaceFileLoaded {
-                        workspace: workspace.clone(),
-                        requested: original.to_owned(),
-                        preview,
-                    },
-                    window,
-                    cx,
-                );
+                wb.workspace_file_loaded(original, preview, wb.desktop_mode, window, cx);
                 let editor = wb.source_editor(original).unwrap();
                 editor.update(cx, |editor, cx| editor.replace_all("// 草稿\n", window, cx));
                 wb.ide_surface

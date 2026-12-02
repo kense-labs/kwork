@@ -16,6 +16,7 @@ use crate::{
 };
 
 struct ConversationSurface {
+    workspace: PathBuf,
     stage: MainStageView,
     dock: RightPaneSurface,
     terminal_open: bool,
@@ -63,6 +64,7 @@ impl KarWorkbench {
         match mode {
             DesktopMode::Ide => {
                 self.ide_surface.conversation = Some(ConversationSurface {
+                    workspace: self.panel_workspace.clone(),
                     stage: self.main_stage_view,
                     dock: self.right_surface.clone(),
                     terminal_open: self.bottom_terminal_open,
@@ -87,7 +89,9 @@ impl KarWorkbench {
             DesktopMode::Kwork => {
                 self.ide_surface.search.suspend();
                 self.ide_surface.navigation.suspend();
-                if let RightPaneSurface::CodeFile(path) = &self.right_surface {
+                if self.ide_pending_source_path().is_none()
+                    && let RightPaneSurface::CodeFile(path) = &self.right_surface
+                {
                     self.ide_surface.active_file = Some(path.clone());
                 }
                 self.desktop_mode = mode;
@@ -122,8 +126,20 @@ impl KarWorkbench {
             .filter(|path| self.open_code_tabs.contains_key(*path))
             .cloned()
             .or_else(|| self.code_tab_order.last().cloned());
-        self.ide_surface.active_file.clone_from(&selected);
+        if self.ide_pending_source_path().is_none() {
+            self.ide_surface.active_file.clone_from(&selected);
+        }
         self.right_surface = selected.map_or(RightPaneSurface::Files, RightPaneSurface::CodeFile);
+    }
+
+    pub(super) fn relocate_conversation_dock(&mut self, workspace: &Path, old: &Path, new: &Path) {
+        if let Some(previous) = self.ide_surface.conversation.as_mut()
+            && previous.workspace == workspace
+            && let RightPaneSurface::CodeFile(path) = &mut previous.dock
+            && let Some(destination) = crate::ide_files::relocated(path, old, new)
+        {
+            *path = destination;
+        }
     }
 
     pub(super) fn open_ide_folder(
@@ -352,6 +368,13 @@ impl KarWorkbench {
             RightPaneSurface::CodeFile(path) => Some(path.clone()),
             _ => None,
         };
+        let loading_file = self.ide_pending_source_path().map(|path| {
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
+            format!("{} {name}…", loc.pick("正在打开", "Opening"))
+        });
         let nav_visible = !self.ide_surface.sidebar_hidden;
         let search_visible = self.ide_surface.search.visible;
         let navigation_visible = self.ide_surface.navigation.mode.is_some();
@@ -740,9 +763,10 @@ impl KarWorkbench {
             })
             .child(self.render_problem_status(&problems, s, cx))
             .child(div().flex_1().min_w_0())
-            .when_some(editor_file, |bar, path| {
-                bar.child(div().min_w_0().truncate().child(path.display().to_string()))
-            })
+            .when_some(
+                loading_file.or_else(|| editor_file.map(|path| path.display().to_string())),
+                |bar, label| bar.child(div().min_w_0().truncate().child(label)),
+            )
             .child(
                 icon_button_sm(
                     "ide-toggle-panel",
@@ -871,9 +895,7 @@ impl KarWorkbench {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        kar_bridge::KarBridgeEvent, studio_hub::workspace_preview, workbench::WorkbenchConfig,
-    };
+    use crate::{studio_hub::workspace_preview, workbench::WorkbenchConfig};
 
     #[::core::prelude::v1::test]
     fn switching_modes_uses_an_independent_local_folder_and_preserves_unsaved_source() {
@@ -912,15 +934,7 @@ mod tests {
                 let mut preview =
                     workspace_preview(&ide_root, path.clone(), "fn main() {}".into(), false);
                 preview.editable = true;
-                wb.on_bridge_event(
-                    KarBridgeEvent::WorkspaceFileLoaded {
-                        workspace: ide_root.clone(),
-                        requested: path.clone(),
-                        preview,
-                    },
-                    window,
-                    cx,
-                );
+                wb.workspace_file_loaded(&path, preview, wb.desktop_mode, window, cx);
                 assert_eq!(wb.active_source_path(), Some(path.clone()));
                 wb.source_editor(&path).unwrap().update(cx, |editor, cx| {
                     editor.replace_all("fn main() { print(42) }", window, cx);
