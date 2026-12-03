@@ -26,25 +26,6 @@ use crate::{
     kar_bridge::KarCommand,
 };
 
-pub(super) fn register_csharp_grammar() {
-    use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
-
-    static REGISTER: std::sync::Once = std::sync::Once::new();
-    REGISTER.call_once(|| {
-        LanguageRegistry::singleton().register(
-            "csharp",
-            &GrammarConfig::new(
-                "csharp",
-                tree_sitter_c_sharp::LANGUAGE.into(),
-                Vec::new(),
-                tree_sitter_c_sharp::HIGHLIGHTS_QUERY,
-                "",
-                "",
-            ),
-        );
-    });
-}
-
 pub(super) enum LanguageState {
     Starting,
     Ready(LanguageClient),

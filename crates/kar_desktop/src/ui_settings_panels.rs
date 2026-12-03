@@ -428,12 +428,12 @@ impl KarWorkbench {
             .code_font_family.clone();
         let mut code_fonts = vec![(None, SharedString::from(loc.pick("系统默认", "System")))];
         let candidates = [
-            "SF Mono", "JetBrains Mono", "Menlo", "Monaco", "Cascadia Mono", "Consolas",
+            "Fira Code", "SF Mono", "JetBrains Mono", "Menlo", "Monaco", "Cascadia Mono", "Consolas",
             "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", "Courier New",
         ];
         for family in candidates.iter()
             .filter_map(|name| crate::installed_code_font(name, cx))
-            .take(3)
+            .take(4)
         {
             code_fonts.push((Some(family.clone()), family));
         }
@@ -667,6 +667,79 @@ impl KarWorkbench {
                 s,
             ));
 
+        let ide_theme_list = crate::ide_theme::all_ide_themes(&self.config.chat_dir);
+        let ide_theme_strip = SelectionStrip::options(
+            "appearance-ide-theme",
+            loc.pick("KDE 主题插件", "KDE theme plugin"),
+            Group::Choices,
+            ide_theme_list
+                .iter()
+                .take(6)
+                .map(|t| (t.id.clone(), t.name.clone())),
+            self.prefs.ide_theme_id.clone(),
+            s,
+            cx,
+            |wb, id, _, cx| {
+                wb.select_ide_theme_plugin(id, cx);
+            },
+        );
+        let ide_keymap_strip = SelectionStrip::options(
+            "appearance-ide-keymap",
+            loc.pick("KDE 快捷键方案", "KDE keymap"),
+            Group::Choices,
+            crate::ide_keymap::IdeKeymapPreset::ALL.map(|p| (p, p.short_badge())),
+            self.prefs.ide_keymap,
+            s,
+            cx,
+            |wb, preset, _, cx| {
+                wb.select_ide_keymap_plugin(preset, cx);
+            },
+        );
+        let ide_icon_strip = SelectionStrip::options(
+            "appearance-ide-icons",
+            loc.pick("KDE 文件图标包", "KDE icon pack"),
+            Group::Choices,
+            crate::ide_plugins::IdeIconPack::ALL.map(|p| (p, p.label(loc))),
+            self.prefs.ide_icon_pack,
+            s,
+            cx,
+            |wb, pack, _, cx| {
+                wb.select_ide_icon_pack(pack, cx);
+            },
+        );
+        let ide_box = card_box(s)
+            .flex()
+            .flex_col()
+            .child(settings_row_item(
+                loc.pick("KDE 主题插件", "KDE theme plugin"),
+                loc.pick(
+                    "默认使用 Atom One Dark，也支持在 KDE 插件面板加载自定义 JSON 主题。",
+                    "Defaults to Atom One Dark. Custom JSON theme plugins can be loaded from the KDE Plugins panel.",
+                ),
+                ide_theme_strip.into_any_element(),
+                stacked,
+                s,
+            ))
+            .child(settings_divider(s))
+            .child(settings_row_item(
+                loc.pick("KDE 快捷键方案", "KDE keymap preset"),
+                self.prefs.ide_keymap.description(loc),
+                ide_keymap_strip.into_any_element(),
+                stacked,
+                s,
+            ))
+            .child(settings_divider(s))
+            .child(settings_row_item(
+                loc.pick("KDE 文件树图标包", "KDE file icon pack"),
+                loc.pick(
+                    "更换项目文件树与标签页的语言图标风格。",
+                    "Swap file explorer and editor tab icon packs.",
+                ),
+                ide_icon_strip.into_any_element(),
+                stacked,
+                s,
+            ));
+
         div()
             .id("settings-appearance-scroll")
             .size_full()
@@ -677,6 +750,11 @@ impl KarWorkbench {
                         div()
                             .child(settings_section_title(loc.pick("外观模式与阅读字号", "Mode & Typography"), s))
                             .child(typo_box),
+                    )
+                    .child(
+                        div()
+                            .child(settings_section_title(loc.pick("KDE 主题、快捷键与插件", "KDE Themes, Keymap & Plugins"), s))
+                            .child(ide_box),
                     )
                     .child(
                         div()

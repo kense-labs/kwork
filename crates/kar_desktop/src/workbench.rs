@@ -8,6 +8,7 @@ mod aster_plan;
 mod build_tasks;
 mod file_explorer;
 mod debug;
+mod ide_plugins_panel;
 mod ide_session;
 mod ide_surface;
 mod commands;
@@ -277,15 +278,23 @@ pub enum Menu {
     ComposerBranch,
     GitMore,
     SidebarFilter,
-    SidebarRecentFilter,
     SidebarMore,
-    DesktopModePicker,
     ProjectFolderActions(Uuid),
     ThreadActions(Uuid),
-    RecentThreadActions(Uuid),
     SidebarDocActions(u64),
     OfficeTabActions(u64),
     IdeFileActions,
+    IdeMenuFile,
+    IdeMenuEdit,
+    IdeMenuView,
+    IdeMenuBuild,
+    IdeMenuDebug,
+    IdeMenuTest,
+    IdeBuildConfig,
+    IdeStatusKeymap,
+    IdeStatusTheme,
+    IdeStatusLanguage,
+    IdeTabActions(usize),
     DetailsOpenIn,
     DetailsScripts,
     ChatMore,
@@ -314,15 +323,23 @@ impl Menu {
             Self::ComposerBranch => "menu-composer-branch",
             Self::GitMore => "menu-git-more",
             Self::SidebarFilter => "menu-sidebar-filter",
-            Self::SidebarRecentFilter => "menu-sidebar-recent-filter",
             Self::SidebarMore => "menu-sidebar-more",
-            Self::DesktopModePicker => "menu-desktop-mode-picker",
             Self::ProjectFolderActions(_) => "menu-sidebar-project-folder",
             Self::ThreadActions(_) => "menu-sidebar-thread-actions",
-            Self::RecentThreadActions(_) => "menu-sidebar-recent-actions",
             Self::SidebarDocActions(_) => "menu-sidebar-doc-actions",
             Self::OfficeTabActions(_) => "menu-office-tab-actions",
             Self::IdeFileActions => "menu-ide-file-actions",
+            Self::IdeMenuFile => "menu-ide-file",
+            Self::IdeMenuEdit => "menu-ide-edit",
+            Self::IdeMenuView => "menu-ide-view",
+            Self::IdeMenuBuild => "menu-ide-build",
+            Self::IdeMenuDebug => "menu-ide-debug",
+            Self::IdeMenuTest => "menu-ide-test",
+            Self::IdeBuildConfig => "menu-ide-build-config",
+            Self::IdeStatusKeymap => "menu-ide-status-keymap",
+            Self::IdeStatusTheme => "menu-ide-status-theme",
+            Self::IdeStatusLanguage => "menu-ide-status-language",
+            Self::IdeTabActions(_) => "menu-ide-tab-actions",
             Self::DetailsOpenIn => "menu-details-open-in",
             Self::DetailsScripts => "menu-details-scripts",
             Self::ChatMore => "menu-chat-more",
@@ -653,6 +670,9 @@ pub struct KarWorkbench {
     pub settled_shelf_open: bool,
     pub thread_details_open: bool,
     pub(crate) thread_details_margin_available: bool,
+    pub(crate) details_subagents_expanded: bool,
+    pub(crate) details_tasks_expanded: bool,
+    pub(crate) details_goals_expanded: bool,
     pub bottom_terminal_open: bool,
     pub bottom_terminal_h: f32,
     pub(crate) bottom_terminal_anim: Slide,
@@ -1078,7 +1098,13 @@ impl KarWorkbench {
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.follow_system_appearance {
                 this.theme_mode = crate::system_theme(window.appearance());
-                crate::apply_theme_and_typography(this.theme_mode, &this.prefs, cx);
+                crate::sync_desktop_mode_theme(
+                    this.ide_active(),
+                    this.theme_mode,
+                    &this.prefs,
+                    &this.config.chat_dir,
+                    cx,
+                );
                 this.refresh_browser_floating_popup(cx);
                 cx.notify();
             }
@@ -1089,7 +1115,13 @@ impl KarWorkbench {
         })
         .detach();
         cx.set_global(crate::FollowSystemAppearance(override_mode.is_none()));
-        crate::apply_theme_and_typography(theme_mode, &loaded_prefs, cx);
+        crate::sync_desktop_mode_theme(
+            loaded_prefs.desktop_mode == DesktopMode::Ide,
+            theme_mode,
+            &loaded_prefs,
+            &config.chat_dir,
+            cx,
+        );
 
         let bridge =
             KarBridgeHandle::spawn(config.chat_dir.clone(), config.workspace_dir.clone());
@@ -1903,6 +1935,9 @@ impl KarWorkbench {
             settled_shelf_open: false,
             thread_details_open: false,
             thread_details_margin_available: false,
+            details_subagents_expanded: false,
+            details_tasks_expanded: false,
+            details_goals_expanded: false,
             bottom_terminal_open: config.open_bottom_terminal || loaded_prefs.bottom_terminal_open,
             bottom_terminal_h: loaded_prefs.bottom_terminal_h.clamp(TERMINAL_MIN_H, 680.),
             bottom_terminal_anim: Slide::new(
@@ -4848,6 +4883,9 @@ impl KarWorkbench {
                 if workspace != self.effective_workspace_dir() { return; }
                 let refresh_tree = self.workspace_tree_view.is_none() || self.git_snapshot != snapshot;
                 self.git_snapshot = snapshot;
+                if refresh_tree && self.ide_active() {
+                    self.update_ide_explorer_tree(cx);
+                }
                 self.inline_git_diffs.clear();
                 self.patch_review_cache.get_mut()
                     .retain(|k, _| !k.starts_with("inline-diff-"));
@@ -7749,6 +7787,13 @@ impl KarWorkbench {
         if self.any_dialog_open(cx) {
             return;
         }
+        if self.ide_surface.goto_line_open {
+            if ev.keystroke.key == "escape" {
+                self.close_ide_goto_line(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.ide_surface.explorer.form.is_some() {
             if ev.keystroke.key == "escape" {
                 self.close_ide_create_entry(window, cx);
@@ -7774,7 +7819,7 @@ impl KarWorkbench {
         let cmd = ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control;
         let shift = ev.keystroke.modifiers.shift;
         let key = ev.keystroke.key.as_str();
-        if key == "escape" && self.open_menu == Some(Menu::IdeFileActions) {
+        if key == "escape" && self.open_menu.is_some() {
             self.close_menu(cx);
             cx.stop_propagation();
             return;
@@ -7808,30 +7853,33 @@ impl KarWorkbench {
             return;
         }
 
-        if self.ide_active() && key == "f" && shift && !cmd && !ev.is_held
-            && ev.keystroke.modifiers.alt && !self.command_palette_open
-        {
-            self.format_ide_source(window, cx);
-            window.prevent_default();
-            cx.stop_propagation();
-            return;
-        }
-        if self.ide_active() && key == "f2" && !cmd && !shift && !ev.is_held
-            && !ev.keystroke.modifiers.alt && !self.command_palette_open
-        {
-            if self.focused_ide_file_tree(window, cx) {
-                self.open_ide_rename_entry(window, cx);
-            } else {
-                self.open_symbol_rename(window, cx);
+        // In IDE mode, route through the active IDE keymap plugin (default: IntelliJ IDEA)
+        // while keeping `⌘Q` quit safety intact.
+        if self.ide_active() {
+            let ks = &ev.keystroke;
+            if !(cmd && key.eq_ignore_ascii_case("q") && !shift && !ks.modifiers.alt) {
+                if self.handle_ide_keystroke(ev, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+                return;
             }
-            window.prevent_default();
-            cx.stop_propagation();
-            return;
         }
-        if self.ide_active() && key == "f12" && shift && !cmd && !ev.is_held
-            && !ev.keystroke.modifiers.alt && !self.command_palette_open
+
+        // Codex-style `Shift+Tab` to toggle Plan Mode in Conversation view.
+        if !self.ide_active()
+            && key == "tab"
+            && shift
+            && !cmd
+            && !ev.keystroke.modifiers.alt
+            && !ev.is_held
+            && self.open_menu.is_none()
+            && !self.command_palette_open
+            && !self.chat_search_open
+            && self.main_stage_view == MainStageView::Conversation
+            && self.can_toggle_plan_mode()
         {
-            self.open_code_navigation(crate::ide_navigation::NavigationMode::References, cx);
+            self.toggle_plan_mode(window, cx);
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -7848,10 +7896,6 @@ impl KarWorkbench {
             && self.handle_debug_key(key, shift, cx)
         {
             cx.stop_propagation();
-            return;
-        }
-
-        if self.ide_active() && !cmd {
             return;
         }
 
@@ -7925,10 +7969,6 @@ impl KarWorkbench {
         }
 
         if self.ide_active() {
-            if cmd && self.handle_ide_keyboard(key, shift, window, cx) {
-                window.prevent_default();
-                cx.stop_propagation();
-            }
             return;
         }
 
@@ -9541,15 +9581,31 @@ impl KarWorkbench {
 
     pub fn open_workspace_code_tab(&mut self, rel_path: PathBuf, cx: &mut Context<Self>) {
         let rel_path = self.workspace_source_path(rel_path);
+        let secondary_target = self.ide_active() && self.ide_surface.is_secondary_split_active();
         if self.ide_active() {
             self.ide_surface.show_changes = false;
             self.ide_surface.active_file = Some(rel_path.clone());
+            self.record_ide_nav(&rel_path);
         }
         if self.pending_source_navigation.as_ref().is_some_and(|location| location.path != rel_path) {
             self.pending_source_navigation = None;
         }
         if self.open_code_tabs.contains_key(&rel_path) {
+            if secondary_target {
+                if let Some(split) = self.ide_surface.split.as_mut() {
+                    if !split.secondary_tabs.contains(&rel_path) {
+                        split.secondary_tabs.push(rel_path.clone());
+                    }
+                    split.secondary_file = Some(rel_path);
+                }
+                self.refresh_code_outline(cx);
+                cx.notify();
+                return;
+            }
             let changed = !matches!(&self.right_surface, RightPaneSurface::CodeFile(active) if active == &rel_path);
+            if self.ide_active() && !self.code_tab_order.contains(&rel_path) {
+                self.code_tab_order.push(rel_path.clone());
+            }
             self.right_surface = RightPaneSurface::CodeFile(rel_path);
             if !self.ide_active() && self.layout_mode == WorkspaceLayoutMode::ChatFocus {
                 self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
@@ -9592,9 +9648,12 @@ impl KarWorkbench {
         self.forget_ide_session_tab(rel_path);
         self.open_code_tabs.remove(rel_path);
         self.code_tab_order.retain(|p| p != rel_path);
+        self.ide_surface.prune_closed_split_path(rel_path);
         if self.right_surface == RightPaneSurface::CodeFile(rel_path.to_path_buf()) {
             if let Some(next_code) = self.code_tab_order.last().cloned() {
                 self.right_surface = RightPaneSurface::CodeFile(next_code);
+            } else if let Some(promoted) = self.ide_surface.promote_secondary_split_to_primary(&mut self.code_tab_order) {
+                self.right_surface = RightPaneSurface::CodeFile(promoted);
             } else if !self.office_tabs.is_empty() {
                 self.right_surface = RightPaneSurface::Office;
             } else {
@@ -9759,7 +9818,18 @@ impl Render for KarWorkbench {
         }
 
         if self.ide_active() {
-            return self.render_ide_surface(&s, window, cx);
+            let ide_theme = cx
+                .try_global::<crate::ActiveIdeTheme>()
+                .map(|g| g.0.clone())
+                .unwrap_or_else(crate::ide_theme::atom_one_dark);
+            let ide_surface = self.render_ide_surface(&s, window, cx);
+            return self.wrap_desktop_mode_transition(
+                ide_surface,
+                ide_theme.editor_bg(),
+                ide_theme.accent(),
+                window,
+                cx,
+            );
         }
 
         // Keep both working panes usable when an already-split window is resized.
@@ -10277,7 +10347,7 @@ impl Render for KarWorkbench {
         let toast_layer = render_toast(self.toast.as_ref(), &s, window, cx);
         let delete_undo = if self.sidebar_details_visible { None } else { self.render_delete_undo(&s, cx) };
 
-        div()
+        let kwork_root = div()
             .id("kar-workbench-root")
             .font_family(ui_font(cx))
             .text_color(s.ink)
@@ -10509,7 +10579,7 @@ impl Render for KarWorkbench {
                             )
                             .on_press(cx, |this, _, cx| this.toggle_sidebar(cx)),
                         )
-                        .child(self.render_desktop_mode_switch(&s, window, cx)),
+                        .child(self.render_brand_title(&s)),
                 )
             })
             .when(video_fs, |d| {
@@ -10557,7 +10627,9 @@ impl Render for KarWorkbench {
             .when_some(delete_undo, |root, banner| root.child(
                 div().absolute().top(px(52.)).left(px(2.)).w_full().max_w(px(380.)).child(banner),
             ))
-            .into_any_element()
+            .into_any_element();
+        let kwork_to_bg = if s.dark { s.surface } else { s.stage };
+        self.wrap_desktop_mode_transition(kwork_root, kwork_to_bg, s.primary, window, cx)
     }
 }
 

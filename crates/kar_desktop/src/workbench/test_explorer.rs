@@ -67,6 +67,7 @@ impl KarWorkbench {
     pub(super) fn open_test_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ide_active() {
             self.ide_surface.problems.visible = false;
+            self.ide_surface.output_visible = false;
         }
         let workspace = self.effective_workspace_dir();
         if !self.test_explorer_visible() {
@@ -139,6 +140,21 @@ impl KarWorkbench {
             .sessions
             .get(workspace)
             .is_some_and(|session| session.job.is_some())
+    }
+
+    pub(super) fn discover_ide_tests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_test_explorer(window, cx);
+        self.discover_tests(cx);
+    }
+
+    pub(super) fn run_all_ide_tests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_test_explorer(window, cx);
+        self.run_tests(Run::All, cx);
+    }
+
+    pub(super) fn rerun_failed_ide_tests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_test_explorer(window, cx);
+        self.run_tests(Run::Failed, cx);
     }
 
     fn discover_tests(&mut self, cx: &mut Context<Self>) {
@@ -312,26 +328,30 @@ impl KarWorkbench {
                 loc.pick("失败", "failed")
             )
         };
+        let in_ide = self.ide_active();
         let mut controls = div()
             .flex_none()
-            .h(px(34.))
+            .h(px(if in_ide { 28. } else { 34. }))
             .flex()
             .items_center()
             .gap(px(5.))
             .px(px(8.))
             .border_b_1()
             .border_color(s.line_soft)
+            .when(!in_ide, |bar| {
+                bar.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(FS_UI))
+                        .child(loc.pick("测试资源管理器", "Test Explorer")),
+                )
+            })
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(FS_UI))
-                    .child(loc.pick("测试资源管理器", "Test Explorer")),
-            )
-            .child(
-                div()
-                    .flex_none()
+                    .when(in_ide, |d| d.flex_1().min_w_0().truncate())
+                    .when(!in_ide, |d| d.flex_none())
                     .text_size(px(FS_META))
                     .text_color(s.muted)
                     .child(status),
@@ -371,18 +391,20 @@ impl KarWorkbench {
                     )
                 });
         }
-        controls = controls.child(
-            icon_button_sm(
-                "close-test-explorer",
-                ProIcon::Close,
-                loc.pick("返回终端", "Return to terminal"),
-                s,
-            )
-            .on_press(cx, |this, _, cx| {
-                this.hide_test_explorer();
-                cx.notify();
-            }),
-        );
+        if !in_ide {
+            controls = controls.child(
+                icon_button_sm(
+                    "close-test-explorer",
+                    ProIcon::Close,
+                    loc.pick("返回终端", "Return to terminal"),
+                    s,
+                )
+                .on_press(cx, |this, _, cx| {
+                    this.hide_test_explorer();
+                    cx.notify();
+                }),
+            );
+        }
 
         let filter = view.search.read(cx).value(cx).trim().to_lowercase();
         let mut rows: Vec<TestRow> = Vec::new();

@@ -29,6 +29,7 @@ pub const UI_FONTS: &[&str] = &[
 
 /// Preferred monospace fonts, best first.
 pub const MONO_FONTS: &[&str] = &[
+    "Fira Code",
     "SF Mono",
     "JetBrainsMono Nerd Font",
     "JetBrains Mono",

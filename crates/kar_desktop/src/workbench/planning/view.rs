@@ -295,6 +295,17 @@ impl KarWorkbench {
         if let Some(questions) = record.and_then(|p| self.planning.questions.get(&p.id))
             && questions.questions.len() > 1
         {
+            if let (Some(cid), Some(p)) = (chat, record)
+                && !questions.answers.is_empty()
+            {
+                let pid = p.id;
+                header = header.child(
+                    soft_button_sm("plan-question-back", loc.pick("← 上一题", "← Back"), s)
+                        .on_press(cx, move |wb, win, cx| {
+                            wb.previous_plan_question(cid, pid, win, cx);
+                        }),
+                );
+            }
             header = header.child(
                 div()
                     .flex_none()
@@ -540,7 +551,7 @@ impl KarWorkbench {
         } else if phase == Phase::Working
             && let Some(p) = record
         {
-            let status_text = self
+            let raw_status = self
                 .planning
                 .progress
                 .get(&p.id)
@@ -554,6 +565,21 @@ impl KarWorkbench {
                         .unwrap_or(loc.pick("正在制定计划…", "Planning…"))
                         .to_owned()
                 });
+            let status_text: String = raw_status
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(160)
+                .collect();
+            let status_text = if status_text.is_empty() {
+                loc.pick("正在制定计划…", "Planning…").to_owned()
+            } else {
+                status_text
+            };
             panel = panel.child(
                 div()
                     .px(px(4.))
@@ -654,7 +680,22 @@ impl KarWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(
+                            .child(if has_draft {
+                                soft_button_sm(
+                                    "codex-plan-send-revision",
+                                    loc.pick("发送修改", "Send revision"),
+                                    s,
+                                )
+                                .ink(amber, amber)
+                                .tip(loc.pick(
+                                    "按输入框中的意见重新生成计划",
+                                    "Refine the plan with your note in the composer",
+                                ))
+                                .on_press(cx, |wb, win, cx| {
+                                    let note = wb.composer_editor.read(cx).value().to_owned();
+                                    wb.submit_planning_input(&note, win, cx);
+                                })
+                            } else {
                                 soft_button_sm(
                                     "codex-plan-refine",
                                     loc.pick("继续调整", "Refine"),
@@ -677,8 +718,8 @@ impl KarWorkbench {
                                         cx,
                                     );
                                     cx.notify();
-                                }),
-                            )
+                                })
+                            })
                             .child(
                                 Tactile::ghost("implement-reviewed-plan", s)
                                     .h(px(28.))

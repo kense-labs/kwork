@@ -537,33 +537,7 @@ pub(crate) fn workspace_preview(root: &Path, clean_rel: PathBuf, content: String
 }
 
 pub(crate) fn detect_language(path: &Path) -> String {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "rs" => "Rust",
-        "k" => "K",
-        "cs" => "C#",
-        "c" | "h" => "C",
-        "cpp" | "cxx" | "cc" | "hpp" | "hxx" => "C++",
-        "toml" => "TOML",
-        "md" | "markdown" => "Markdown",
-        "json" | "jsonl" => "JSON",
-        "yaml" | "yml" => "YAML",
-        "ts" | "tsx" => "TypeScript",
-        "js" | "jsx" => "JavaScript",
-        "py" => "Python",
-        "sh" | "zsh" | "bash" => "Shell",
-        "sql" => "SQL",
-        "html" => "HTML",
-        "css" => "CSS",
-        other if !other.is_empty() => return other.to_uppercase(),
-        _ => "Text",
-    }
-    .to_owned()
+    crate::ide_highlight::detect_language(path)
 }
 
 /// Parse unified `git diff -U0` output into 1-based hunks for KUI `PatchReview`.

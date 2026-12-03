@@ -22,15 +22,19 @@ use crate::{
 };
 
 pub(crate) fn init_source_keys(cx: &mut App) {
-    use gpui_kit::component::input::{GoToDefinition, Search, ShowCompletions};
+    use gpui_kit::component::input::{GoToDefinition, Replace, Search, ShowCompletions};
     let source = Some("KwrokSourceEditor");
     cx.bind_keys([
         KeyBinding::new("f12", GoToDefinition, source),
         KeyBinding::new("ctrl-space", ShowCompletions, source),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-f", Search, source),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-r", Replace, source),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-f", Search, source),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-h", Replace, source),
     ]);
 }
 
@@ -54,6 +58,9 @@ pub(super) struct SourceDocument {
     dirty: bool,
     saving: bool,
     diff: bool,
+    word_wrap: bool,
+    show_whitespaces: bool,
+    crlf_override: Option<bool>,
     error: Option<String>,
     _changes: Subscription,
 }
@@ -77,21 +84,6 @@ fn uses_crlf(text: &str) -> bool {
         && text
             .match_indices('\n')
             .all(|(i, _)| i > 0 && text.as_bytes()[i - 1] == b'\r')
-}
-
-fn source_grammar(language: &str) -> String {
-    match language {
-        "C#" => {
-            super::language::register_csharp_grammar();
-            "csharp".to_owned()
-        }
-        "C++" => "cpp".to_owned(),
-        "K" => {
-            super::klang::register_grammar();
-            "klang".to_owned()
-        }
-        language => language.to_ascii_lowercase(),
-    }
 }
 
 fn relocate_code_previews(
@@ -276,7 +268,14 @@ impl KarWorkbench {
         self.patch_review_cache
             .get_mut()
             .remove(&format!("tab-patch-{key}"));
-        if !self.code_tab_order.contains(&rel) {
+        let secondary_target = mode == DesktopMode::Ide && self.ide_surface.is_secondary_split_active();
+        if secondary_target {
+            if let Some(split) = self.ide_surface.split.as_mut() {
+                if !split.secondary_tabs.contains(&rel) {
+                    split.secondary_tabs.push(rel.clone());
+                }
+            }
+        } else if !self.code_tab_order.contains(&rel) {
             self.code_tab_order.push(rel.clone());
         }
         if mode == DesktopMode::Ide {
@@ -305,7 +304,19 @@ impl KarWorkbench {
         {
             location.path.clone_from(&rel);
         }
-        self.right_surface = RightPaneSurface::CodeFile(rel.clone());
+        if secondary_target {
+            if let Some(split) = self.ide_surface.split.as_mut() {
+                split.secondary_file = Some(rel.clone());
+            }
+            if !matches!(self.right_surface, RightPaneSurface::CodeFile(_)) {
+                self.right_surface = RightPaneSurface::CodeFile(rel.clone());
+            }
+        } else {
+            self.right_surface = RightPaneSurface::CodeFile(rel.clone());
+        }
+        if self.ide_active() {
+            self.record_ide_nav(&rel);
+        }
         if !self.ide_active() && self.layout_mode == WorkspaceLayoutMode::ChatFocus {
             self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
         }
@@ -326,9 +337,17 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.source_shows_diff(path)
-            && let Some(editor) = self.source_editor(path)
-        {
+        if self.source_shows_diff(path) {
+            return;
+        }
+        let target = if self.ide_active() && self.ide_surface.is_secondary_split_active() {
+            self.ide_surface
+                .split_mirror_editor_for(&self.panel_workspace, path)
+                .or_else(|| self.source_editor(path))
+        } else {
+            self.source_editor(path)
+        };
+        if let Some(editor) = target {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
         }
     }
@@ -366,13 +385,389 @@ impl KarWorkbench {
         }
     }
 
+    pub(crate) fn sync_source_editor_prefs(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wrap = self.prefs.ide_word_wrap;
+        let show = self.prefs.ide_show_whitespaces;
+        let key = self.source_key(path);
+        if let Some(doc) = self.source_documents.get_mut(&key) {
+            if doc.word_wrap != wrap {
+                doc.word_wrap = wrap;
+                doc.editor
+                    .update(cx, |ed, cx| ed.set_soft_wrap(wrap, window, cx));
+            }
+            if doc.show_whitespaces != show {
+                doc.show_whitespaces = show;
+                doc.editor
+                    .update(cx, |ed, cx| ed.set_show_whitespaces(show, window, cx));
+            }
+        }
+    }
+
+    fn visible_ide_source_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::with_capacity(2);
+        if let RightPaneSurface::CodeFile(p) = &self.right_surface {
+            paths.push(p.clone());
+        }
+        if let Some(sec) = self
+            .ide_surface
+            .split
+            .as_ref()
+            .and_then(|sp| sp.secondary_file.as_ref())
+            && !paths.contains(sec)
+        {
+            paths.push(sec.clone());
+        }
+        paths
+    }
+
+    pub(crate) fn toggle_ide_word_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefs.ide_word_wrap = !self.prefs.ide_word_wrap;
+        let wrap = self.prefs.ide_word_wrap;
+        // Only re-wrap currently visible editor(s) synchronously; hidden tabs sync lazily when opened.
+        for path in self.visible_ide_source_paths() {
+            let key = self.source_key(&path);
+            if let Some(doc) = self.source_documents.get_mut(&key) {
+                doc.word_wrap = wrap;
+                doc.editor
+                    .update(cx, |ed, cx| ed.set_soft_wrap(wrap, window, cx));
+            }
+        }
+        if let Some(mirror) = self.ide_surface.split_mirror_editor() {
+            mirror.update(cx, |ed, cx| ed.set_soft_wrap(wrap, window, cx));
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_ide_show_whitespaces(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefs.ide_show_whitespaces = !self.prefs.ide_show_whitespaces;
+        let show = self.prefs.ide_show_whitespaces;
+        for path in self.visible_ide_source_paths() {
+            let key = self.source_key(&path);
+            if let Some(doc) = self.source_documents.get_mut(&key) {
+                doc.show_whitespaces = show;
+                doc.editor
+                    .update(cx, |ed, cx| ed.set_show_whitespaces(show, window, cx));
+            }
+        }
+        if let Some(mirror) = self.ide_surface.split_mirror_editor() {
+            mirror.update(cx, |ed, cx| ed.set_show_whitespaces(show, window, cx));
+        }
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub(crate) fn active_source_line_ending(&self) -> Option<&'static str> {
+        let path = self.active_source_path()?;
+        let doc = self.source_documents.get(&self.source_key(&path))?;
+        let crlf = doc.crlf_override.unwrap_or_else(|| uses_crlf(&doc.disk_text));
+        Some(if crlf { "CRLF" } else { "LF" })
+    }
+
+    pub(crate) fn toggle_active_source_eol(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let key = self.source_key(&path);
+        let Some(doc) = self.source_documents.get_mut(&key) else {
+            return;
+        };
+        let disk_crlf = uses_crlf(&doc.disk_text);
+        let current = doc.crlf_override.unwrap_or(disk_crlf);
+        let next = !current;
+        doc.crlf_override = Some(next);
+        let text_differs = !doc
+            .editor
+            .read(cx)
+            .text()
+            .bytes()
+            .eq(doc.saved_text.bytes());
+        doc.dirty = text_differs || next != disk_crlf;
+        let label = if next { "CRLF" } else { "LF" };
+        let loc = self.ui_locale;
+        self.notify_toast(
+            format!("{} {label}", loc.pick("已切换行尾序列为", "Switched line endings to")),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn set_active_source_language(
+        &mut self,
+        language: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        if let Some(preview) = self.open_code_tabs.get_mut(&path) {
+            preview.language = language.to_owned();
+        }
+        if let Some(editor) = self.source_editor(&path) {
+            editor.update(cx, |ed, cx| {
+                crate::ide_highlight::update_editor_highlighter(ed, language, cx);
+            });
+        }
+        if let Some(mirror) = self
+            .ide_surface
+            .split_mirror_editor_for(&self.panel_workspace, &path)
+        {
+            mirror.update(cx, |ed, cx| {
+                crate::ide_highlight::update_editor_highlighter(ed, language, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn active_source_selection_len(&self, cx: &App) -> usize {
+        let Some(editor) = self.active_focused_source_editor() else {
+            return 0;
+        };
+        let ed = editor.read(cx);
+        let range = ed.selected_range();
+        range.end.saturating_sub(range.start)
+    }
+
+    pub(crate) fn dispatch_active_editor_action<A: gpui::Action>(
+        &mut self,
+        action: &A,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        if self.source_shows_diff(&path) {
+            return;
+        }
+        if let Some(editor) = self.active_focused_source_editor() {
+            let boxed = action.boxed_clone();
+            editor.update(cx, |ed, cx| ed.focus(window, cx));
+            // Dispatch on the next frame tick after focus settles onto the editor so toolbar/menu
+            // button clicks reliably execute Undo, Redo, Find, and Replace on the focused editor.
+            cx.defer_in(window, move |_, window, cx| {
+                editor.update(cx, |ed, cx| ed.focus(window, cx));
+                window.dispatch_action(boxed, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dispatch_editor_undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_active_editor_action(&gpui_kit::component::input::Undo, window, cx);
+    }
+
+    pub(crate) fn dispatch_editor_redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_active_editor_action(&gpui_kit::component::input::Redo, window, cx);
+    }
+
+    pub(crate) fn dispatch_editor_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_active_editor_action(&gpui_kit::component::input::Search, window, cx);
+    }
+
+    pub(crate) fn dispatch_editor_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_active_editor_action(&gpui_kit::component::input::Replace, window, cx);
+    }
+
     pub(super) fn active_source_path(&self) -> Option<PathBuf> {
+        if self.ide_active()
+            && self.ide_surface.is_secondary_split_active()
+            && let Some(path) = self
+                .ide_surface
+                .split
+                .as_ref()
+                .and_then(|s| s.secondary_file.as_ref())
+            && self.source_editor(path).is_some()
+        {
+            return Some(path.clone());
+        }
         let RightPaneSurface::CodeFile(path) = &self.right_surface else {
             return None;
         };
         ((self.ide_active() || self.layout_mode != WorkspaceLayoutMode::ChatFocus)
             && self.source_editor(path).is_some())
         .then(|| path.clone())
+    }
+
+    pub(super) fn active_focused_source_editor(&self) -> Option<Entity<EditorState>> {
+        let path = self.active_source_path()?;
+        if self.ide_active()
+            && self.ide_surface.is_secondary_split_active()
+            && let Some(mirror) = self.ide_surface.split_mirror_editor_for(&self.panel_workspace, &path)
+        {
+            return Some(mirror);
+        }
+        self.source_editor(&path)
+    }
+
+    pub(super) fn focused_source_editor(&self, window: &Window, cx: &App) -> bool {
+        let Some(path) = self.active_source_path() else {
+            return false;
+        };
+        if self.source_shows_diff(&path) {
+            return false;
+        }
+        self.active_focused_source_editor()
+            .is_some_and(|editor| editor.focus_handle(cx).contains_focused(window, cx))
+    }
+
+    pub(super) fn active_source_cursor_1based(&self, cx: &App) -> Option<(u32, u32)> {
+        let editor = self.active_focused_source_editor()?;
+        let pos = editor.read(cx).cursor_position();
+        Some((pos.line + 1, pos.character + 1))
+    }
+
+    pub(super) fn active_source_language(&self) -> Option<&str> {
+        let path = self.active_source_path()?;
+        self.open_code_tabs
+            .get(&path)
+            .map(|preview| preview.language.as_str())
+    }
+
+    fn apply_source_line_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        transform: impl FnOnce(&str, usize, usize, &str) -> Option<crate::ide_keymap::LineEditResult>,
+    ) -> bool {
+        let Some(path) = self.active_source_path() else {
+            return false;
+        };
+        if self.source_shows_diff(&path) {
+            return false;
+        }
+        let Some(editor) = self.active_focused_source_editor() else {
+            return false;
+        };
+        let language = self
+            .open_code_tabs
+            .get(&path)
+            .map(|p| p.language.clone())
+            .unwrap_or_default();
+        let (text, line, col) = {
+            let state = editor.read(cx);
+            let pos = state.cursor_position();
+            (
+                state.value().to_string(),
+                pos.line as usize,
+                pos.character as usize,
+            )
+        };
+        let Some(next) = transform(&text, line, col, &language) else {
+            return false;
+        };
+        editor.update(cx, |editor, cx| {
+            editor.replace_all(next.text, window, cx);
+            let row_text = editor.text().slice_line(next.cursor_line);
+            let utf16_col: usize = row_text
+                .chars()
+                .take(next.cursor_col)
+                .take_while(|ch| !matches!(ch, '\r' | '\n'))
+                .map(char::len_utf16)
+                .sum();
+            editor.set_cursor_position(
+                Position::new(next.cursor_line as u32, utf16_col as u32),
+                window,
+                cx,
+            );
+        });
+        cx.notify();
+        true
+    }
+
+    pub(super) fn duplicate_active_source_line(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_source_line_edit(window, cx, |text, line, col, _| {
+            Some(crate::ide_keymap::duplicate_line_at(text, line, col))
+        })
+    }
+
+    pub(super) fn delete_active_source_line(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_source_line_edit(window, cx, |text, line, _, _| {
+            Some(crate::ide_keymap::delete_line_at(text, line))
+        })
+    }
+
+    pub(super) fn toggle_active_source_comment(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_source_line_edit(window, cx, |text, line, col, lang| {
+            Some(crate::ide_keymap::toggle_line_comment_at(
+                text, line, col, lang,
+            ))
+        })
+    }
+
+    pub(super) fn move_active_source_line(
+        &mut self,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_source_line_edit(window, cx, |text, line, col, _| {
+            crate::ide_keymap::move_line_at(text, line, col, up)
+        })
+    }
+
+    pub(super) fn jump_active_source_to_line(
+        &mut self,
+        input: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(_path) = self.active_source_path() else {
+            return false;
+        };
+        let Some(editor) = self.active_focused_source_editor() else {
+            return false;
+        };
+        let total = editor.read(cx).text().lines_len();
+        let Some((line, col)) = crate::ide_keymap::parse_go_to_line(input, total) else {
+            return false;
+        };
+        editor.update(cx, |editor, cx| {
+            let row_text = editor.text().slice_line(line);
+            let utf16_col: usize = row_text
+                .chars()
+                .take(col)
+                .take_while(|ch| !matches!(ch, '\r' | '\n'))
+                .map(char::len_utf16)
+                .sum();
+            editor.set_cursor_position(Position::new(line as u32, utf16_col as u32), window, cx);
+            editor.focus(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    pub(super) fn go_to_definition_active_source(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_active_editor_action(
+            &gpui_kit::component::input::GoToDefinition,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn source_workspace_has_unsaved_files(&self, workspace: &Path) -> bool {
@@ -433,7 +828,7 @@ impl KarWorkbench {
                 if let Some(diagnostics) = editor.diagnostics_mut() {
                     diagnostics.clear();
                 }
-                editor.set_highlighter(source_grammar(&language), cx);
+                crate::ide_highlight::update_editor_highlighter(editor, &language, cx);
             });
             doc._changes = Self::subscribe_source_changes(&doc.editor, destination.clone(), cx);
             self.connect_language_document(&destination, &doc.editor, cx);
@@ -466,6 +861,7 @@ impl KarWorkbench {
             }
             self.code_block_cache.clear();
             self.patch_review_cache.get_mut().clear();
+            self.ide_surface.relocate_split_paths(workspace, old, new);
             self.refresh_code_outline(cx);
             self.refresh_ide_search(cx);
         } else if let Some(tabs) = self.other_code_workspaces.get_mut(workspace) {
@@ -499,7 +895,7 @@ impl KarWorkbench {
     ) -> anyhow::Result<usize> {
         anyhow::ensure!(
             self.ide_active() && workspace == self.panel_workspace,
-            "The IDE project changed. Preview the rename again."
+            "The KDE project changed. Preview the rename again."
         );
         let files: Vec<_> = files
             .into_iter()
@@ -582,10 +978,22 @@ impl KarWorkbench {
             .as_ref()
             .is_some_and(|location| location.path == path)
             && let Some(location) = self.pending_source_navigation.take()
-            && let Some(document) = self.source_documents.get_mut(&self.source_key(path))
         {
+            let key = self.source_key(path);
+            let Some(document) = self.source_documents.get_mut(&key) else {
+                return;
+            };
             document.diff = false;
-            document.editor.update(cx, |editor, cx| {
+            let primary_editor = document.editor.clone();
+            let target_editor = if self.ide_active() && self.ide_surface.is_secondary_split_active()
+            {
+                self.ide_surface
+                    .split_mirror_editor_for(&self.panel_workspace, path)
+                    .unwrap_or(primary_editor)
+            } else {
+                primary_editor
+            };
+            target_editor.update(cx, |editor, cx| {
                 let text = editor.text();
                 let row = location.line.min(text.lines_len().saturating_sub(1));
                 let column = if location.utf16_column {
@@ -599,6 +1007,7 @@ impl KarWorkbench {
                         .sum::<usize>()
                 };
                 editor.set_cursor_position(Position::new(row as u32, column as u32), window, cx);
+                editor.focus(window, cx);
             });
             cx.notify();
         }
@@ -615,11 +1024,21 @@ impl KarWorkbench {
             return;
         }
         let text = editor_text(&preview.content);
+        let word_wrap = self.prefs.ide_word_wrap;
+        let show_ws = self.prefs.ide_show_whitespaces;
         let editor = cx.new(|cx| {
             let mut input = EditorState::new(window, cx)
-                .language(source_grammar(&preview.language))
                 .line_number(true)
-                .folding(true);
+                .folding(true)
+                .indent_guides(true)
+                .searchable(true)
+                .soft_wrap(word_wrap)
+                .show_whitespaces(show_ws);
+            crate::ide_highlight::configure_new_editor_highlighter(
+                &mut input,
+                &preview.language,
+                cx,
+            );
             input.set_value(text.clone(), window, cx);
             input
         });
@@ -641,6 +1060,9 @@ impl KarWorkbench {
                 dirty: false,
                 saving: false,
                 diff: false,
+                word_wrap,
+                show_whitespaces: show_ws,
+                crlf_override: None,
                 error: None,
                 _changes: changes,
             },
@@ -666,12 +1088,17 @@ impl KarWorkbench {
                 }
             });
             if let Some(doc) = this.source_documents.get_mut(&change_key) {
-                let dirty = !editor.read(cx).text().bytes().eq(doc.saved_text.bytes());
+                let text_differs = !editor.read(cx).text().bytes().eq(doc.saved_text.bytes());
+                let eol_differs = doc
+                    .crlf_override
+                    .is_some_and(|want| want != uses_crlf(&doc.disk_text));
+                let dirty = text_differs || eol_differs;
                 if dirty != doc.dirty {
                     doc.dirty = dirty;
                     cx.notify();
                 }
             }
+            this.sync_split_mirror_from_primary(&change_key, &editor, cx);
             this.track_edited_breakpoints(&change_key, cx);
             this.sync_language_document(&change_key, cx);
             if change_key.0 == this.panel_workspace {
@@ -685,6 +1112,9 @@ impl KarWorkbench {
         self.pending_source_navigation = None;
         self.pending_source_reads.clear();
         self.ide_surface.restoring_tabs.clear();
+        self.ide_surface.split = None;
+        self.ide_surface.split_mirror = None;
+        self.ide_surface.split_drag = None;
         let current = WorkspaceCodeTabs {
             previews: std::mem::take(&mut self.open_code_tabs),
             order: std::mem::take(&mut self.code_tab_order),
@@ -725,10 +1155,13 @@ impl KarWorkbench {
             return;
         }
         let edited = doc.editor.read(cx).value();
-        let text = if uses_crlf(&doc.disk_text) {
+        let target_crlf = doc
+            .crlf_override
+            .unwrap_or_else(|| uses_crlf(&doc.disk_text));
+        let text = if target_crlf {
             edited.replace("\r\n", "\n").replace('\n', "\r\n")
         } else {
-            edited.to_string()
+            edited.replace("\r\n", "\n")
         };
         doc.saving = true;
         doc.error = None;
@@ -766,6 +1199,7 @@ impl KarWorkbench {
                     .bytes()
                     .eq(doc.saved_text.bytes());
                 doc.disk_text = text;
+                doc.crlf_override = None;
                 if let Some(preview) = preview {
                     if preview.content == doc.disk_text {
                         doc.revision = preview.revision;
@@ -867,6 +1301,53 @@ impl KarWorkbench {
             self.close_code_tab_now(path, cx);
         } else {
             self.request_workspace_file_read(path.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// Close and clean up every open tab, split tab, source document, and navigation
+    /// history entry matching `target_rel` (either an exact file or a deleted directory).
+    pub(super) fn close_deleted_workspace_paths(&mut self, target_rel: &Path, cx: &mut Context<Self>) {
+        let workspace = self.panel_workspace.clone();
+        let mut affected = std::collections::BTreeSet::new();
+        for path in self.open_code_tabs.keys() {
+            if path == target_rel || path.starts_with(target_rel) {
+                affected.insert(path.clone());
+            }
+        }
+        for path in &self.code_tab_order {
+            if path == target_rel || path.starts_with(target_rel) {
+                affected.insert(path.clone());
+            }
+        }
+        if let Some(split) = &self.ide_surface.split {
+            for path in &split.secondary_tabs {
+                if path == target_rel || path.starts_with(target_rel) {
+                    affected.insert(path.clone());
+                }
+            }
+        }
+        for (root, path) in self.source_documents.keys() {
+            if root == &workspace && (path == target_rel || path.starts_with(target_rel)) {
+                affected.insert(path.clone());
+            }
+        }
+        self.pending_source_reads
+            .retain(|p, _| p != target_rel && !p.starts_with(target_rel));
+        self.ide_surface
+            .nav_history
+            .retain(|p| p != target_rel && !p.starts_with(target_rel));
+        if self.ide_surface.nav_history.is_empty() {
+            self.ide_surface.nav_index = 0;
+        } else {
+            self.ide_surface.nav_index = self
+                .ide_surface
+                .nav_index
+                .min(self.ide_surface.nav_history.len() - 1);
+        }
+        self.ide_surface.explorer.clear_deleted_path(target_rel);
+        for path in affected {
+            self.discard_source(&path, true, cx);
         }
         cx.notify();
     }

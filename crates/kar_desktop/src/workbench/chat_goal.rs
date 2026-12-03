@@ -17,14 +17,17 @@ pub(super) fn parse_budget(text: &str) -> Result<u64, ()> {
 
 fn parse_goal(input: &str) -> Result<GoalAction, ()> {
     let input = input.trim();
+    if input.is_empty() {
+        return Ok(GoalAction::Inspect);
+    }
     let (first, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let rest = rest.trim_start();
     let action = match first.to_ascii_lowercase().as_str() {
-        "status" | "inspect" => GoalAction::Inspect,
-        "pause" => GoalAction::Pause,
+        "status" | "inspect" | "edit" | "manage" => GoalAction::Inspect,
+        "pause" | "stop" | "cancel" => GoalAction::Pause,
         "resume" => GoalAction::Resume,
-        "complete" => GoalAction::Complete,
-        "clear" => GoalAction::Clear,
+        "complete" | "done" | "finish" => GoalAction::Complete,
+        "clear" | "reset" | "remove" => GoalAction::Clear,
         "budget" => return parse_budget(rest).map(GoalAction::Budget),
         "--budget" => {
             let (tokens, objective) = rest.split_once(char::is_whitespace).ok_or(())?;
@@ -47,13 +50,12 @@ fn parse_goal(input: &str) -> Result<GoalAction, ()> {
                 })
                 .ok_or(());
         }
-        _ if !input.is_empty() => {
+        _ => {
             return Ok(GoalAction::Set(GoalEdit {
                 objective: input.into(),
                 token_budget: None,
             }));
         }
-        _ => return Err(()),
     };
     if rest.is_empty() { Ok(action) } else { Err(()) }
 }
@@ -672,6 +674,25 @@ mod tests {
         assert_eq!(
             goal_command("--budget 5000 ship", "aster"),
             Err(GoalCommandError::BudgetUnavailable)
+        );
+        // Codex-friendly bare `/goal` and natural aliases never set literal "cancel" / "stop" as objectives.
+        assert_eq!(parse_goal(""), Ok(GoalAction::Inspect));
+        assert_eq!(parse_goal("   "), Ok(GoalAction::Inspect));
+        assert_eq!(parse_goal("edit"), Ok(GoalAction::Inspect));
+        assert_eq!(parse_goal("manage"), Ok(GoalAction::Inspect));
+        assert_eq!(parse_goal("stop"), Ok(GoalAction::Pause));
+        assert_eq!(parse_goal("cancel"), Ok(GoalAction::Pause));
+        assert_eq!(parse_goal("done"), Ok(GoalAction::Complete));
+        assert_eq!(parse_goal("finish"), Ok(GoalAction::Complete));
+        assert_eq!(parse_goal("reset"), Ok(GoalAction::Clear));
+        assert_eq!(parse_goal("remove"), Ok(GoalAction::Clear));
+        assert_eq!(parse_goal("cancel now"), Err(()));
+        assert_eq!(
+            parse_goal("set cancel now"),
+            Ok(GoalAction::Set(GoalEdit {
+                objective: "cancel now".into(),
+                token_budget: None,
+            }))
         );
     }
 }

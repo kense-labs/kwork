@@ -3,11 +3,9 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::Once,
 };
 
 use gpui::Context;
-use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
 
 use super::{
     KarWorkbench,
@@ -18,23 +16,6 @@ use crate::{
     ide_project::{default_k_entry, workspace_cache},
     launch_profiles::{TargetId, Toolchain, relative_target},
 };
-
-pub(super) fn register_grammar() {
-    static REGISTER: Once = Once::new();
-    REGISTER.call_once(|| {
-        LanguageRegistry::singleton().register(
-            "klang",
-            &GrammarConfig::new(
-                "klang",
-                tree_sitter_klang::LANGUAGE.into(),
-                Vec::new(),
-                tree_sitter_klang::HIGHLIGHTS,
-                "",
-                "",
-            ),
-        );
-    });
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum KTask {

@@ -286,14 +286,62 @@ impl KarWorkbench {
         if !self.can_start_build_task(&root, ProjectSystem::Cargo.manifest(), cx) {
             return;
         }
-        let command = task.command();
+        let release = self.ide_active() && self.prefs.ide_build_release;
+        let command = if release {
+            format!("{} --release", task.command())
+        } else {
+            task.command().to_owned()
+        };
         let args = command
             .split_ascii_whitespace()
             .skip(1)
             .map(OsString::from)
             .collect();
-        self.enqueue_build_task(BuildOutput::Cargo, command.into(), "cargo".into(), args, cx);
+        self.enqueue_build_task(BuildOutput::Cargo, command, "cargo".into(), args, cx);
         self.show_build_terminal(cx);
+    }
+
+    pub(super) fn clean_selected_workspace(&mut self, cx: &mut Context<Self>) {
+        let root = self.effective_workspace_dir();
+        if !self.can_start_build_task(&root, None, cx) {
+            return;
+        }
+        match ProjectSystem::detect(&root, self.active_source_path().as_deref()) {
+            Some(ProjectSystem::Cargo) => {
+                self.enqueue_build_task(
+                    BuildOutput::Cargo,
+                    "cargo clean".into(),
+                    "cargo".into(),
+                    vec![OsString::from("clean")],
+                    cx,
+                );
+                self.show_build_terminal(cx);
+            }
+            Some(ProjectSystem::Dotnet) => {
+                self.enqueue_build_task(
+                    BuildOutput::Dotnet,
+                    "dotnet clean".into(),
+                    "dotnet".into(),
+                    vec![OsString::from("clean")],
+                    cx,
+                );
+                self.show_build_terminal(cx);
+            }
+            _ => {
+                self.notify_toast(
+                    self.ui_locale
+                        .pick("当前项目不支持自动清理构建目录", "No clean task detected for this workspace"),
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub(super) fn is_build_task_running_here(&self) -> bool {
+        let root = self.effective_workspace_dir();
+        self.terminal_runs.iter().any(|run| {
+            run.cwd == root && run.running && self.build_task_diagnostics.contains_key(&run.id)
+        })
     }
 
     pub(super) fn enqueue_build_task(
@@ -320,6 +368,7 @@ impl KarWorkbench {
         self.hide_test_explorer();
         if self.ide_active() {
             self.ide_surface.problems.visible = false;
+            self.ide_surface.output_visible = true;
         } else {
             self.windows_build_form = None;
         }

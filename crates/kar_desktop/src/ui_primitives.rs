@@ -66,7 +66,7 @@ pub const SHEET_GUTTER: f32 = 1.0;
 pub const DOC_MIN_W: f32 = 360.0;
 pub const THREAD_W: f32 = 720.0;
 pub const THREAD_PAD: f32 = 20.0;
-pub const DETAILS_CARD_W: f32 = 252.0;
+pub const DETAILS_CARD_W: f32 = 268.0;
 pub const TERMINAL_DEFAULT_H: f32 = 264.0;
 pub const TERMINAL_MIN_H: f32 = 168.0;
 
@@ -373,25 +373,50 @@ impl StudioPalette {
         px(base * (1. + self.text_delta / FS_UI))
     }
 
-    /// Popover & modal glass elevation shadow.
+    /// Popover & modal glass elevation shadow (crisp layered depth in dark mode without washout).
     pub fn popover_shadow(&self) -> Vec<BoxShadow> {
-        let (far, near) = if self.dark { (0.32, 0.15) } else { (0.10, 0.035) };
-        vec![
-            BoxShadow {
-                color: hsla(0., 0., 0., far),
-                offset: point(px(0.), px(7.)),
-                blur_radius: px(24.),
-                spread_radius: px(-5.),
-                inset: false,
-            },
-            BoxShadow {
-                color: hsla(0., 0., 0., near),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(6.),
-                spread_radius: px(0.),
-                inset: false,
-            },
-        ]
+        if self.dark {
+            vec![
+                BoxShadow {
+                    color: hsla(0., 0., 0., 0.56),
+                    offset: point(px(0.), px(12.)),
+                    blur_radius: px(32.),
+                    spread_radius: px(-6.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: hsla(0., 0., 0., 0.32),
+                    offset: point(px(0.), px(3.)),
+                    blur_radius: px(10.),
+                    spread_radius: px(-1.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: hsla(220., 0.16, 0.92, 0.055),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(0.),
+                    inset: true,
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: hsla(0., 0., 0., 0.11),
+                    offset: point(px(0.), px(8.)),
+                    blur_radius: px(24.),
+                    spread_radius: px(-5.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: hsla(0., 0., 0., 0.04),
+                    offset: point(px(0.), px(2.)),
+                    blur_radius: px(6.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+            ]
+        }
     }
 }
 
@@ -692,6 +717,123 @@ pub(crate) fn render_plan_todo_icon(side: f32, color: Hsla) -> AnyElement {
 
 pub(crate) fn render_goal_target_icon(side: f32, color: Hsla) -> AnyElement {
     pro_symbol("0 0 24 24", SVG_GOAL_TARGET, side, color)
+}
+
+/// Hugeicons-matched IDE workbench emblem (squircle frame + centered `</>` code glyph, pure 1.9 line stroke).
+const SVG_SWITCH_TO_IDE: &str = r#"<path d="M2.5 12C2.5 7.52166 2.5 5.28249 3.89124 3.89124C5.28249 2.5 7.52166 2.5 12 2.5C16.4783 2.5 18.7175 2.5 20.1088 3.89124C21.5 5.28249 21.5 7.52166 21.5 12C21.5 16.4783 21.5 18.7175 20.1088 20.1088C18.7175 21.5 16.4783 21.5 12 21.5C7.52166 21.5 5.28249 21.5 3.89124 20.1088C2.5 18.7175 2.5 16.4783 2.5 12Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M9.4 9.3L6.8 12L9.4 14.7M14.6 9.3L17.2 12L14.6 14.7M13 8.6L11 15.4" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>"#;
+
+/// Hugeicons-matched Kwork AI chat emblem (organic squircle bubble + crisp centered 4-point sparkle, pure 1.9 line stroke).
+const SVG_SWITCH_TO_KWORK: &str = r#"<path d="M14.1706 20.8905C18.3536 20.6125 21.6856 17.2332 21.9598 12.9909C22.0134 12.1607 22.0134 11.3009 21.9598 10.4707C21.6856 6.22838 18.3536 2.84913 14.1706 2.57107C12.7435 2.47621 11.2536 2.47641 9.8294 2.57107C5.64639 2.84913 2.31441 6.22838 2.04024 10.4707C1.98659 11.3009 1.98659 12.1607 2.04024 12.9909C2.1401 14.536 2.82343 15.9666 3.62791 17.1746C4.09501 18.0203 3.78674 19.0758 3.30021 19.9978C2.94941 20.6626 2.77401 20.995 2.91484 21.2351C3.05568 21.4752 3.37026 21.4829 3.99943 21.4982C5.24367 21.5285 6.08268 21.1757 6.74868 20.6846C7.1264 20.4061 7.31527 20.2668 7.44544 20.2508C7.5756 20.2348 7.83177 20.3403 8.34401 20.5513C8.8044 20.7409 9.33896 20.8579 9.8294 20.8905C11.2536 20.9852 12.7435 20.9854 14.1706 20.8905Z" stroke="currentColor" stroke-linejoin="round" stroke-width="1.9"/><path d="M12 7.5C12.42 9.78 13.42 10.78 15.7 11.2C13.42 11.62 12.42 12.62 12 14.9C11.58 12.62 10.58 11.62 8.3 11.2C10.58 10.78 11.58 9.78 12 7.5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>"#;
+
+pub(crate) fn render_switch_to_ide_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_SWITCH_TO_IDE, side, color)
+}
+
+pub(crate) fn render_switch_to_kwork_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_SWITCH_TO_KWORK, side, color)
+}
+
+/// Visual Studio solid play triangle (Start Debugging / Continue).
+const SVG_VS_DEBUG_PLAY: &str = r#"<path d="M6.2 4.6c0-.82.9-1.32 1.6-.9l11.6 7.4c.64.41.64 1.39 0 1.8l-11.6 7.4c-.7.42-1.6-.08-1.6-.9V4.6Z" fill="currentColor"/>"#;
+
+/// Visual Studio hollow play outline (Start Without Debugging).
+const SVG_VS_RUN_HOLLOW: &str = r#"<path d="M6.8 5.1c0-.66.72-1.06 1.28-.72l10.6 6.9c.52.34.52 1.1 0 1.44l-10.6 6.9c-.56.34-1.28-.06-1.28-.72V5.1Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
+
+/// Visual Studio solid rounded stop square (Stop Debugging).
+const SVG_VS_STOP_SQUARE: &str = r#"<rect x="5.5" y="5.5" width="13" height="13" rx="2.4" fill="currentColor"/>"#;
+
+/// Visual Studio Step Over (`F10` / `F8`): curved jump arc over execution dot.
+const SVG_VS_STEP_OVER: &str = r#"<path d="M5 13.5a7.2 7.2 0 0 1 13.4-2.1" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M18.8 7.5v4.2h-4.2" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="17.5" r="2.2" fill="currentColor"/>"#;
+
+/// Visual Studio Step Into (`F11` / `F7`): downward arrow into execution dot.
+const SVG_VS_STEP_INTO: &str = r#"<path d="M12 4v9.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M8.2 9.8 12 13.6l3.8-3.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="18.2" r="2.2" fill="currentColor"/>"#;
+
+/// Visual Studio Step Out (`Shift+F11` / `Shift+F8`): upward arrow out of execution dot.
+const SVG_VS_STEP_OUT: &str = r#"<path d="M12 13.6V4.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M8.2 8.2 12 4.4l3.8 3.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="18.2" r="2.2" fill="currentColor"/>"#;
+
+/// Visual Studio classic Save floppy disk icon.
+const SVG_VS_SAVE: &str = r#"<path d="M5 3.75h11.3l3.95 3.95V19a1.5 1.5 0 0 1-1.5 1.5H5.25A1.5 1.5 0 0 1 3.75 19V5.25A1.5 1.5 0 0 1 5.25 3.75Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M7.5 3.9v4.6h7.5V3.9" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><rect x="7" y="13.2" width="10" height="7" rx="1" stroke="currentColor" stroke-width="1.5"/>"#;
+
+/// Visual Studio Save All stacked disks icon.
+const SVG_VS_SAVE_ALL: &str = r#"<path d="M6.8 6.2h9.4l3.3 3.3v9.7a1.3 1.3 0 0 1-1.3 1.3H6.8a1.3 1.3 0 0 1-1.3-1.3V7.5a1.3 1.3 0 0 1 1.3-1.3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M9.2 6.4v3.8h5.6V6.4" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><rect x="8.8" y="14.2" width="7.4" height="6.1" rx="0.8" stroke="currentColor" stroke-width="1.4"/><path d="M3.5 16.5V4.8A1.3 1.3 0 0 1 4.8 3.5h10.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.72"/>"#;
+
+/// Visual Studio Build hammer icon.
+const SVG_VS_BUILD: &str = r#"<path d="m14.2 5.2 4.6 4.6-2.4 2.4-1.4-1.4-6.9 6.9a1.7 1.7 0 0 1-2.4 0l-.4-.4a1.7 1.7 0 0 1 0-2.4l6.9-6.9-1.4-1.4 3.4-1.4Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M13 4.2 15.5 6.7" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>"#;
+
+/// Visual Studio Word Wrap toggle glyph.
+const SVG_VS_WORD_WRAP: &str = r#"<path d="M4 6.5h16" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M4 12h12.5a3.2 3.2 0 0 1 0 6.4h-3.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="m14.8 15.8-2.6 2.6 2.6 2.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 18.4h4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#;
+
+/// Visual Studio Comment/Uncomment line (`//`) glyph.
+const SVG_VS_COMMENT: &str = r#"<path d="M10.4 5.2 6.8 18.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M16.8 5.2 13.2 18.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
+
+/// Visual Studio Undo curved arrow.
+const SVG_VS_UNDO: &str = r#"<path d="M8.5 7.5 4.2 11.5l4.3 4" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.8 11.5h9.5a4.8 4.8 0 1 1 0 9.6H11" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
+
+/// Visual Studio Redo curved arrow.
+const SVG_VS_REDO: &str = r#"<path d="m15.5 7.5 4.3 4-4.3 4" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/><path d="M19.2 11.5H9.7a4.8 4.8 0 1 0 0 9.6H13" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>"#;
+
+/// Crisp New File icon (page + plus badge) for Solution Explorer.
+const SVG_VS_NEW_FILE: &str = r#"<path d="M13.5 3.5H7A2 2 0 0 0 5 5.5v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9l-5.5-5.5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M13.5 3.5V9H19" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/><path d="M12 12v5.4M9.3 14.7h5.4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>"#;
+
+/// Crisp Collapse All Folders icon for Solution Explorer.
+const SVG_VS_COLLAPSE_ALL: &str = r#"<rect x="4" y="7" width="13" height="13" rx="2.2" stroke="currentColor" stroke-width="1.6"/><path d="M7.5 13.5h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M8 4h9.8A2.2 2.2 0 0 1 20 6.2V16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.72"/>"#;
+
+/// KDE Split Editor Right (Vertical Document Group: side-by-side panes).
+const SVG_VS_SPLIT_VERTICAL: &str = r#"<rect x="3" y="4" width="18" height="16" rx="2.5" stroke="currentColor" stroke-width="1.8"/><path d="M12 4.5v15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
+
+/// KDE Split Editor Down (Horizontal Document Group: stacked panes).
+const SVG_VS_SPLIT_HORIZONTAL: &str = r#"<rect x="3" y="4" width="18" height="16" rx="2.5" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 12h17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#;
+
+pub(crate) fn render_vs_debug_play_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_DEBUG_PLAY, side, color)
+}
+pub(crate) fn render_vs_run_hollow_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_RUN_HOLLOW, side, color)
+}
+pub(crate) fn render_vs_stop_square_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_STOP_SQUARE, side, color)
+}
+pub(crate) fn render_vs_step_over_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_STEP_OVER, side, color)
+}
+pub(crate) fn render_vs_step_into_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_STEP_INTO, side, color)
+}
+pub(crate) fn render_vs_step_out_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_STEP_OUT, side, color)
+}
+pub(crate) fn render_vs_save_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_SAVE, side, color)
+}
+pub(crate) fn render_vs_save_all_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_SAVE_ALL, side, color)
+}
+pub(crate) fn render_vs_build_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_BUILD, side, color)
+}
+pub(crate) fn render_vs_word_wrap_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_WORD_WRAP, side, color)
+}
+pub(crate) fn render_vs_comment_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_COMMENT, side, color)
+}
+pub(crate) fn render_vs_undo_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_UNDO, side, color)
+}
+pub(crate) fn render_vs_redo_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_REDO, side, color)
+}
+pub(crate) fn render_vs_new_file_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_NEW_FILE, side, color)
+}
+pub(crate) fn render_vs_collapse_all_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_COLLAPSE_ALL, side, color)
+}
+pub(crate) fn render_vs_split_vertical_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_SPLIT_VERTICAL, side, color)
+}
+pub(crate) fn render_vs_split_horizontal_icon(side: f32, color: Hsla) -> AnyElement {
+    pro_symbol("0 0 24 24", SVG_VS_SPLIT_HORIZONTAL, side, color)
 }
 
 /// Returns the byte range of a leading `/goal` or `/plan` slash command token so

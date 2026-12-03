@@ -21,6 +21,71 @@ pub(crate) enum DesktopMode {
     Ide,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdeActivityItem {
+    Files,
+    Search,
+    Outline,
+    Changes,
+    Tests,
+    Terminal,
+    Plugins,
+}
+
+impl IdeActivityItem {
+    pub const DEFAULT_ORDER: [Self; 7] = [
+        Self::Files,
+        Self::Search,
+        Self::Outline,
+        Self::Changes,
+        Self::Tests,
+        Self::Terminal,
+        Self::Plugins,
+    ];
+}
+
+pub fn default_ide_activity_order() -> Vec<IdeActivityItem> {
+    IdeActivityItem::DEFAULT_ORDER.to_vec()
+}
+
+/// Deduplicates and appends any missing activity items so persisted orders stay forward-compatible.
+pub fn normalize_ide_activity_order(raw: &[IdeActivityItem]) -> Vec<IdeActivityItem> {
+    let mut out = Vec::with_capacity(IdeActivityItem::DEFAULT_ORDER.len());
+    for &item in raw {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    for item in IdeActivityItem::DEFAULT_ORDER {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Moves `from` to the current index of `to`. Returns `true` if the order changed.
+pub fn reorder_ide_activity_item(
+    order: &mut Vec<IdeActivityItem>,
+    from: IdeActivityItem,
+    to: IdeActivityItem,
+) -> bool {
+    *order = normalize_ide_activity_order(order);
+    if from == to {
+        return false;
+    }
+    let Some(from_ix) = order.iter().position(|&item| item == from) else {
+        return false;
+    };
+    let Some(to_ix) = order.iter().position(|&item| item == to) else {
+        return false;
+    };
+    let item = order.remove(from_ix);
+    order.insert(to_ix, item);
+    true
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarMode {
@@ -93,6 +158,7 @@ impl ProjectSortOrder {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RecentChatFilter {
@@ -101,19 +167,6 @@ pub(crate) enum RecentChatFilter {
     Running,
     NeedsInput,
     Unread,
-}
-
-impl RecentChatFilter {
-    pub(crate) const ALL: [Self; 4] = [Self::All, Self::Running, Self::NeedsInput, Self::Unread];
-
-    pub(crate) fn label(self, loc: UiLocale) -> &'static str {
-        match self {
-            Self::All => loc.pick("全部最近对话", "All recent chats"),
-            Self::Running => loc.pick("运行中", "Working"),
-            Self::NeedsInput => loc.pick("待我处理", "Needs input"),
-            Self::Unread => loc.pick("有新回复", "New replies"),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +497,12 @@ fn default_wt_prefix() -> String {
 fn default_channel() -> String {
     "stable".into()
 }
+fn default_ide_theme_id() -> String {
+    crate::ide_theme::DEFAULT_IDE_THEME_ID.into()
+}
+fn default_ide_explorer_w() -> f32 {
+    252.0
+}
 
 /// Forward-compatible `ApprovalMode` helpers so `kar_desktop` supports `"allow"` (Full Auto)
 /// smoothly whether `kar::ApprovalMode::Allow` is compiled in or deserialized.
@@ -476,6 +535,24 @@ pub struct DesktopPreferences {
     pub(crate) desktop_mode: DesktopMode,
     pub(crate) ide_workspace: Option<PathBuf>,
     pub(crate) ide_panel_open: bool,
+    #[serde(default = "default_ide_theme_id")]
+    pub ide_theme_id: String,
+    #[serde(default)]
+    pub ide_keymap: crate::ide_keymap::IdeKeymapPreset,
+    #[serde(default)]
+    pub ide_icon_pack: crate::ide_plugins::IdeIconPack,
+    #[serde(default)]
+    pub ide_disabled_plugins: BTreeSet<String>,
+    #[serde(default = "default_ide_explorer_w")]
+    pub ide_explorer_w: f32,
+    #[serde(default = "default_ide_activity_order")]
+    pub ide_activity_order: Vec<IdeActivityItem>,
+    #[serde(default)]
+    pub ide_word_wrap: bool,
+    #[serde(default)]
+    pub ide_show_whitespaces: bool,
+    #[serde(default)]
+    pub ide_build_release: bool,
     pub(crate) sidebar_recents_open: bool,
     pub(crate) sidebar_recent_filter: RecentChatFilter,
     pub sidebar_open: Option<bool>,
@@ -605,6 +682,15 @@ impl Default for DesktopPreferences {
             desktop_mode: DesktopMode::Kwork,
             ide_workspace: None,
             ide_panel_open: false,
+            ide_theme_id: default_ide_theme_id(),
+            ide_keymap: crate::ide_keymap::IdeKeymapPreset::default(),
+            ide_icon_pack: crate::ide_plugins::IdeIconPack::default(),
+            ide_disabled_plugins: BTreeSet::new(),
+            ide_explorer_w: default_ide_explorer_w(),
+            ide_activity_order: default_ide_activity_order(),
+            ide_word_wrap: false,
+            ide_show_whitespaces: false,
+            ide_build_release: false,
             sidebar_recents_open: false,
             sidebar_recent_filter: RecentChatFilter::All,
             sidebar_mode: None,
@@ -733,6 +819,11 @@ impl DesktopPreferences {
             .map(crate::studio_hub::normalize_project_path);
         prefs.code_font_size = prefs.code_font_size.clamp(11.0, 18.0);
         prefs.bottom_terminal_h = prefs.bottom_terminal_h.clamp(176.0, 640.0);
+        prefs.ide_explorer_w = prefs.ide_explorer_w.clamp(180.0, 440.0);
+        prefs.ide_activity_order = normalize_ide_activity_order(&prefs.ide_activity_order);
+        if prefs.ide_theme_id.trim().is_empty() {
+            prefs.ide_theme_id = default_ide_theme_id();
+        }
 
         // Merge any external edits made directly to `keybindings.json`, keeping only chords
         // that actually override the built-in default so unmodified rows stay clean.

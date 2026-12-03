@@ -783,7 +783,10 @@ impl MarkdownDocView {
             paragraph_gap: rems(0.88 * z),
             heading_base_font_size: px(f32::from(s.font_size(FS_READ)) * z),
             highlight_theme: if s.dark {
-                HighlightTheme::default_dark()
+                cx.try_global::<crate::ActiveIdeTheme>()
+                    .filter(|g| g.0.dark)
+                    .map(|g| g.0.to_highlight_theme())
+                    .unwrap_or_else(|| crate::ide_theme::atom_one_dark().to_highlight_theme())
             } else {
                 HighlightTheme::default_light()
             },

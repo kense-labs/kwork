@@ -2,7 +2,7 @@
 
 Kwrok is a native Rust and GPUI desktop for coding with Kar. Click a filename in an agent’s reply to read the diff beside the conversation, then ask a follow-up in the same chat.
 
-**[Download v0.1.1 for Apple Silicon](https://github.com/kense-labs/kwork/releases/download/v0.1.1/Kwork-0.1.1-macOS-arm64.dmg)** · [Website](https://kense-labs.github.io/kwork/) · [Review a change](#review-a-change) · [Offline dictation](#offline-dictation) · [Build from source](#build-from-source) · [简体中文](README.zh.md)
+**[Download v0.1.2 for Apple Silicon](https://github.com/kense-labs/kwork/releases/download/v0.1.2/Kwork-0.1.2-macOS-arm64.dmg)** · [Website](https://kense-labs.github.io/kwork/) · [Review a change](#review-a-change) · [Offline dictation](#offline-dictation) · [Build from source](#build-from-source) · [简体中文](README.zh.md)
 
 <p align="center">
   <img src="docs/images/kwrok-workbench.png" width="960" alt="Kwrok showing a project conversation beside an expanded Git diff for src/reading_time.rs" /><br>
@@ -11,7 +11,7 @@ Kwrok is a native Rust and GPUI desktop for coding with Kar. Click a filename in
 
 ## Install
 
-Open the DMG and drag **Kwork** to **Applications**. This build is for Apple Silicon Macs. The release page includes the SHA-256 checksum and signing details. [Release notes (v0.1.1)](https://github.com/kense-labs/kwork/releases/tag/v0.1.1)
+Open the DMG and drag **Kwork** to **Applications**. This build is for Apple Silicon Macs. The release page includes the SHA-256 checksum and signing details. [Release notes (v0.1.2)](https://github.com/kense-labs/kwork/releases/tag/v0.1.2)
 
 Choose a project folder. Kwrok includes a built-in default agent runtime out of the box; you can also connect external agents in **Settings → Agents & Accounts** and click **Set default** to use one for new chats.
 

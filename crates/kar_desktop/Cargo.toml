@@ -1,7 +1,7 @@
 [package]
 name = "kar_desktop"
 description = "Pure-Rust GPUI desktop workbench for Kar + Kantor Office with KUI"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/kense-labs/kwork"
@@ -48,10 +48,45 @@ flate2 = "1"
 futures.workspace = true
 form_urlencoded = "1"
 gix-quote = "0.6"
-gpui-kit = { workspace = true, features = ["tree-sitter", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-csharp", "tree-sitter-rust", "tree-sitter-toml"] }
+gpui-kit = { workspace = true, features = [
+    "tree-sitter",
+    "tree-sitter-astro",
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-diff",
+    "tree-sitter-ejs",
+    "tree-sitter-elixir",
+    "tree-sitter-erb",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-jsdoc",
+    "tree-sitter-kotlin",
+    "tree-sitter-lua",
+    "tree-sitter-make",
+    "tree-sitter-markdown",
+    "tree-sitter-php",
+    "tree-sitter-python",
+    "tree-sitter-ruby",
+    "tree-sitter-rust",
+    "tree-sitter-scala",
+    "tree-sitter-sql",
+    "tree-sitter-svelte",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+    "tree-sitter-zig",
+] }
 ignore = "0.4"
+syntect = { version = "5.3.0", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
+tree-sitter = "0.26"
 tree-sitter-c-sharp = "0.23.5"
 tree-sitter-klang = { path = "../../vendor/tree-sitter-klang" }
+two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
 image = { workspace = true, features = ["png", "ico", "webp", "jpeg", "gif", "bmp"] }
 kar.workspace = true
 kar-documents.workspace = true

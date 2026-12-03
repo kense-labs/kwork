@@ -1255,6 +1255,21 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_workspace_code_tab_body_in_pane(rel_path, pane_width, 0, None, s, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_workspace_code_tab_body_in_pane(
+        &mut self,
+        rel_path: &PathBuf,
+        pane_width: f32,
+        pane_slot: usize,
+        editor_override: Option<Entity<gpui_kit::component::input::EditorState>>,
+        s: &StudioPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.sync_source_editor_prefs(rel_path, window, cx);
         let Some(preview) = self.open_code_tabs.get(rel_path) else {
             return div()
                 .size_full()
@@ -1267,7 +1282,7 @@ impl KarWorkbench {
                 .into_any_element();
         };
 
-        let editor = self.source_editor(rel_path);
+        let editor = editor_override.or_else(|| self.source_editor(rel_path));
         let show_diff = self.source_shows_diff(rel_path);
         let dirty = self.source_is_dirty(rel_path);
         let saving = self.source_is_saving(rel_path);
@@ -1276,15 +1291,15 @@ impl KarWorkbench {
         let can_format = editor.is_some() && !show_diff && pane_width >= 440.
             && self.ide_format_available(rel_path);
         let key = preview.rel_path.to_string_lossy().into_owned();
-        let code_entity = self
-            .code_block_cache
-            .entry(key.clone())
-            .or_insert_with(|| {
-                cx.new(|_| CodeBlock::source_only(preview.content.clone()))
-            })
-            .clone();
+        let has_diff_hunks = !preview.diff_hunks.is_empty();
+        let code_entity = editor.is_none().then(|| {
+            self.code_block_cache
+                .entry(key.clone())
+                .or_insert_with(|| cx.new(|_| CodeBlock::source_only(preview.content.clone())))
+                .clone()
+        });
 
-        let patch_entity = if !preview.diff_hunks.is_empty() {
+        let patch_entity = if has_diff_hunks && (show_diff || editor.is_none()) {
             Some(
                 self.patch_review_cache
                     .get_mut()
@@ -1327,7 +1342,7 @@ impl KarWorkbench {
         let pin_label = loc.pick("引用到对话", "Add to chat");
         let copy_label = loc.pick("复制文件内容", "Copy file contents");
         let copy = if let Some(editor) = editor.clone() {
-            Tactile::ghost("copy-editor-source", s)
+            Tactile::ghost(("copy-editor-source", pane_slot), s)
                 .size(px(28.))
                 .justify_center()
                 .aria(copy_label)
@@ -1339,8 +1354,12 @@ impl KarWorkbench {
                 })
                 .into_any_element()
         } else {
+            let source_text = code_entity
+                .as_ref()
+                .map(|e| e.read(cx).source())
+                .unwrap_or_default();
             copy_text_button(
-                format!("file-preview-copy-{key}"), copy_label, code_entity.read(cx).source(), window, cx,
+                format!("file-preview-copy-{pane_slot}-{key}"), copy_label, source_text, window, cx,
             ).into_any_element()
         };
         let save_path = rel_path.clone();
@@ -1349,11 +1368,53 @@ impl KarWorkbench {
         let save_label = if saving { loc.pick("保存中…", "Saving…") } else { loc.pick("保存", "Save") };
         let diff_label = if show_diff { loc.pick("返回编辑", "Return to editor") } else { loc.pick("查看 Git 差异", "Show Git diff") };
         let reload_label = loc.pick("从磁盘重载", "Reload from disk");
+        let bp_hint = self.prefs.ide_keymap.hint(crate::ide_keymap::IdeAction::DebugToggleBreakpoint);
+        let fmt_hint = self.prefs.ide_keymap.hint(crate::ide_keymap::IdeAction::FormatCode);
+        let path_segments: Vec<String> = preview
+            .rel_path
+            .iter()
+            .map(|seg| seg.to_string_lossy().into_owned())
+            .collect();
+        let breadcrumb = if self.ide_active() && !path_segments.is_empty() {
+            let last_idx = path_segments.len().saturating_sub(1);
+            let mut row = div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(4.));
+            for (ix, seg) in path_segments.into_iter().enumerate() {
+                if ix > 0 {
+                    row = row.child(pro_icon(ProIcon::ChevronRight, 10., s.faint));
+                }
+                let is_last = ix == last_idx;
+                row = row.child(
+                    div()
+                        .when(is_last, |d| d.min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(s.ink))
+                        .when(!is_last, |d| d.flex_none().text_color(s.muted))
+                        .text_size(px(FS_META))
+                        .child(seg),
+                );
+            }
+            row.into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(mono_font(cx))
+                .text_size(px(FS_META))
+                .text_color(s.ink)
+                .child(preview.rel_path.display().to_string())
+                .into_any_element()
+        };
         let subbar = div()
-            .h(px(36.))
-            .px(px(14.))
+            .h(px(if self.ide_active() { 27. } else { 32. }))
+            .px(px(12.))
             .border_b_1()
             .border_color(s.line_soft)
+            .when(self.ide_active(), |bar| bar.bg(s.surface))
             .flex_none()
             .flex()
             .items_center()
@@ -1380,16 +1441,7 @@ impl KarWorkbench {
                             .text_color(s.text)
                             .child(preview.language.clone()),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono_font(cx))
-                            .text_size(px(FS_META))
-                            .text_color(s.ink)
-                            .child(preview.rel_path.display().to_string()),
-                    )
+                    .child(breadcrumb)
                     .when(pane_width >= 680., |row| row.child(
                         div()
                             .flex_none()
@@ -1420,22 +1472,51 @@ impl KarWorkbench {
                 )
             })
             .when(editor.is_some(), |bar| {
-                bar.child(
-                    crate::ui_motion::soft_button_sm("save-workspace-source", save_label, s)
-                        .disabled(!dirty || saving)
-                        .on_press(cx, move |wb, _, cx| wb.save_workspace_source(&save_path, cx)),
-                )
+                let bp_tip = format!(
+                    "{} · {bp_hint}",
+                    loc.pick("切换当前行断点", "Toggle breakpoint on current line")
+                );
+                let fmt_tip = format!("{} · {fmt_hint}", loc.pick("格式化文档", "Format document"));
+                let in_ide = self.ide_active();
+                bar.when(!in_ide, |bar| {
+                    bar.child(
+                        crate::ui_motion::soft_button_sm("save-workspace-source", save_label, s)
+                            .disabled(!dirty || saving)
+                            .on_press(cx, move |wb, _, cx| wb.save_workspace_source(&save_path, cx)),
+                    )
+                })
+                .when(in_ide, |bar| {
+                    bar.child(
+                        Tactile::ghost(("editor-inline-find", pane_slot), s)
+                            .size(px(24.))
+                            .flex_none()
+                            .justify_center()
+                            .aria(loc.pick("在当前文件中查找 · ⌘F", "Find in file · ⌘F"))
+                            .tip(loc.pick("在当前文件中查找 · ⌘F", "Find in file · ⌘F"))
+                            .child(pro_icon(ProIcon::Search, 13., s.muted))
+                            .on_press(cx, move |wb, window, cx| {
+                                wb.focus_ide_split_slot(pane_slot, cx);
+                                wb.dispatch_editor_find(window, cx);
+                            }),
+                    )
+                })
                 .child(
-                    Tactile::ghost("toggle-source-breakpoint", s)
-                        .size(px(28.)).justify_center()
-                        .aria(loc.pick("切换当前行断点 · F9", "Toggle breakpoint on current line · F9"))
-                        .tip(loc.pick("切换当前行断点 · F9", "Toggle breakpoint on current line · F9"))
+                    Tactile::ghost(("toggle-source-breakpoint", pane_slot), s)
+                        .size(px(24.))
+                        .flex_none()
+                        .justify_center()
+                        .aria(bp_tip.clone())
+                        .tip(bp_tip)
                         .child(div().size(px(8.)).rounded_full().bg(s.pro.red_ink))
-                        .on_press(cx, |wb, _, cx| wb.toggle_source_breakpoint(cx)),
+                        .on_press(cx, move |wb, _, cx| {
+                            wb.focus_ide_split_slot(pane_slot, cx);
+                            wb.toggle_source_breakpoint(cx);
+                        }),
                 )
                 .when_some(language_server, |bar, (label, busy, language)| bar.child(
-                    Tactile::ghost("workspace-language-server", s)
-                        .size(px(28.))
+                    Tactile::ghost(("workspace-language-server", pane_slot), s)
+                        .size(px(24.))
+                        .flex_none()
                         .justify_center()
                         .aria(label)
                         .tip(label)
@@ -1443,15 +1524,14 @@ impl KarWorkbench {
                         .child(pro_icon(ProIcon::Bolt, ICON_SM, s.muted))
                         .on_press(cx, move |wb, _, cx| wb.toggle_language(language, cx)),
                 ))
-                .when(can_format, |bar| {
-                    let label = loc.pick("格式化文档", "Format document");
-                    bar.child(Tactile::ghost("format-workspace-source", s)
-                        .size(px(28.)).justify_center().aria(label).tip(label).disabled(saving)
+                .when(can_format && !in_ide, |bar| {
+                    bar.child(Tactile::ghost(("format-workspace-source", pane_slot), s)
+                        .size(px(24.)).flex_none().justify_center().aria(fmt_tip.clone()).tip(fmt_tip).disabled(saving)
                         .child(pro_icon(ProIcon::Code, ICON_SM, s.muted))
                         .on_press(cx, |wb, window, cx| wb.format_ide_source(window, cx)))
                 })
                 .child(
-                    Tactile::ghost("reload-workspace-source", s)
+                    Tactile::ghost(("reload-workspace-source", pane_slot), s)
                         .size(px(28.))
                         .justify_center()
                         .aria(reload_label)
@@ -1460,8 +1540,8 @@ impl KarWorkbench {
                         .child(pro_icon(ProIcon::Refresh, ICON_SM, s.muted))
                         .on_press(cx, move |wb, window, cx| wb.reload_workspace_source(&reload_path, window, cx)),
                 )
-                .when(patch_entity.is_some() || show_diff, |bar| bar.child(
-                    Tactile::ghost("toggle-workspace-source-diff", s)
+                .when(has_diff_hunks || show_diff, |bar| bar.child(
+                    Tactile::ghost(("toggle-workspace-source-diff", pane_slot), s)
                         .size(px(28.))
                         .justify_center()
                         .aria(diff_label)
@@ -1515,9 +1595,13 @@ impl KarWorkbench {
             ))
             .child(match editor {
                 Some(editor) if !show_diff => div()
-                    .id("kwrok-source-editor")
+                    .id(("kwrok-source-editor", pane_slot))
                     .key_context("KwrokSourceEditor")
                     .flex_1().min_h_0().min_w_0().overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |wb, _, _, cx| wb.focus_ide_split_slot(pane_slot, cx)),
+                    )
                     .child(gpui_kit::component::input::Editor::new(&editor)
                         .size_full()
                         .appearance(false)
@@ -1526,7 +1610,7 @@ impl KarWorkbench {
                         .aria_label(key))
                     .into_any_element(),
                 editor => div()
-                    .id("kar-code-preview-scroll")
+                    .id(("kar-code-preview-scroll", pane_slot))
                     .w_full()
                     .min_w_0()
                     .flex_1()
@@ -1540,7 +1624,7 @@ impl KarWorkbench {
                         col.child(loc.pick("这个文件没有 Git 差异。", "This file has no Git diff."))
                     })
                     .when_some(patch_entity, |col, patch| col.child(patch))
-                    .when(editor.is_none(), |col| col.child(code_entity))
+                    .when_some(code_entity.filter(|_| editor.is_none()), |col, code| col.child(code))
                     .into_any_element(),
             })
             .into_any_element()

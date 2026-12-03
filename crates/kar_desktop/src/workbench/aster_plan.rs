@@ -178,9 +178,15 @@ impl KarWorkbench {
                 self.sync_plan_placeholder(cx);
                 if let Some((expected, Some(topic))) = pending
                     && plan == expected
-                    && self.composer_editor.read(cx).value().trim() == topic.trim()
                 {
-                    self.submit_composer_prompt(window, cx);
+                    let current = self.composer_editor.read(cx).value().trim().to_owned();
+                    if current == topic.trim() || (!plan && current.is_empty()) {
+                        if current.is_empty() {
+                            self.composer_editor
+                                .update(cx, |ed, cx| ed.set_value(topic.clone(), window, cx));
+                        }
+                        self.submit_composer_prompt(window, cx);
+                    }
                 }
             }
             Err(detail) => {
@@ -352,12 +358,15 @@ impl KarWorkbench {
                 icon_button(
                     "aster-plan-dismiss",
                     ProIcon::Close,
-                    loc.pick("收起此提示", "Dismiss"),
+                    loc.pick("退出计划模式", "Leave plan mode"),
                     s,
                 )
                 .size(px(26.))
-                .on_press(cx, move |this, _, cx| {
+                .on_press(cx, move |this, win, cx| {
                     this.aster_planning.dismissed_ready_turn = Some(turn_id);
+                    this.leave_aster_plan(cx);
+                    this.composer_editor
+                        .update(cx, |ed, cx| ed.focus(win, cx));
                     cx.notify();
                 }),
             );
@@ -424,7 +433,22 @@ impl KarWorkbench {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(
+                    .child(if has_draft {
+                        soft_button_sm(
+                            "aster-plan-send-revision",
+                            loc.pick("发送修改", "Send revision"),
+                            s,
+                        )
+                        .ink(amber, amber)
+                        .tip(loc.pick(
+                            "发送输入框中的意见继续调整计划",
+                            "Send your revision note to refine the plan",
+                        ))
+                        .on_press(cx, |this, win, cx| {
+                            this.aster_planning.expanded_ready_turn = None;
+                            this.submit_composer_prompt(win, cx);
+                        })
+                    } else {
                         soft_button_sm("aster-plan-refine", loc.pick("继续调整", "Refine"), s)
                             .tip(loc.pick(
                                 "收起预览并在下方输入框输入修改意见",
@@ -443,8 +467,8 @@ impl KarWorkbench {
                                     cx,
                                 );
                                 cx.notify();
-                            }),
-                    )
+                            })
+                    })
                     .child(
                         Tactile::ghost("aster-plan-implement", s)
                             .h(px(28.))

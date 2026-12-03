@@ -9,11 +9,12 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gpui::{prelude::*, *};
 use kui::{
     components::tree_view::{
-        TreeActivated, TreeContextRequested, TreeExpansionChanged, TreeNode, TreeSelected, TreeView,
+        TreeActivated, TreeContextRequested, TreeExpansionChanged, TreeIdeStyle, TreeNode,
+        TreeSelected, TreeView,
     },
     primitives::{
         editor::{EditEvent, Editor, InputMode},
-        pro_icons::ProIcon,
+        pro_icons::{ProIcon, pro_icon},
     },
 };
 use uuid::Uuid;
@@ -21,8 +22,14 @@ use uuid::Uuid;
 use super::{KarWorkbench, Menu};
 use crate::{
     ide_files::{self, EntryKind, ProjectEntry},
-    ui_motion::{MenuPlacement, icon_button_sm, menu_icon_item, primary_button_sm, soft_button_sm},
-    ui_primitives::{FS_META, FS_UI, StudioPalette, UiLocale},
+    ide_plugins::{IdeIconPack, is_extension_enabled},
+    ui_motion::{
+        MenuPlacement, Tactile, icon_button_sm, menu_icon_item, primary_button_sm, soft_button_sm,
+    },
+    ui_primitives::{
+        FS_META, FS_TAG, FS_UI, R_SM, StudioPalette, UiLocale, render_vs_collapse_all_icon,
+        render_vs_new_file_icon,
+    },
 };
 
 const DIRECTORY_PAGE: usize = 200;
@@ -38,6 +45,9 @@ pub(super) struct IdeFileExplorer {
     rows: BTreeMap<SharedString, Row>,
     selected: Option<Row>,
     reveal: Option<PathBuf>,
+    filter_open: bool,
+    filter_query: String,
+    filter_input: Option<Entity<Editor>>,
     pub(super) form: Option<NewEntry>,
     input: Option<Entity<Editor>>,
 }
@@ -64,6 +74,33 @@ pub(super) struct NewEntry {
 }
 
 impl IdeFileExplorer {
+    pub(super) fn clear_selected(&mut self) {
+        self.selected = None;
+    }
+
+    pub(super) fn clear_deleted_path(&mut self, target_rel: &Path) {
+        self.expanded
+            .retain(|p| p != target_rel && !p.starts_with(target_rel));
+        self.folders
+            .retain(|p, _| p != target_rel && !p.starts_with(target_rel));
+        if self
+            .reveal
+            .as_deref()
+            .is_some_and(|p| p == target_rel || p.starts_with(target_rel))
+        {
+            self.reveal = None;
+        }
+        let selected_deleted = match &self.selected {
+            Some(Row::Entry(p, _)) | Some(Row::More(p)) => {
+                p == target_rel || p.starts_with(target_rel)
+            }
+            None => false,
+        };
+        if selected_deleted {
+            self.selected = None;
+        }
+    }
+
     fn relocate_rows(&mut self, old: &Path, new: &Path) {
         self.requests.retain(|path, _| !path.starts_with(old));
         self.expanded = std::mem::take(&mut self.expanded)
@@ -101,12 +138,17 @@ fn id(path: &Path, prefix: &str) -> SharedString {
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn directory_nodes(
     path: &Path,
     folders: &BTreeMap<PathBuf, Listing>,
     expanded: &BTreeSet<PathBuf>,
     rows: &mut BTreeMap<SharedString, Row>,
     loc: UiLocale,
+    icon_pack: IdeIconPack,
+    git_badges: &BTreeMap<PathBuf, (&'static str, Hsla)>,
+    filter_lower: &str,
+    default_muted: Hsla,
 ) -> Vec<TreeNode> {
     let Some(listing) = folders.get(path) else {
         return Vec::new();
@@ -114,20 +156,50 @@ fn directory_nodes(
     let mut nodes = Vec::new();
     for item in listing.entries.iter().take(listing.shown) {
         let key = id(&item.path, "file");
-        rows.insert(key.clone(), Row::Entry(item.path.clone(), item.kind));
-        let children = if item.kind == EntryKind::Directory && expanded.contains(&item.path) {
-            directory_nodes(&item.path, folders, expanded, rows, loc)
+        let is_dir = item.kind == EntryKind::Directory;
+        let is_open = is_dir && expanded.contains(&item.path);
+        let label_matches = !filter_lower.is_empty() && item.label.to_lowercase().contains(filter_lower);
+        let child_filter = if is_dir && label_matches {
+            ""
+        } else {
+            filter_lower
+        };
+        let children = if is_open {
+            directory_nodes(
+                &item.path,
+                folders,
+                expanded,
+                rows,
+                loc,
+                icon_pack,
+                git_badges,
+                child_filter,
+                default_muted,
+            )
         } else {
             Vec::new()
         };
-        let node = TreeNode::new(key, item.label.clone(), children);
-        nodes.push(if item.kind == EntryKind::Directory {
-            node.folder()
-        } else {
-            node
-        });
+        if !filter_lower.is_empty() && !label_matches && children.is_empty() {
+            continue;
+        }
+        rows.insert(key.clone(), Row::Entry(item.path.clone(), item.kind));
+        let (closed_icon, icon_color) =
+            icon_pack.file_icon(&item.path, is_dir, false, default_muted);
+        let mut node = TreeNode::new(key, item.label.clone(), children)
+            .with_icon(closed_icon)
+            .with_icon_color(icon_color);
+        if is_dir {
+            let (open_icon, _) = icon_pack.file_icon(&item.path, true, true, default_muted);
+            node = node.folder().with_open_icon(open_icon).with_icon_color(icon_color);
+        }
+        if let Some(&(badge, col)) = git_badges.get(&item.path) {
+            node = node
+                .with_badge(badge, col)
+                .with_name_color(col);
+        }
+        nodes.push(node);
     }
-    if listing.shown < listing.entries.len() {
+    if filter_lower.is_empty() && listing.shown < listing.entries.len() {
         let key = id(path, "more");
         rows.insert(key.clone(), Row::More(path.to_owned()));
         let remain = listing.entries.len() - listing.shown;
@@ -138,6 +210,25 @@ fn directory_nodes(
         nodes.push(TreeNode::new(key, label, vec![]).with_icon(ProIcon::MoreHorizontal));
     }
     nodes
+}
+
+fn ide_tree_style(cx: &App) -> TreeIdeStyle {
+    let theme = cx
+        .try_global::<crate::ActiveIdeTheme>()
+        .map(|g| g.0.clone())
+        .unwrap_or_else(crate::ide_theme::atom_one_dark);
+    let accent = theme.accent();
+    TreeIdeStyle {
+        hover_bg: theme.hover_bg(),
+        selected_bg: theme.selection_bg(),
+        selected_border: accent.opacity(if theme.dark { 0.22 } else { 0.28 }),
+        selected_accent: accent,
+        indent_guide: theme.indent_guide().opacity(if theme.dark { 0.55 } else { 0.72 }),
+        ink: theme.foreground(),
+        selected_ink: theme.foreground_bright(),
+        muted: theme.muted(),
+        chevron: theme.muted(),
+    }
 }
 
 impl KarWorkbench {
@@ -203,7 +294,15 @@ impl KarWorkbench {
             }
             return;
         }
-        let tree = cx.new(|cx| TreeView::new(Vec::new(), cx).embedded().context_actions());
+        let style = ide_tree_style(cx);
+        let tree = cx.new(|cx| {
+            let mut tv = TreeView::new(Vec::new(), cx)
+                .embedded()
+                .ide_compact()
+                .context_actions();
+            tv.set_ide_style(Some(style));
+            tv
+        });
         cx.subscribe_in(&tree, window, |wb, _, event: &TreeSelected, _, _| {
             wb.ide_surface.explorer.selected = wb.ide_surface.explorer.rows.get(&event.0).cloned();
         })
@@ -316,6 +415,7 @@ impl KarWorkbench {
     }
 
     pub(super) fn refresh_ide_explorer(&mut self, cx: &mut Context<Self>) {
+        self.ide_surface.workspace_valid_cache = None;
         let workspace = self.effective_workspace_dir();
         let explorer = &self.ide_surface.explorer;
         if explorer.workspace.as_deref() != Some(&workspace) {
@@ -391,7 +491,90 @@ impl KarWorkbench {
         .detach();
     }
 
-    fn update_ide_explorer_tree(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn collapse_all_ide_explorer(&mut self, cx: &mut Context<Self>) {
+        self.ide_surface.explorer.expanded.clear();
+        self.update_ide_explorer_tree(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_ide_explorer_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let explorer = &mut self.ide_surface.explorer;
+        explorer.filter_open = !explorer.filter_open;
+        if explorer.filter_open {
+            if explorer.filter_input.is_none() {
+                let loc = self.ui_locale;
+                let input = cx.new(|cx| {
+                    let mut ed = Editor::new(
+                        loc.pick("筛选文件…", "Filter files…"),
+                        InputMode::Search,
+                        window,
+                        cx,
+                    );
+                    ed.set_placeholder(loc.pick("筛选已展开的文件…", "Filter files…"));
+                    ed.font_size = FS_META;
+                    ed
+                });
+                cx.subscribe_in(&input, window, |wb, ed, event: &EditEvent, _, cx| match event {
+                    EditEvent::Changed => {
+                        wb.ide_surface.explorer.filter_query = ed.read(cx).value().to_owned();
+                        wb.update_ide_explorer_tree(cx);
+                        cx.notify();
+                    }
+                    EditEvent::Escape => {
+                        wb.ide_surface.explorer.filter_open = false;
+                        wb.ide_surface.explorer.filter_query.clear();
+                        wb.update_ide_explorer_tree(cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                })
+                .detach();
+                explorer.filter_input = Some(input);
+            }
+            if let Some(input) = &explorer.filter_input {
+                input.update(cx, |ed, cx| ed.focus(window, cx));
+            }
+        } else {
+            explorer.filter_query.clear();
+            if let Some(input) = &explorer.filter_input {
+                input.update(cx, |ed, cx| ed.set_value("", window, cx));
+            }
+            self.update_ide_explorer_tree(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sync_ide_explorer_style(&mut self, cx: &mut Context<Self>) {
+        let style = ide_tree_style(cx);
+        if let Some(tree) = &self.ide_surface.explorer.tree {
+            tree.update(cx, |tree, cx| {
+                tree.set_ide_style(Some(style));
+                cx.notify();
+            });
+        }
+        self.update_ide_explorer_tree(cx);
+    }
+
+    pub(super) fn update_ide_explorer_tree(&mut self, cx: &mut Context<Self>) {
+        let icon_pack = self.prefs.ide_icon_pack;
+        let show_git = is_extension_enabled(&self.prefs.ide_disabled_plugins, "ui.git_decorations");
+        let theme = cx
+            .try_global::<crate::ActiveIdeTheme>()
+            .map(|g| g.0.clone())
+            .unwrap_or_else(crate::ide_theme::atom_one_dark);
+        let style = ide_tree_style(cx);
+        let mut git_badges = BTreeMap::new();
+        if show_git {
+            for file in &self.git_snapshot.files {
+                let ch = file.badge_char();
+                let color = match ch {
+                    "A" | "?" => theme.added(),
+                    "D" => theme.deleted(),
+                    _ => theme.modified(),
+                };
+                git_badges.insert(file.path.clone(), (ch, color));
+            }
+        }
         let explorer = &mut self.ide_surface.explorer;
         if let Some(path) = &explorer.reveal {
             for part in path.ancestors().filter(|part| !part.as_os_str().is_empty()) {
@@ -403,6 +586,7 @@ impl KarWorkbench {
                 }
             }
         }
+        let filter_lower = explorer.filter_query.trim().to_lowercase();
         let mut rows = BTreeMap::new();
         let nodes = directory_nodes(
             Path::new(""),
@@ -410,10 +594,15 @@ impl KarWorkbench {
             &explorer.expanded,
             &mut rows,
             self.ui_locale,
+            icon_pack,
+            &git_badges,
+            &filter_lower,
+            theme.muted(),
         );
         explorer.rows = rows;
         if let Some(tree) = &explorer.tree {
             tree.update(cx, |tree, cx| {
+                tree.set_ide_style(Some(style));
                 tree.replace_expansion(explorer.expanded.iter().map(|path| id(path, "file")));
                 tree.replace_nodes(nodes, cx);
                 if let Some(path) = explorer.reveal.as_ref()
@@ -713,33 +902,51 @@ impl KarWorkbench {
     ) -> AnyElement {
         let loc = self.ui_locale;
         let explorer = &self.ide_surface.explorer;
+        let active_file = self.active_source_path();
         let header = div()
-            .h(px(36.))
+            .h(px(34.))
             .flex_none()
-            .px(px(7.))
+            .pl(px(12.))
+            .pr(px(6.))
+            .border_b_1()
+            .border_color(s.line_soft)
             .flex()
             .items_center()
-            .gap(px(2.))
+            .gap(px(1.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(FS_META))
+                    .text_size(px(FS_TAG))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(loc.pick("项目文件", "Project files")),
+                    .text_color(s.muted)
+                    .child(loc.pick("解决方案资源管理器", "SOLUTION EXPLORER")),
             )
             .child(
                 icon_button_sm(
-                    "ide-new-file",
-                    ProIcon::NewChat,
-                    loc.pick("新建文件", "New file"),
+                    "ide-filter-tree",
+                    ProIcon::Search,
+                    loc.pick("筛选文件", "Filter files"),
                     s,
                 )
+                .lit(explorer.filter_open)
                 .disabled(!valid)
                 .on_press(cx, |wb, window, cx| {
-                    wb.open_ide_create_entry(EntryKind::File, window, cx)
+                    wb.toggle_ide_explorer_filter(window, cx)
                 }),
+            )
+            .child(
+                Tactile::ghost("ide-new-file", s)
+                    .size(px(26.))
+                    .justify_center()
+                    .disabled(!valid)
+                    .tip(loc.pick("新建文件 · ⌘N", "New file · ⌘N"))
+                    .aria(loc.pick("新建文件", "New file"))
+                    .child(render_vs_new_file_icon(14., s.muted))
+                    .on_press(cx, |wb, window, cx| {
+                        wb.open_ide_create_entry(EntryKind::File, window, cx)
+                    }),
             )
             .child(
                 icon_button_sm(
@@ -752,6 +959,51 @@ impl KarWorkbench {
                 .on_press(cx, |wb, window, cx| {
                     wb.open_ide_create_entry(EntryKind::Directory, window, cx)
                 }),
+            )
+            .when_some(active_file, |row, active_path| {
+                row.child(
+                    icon_button_sm(
+                        "ide-reveal-active",
+                        ProIcon::Eye,
+                        loc.pick("同步活动文档", "Sync with Active Document"),
+                        s,
+                    )
+                    .disabled(!valid)
+                    .on_press(cx, move |wb, window, cx| {
+                        wb.reveal_restored_ide_file(&active_path, window, cx)
+                    }),
+                )
+            })
+            .child(
+                Tactile::ghost("ide-toggle-hidden-files", s)
+                    .h(px(26.))
+                    .px(px(5.))
+                    .justify_center()
+                    .lit(self.tree_show_hidden)
+                    .disabled(!valid)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .ink(if self.tree_show_hidden { s.primary } else { s.muted }, s.ink)
+                    .tip(loc.pick("显示/隐藏点文件", "Show / Hide hidden files"))
+                    .aria(loc.pick("显示/隐藏点文件", "Show / Hide hidden files"))
+                    .child(".*")
+                    .on_press(cx, |wb, _, cx| {
+                        wb.tree_show_hidden = !wb.tree_show_hidden;
+                        wb.prefs.tree_show_hidden = wb.tree_show_hidden;
+                        wb.save_prefs();
+                        wb.refresh_ide_files(cx);
+                        cx.notify();
+                    }),
+            )
+            .child(
+                Tactile::ghost("ide-collapse-all", s)
+                    .size(px(26.))
+                    .justify_center()
+                    .disabled(!valid || explorer.expanded.is_empty())
+                    .tip(loc.pick("全部折叠", "Collapse All"))
+                    .aria(loc.pick("全部折叠", "Collapse All"))
+                    .child(render_vs_collapse_all_icon(14., s.muted))
+                    .on_press(cx, |wb, _, cx| wb.collapse_all_ide_explorer(cx)),
             )
             .child(
                 icon_button_sm(
@@ -774,16 +1026,51 @@ impl KarWorkbench {
             .border_color(s.line_soft)
             .child(header);
         if valid {
+            if explorer.filter_open
+                && let Some(filter_input) = &explorer.filter_input
+            {
+                column = column.child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(6.))
+                        .pb(px(4.))
+                        .flex_none()
+                        .child(
+                            div()
+                                .h(px(26.))
+                                .px(px(7.))
+                                .rounded(px(R_SM))
+                                .border_1()
+                                .border_color(s.line_strong)
+                                .bg(s.surface)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(pro_icon(ProIcon::Search, 12., s.muted))
+                                .child(div().flex_1().min_w_0().child(filter_input.clone())),
+                        ),
+                );
+            }
             column = column.child(
                 div()
-                    .px(px(10.))
-                    .py(px(6.))
+                    .px(px(12.))
+                    .pt(px(6.))
+                    .pb(px(3.))
                     .flex_none()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(FS_META))
-                    .text_color(s.muted)
-                    .child(project.to_owned()),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(pro_icon(ProIcon::FolderOpen, 13., s.primary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(FS_META))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(s.ink)
+                            .child(project.to_owned()),
+                    ),
             );
             if explorer
                 .folders
@@ -792,7 +1079,7 @@ impl KarWorkbench {
             {
                 column = column.child(
                     div()
-                        .px(px(10.))
+                        .px(px(12.))
                         .py(px(4.))
                         .text_size(px(FS_META))
                         .text_color(s.muted)
@@ -809,7 +1096,8 @@ impl KarWorkbench {
                         .id("ide-explorer-scroll")
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .w_full()
+                        .overflow_hidden()
                         .child(tree.clone()),
                 );
             }
@@ -871,6 +1159,9 @@ impl KarWorkbench {
                 .into_any_element(),
             );
         }
+        let full_path = absolute.display().to_string();
+        let delete_rel = path.to_path_buf();
+        let delete_abs = absolute.clone();
         rows.extend([
             menu_icon_item(
                 "file-actions-copy",
@@ -884,14 +1175,70 @@ impl KarWorkbench {
             })
             .into_any_element(),
             menu_icon_item(
+                "file-actions-copy-full",
+                ProIcon::Copy,
+                loc.pick("复制完整路径", "Copy full path"),
+                s,
+            )
+            .on_press(cx, move |wb, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(full_path.clone()));
+                wb.close_menu(cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
                 "file-actions-reveal",
                 ProIcon::FolderOpen,
-                loc.pick("在文件管理器中显示", "Reveal in file manager"),
+                loc.pick("在访达中显示", "Reveal in Finder"),
                 s,
             )
             .on_press(cx, move |wb, _, cx| {
                 cx.reveal_path(&absolute);
                 wb.close_menu(cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
+                "file-actions-delete",
+                ProIcon::Trash,
+                loc.pick("删除…", "Delete…"),
+                s,
+            )
+            .ink(s.pro.red_ink, s.pro.red_ink)
+            .on_press(cx, move |wb, window, cx| {
+                wb.close_menu(cx);
+                let detail = delete_rel.display().to_string();
+                let answer = window.prompt(
+                    PromptLevel::Warning,
+                    wb.ui_locale
+                        .pick("确认永久删除所选项？", "Permanently delete this item?"),
+                    Some(&detail),
+                    &[
+                        wb.ui_locale.pick("取消", "Cancel"),
+                        wb.ui_locale.pick("删除", "Delete"),
+                    ],
+                    cx,
+                );
+                let target_abs = delete_abs.clone();
+                let target_rel = delete_rel.clone();
+                cx.spawn_in(window, async move |weak, cx| {
+                    if answer.await == Ok(1) {
+                        let res = if target_abs.is_dir() {
+                            std::fs::remove_dir_all(&target_abs)
+                        } else {
+                            std::fs::remove_file(&target_abs)
+                        };
+                        let _ = weak.update_in(cx, |wb, _, cx| match res {
+                            Ok(()) => {
+                                wb.close_deleted_workspace_paths(&target_rel, cx);
+                                wb.refresh_ide_files(cx);
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                wb.notify_warning(format!("{err}"), cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
             })
             .into_any_element(),
         ]);
@@ -1192,5 +1539,69 @@ mod tests {
                 assert!(explorer.rows.contains_key(&id(&file, "file")));
             });
         });
+    }
+
+    #[::core::prelude::v1::test]
+    fn directory_filter_keeps_children_of_matched_folder_visible() {
+        let mut folders = BTreeMap::new();
+        folders.insert(
+            PathBuf::new(),
+            Listing {
+                entries: vec![
+                    ProjectEntry {
+                        path: PathBuf::from("src"),
+                        label: "src".into(),
+                        kind: EntryKind::Directory,
+                    },
+                    ProjectEntry {
+                        path: PathBuf::from("README.md"),
+                        label: "README.md".into(),
+                        kind: EntryKind::File,
+                    },
+                ],
+                shown: 2,
+            },
+        );
+        folders.insert(
+            PathBuf::from("src"),
+            Listing {
+                entries: vec![
+                    ProjectEntry {
+                        path: PathBuf::from("src/main.rs"),
+                        label: "main.rs".into(),
+                        kind: EntryKind::File,
+                    },
+                    ProjectEntry {
+                        path: PathBuf::from("src/lib.rs"),
+                        label: "lib.rs".into(),
+                        kind: EntryKind::File,
+                    },
+                ],
+                shown: 2,
+            },
+        );
+        let mut expanded = BTreeSet::new();
+        expanded.insert(PathBuf::from("src"));
+        let mut rows = BTreeMap::new();
+        let nodes = directory_nodes(
+            Path::new(""),
+            &folders,
+            &expanded,
+            &mut rows,
+            UiLocale::Zh,
+            IdeIconPack::AtomMaterial,
+            &BTreeMap::new(),
+            "src",
+            hsla(0., 0., 0.5, 1.),
+        );
+        assert_eq!(nodes.len(), 1, "Only matched folder `src` should appear at root");
+        assert_eq!(nodes[0].name.as_ref(), "src");
+        assert_eq!(
+            nodes[0].children.len(),
+            2,
+            "Children of a filter-matched folder must remain visible"
+        );
+        assert!(rows.contains_key(&id(Path::new("src/main.rs"), "file")));
+        assert!(rows.contains_key(&id(Path::new("src/lib.rs"), "file")));
     }
 }

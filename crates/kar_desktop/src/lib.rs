@@ -19,14 +19,18 @@ mod engine;
 pub mod hardware;
 pub mod forge_devices_voice;
 pub mod github_auth;
+pub mod ide_highlight;
+pub mod ide_keymap;
 mod ide_language;
 mod ide_files;
 mod ide_navigation;
+pub mod ide_plugins;
 mod ide_refactor;
 mod ide_project;
 mod launch_profiles;
 mod ide_protocol;
 mod ide_search;
+pub mod ide_theme;
 pub mod kar_bridge;
 mod kremote;
 pub mod markdown_doc;
@@ -108,13 +112,47 @@ impl Global for SystemCodeFont {}
 pub struct FollowSystemAppearance(pub bool);
 impl Global for FollowSystemAppearance {}
 
+/// Global active IDE theme plugin (defaults to **Atom One Dark**).
+#[derive(Clone, Debug)]
+pub struct ActiveIdeTheme(pub ide_theme::IdeThemePlugin);
+impl Default for ActiveIdeTheme {
+    fn default() -> Self {
+        Self(ide_theme::atom_one_dark())
+    }
+}
+impl Global for ActiveIdeTheme {}
+
+/// Tracks whether the desktop workbench is currently showing the IDE surface so global
+/// `gpui_kit::component::Theme` and `kui::Theme` stay 100% synchronized with `ActiveIdeTheme`
+/// (eliminating light-mode gutter/border/caret/popover bleed on dark IDE themes).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IdeModeActive(pub bool);
+impl Global for IdeModeActive {}
+
+/// Default bundled programming font family (SIL OFL 1.1, registered via `add_fonts`).
+pub const BUNDLED_CODE_FONT: &str = "Fira Code";
+
+/// Register bundled open-source **Fira Code** (SIL OFL 1.1) faces so `Fira Code` works
+/// immediately as the default IDE & code font on every machine without manual installation.
+fn register_bundled_fonts(cx: &App) {
+    use std::borrow::Cow;
+    let _ = cx.text_system().add_fonts(vec![
+        Cow::Borrowed(include_bytes!("../../../assets/fonts/FiraCode-Regular.ttf")),
+        Cow::Borrowed(include_bytes!("../../../assets/fonts/FiraCode-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../../../assets/fonts/FiraCode-SemiBold.ttf")),
+        Cow::Borrowed(include_bytes!("../../../assets/fonts/FiraCode-Bold.ttf")),
+    ]);
+}
+
 /// Initialize shared GPUI Kit, Kantor Office editors, and KUI foundation globals.
 pub fn init_runtime_ui(cx: &mut App) {
+    register_bundled_fonts(cx);
     kantor_ui::set_embedded_host(true);
     kantor_ui::i18n::set_lang(kantor_ui::i18n::Lang::Zh);
     sheets_engine::set_content_translator(kantor_ui::i18n::t);
     slides_engine::display_text::set_display_translator(kantor_ui::i18n::t);
     gpui_kit::init(cx);
+    ide_highlight::ensure_grammars_registered();
     kantor_ui::widget_strings::init();
     kantor_ui::find_bar::init(cx);
     sheets_ui::init(cx);
@@ -130,6 +168,8 @@ pub fn init_runtime_ui(cx: &mut App) {
     });
     ui_primitives::material::init_window_glass(cx);
     cx.set_global(ui_primitives::ActiveNamedTheme::default());
+    cx.set_global(ActiveIdeTheme::default());
+    cx.set_global(IdeModeActive::default());
     cx.set_global(ui_primitives::ActiveTypography::default());
     ui_chat::init_project_picker_keys(cx);
     workbench::init_palette_keys(cx);
@@ -169,6 +209,58 @@ pub fn apply_unified_theme(mode: ThemeMode, cx: &mut App) {
     apply_palette_and_mode(mode, named, cx);
 }
 
+pub fn apply_ide_theme(theme_id: &str, store_dir: &std::path::Path, cx: &mut App) {
+    let resolved = ide_theme::resolve_ide_theme(theme_id, store_dir);
+    let hl = resolved.to_highlight_theme();
+    let in_ide = cx.try_global::<IdeModeActive>().is_some_and(|g| g.0);
+    let dark = resolved.dark;
+    cx.set_global(ActiveIdeTheme(resolved.clone()));
+    if in_ide {
+        resolved.apply_to_gpui_theme(cx);
+        cx.set_window_appearance(Some(if dark {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        }));
+    } else if kui::Theme::global(cx).mode == ThemeMode::Dark {
+        gpui_kit::component::Theme::update(cx, |theme| {
+            theme.highlight_theme = hl;
+        });
+    }
+    cx.refresh_windows();
+}
+
+/// Synchronize global GPUI Kit + KUI runtime theme when entering or leaving IDE mode.
+///
+/// Entering IDE applies the full `ActiveIdeTheme` (e.g. Atom One Dark) to `gpui_kit::component::Theme`
+/// (line numbers, indent guides, caret, selection, popovers, scrollbars) and `WindowAppearance`;
+/// returning to Kwork cleanly restores the user's Kwork Light/Dark/Named theme.
+pub fn sync_desktop_mode_theme(
+    ide_active: bool,
+    fallback_mode: ThemeMode,
+    prefs: &prefs::DesktopPreferences,
+    store_dir: &std::path::Path,
+    cx: &mut App,
+) {
+    cx.set_global(IdeModeActive(ide_active));
+    if ide_active {
+        // Ensure typography/font overrides are synced first, then layer full IDE theme.
+        apply_theme_and_typography(fallback_mode, prefs, cx);
+        let resolved = ide_theme::resolve_ide_theme(&prefs.ide_theme_id, store_dir);
+        let dark = resolved.dark;
+        cx.set_global(ActiveIdeTheme(resolved.clone()));
+        resolved.apply_to_gpui_theme(cx);
+        cx.set_window_appearance(Some(if dark {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        }));
+        cx.refresh_windows();
+    } else {
+        apply_theme_and_typography(fallback_mode, prefs, cx);
+    }
+}
+
 pub fn apply_theme_and_typography(
     fallback_mode: ThemeMode,
     prefs: &prefs::DesktopPreferences,
@@ -205,9 +297,13 @@ pub fn apply_theme_and_typography(
 }
 
 fn installed_code_font(family: &str, cx: &App) -> Option<SharedString> {
+    let trimmed = family.trim();
+    if trimmed.eq_ignore_ascii_case(BUNDLED_CODE_FONT) {
+        return Some(SharedString::from(BUNDLED_CODE_FONT));
+    }
     kantor_ui::fonts::installed(cx)
         .iter()
-        .find(|name| name.eq_ignore_ascii_case(family.trim()))
+        .find(|name| name.eq_ignore_ascii_case(trimmed))
         .map(|name| SharedString::from(name.clone()))
 }
 
@@ -265,21 +361,42 @@ fn apply_palette_and_mode(
     kantor_ui::tokens::apply_palette(&palette, cx);
     kantor_ui::fonts::apply(None, cx);
     if !cx.has_global::<SystemCodeFont>() {
-        let family = gpui_kit::component::Theme::global(cx).mono_font_family.clone();
-        cx.set_global(SystemCodeFont(family));
+        cx.set_global(SystemCodeFont(SharedString::from(BUNDLED_CODE_FONT)));
     }
     let typography = cx.default_global::<ui_primitives::ActiveTypography>();
     let size = px(typography.code_font_size);
     let text_offset = typography.ui_delta_px;
     let mono = typography.code_font_family.clone()
         .unwrap_or_else(|| cx.global::<SystemCodeFont>().0.clone());
+    let in_ide = cx.try_global::<IdeModeActive>().is_some_and(|g| g.0);
+    let active_ide = cx
+        .try_global::<ActiveIdeTheme>()
+        .map(|g| g.0.clone())
+        .unwrap_or_else(ide_theme::atom_one_dark);
+    let effective_hl = if in_ide || shell.dark {
+        active_ide.to_highlight_theme()
+    } else {
+        gpui_kit::component::highlighter::HighlightTheme::default_light()
+    };
     gpui_kit::component::Theme::update(cx, |theme| {
         theme.mono_font_family = mono.clone();
         theme.mono_font_size = size;
+        theme.highlight_theme = effective_hl;
     });
     let kui_theme = kui::Theme::global_mut(cx);
     kui_theme.text_size_offset = text_offset;
     kui_theme.code_typography = Some((mono, size));
+
+    if in_ide {
+        active_ide.apply_to_gpui_theme(cx);
+        cx.set_window_appearance(Some(if active_ide.dark {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        }));
+        cx.refresh_windows();
+        return;
+    }
 
     // Sync AppKit's `NSAppearance` with the active theme (matching Grok Build's
     // `nativeTheme.themeSource`), so `NSVisualEffectMaterial::Sidebar` always renders

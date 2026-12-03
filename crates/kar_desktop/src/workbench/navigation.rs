@@ -58,6 +58,7 @@ impl KarWorkbench {
             return;
         }
         self.ide_surface.search.hide();
+        self.ide_surface.plugins_open = false;
         self.ide_surface.sidebar_hidden = false;
         self.ide_surface.show_changes = false;
         self.ide_surface.navigation.mode = Some(mode);

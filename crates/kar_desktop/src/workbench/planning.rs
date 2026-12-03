@@ -39,12 +39,20 @@ impl Default for Plan {
 struct Clarification {
     questions: Vec<PlanQuestion>,
     answers: BTreeMap<String, String>,
+    order: Vec<String>,
 }
 impl Clarification {
     fn next(&self) -> Option<&PlanQuestion> {
         self.questions
             .iter()
             .find(|q| !self.answers.contains_key(&q.id))
+    }
+
+    fn step_back(&mut self) -> bool {
+        let Some(last_id) = self.order.pop() else {
+            return false;
+        };
+        self.answers.remove(&last_id).is_some()
     }
 }
 
@@ -541,6 +549,7 @@ impl KarWorkbench {
             Clarification {
                 questions,
                 answers: BTreeMap::new(),
+                order: Vec::new(),
             },
         );
         if self.plan_owner() == Some(chat) {
@@ -571,15 +580,16 @@ impl KarWorkbench {
         let Some(pending) = self.planning.questions.get_mut(&id) else {
             return;
         };
-        let Some(question) = pending.next() else {
+        let Some(qid) = pending.next().map(|q| q.id.clone()) else {
             return;
         };
-        if question.id != question_id {
+        if qid != question_id {
             return;
         }
         pending
             .answers
-            .insert(question.id.clone(), answer.trim().to_owned());
+            .insert(qid.clone(), answer.trim().to_owned());
+        pending.order.push(qid);
         if pending.next().is_none() {
             let pending = self.planning.questions.remove(&id).unwrap();
             self.bridge.send(KarCommand::AnswerPlan {
@@ -592,6 +602,26 @@ impl KarWorkbench {
         self.composer_editor
             .update(cx, |ed, cx| ed.focus(window, cx));
         cx.notify();
+    }
+
+    pub(super) fn previous_plan_question(
+        &mut self,
+        chat: Uuid,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.plan_is_working(chat, id) {
+            return;
+        }
+        if let Some(pending) = self.planning.questions.get_mut(&id)
+            && pending.step_back()
+        {
+            self.sync_plan_placeholder(cx);
+            self.composer_editor
+                .update(cx, |ed, cx| ed.focus(window, cx));
+            cx.notify();
+        }
     }
 
     pub(super) fn finish_planning(
@@ -1036,5 +1066,43 @@ mod tests {
         let tricky = "```bash\r\n# NOT A TITLE\r\n- [ ] fake todo\r\n```\r\n\r\n## **成都周末路线** ##\r\n* [x] 选茶馆\r\n+ [ ] 选展览\r\n";
         assert_eq!(plan_proposal_title(tricky), "成都周末路线");
         assert_eq!(plan_todo_count(tricky), 2);
+    }
+
+    #[test]
+    fn adversarial_clarification_back_navigation_and_revision() {
+        use super::{Clarification, PlanQuestion};
+        use std::collections::BTreeMap;
+
+        let mut c = Clarification {
+            questions: vec![
+                PlanQuestion {
+                    id: "q1".into(),
+                    prompt: "选择主题".into(),
+                    options: vec![],
+                },
+                PlanQuestion {
+                    id: "q2".into(),
+                    prompt: "选择快捷键".into(),
+                    options: vec![],
+                },
+            ],
+            answers: BTreeMap::new(),
+            order: Vec::new(),
+        };
+        assert!(!c.step_back());
+        assert_eq!(c.next().map(|q| q.id.as_str()), Some("q1"));
+        c.answers.insert("q1".into(), "Darcula".into());
+        c.order.push("q1".into());
+        assert_eq!(c.next().map(|q| q.id.as_str()), Some("q2"));
+        // Step back and revise Q1 answer.
+        assert!(c.step_back());
+        assert_eq!(c.next().map(|q| q.id.as_str()), Some("q1"));
+        c.answers.insert("q1".into(), "Atom One Dark".into());
+        c.order.push("q1".into());
+        c.answers.insert("q2".into(), "IDEA".into());
+        c.order.push("q2".into());
+        assert!(c.next().is_none());
+        assert_eq!(c.answers.get("q1").map(String::as_str), Some("Atom One Dark"));
+        assert_eq!(c.answers.get("q2").map(String::as_str), Some("IDEA"));
     }
 }

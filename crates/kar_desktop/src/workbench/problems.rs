@@ -8,8 +8,8 @@ use kui::primitives::pro_icons::{ProIcon, pro_icon};
 
 use super::{KarWorkbench, SourceLocation};
 use crate::{
-    ui_motion::{Tactile, icon_button_sm},
-    ui_primitives::{FS_META, StudioPalette, UiLocale},
+    ui_motion::Tactile,
+    ui_primitives::{FS_META, FS_TAG, StudioPalette, UiLocale, tnum_features},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,9 +56,33 @@ impl KarWorkbench {
     pub(super) fn open_ide_problems(&mut self, cx: &mut Context<Self>) {
         if self.ide_active() {
             self.ide_surface.problems.visible = true;
+            self.ide_surface.output_visible = false;
             self.pty_needs_focus = false;
             self.set_bottom_terminal_open(true, cx);
             cx.notify();
+        }
+    }
+
+    pub(super) fn open_ide_problems_filtered(
+        &mut self,
+        errors_only: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ide_active() {
+            let next_filter = match errors_only {
+                Some(true) => Some(Severity::Error),
+                Some(false) => Some(Severity::Warning),
+                None => None,
+            };
+            if self.bottom_terminal_open
+                && self.ide_surface.problems.visible
+                && self.ide_surface.problems.filter == next_filter
+            {
+                self.set_bottom_terminal_open(false, cx);
+                return;
+            }
+            self.ide_surface.problems.filter = next_filter;
+            self.open_ide_problems(cx);
         }
     }
 
@@ -144,40 +168,151 @@ impl KarWorkbench {
         rows
     }
 
+    pub(super) fn problem_row_counts(rows: &[Problem]) -> (usize, usize, usize) {
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
+        for row in rows {
+            match row.severity {
+                Severity::Error => errors += 1,
+                Severity::Warning => warnings += 1,
+                Severity::Information => {}
+            }
+        }
+        (errors, warnings, rows.len())
+    }
+
+    /// Fast path for the status bar & dock badge when the Problems panel is closed.
+    /// Zero allocations when there are 0 or 1 raw diagnostics; exact deduplicated parity
+    /// with `ide_problems` whenever multiple diagnostics exist.
+    pub(super) fn ide_problem_counts(&self, cx: &App) -> (usize, usize, usize) {
+        let workspace = self.effective_workspace_dir();
+        let mut errors = 0usize;
+        let mut warnings = 0usize;
+        let mut total = 0usize;
+        for ((root, _), doc) in &self.source_documents {
+            if root != &workspace {
+                continue;
+            }
+            let Some(items) = doc.editor.read(cx).diagnostics() else {
+                continue;
+            };
+            for item in items.iter() {
+                total += 1;
+                if total > 1 {
+                    return Self::problem_row_counts(&self.ide_problems(cx));
+                }
+                match item.severity {
+                    DiagnosticSeverity::Error => errors += 1,
+                    DiagnosticSeverity::Warning => warnings += 1,
+                    _ => {}
+                }
+            }
+        }
+        let latest = self
+            .terminal_runs
+            .iter()
+            .rev()
+            .filter(|run| run.cwd == workspace)
+            .find_map(|run| {
+                self.build_task_diagnostics
+                    .get(&run.id)
+                    .filter(|task| task.local())
+            });
+        if let Some(task) = latest {
+            for item in &task.items {
+                total += 1;
+                if total > 1 {
+                    return Self::problem_row_counts(&self.ide_problems(cx));
+                }
+                if item.is_warning {
+                    warnings += 1;
+                } else {
+                    errors += 1;
+                }
+            }
+        }
+        (errors, warnings, total)
+    }
+
     pub(super) fn render_problem_status(
         &self,
-        rows: &[Problem],
+        errors: usize,
+        warnings: usize,
         s: &StudioPalette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let errors = rows
-            .iter()
-            .filter(|row| row.severity == Severity::Error)
-            .count();
-        let warnings = rows
-            .iter()
-            .filter(|row| row.severity == Severity::Warning)
-            .count();
         let loc = self.ui_locale;
-        let label = match loc {
-            UiLocale::Zh => format!("问题 · {errors} 个错误 · {warnings} 个警告"),
-            UiLocale::En => format!("Problems · {errors} errors · {warnings} warnings"),
+        let err_tip = match loc {
+            UiLocale::Zh => format!("错误列表 · {errors} 个错误"),
+            UiLocale::En => format!("Error List · {errors} errors"),
         };
-        Tactile::ghost("ide-problems-status", s)
-            .h(px(23.))
-            .px(px(5.))
-            .gap(px(4.))
-            .text_size(px(FS_META))
-            .aria(label.clone())
-            .tip(label)
-            .lit(self.ide_surface.problems.visible && self.bottom_terminal_open)
-            .child(pro_icon(
-                ProIcon::AlertTriangle,
-                11.,
-                Severity::Warning.color(s),
-            ))
-            .child(format!("{errors} / {warnings}"))
-            .on_press(cx, |this, _, cx| this.open_ide_problems(cx))
+        let warn_tip = match loc {
+            UiLocale::Zh => format!("错误列表 · {warnings} 个警告"),
+            UiLocale::En => format!("Error List · {warnings} warnings"),
+        };
+        let open = self.ide_surface.problems.visible && self.bottom_terminal_open;
+        let cur = self.ide_surface.problems.filter;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .font_features(tnum_features())
+            .child(
+                Tactile::ghost("ide-problems-status-errors", s)
+                    .h(px(20.))
+                    .px(px(5.))
+                    .gap(px(3.))
+                    .radius(4.)
+                    .text_size(px(FS_TAG))
+                    .aria(err_tip.clone())
+                    .tip_above(err_tip)
+                    .lit(open && cur == Some(Severity::Error))
+                    .ink(
+                        if errors > 0 { s.pro.red_ink } else { s.muted },
+                        s.ink,
+                    )
+                    .child(pro_icon(
+                        ProIcon::Close,
+                        10.5,
+                        if errors > 0 { s.pro.red_ink } else { s.muted },
+                    ))
+                    .child(errors.to_string())
+                    .on_press(cx, |this, _, cx| {
+                        this.open_ide_problems_filtered(Some(true), cx)
+                    }),
+            )
+            .child(
+                Tactile::ghost("ide-problems-status-warnings", s)
+                    .h(px(20.))
+                    .px(px(5.))
+                    .gap(px(3.))
+                    .radius(4.)
+                    .text_size(px(FS_TAG))
+                    .aria(warn_tip.clone())
+                    .tip_above(warn_tip)
+                    .lit(open && cur == Some(Severity::Warning))
+                    .ink(
+                        if warnings > 0 {
+                            s.pro.amber_ink
+                        } else {
+                            s.muted
+                        },
+                        s.ink,
+                    )
+                    .child(pro_icon(
+                        ProIcon::AlertTriangle,
+                        10.5,
+                        if warnings > 0 {
+                            s.pro.amber_ink
+                        } else {
+                            s.muted
+                        },
+                    ))
+                    .child(warnings.to_string())
+                    .on_press(cx, |this, _, cx| {
+                        this.open_ide_problems_filtered(Some(false), cx)
+                    }),
+            )
             .into_any_element()
     }
 
@@ -189,48 +324,57 @@ impl KarWorkbench {
     ) -> AnyElement {
         let loc = self.ui_locale;
         let current = self.ide_surface.problems.filter;
+        let error_count = rows.iter().filter(|r| r.severity == Severity::Error).count();
+        let warn_count = rows.iter().filter(|r| r.severity == Severity::Warning).count();
+        let info_count = rows
+            .iter()
+            .filter(|r| r.severity == Severity::Information)
+            .count();
         let mut header = div()
             .flex()
             .items_center()
             .gap(px(4.))
             .px(px(8.))
-            .h(px(36.))
+            .h(px(28.))
             .flex_none()
             .border_b_1()
             .border_color(s.line_soft)
-            .child(
-                div()
-                    .text_size(px(FS_META))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .pr(px(5.))
-                    .child(loc.pick("问题", "Problems")),
-            );
-        for (id, filter, label) in [
-            ("ide-problems-all", None, loc.pick("全部", "All")),
+            .font_features(tnum_features());
+        for (id, filter, label, count, tint) in [
+            ("ide-problems-all", None, loc.pick("全部", "All"), rows.len(), s.muted),
             (
                 "ide-problems-errors",
                 Some(Severity::Error),
                 loc.pick("错误", "Errors"),
+                error_count,
+                if error_count > 0 { s.pro.red_ink } else { s.muted },
             ),
             (
                 "ide-problems-warnings",
                 Some(Severity::Warning),
                 loc.pick("警告", "Warnings"),
+                warn_count,
+                if warn_count > 0 { s.pro.amber_ink } else { s.muted },
             ),
             (
                 "ide-problems-info",
                 Some(Severity::Information),
-                loc.pick("提示", "Info"),
+                loc.pick("消息", "Messages"),
+                info_count,
+                s.muted,
             ),
         ] {
+            let text = format!("{label} ({count})");
             header = header.child(
                 Tactile::ghost(id, s)
-                    .h(px(24.))
-                    .px(px(6.))
-                    .text_size(px(FS_META))
+                    .h(px(22.))
+                    .px(px(7.))
+                    .gap(px(4.))
+                    .text_size(px(FS_TAG))
                     .lit(current == filter)
-                    .aria(label)
-                    .child(label)
+                    .ink(if current == filter { s.ink } else { tint }, s.ink)
+                    .aria(text.clone())
+                    .child(text)
                     .on_press(cx, move |this, _, cx| {
                         this.ide_surface.problems.filter = filter;
                         cx.notify();
@@ -258,7 +402,7 @@ impl KarWorkbench {
                     .py(px(8.))
                     .text_size(px(FS_META))
                     .text_color(s.muted)
-                    .child(loc.pick("当前没有匹配的问题", "No matching problems")),
+                    .child(loc.pick("当前没有匹配的问题 — 生成无错误", "No matching problems — build clean")),
             );
         }
         for (index, row) in visible.take(400).enumerate() {
@@ -282,14 +426,22 @@ impl KarWorkbench {
             list = list.child(
                 Tactile::ghost(("ide-problem", index), s)
                     .w_full()
-                    .h(px(27.))
+                    .h(px(26.))
                     .px(px(5.))
                     .gap(px(7.))
                     .justify_start()
                     .text_size(px(FS_META))
                     .aria(aria.clone())
                     .tip(aria)
-                    .child(pro_icon(ProIcon::AlertTriangle, 12., row.severity.color(s)))
+                    .child(pro_icon(
+                        if row.severity == Severity::Error {
+                            ProIcon::Close
+                        } else {
+                            ProIcon::AlertTriangle
+                        },
+                        11.5,
+                        row.severity.color(s),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -327,22 +479,27 @@ impl KarWorkbench {
                     .child(loc.pick("显示前 400 项", "Showing the first 400 problems")),
             );
         }
+        let col_header = div()
+            .h(px(22.))
+            .px(px(13.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(s.line_soft)
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(s.faint)
+            .child(div().flex_1().child(loc.pick("说明", "Description")))
+            .child(div().w(px(214.)).text_right().child(loc.pick("文件与行号", "File & Line")));
         div()
             .size_full()
             .bg(s.stage)
             .flex()
             .flex_col()
-            .child(
-                header.child(div().flex_1()).child(
-                    icon_button_sm(
-                        "ide-problems-close",
-                        ProIcon::Close,
-                        loc.pick("关闭问题面板", "Close Problems"),
-                        s,
-                    )
-                    .on_press(cx, |this, _, cx| this.set_bottom_terminal_open(false, cx)),
-                ),
-            )
+            .child(header)
+            .when(total > 0, |col| col.child(col_header))
             .child(list)
             .into_any_element()
     }

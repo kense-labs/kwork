@@ -54,7 +54,7 @@ use crate::{
     studio_hub::parse_unified_diff_hunks,
     types::{
         ChatAccessMode, DiffLine, FeedConnectionState, OfficeKind, ProviderReadiness, ProviderStatusInfo,
-        SelectionTarget, describe_failure, format_tokens_compact,
+        SelectionLocator, SelectionTarget, describe_failure, format_tokens_compact,
         parse_diff, runtime_display_name, strip_selection_envelope,
         unwrap_shell_command,
     },
@@ -93,6 +93,241 @@ fn approval_icon(mode: ApprovalMode, s: &StudioPalette) -> (ProIcon, Hsla) {
         (ProIcon::Lock, s.pro.amber_ink)
     } else {
         (ProIcon::Shield, s.muted)
+    }
+}
+
+struct PinnedDisplay {
+    title: String,
+    badge: String,
+    excerpt: String,
+    tooltip: String,
+    is_mono_badge: bool,
+    is_error_badge: bool,
+}
+
+fn clean_web_host(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw.trim().strip_prefix("http://"))
+        .unwrap_or(raw.trim());
+    let host = stripped
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if let Some(rest) = host.strip_prefix("www.")
+        && rest.contains('.')
+    {
+        return rest.to_owned();
+    }
+    host.to_owned()
+}
+
+fn looks_like_hashed_css_class(cls: &str) -> bool {
+    if cls.is_empty() || cls.len() > 14 || cls.contains("__") {
+        return true;
+    }
+    if cls.starts_with("css-") || cls.starts_with("sc-") || cls.starts_with("emotion-") {
+        return true;
+    }
+    if let Some((_, suffix)) = cls.split_once('_')
+        && (suffix.len() >= 4 || suffix.chars().any(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    let digits = cls.chars().filter(|c| c.is_ascii_digit()).count();
+    let letters = cls.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    digits >= 2 && letters >= 1
+}
+
+fn format_single_dom_tag(raw: &str) -> String {
+    let cleaned = raw.trim().trim_start_matches('<').trim_end_matches('>');
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let tag = cleaned
+        .split(['#', '.', ':', '['])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if tag.is_empty() {
+        return cleaned.to_owned();
+    }
+    if let Some((_, after_hash)) = cleaned.split_once('#') {
+        let id = after_hash
+            .split(['.', ':', '['])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !id.is_empty() && id.len() <= 18 {
+            return format!("<{tag}#{id}>");
+        }
+        return format!("<{tag}>");
+    }
+    if let Some((_, after_dot)) = cleaned.split_once('.') {
+        let first_cls = after_dot
+            .split(['.', ':', '['])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !first_cls.is_empty() && !looks_like_hashed_css_class(first_cls) {
+            return format!("<{tag}.{first_cls}>");
+        }
+    }
+    format!("<{tag}>")
+}
+
+fn compact_dom_tag(tag_name: &str, selector: &str) -> String {
+    let trimmed = tag_name.trim();
+    if trimmed == "console.error" {
+        return "Console 报错".into();
+    }
+    if trimmed.contains("处网页标注") {
+        return trimmed.to_owned();
+    }
+    if let Some((component, rest)) = trimmed.split_once(" · ") {
+        let formatted = format_single_dom_tag(rest);
+        if !formatted.is_empty() {
+            return format!("{component} · {formatted}");
+        }
+    }
+    let formatted = format_single_dom_tag(trimmed);
+    if !formatted.is_empty() {
+        return formatted;
+    }
+    let last_seg = selector
+        .rsplit(['>', ' '])
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or("");
+    format_single_dom_tag(last_seg)
+}
+
+fn pinned_target_display(target: &SelectionTarget, loc: UiLocale) -> PinnedDisplay {
+    let raw_place = target.locator.target_label();
+    let normalized_excerpt = target
+        .excerpt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let click_hint = loc.pick("点击在右侧面板定位此引用", "Click to locate in side panel");
+
+    match &target.locator {
+        SelectionLocator::WebElement {
+            url,
+            page_title,
+            selector,
+            tag_name,
+            ..
+        } => {
+            let host = clean_web_host(if url.trim().is_empty() {
+                &target.doc_name
+            } else {
+                url
+            });
+            let title = if !host.is_empty() {
+                host
+            } else if !page_title.trim().is_empty() {
+                page_title.trim().to_owned()
+            } else {
+                target.doc_name.clone()
+            };
+            let is_error_badge = tag_name == "console.error";
+            let is_multi_note = tag_name.contains("处网页标注");
+            let badge = compact_dom_tag(tag_name, selector);
+            let excerpt = if normalized_excerpt.is_empty()
+                || normalized_excerpt == selector.trim()
+                || normalized_excerpt == tag_name.trim()
+                || normalized_excerpt == raw_place
+            {
+                String::new()
+            } else {
+                normalized_excerpt
+            };
+            let full_source = if url.trim().is_empty() {
+                target.doc_name.as_str()
+            } else {
+                url.trim()
+            };
+            let tooltip = if raw_place.is_empty() {
+                format!("{full_source} · {click_hint}")
+            } else {
+                format!("{full_source} · {raw_place} — {click_hint}")
+            };
+            PinnedDisplay {
+                title,
+                badge,
+                excerpt,
+                tooltip,
+                is_mono_badge: !is_error_badge && !is_multi_note,
+                is_error_badge,
+            }
+        }
+        SelectionLocator::CodeLines { .. } => {
+            let title = Path::new(&target.doc_name)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| target.doc_name.clone());
+            let tooltip = format!("{} · {raw_place} — {click_hint}", target.doc_name);
+            PinnedDisplay {
+                title,
+                badge: raw_place,
+                excerpt: normalized_excerpt,
+                tooltip,
+                is_mono_badge: true,
+                is_error_badge: false,
+            }
+        }
+        _ => {
+            let title = clean_display_doc_name(&target.doc_name);
+            let tooltip = format!("{title} · {raw_place} — {click_hint}");
+            PinnedDisplay {
+                title,
+                badge: raw_place,
+                excerpt: normalized_excerpt,
+                tooltip,
+                is_mono_badge: false,
+                is_error_badge: false,
+            }
+        }
+    }
+}
+
+fn render_pinned_lead_badge(
+    target: &SelectionTarget,
+    is_error: bool,
+    s: &StudioPalette,
+) -> AnyElement {
+    if target.is_code() {
+        div()
+            .size(px(18.))
+            .flex_none()
+            .rounded(px(5.))
+            .bg(s.pro.purple.opacity(0.14))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(pro_icon(ProIcon::Code, 11., s.pro.purple))
+            .into_any_element()
+    } else if target.is_web() {
+        let (bg, icon, color) = if is_error {
+            (s.pro.red_soft, ProIcon::AlertTriangle, s.pro.red_ink)
+        } else {
+            (s.pro.accent_soft, ProIcon::Globe, s.pro.accent_info)
+        };
+        div()
+            .size(px(18.))
+            .flex_none()
+            .rounded(px(5.))
+            .bg(bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(pro_icon(icon, 11., color))
+            .into_any_element()
+    } else {
+        render_office_chip(target.kind, s).into_any_element()
     }
 }
 
@@ -211,16 +446,20 @@ impl KarWorkbench {
                                 .child(div().absolute().left(px(-6.)).top_0().bottom_0().w(px(2.))
                                     .bg(if is_active_match { s.primary } else { s.primary.opacity(0.38) }))
                         });
-                    rows.push(
-                        arrive(
-                            rendered,
-                            ElementId::Name(format!("turn-in-{}", turn.id).into()),
-                            0,
-                            6.,
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
+                    if self.is_settled_chat_turn(turn.id) {
+                        rows.push(rendered.into_any_element());
+                    } else {
+                        rows.push(
+                            arrive(
+                                rendered,
+                                ElementId::Name(format!("turn-in-{}", turn.id).into()),
+                                0,
+                                6.,
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                    }
                 }
                 if let Some(briefs_el) = self.render_brief_cards_for_chat(&s, window, cx) {
                     rows.push(briefs_el.into_any_element());
@@ -474,7 +713,7 @@ impl KarWorkbench {
 
             center_lane.into_any_element()
         };
-        let stage = self.thread_body_with_details(stage, margin, height_fits, reveal, &s, cx);
+        let stage = self.thread_body_with_details(stage, margin, height_fits, reveal, &s, window, cx);
         let stage = if show_review_rail && let Some(review) = self.turn_review.as_ref() {
             div()
                 .size_full()
@@ -1164,17 +1403,63 @@ impl KarWorkbench {
         let loc = self.ui_locale;
         let ws = self.effective_workspace_dir();
         let ws_copy = ws.display().to_string();
-        let rows: Vec<AnyElement> = vec![
-            menu_item(
-                "det-open-files",
-                Some(render_folder_icon(ICON, s.muted)),
-                loc.pick("在右侧浏览项目文件树", "Browse workspace files"),
+        let host = match &self.access_mode {
+            ChatAccessMode::RemoteController { host_name, .. } => host_name.clone(),
+            ChatAccessMode::DemoShowcase => "MacStudio".into(),
+            _ => loc.pick("本机", "Local computer").to_owned(),
+        };
+        let branch_opt = self.git_snapshot.is_repo.then(|| {
+            if matches!(self.access_mode, ChatAccessMode::DemoShowcase) {
+                "feat/offline-sync".to_owned()
+            } else {
+                self.current_chat_id()
+                    .and_then(|id| self.project_registry.worktree_for(id))
+                    .map(|wt| wt.branch.clone())
+                    .or_else(|| self.git_snapshot.current_branch.clone())
+                    .unwrap_or_else(|| "HEAD".to_owned())
+            }
+        });
+        let env_caption = match &branch_opt {
+            Some(branch) => format!("{host} · {branch}"),
+            None => host,
+        };
+        let mut rows: Vec<AnyElement> = vec![menu_caption(env_caption, s).into_any_element()];
+        if let Some(branch) = branch_opt {
+            rows.push(
+                menu_item(
+                    "det-switch-branch",
+                    Some(render_git_branch_icon(ICON, s.muted)),
+                    format!("{} ({branch})", loc.pick("切换 Git 分支", "Switch Git branch")),
+                    s,
+                )
+                .on_press(cx, |this, _, cx| {
+                    this.open_menu = Some(Menu::DetailsBranch);
+                    cx.notify();
+                })
+                .into_any_element(),
+            );
+        }
+        rows.extend([
+            menu_icon_item(
+                "det-open-kde",
+                ProIcon::Code,
+                loc.pick("在 KDE 工作台打开", "Open in KDE Workbench"),
                 s,
             )
-            .child(menu_hint("⇧⌘E", s))
-            .on_press(cx, |this, _, cx| {
+            .on_press(cx, |this, win, cx| {
                 this.open_menu = None;
-                this.open_files_dock_tab(cx);
+                this.set_desktop_mode(crate::prefs::DesktopMode::Ide, win, cx);
+            })
+            .into_any_element(),
+            menu_icon_item(
+                "det-run-scripts",
+                ProIcon::Play,
+                loc.pick("运行项目脚本…", "Run project script…"),
+                s,
+            )
+            .on_press(cx, |this, _, cx| {
+                this.open_menu = Some(Menu::DetailsScripts);
+                cx.notify();
             })
             .into_any_element(),
             menu_item(
@@ -1205,8 +1490,8 @@ impl KarWorkbench {
                 );
             })
             .into_any_element(),
-        ];
-        self.render_menu(Menu::DetailsOpenIn, MenuPlacement::BelowEnd, 224., rows, s, cx)
+        ]);
+        self.render_menu(Menu::DetailsOpenIn, MenuPlacement::BelowEnd, 232., rows, s, cx)
     }
 
     fn render_details_scripts_menu(
@@ -2269,7 +2554,7 @@ impl KarWorkbench {
         let pinned_fold = pro_fold(
             "composer-pinned-fold",
             pinned.is_some(),
-            40.,
+            36.,
             0.,
             move || pinned.unwrap_or_else(|| div().into_any_element()),
         );
@@ -3857,97 +4142,157 @@ impl KarWorkbench {
         s: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let doc = if target.is_code() || target.is_web() {
-            target.doc_name.clone()
+        let loc = self.ui_locale;
+        let display = pinned_target_display(&target, loc);
+        let lead_badge = render_pinned_lead_badge(&target, display.is_error_badge, s);
+        let chip_bg = if s.dark {
+            white().opacity(0.05)
         } else {
-            clean_display_doc_name(&target.doc_name)
+            black().opacity(0.035)
         };
-        let place = target.locator.target_label();
-        let excerpt = target.excerpt.replace('\n', " ");
-        let lead_badge: AnyElement = if target.is_code() {
-            div()
-                .size(px(18.))
-                .flex_none()
-                .rounded(px(4.))
-                .bg(s.pro.purple.opacity(0.14))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(pro_icon(ProIcon::Code, 11., s.pro.purple))
-                .into_any_element()
+        let chip_border = if s.dark {
+            white().opacity(0.09)
+        } else {
+            black().opacity(0.08)
+        };
+        let (badge_bg, badge_fg) = if display.is_error_badge {
+            (s.pro.red_soft, s.pro.red_ink)
         } else if target.is_web() {
-            div()
-                .size(px(18.))
-                .flex_none()
-                .rounded(px(4.))
-                .bg(s.pro.accent_soft)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(pro_icon(ProIcon::Globe, 11., s.pro.accent_info))
-                .into_any_element()
+            (
+                if s.dark {
+                    s.pro.accent_info.opacity(0.14)
+                } else {
+                    s.pro.accent_soft
+                },
+                s.pro.accent_info,
+            )
+        } else if target.is_code() {
+            (s.pro.purple.opacity(0.14), s.pro.purple)
         } else {
-            render_office_chip(target.kind, s).into_any_element()
+            (
+                if s.dark {
+                    white().opacity(0.07)
+                } else {
+                    black().opacity(0.055)
+                },
+                s.text,
+            )
         };
+
         div()
             .w_full()
-            .pb(px(4.))
+            .min_w_0()
+            .px(px(10.))
+            .pb(px(6.))
+            .flex()
+            .items_center()
             .child(
                 div()
-                    .w_full()
-                    .h(px(32.))
-                    .rounded(px(R_CTRL))
-                    .bg(s.soft)
+                    .max_w_full()
+                    .min_w_0()
+                    .h(px(28.))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .bg(chip_bg)
+                    .border_1()
+                    .border_color(chip_border)
                     .flex()
                     .items_center()
                     .child(
                         Tactile::ghost("cmp-pinned", s)
-                            .flex_1()
+                            .flex_initial()
                             .min_w_0()
                             .h_full()
-                            .px(px(8.))
-                            .gap(px(8.))
-                            .tip("点击在右侧面板定位此引用")
+                            .overflow_hidden()
+                            .pl(px(5.))
+                            .pr(px(7.))
+                            .gap(px(6.))
+                            .radius(7.)
+                            .tip(display.tooltip)
                             .child(lead_badge)
                             .child(
                                 div()
-                                    .flex_none()
-                                    .max_w(px(168.))
-                                    .truncate()
-                                    .text_size(s.font_size(FS_UI))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(s.ink)
-                                    .child(doc),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .whitespace_nowrap()
-                                    .text_size(s.font_size(FS_UI))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(s.ink)
-                                    .child(format!("· {place}")),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
                                     .min_w_0()
-                                    .truncate()
+                                    .flex_shrink(1.)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_size(s.font_size(FS_META))
-                                    .text_color(s.muted)
-                                    .child(excerpt),
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(s.ink)
+                                    .child(display.title),
                             )
+                            .when(!display.badge.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_shrink(0.5)
+                                        .max_w(px(164.))
+                                        .h(px(18.))
+                                        .px(px(5.))
+                                        .rounded(px(4.))
+                                        .overflow_hidden()
+                                        .bg(badge_bg)
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .when(display.is_mono_badge, |d| {
+                                                    d.font_family(mono_font(cx))
+                                                })
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(badge_fg)
+                                                .child(display.badge),
+                                        ),
+                                )
+                            })
+                            .when(!display.excerpt.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_shrink(3.)
+                                        .max_w(px(220.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(s.font_size(FS_TAG))
+                                        .text_color(s.muted)
+                                        .child(display.excerpt),
+                                )
+                            })
                             .on_press(cx, move |this, window, cx| {
                                 this.jump_to_selection_target(&target, window, cx)
                             }),
                     )
                     .child(
-                        icon_button("cmp-pinned-clear", ProIcon::Close, "移除引用", s)
-                            .mx(px(2.))
-                            .on_press(cx, |this, _, cx| {
-                                this.pinned_target = None;
-                                cx.notify();
-                            }),
+                        div()
+                            .flex_none()
+                            .h(px(14.))
+                            .w(px(1.))
+                            .bg(chip_border),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(3.))
+                            .flex()
+                            .items_center()
+                            .child(
+                                Tactile::ghost("cmp-pinned-clear", s)
+                                    .size(px(20.))
+                                    .radius(5.)
+                                    .justify_center()
+                                    .ink(s.muted, s.ink)
+                                    .tip(loc.pick("移除引用", "Remove reference"))
+                                    .child(pro_icon(ProIcon::Close, 11., s.muted))
+                                    .on_press(cx, |this, _, cx| {
+                                        this.pinned_target = None;
+                                        cx.notify();
+                                    }),
+                            ),
                     ),
             )
             .into_any_element()
@@ -4733,7 +5078,16 @@ impl KarWorkbench {
         if !crate::aster::is_aster(&info.runtime) || self.projected.chat_id != Some(info.id) {
             return None;
         }
-        crate::aster::extract_active_goal_from_turns(&self.projected.turns)
+        let goal = crate::aster::extract_active_goal_from_turns(&self.projected.turns)?;
+        if goal.status == "complete"
+            && self
+                .dismissed_completed_goals
+                .get(&info.id)
+                .is_some_and(|(obj, ts)| obj == &goal.objective && *ts == Some(goal.started_ms))
+        {
+            return None;
+        }
+        Some(goal)
     }
 
     fn render_composer_status(
@@ -4776,7 +5130,7 @@ impl KarWorkbench {
             .text_size(s.font_size(FS_CONTROL))
             .text_color(s.muted);
 
-        // Left slot: strictly `[小bot] 正在思考… 0:14` when active, completely untouched.
+        // Left slot: strictly `[小bot] 正在思考… 0:14` when active, completely preserved!
         if let Some(activity) = activity {
             let (mascot, label) = self.composer_mascot(activity, window, cx);
             let shimmer = activity::shimmer(
@@ -4786,6 +5140,7 @@ impl KarWorkbench {
                 window,
                 cx,
             );
+            let aster_planning_now = self.aster_in_plan();
             let left_activity = div()
                 .id("composer-activity-left")
                 .flex_none()
@@ -4796,6 +5151,24 @@ impl KarWorkbench {
                 .aria_label(label)
                 .child(div().flex_none().size(px(24.)).child(mascot))
                 .child(shimmer)
+                .when(aster_planning_now, |row| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .h(px(20.))
+                            .px(px(6.))
+                            .rounded_full()
+                            .bg(amber_bg)
+                            .border_1()
+                            .border_color(amber_border)
+                            .flex()
+                            .items_center()
+                            .text_size(s.font_size(FS_TAG))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(amber)
+                            .child(loc.pick("规划中", "Planning")),
+                    )
+                })
                 .children(
                     self.projected
                         .turns
@@ -4937,6 +5310,21 @@ impl KarWorkbench {
                             }
                         }),
                 );
+                if g.status == "complete" {
+                    let dismiss_fp = (g.objective.clone(), g.updated_at.map(f64::to_bits));
+                    right = right.child(
+                        icon_button_sm(
+                            "goal-dismiss-complete",
+                            ProIcon::Close,
+                            loc.pick("隐藏已完成目标", "Dismiss completed goal"),
+                            s,
+                        )
+                        .on_press(cx, move |this, _, cx| {
+                            this.dismissed_completed_goals.insert(id, dismiss_fp.clone());
+                            cx.notify();
+                        }),
+                    );
+                }
             }
             row = row.child(right);
         } else if let Some(ag) = aster_goal {
@@ -4997,6 +5385,23 @@ impl KarWorkbench {
                         .child(worked_duration(end - ag.started_ms, loc)),
                 );
             }
+            if ag.status == "complete"
+                && let Some(id) = self.current_chat_id()
+            {
+                let dismiss_fp = (ag.objective.clone(), Some(ag.started_ms));
+                right = right.child(
+                    icon_button_sm(
+                        "aster-goal-dismiss-complete",
+                        ProIcon::Close,
+                        loc.pick("隐藏已完成目标", "Dismiss completed goal"),
+                        s,
+                    )
+                    .on_press(cx, move |this, _, cx| {
+                        this.dismissed_completed_goals.insert(id, dismiss_fp.clone());
+                        cx.notify();
+                    }),
+                );
+            }
             row = row.child(right);
         }
 
@@ -5010,52 +5415,86 @@ impl KarWorkbench {
         s: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> Tactile {
-        let doc = if target.is_code() || target.is_web() {
-            target.doc_name.clone()
-        } else {
-            clean_display_doc_name(&target.doc_name)
-        };
-        let place = target.locator.target_label();
-        let lead_badge: AnyElement = if target.is_code() {
-            div()
-                .size(px(18.))
-                .flex_none()
-                .rounded(px(4.))
-                .bg(s.pro.purple.opacity(0.14))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(pro_icon(ProIcon::Code, 11., s.pro.purple))
-                .into_any_element()
+        let display = pinned_target_display(&target, self.ui_locale);
+        let lead_badge = render_pinned_lead_badge(&target, display.is_error_badge, s);
+        let (badge_bg, badge_fg) = if display.is_error_badge {
+            (s.pro.red_soft, s.pro.red_ink)
         } else if target.is_web() {
-            div()
-                .size(px(18.))
-                .flex_none()
-                .rounded(px(4.))
-                .bg(s.pro.accent_soft)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(pro_icon(ProIcon::Globe, 11., s.pro.accent_info))
-                .into_any_element()
+            (
+                if s.dark {
+                    s.pro.accent_info.opacity(0.14)
+                } else {
+                    s.pro.accent_soft
+                },
+                s.pro.accent_info,
+            )
+        } else if target.is_code() {
+            (s.pro.purple.opacity(0.14), s.pro.purple)
         } else {
-            render_office_chip(target.kind, s).into_any_element()
+            (
+                if s.dark {
+                    white().opacity(0.07)
+                } else {
+                    black().opacity(0.055)
+                },
+                s.text,
+            )
+        };
+        let border = if s.dark {
+            white().opacity(0.09)
+        } else {
+            black().opacity(0.08)
         };
         Tactile::soft(SharedString::from(format!("turn-target-{key}")), s)
-            .max_w(relative(0.8))
-            .h(px(CTRL_H))
-            .px(px(8.))
-            .gap(px(8.))
-            .tip("在右侧面板中打开查看")
+            .max_w(relative(0.85))
+            .min_w_0()
+            .h(px(28.))
+            .rounded(px(8.))
+            .radius(8.)
+            .overflow_hidden()
+            .outlined(border, border)
+            .pl(px(5.))
+            .pr(px(8.))
+            .gap(px(6.))
+            .tip(display.tooltip)
             .child(lead_badge)
             .child(
                 div()
                     .min_w_0()
-                    .truncate()
-                    .text_size(s.font_size(FS_UI))
-                    .text_color(s.text)
-                    .child(format!("{doc} · {place}")),
+                    .flex_shrink(1.)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(s.font_size(FS_META))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(s.ink)
+                    .child(display.title),
             )
+            .when(!display.badge.is_empty(), |row| {
+                row.child(
+                    div()
+                        .min_w_0()
+                        .flex_shrink(0.5)
+                        .max_w(px(164.))
+                        .h(px(18.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .overflow_hidden()
+                        .bg(badge_bg)
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .when(display.is_mono_badge, |d| d.font_family(mono_font(cx)))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(badge_fg)
+                                .child(display.badge),
+                        ),
+                )
+            })
             .on_press(cx, move |this, window, cx| {
                 this.jump_to_selection_target(&target, window, cx)
             })
@@ -7885,5 +8324,38 @@ mod streaming_tail_tests {
         assert_eq!(super::last_turn_canvas_min_height(500.), 404.);
         assert!(super::last_turn_canvas_min_height(240.) >= 120.);
         assert!(super::last_turn_canvas_min_height(240.) < 240.);
+    }
+
+    #[test]
+    fn pinned_web_chip_formats_clean_host_and_compacts_hashed_dom_classes() {
+        let target = crate::types::SelectionTarget {
+            tab_id: 1,
+            file_path: None,
+            doc_name: "www.baidu.com/s?wd=kwork&rsv_spt=1".into(),
+            kind: crate::types::OfficeKind::Word,
+            base_revision: None,
+            locator: crate::types::SelectionLocator::WebElement {
+                url: "https://www.baidu.com/s?wd=kwork&rsv_spt=1".into(),
+                page_title: "kwork_百度搜索".into(),
+                selector: "a.item-mid_vrw25.item-title.c-color-t".into(),
+                tag_name: "a.item-mid_vrw25.item-title.c-color-t".into(),
+                bounds_summary: "120x24".into(),
+                computed_styles: String::new(),
+                html_snippet: "<a class=\"item-mid_vrw25\">Kwork</a>".into(),
+            },
+            excerpt: "a.item-mid_vrw25.item-title.c-color-t".into(),
+        };
+        let d = super::pinned_target_display(&target, crate::ui_primitives::UiLocale::Zh);
+        assert_eq!(d.title, "baidu.com");
+        assert_eq!(d.badge, "<a>");
+        assert!(d.excerpt.is_empty(), "Duplicate raw selector excerpt should be suppressed");
+        assert!(d.is_mono_badge && !d.is_error_badge);
+        assert!(d.tooltip.contains("www.baidu.com/s?wd=kwork"));
+        assert!(d.tooltip.contains("<a.item-mid_vrw25.item-title.c-color-t>"));
+
+        assert_eq!(super::compact_dom_tag("button#cta-deploy.primary", ""), "<button#cta-deploy>");
+        assert_eq!(super::compact_dom_tag("h1.hero", ""), "<h1.hero>");
+        assert_eq!(super::compact_dom_tag("Card · a.item-mid_vrw25", ""), "Card · <a>");
+        assert_eq!(super::compact_dom_tag("console.error", ""), "Console 报错");
     }
 }

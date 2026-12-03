@@ -76,6 +76,7 @@ impl KarWorkbench {
             return;
         }
         self.ide_surface.navigation.hide();
+        self.ide_surface.plugins_open = false;
         if self.ide_surface.search.editor.is_none() {
             let label = self
                 .ui_locale

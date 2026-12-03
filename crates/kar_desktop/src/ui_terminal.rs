@@ -1526,13 +1526,23 @@ impl KarWorkbench {
             (false, _) => "terminal-panel",
         };
 
+        let ide_dock = drawer && self.ide_active();
         // Default to interactive PTY shell unless user explicitly switches to `命令流` (Tasks).
+        // In IDE mode, `dock_header` exposes dedicated Visual Studio `输出 (Output)` and `终端 (Terminal)` tabs.
         let explicit_mode_state = window.use_keyed_state((view_id, 10usize), cx, |_, _| None::<bool>);
         let reveal_build_task = drawer && std::mem::take(&mut self.reveal_build_task);
         if reveal_build_task {
-            explicit_mode_state.update(cx, |mode, _| *mode = Some(false));
+            if ide_dock {
+                self.set_ide_output_visible(true);
+            } else {
+                explicit_mode_state.update(cx, |mode, _| *mode = Some(false));
+            }
         }
-        let in_pty = explicit_mode_state.read(cx).unwrap_or(true);
+        let in_pty = if ide_dock {
+            !self.ide_output_visible()
+        } else {
+            explicit_mode_state.read(cx).unwrap_or(true)
+        };
 
         let surface_measured = self.terminal_surface.read(cx).grid_size().0 > 0;
         if in_pty
@@ -1679,11 +1689,11 @@ impl KarWorkbench {
         let clear_cwd = cwd.clone();
         let mut header = div()
             .w_full()
-            .h(px(ROW_H))
+            .h(px(if ide_dock { 28. } else { ROW_H }))
             .px(px(8.))
             .border_b_1()
             .border_color(s.line_soft)
-            .bg(s.tray)
+            .bg(if ide_dock { s.stage } else { s.tray })
             .flex_none()
             .flex()
             .items_center()
@@ -1696,7 +1706,15 @@ impl KarWorkbench {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(mode_strip)
+                    .when(!ide_dock, |row| row.child(mode_strip))
+                    .when(ide_dock && !in_pty, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(FS_TAG))
+                                .text_color(s.muted)
+                                .child(loc.pick("生成与任务输出", "Build & task output")),
+                        )
+                    })
                     .when(in_pty, |row| {
                         row.child(
                             div()
@@ -1746,7 +1764,7 @@ impl KarWorkbench {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .when(in_pty && pty_has_err, |row| {
+                    .when(in_pty && pty_has_err && !ide_dock, |row| {
                         let tail = pty_tail_for_ai.clone();
                         row.child(
                             soft_button_sm("pty-ask-ai", loc.pick("报错追问 AI", "Ask AI"), s)
@@ -1848,7 +1866,7 @@ impl KarWorkbench {
                     ),
             );
 
-        if drawer {
+        if drawer && !ide_dock {
             header = header.child(
                 icon_button_sm(
                     "terminal-hide",
@@ -1998,7 +2016,9 @@ impl KarWorkbench {
                 .line_height(line_height)
                 .text_color(s.ink);
 
+            let mut run_count = 0usize;
             for run in self.terminal_runs.iter().filter(|r| r.cwd == cwd) {
+                run_count += 1;
                 let line = div()
                     .min_h(px(22.))
                     .flex()
@@ -2069,7 +2089,7 @@ impl KarWorkbench {
                                     .child(format!("exit {code}")),
                             )
                         })
-                        .when(failed, |d| {
+                        .when(failed && !ide_dock, |d| {
                             d.child(
                                 soft_button_sm(
                                     SharedString::from(format!("terminal-explain-{run_id}")),
@@ -2128,6 +2148,19 @@ impl KarWorkbench {
                         );
                     }
                 }
+            }
+            if ide_dock && run_count == 0 {
+                lines = lines.child(
+                    div()
+                        .py(px(6.))
+                        .font_family(crate::ui_primitives::ui_font(cx))
+                        .text_size(px(FS_META))
+                        .text_color(s.muted)
+                        .child(loc.pick(
+                            "尚无生成或任务输出 — 点击工具栏「生成」或按 ⌘F9 / F6 开始构建，也可在下方直接运行命令。",
+                            "No build or task output yet — click Build or press ⌘F9 / F6, or run a command below.",
+                        )),
+                );
             }
 
             let populated = !terminal_editor.read(cx).value().trim().is_empty();

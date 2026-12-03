@@ -1212,6 +1212,108 @@ impl KarWorkbench {
         self.close_launch_profiles();
     }
 
+    pub(super) fn show_ide_debugger(&mut self, cx: &mut Context<Self>) {
+        self.ide_surface.problems.visible = false;
+        self.ide_surface.output_visible = false;
+        self.hide_test_explorer();
+        self.debugger.visible_in = Some(self.desktop_mode);
+        self.set_bottom_terminal_open(true, cx);
+        cx.notify();
+    }
+
+    pub(super) fn debugger_is_running_here(&self) -> bool {
+        self.debugger_controls_available() && self.debugger.execution.is_some()
+    }
+
+    pub(super) fn debugger_is_actively_running_here(&self) -> bool {
+        self.debugger_controls_available()
+            && matches!(
+                &self.debugger.execution,
+                Some(Execution::Adapter {
+                    running: true,
+                    stopping: false,
+                    ..
+                })
+            )
+    }
+
+    pub(super) fn debugger_is_paused_here(&self) -> bool {
+        self.debugger_controls_available() && self.debugger.paused.is_some()
+    }
+
+    pub(super) fn debug_pause(&mut self, cx: &mut Context<Self>) {
+        if self.debugger_is_actively_running_here() {
+            self.send_debug_action(DebugAction::Pause, cx);
+        }
+    }
+
+    pub(super) fn restart_ide_debug(&mut self, cx: &mut Context<Self>) {
+        if self.debugger_is_running_here() {
+            self.stop_debugger(cx);
+        }
+        self.debug_or_continue(cx);
+    }
+
+    pub(super) fn clear_workspace_breakpoints(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.effective_workspace_dir();
+        let keys: Vec<_> = self
+            .debugger
+            .breakpoints
+            .keys()
+            .filter(|(root, _)| root == &workspace)
+            .cloned()
+            .collect();
+        for key in keys {
+            self.debugger.breakpoints.remove(&key);
+            self.debugger.verified.remove(&key);
+            self.paint_breakpoints(&key, cx);
+            if let Some(Execution::Adapter {
+                workspace: active_ws,
+                ..
+            }) = &self.debugger.execution
+                && active_ws == &key.0
+            {
+                self.send_debug_action(
+                    DebugAction::Breakpoints {
+                        path: key.0.join(&key.1),
+                        lines: Vec::new(),
+                    },
+                    cx,
+                );
+            }
+        }
+        self.notify_toast(
+            self.ui_locale
+                .pick("已清除当前工作区全部断点", "Cleared all workspace breakpoints"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn stop_ide_debug(&mut self, cx: &mut Context<Self>) {
+        if self.debugger_controls_available() && self.debugger.execution.is_some() {
+            self.stop_debugger(cx);
+        }
+    }
+
+    pub(super) fn debug_step_over(&mut self, cx: &mut Context<Self>) {
+        if self.debugger_is_paused_here() {
+            self.send_debug_action(DebugAction::Next, cx);
+        }
+    }
+
+    pub(super) fn debug_step_into(&mut self, cx: &mut Context<Self>) {
+        if self.debugger_is_paused_here() {
+            self.send_debug_action(DebugAction::StepIn, cx);
+        }
+    }
+
+    pub(super) fn debug_step_out(&mut self, cx: &mut Context<Self>) {
+        if self.debugger_is_paused_here() {
+            self.send_debug_action(DebugAction::StepOut, cx);
+        }
+    }
+
     pub(crate) fn render_debugger(&self, s: &StudioPalette, cx: &mut Context<Self>) -> AnyElement {
         if let Some(editor) = self.render_launch_profile_editor(s, cx) {
             return editor;
@@ -1394,27 +1496,29 @@ impl KarWorkbench {
                     .on_press(cx, |this, _, cx| this.stop_debugger(cx)),
                 )
             })
-            .child(
-                icon_button_sm(
-                    "debug-terminal-view",
-                    ProIcon::Terminal,
-                    loc.pick("返回终端", "Return to terminal"),
-                    s,
+            .when(!self.ide_active(), |row| {
+                row.child(
+                    icon_button_sm(
+                        "debug-terminal-view",
+                        ProIcon::Terminal,
+                        loc.pick("返回终端", "Return to terminal"),
+                        s,
+                    )
+                    .on_press(cx, |this, _, cx| {
+                        this.show_terminal_instead_of_debugger();
+                        cx.notify();
+                    }),
                 )
-                .on_press(cx, |this, _, cx| {
-                    this.show_terminal_instead_of_debugger();
-                    cx.notify();
-                }),
-            )
-            .child(
-                icon_button_sm(
-                    "hide-debugger-drawer",
-                    ProIcon::PanelBottom,
-                    loc.pick("收起面板", "Hide drawer"),
-                    s,
+                .child(
+                    icon_button_sm(
+                        "hide-debugger-drawer",
+                        ProIcon::PanelBottom,
+                        loc.pick("收起面板", "Hide drawer"),
+                        s,
+                    )
+                    .on_press(cx, |this, _, cx| this.set_bottom_terminal_open(false, cx)),
                 )
-                .on_press(cx, |this, _, cx| this.set_bottom_terminal_open(false, cx)),
-            );
+            });
 
         let mut content = div()
             .id("debugger-drawer-content")
@@ -1431,6 +1535,43 @@ impl KarWorkbench {
             });
         if idle && !loading && project.is_some_and(|(_, system)| *system == ProjectSystem::Dotnet) {
             content = content.children(self.render_dotnet_projects(&workspace, s, cx));
+        }
+        if idle && project.is_none() && !loading {
+            content = content.child(
+                div()
+                    .py(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(FS_META))
+                            .text_color(s.muted)
+                            .child(if system.is_some() {
+                                loc.pick(
+                                    "尚未加载可执行目标 — 点击刷新发现目标或直接启动调试。",
+                                    "No runnable targets loaded yet — discover targets or start debugging.",
+                                )
+                            } else {
+                                loc.pick(
+                                    "打开 Cargo、CMake、.NET 或 K 项目以发现调试目标。",
+                                    "Open a Cargo, CMake, .NET, or K project to discover debug targets.",
+                                )
+                            }),
+                    )
+                    .when_some(system, |row, sys| {
+                        row.child(
+                            soft_button_sm(
+                                "debug-discover-now",
+                                loc.pick("扫描目标", "Discover targets"),
+                                s,
+                            )
+                            .on_press(cx, move |this, _, cx| {
+                                this.discover_targets(sys, None, cx);
+                            }),
+                        )
+                    }),
+            );
         }
         if idle && project.is_some() && !loading {
             for (index, target) in self.debugger.targets.iter().enumerate() {
