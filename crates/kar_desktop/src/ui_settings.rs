@@ -889,10 +889,10 @@ impl KarWorkbench {
                     )
                     .child(
                         div()
-                            .child(settings_section_title(loc.pick("首次登录", "First sign-in"), s))
+                            .child(settings_section_title(loc.pick("欢迎动画", "Welcome animation"), s))
                             .child(div().flex().child(
-                                text_button("general-replay-intro", loc.pick("重播登录动画", "Replay sign-in intro"), s)
-                                    .on_press(cx, |wb, window, cx| wb.play_intro(window, cx)),
+                                text_button("general-replay-intro", loc.pick("播放动画", "Play animation"), s)
+                                    .on_press(cx, |wb, window, cx| wb.replay_intro(window, cx)),
                             )),
                     )
                     .child(
@@ -1862,13 +1862,7 @@ impl KarWorkbench {
                                         loc.pick("返回", "Cancel"),
                                         s,
                                     )
-                                    .on_press(cx, |wb, _, cx| {
-                                        wb.bridge.send(KarCommand::GitHubAccount(
-                                            GitHubAccountAction::CancelSignIn,
-                                        ));
-                                        wb.github_auth_status = GitHubAuthStatus::SignedOut;
-                                        cx.notify();
-                                    }),
+                                    .on_press(cx, |wb, _, cx| wb.cancel_github_sign_in(cx)),
                                 )
                                 .child(
                                     div()
@@ -1911,13 +1905,7 @@ impl KarWorkbench {
                         )
                         .child(
                             soft_button("account-cancel-auth", loc.pick("取消", "Cancel"), s)
-                                .on_press(cx, |wb, _, cx| {
-                                    wb.bridge.send(KarCommand::GitHubAccount(
-                                        GitHubAccountAction::CancelSignIn,
-                                    ));
-                                    wb.github_auth_status = GitHubAuthStatus::SignedOut;
-                                    cx.notify();
-                                }),
+                                .on_press(cx, |wb, _, cx| wb.cancel_github_sign_in(cx)),
                         ),
                 );
             }
@@ -2020,14 +2008,7 @@ impl KarWorkbench {
                                         .aria(loc.pick("使用 GitHub 登录", "Sign in with GitHub"))
                                         .child(render_github_mark_icon(15., s.on_primary))
                                         .child(loc.pick("使用 GitHub 登录", "Sign in with GitHub"))
-                                        .on_press(cx, |wb, _, cx| {
-                                            wb.github_auth_status =
-                                                GitHubAuthStatus::Authenticating;
-                                            wb.bridge.send(KarCommand::GitHubAccount(
-                                                GitHubAccountAction::SignInWithGhCli,
-                                            ));
-                                            cx.notify();
-                                        }),
+                                        .on_press(cx, |wb, _, cx| wb.start_github_sign_in(cx)),
                                 )
                                 .child(
                                     outline_button(

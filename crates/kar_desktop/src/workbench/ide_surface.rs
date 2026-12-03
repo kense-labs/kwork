@@ -5,14 +5,17 @@ use std::path::{Path, PathBuf};
 use gpui::{prelude::*, *};
 use kui::primitives::pro_icons::{ProIcon, pro_icon};
 
-use super::{KarWorkbench, MainStageView, RightPaneSurface};
+use super::{KarWorkbench, MainStageView, Menu, RightPaneSurface};
 use crate::{
     ide_files::EntryKind,
     ide_navigation::NavigationMode,
     kar_bridge::KarCommand,
     prefs::DesktopMode,
     pty_terminal::InteractivePtySession,
-    ui_motion::{Tactile, icon_button_sm, primary_button_sm, render_toast, soft_button_sm},
+    ui_motion::{
+        MenuPlacement, Tactile, icon_button_sm, menu_check, menu_host, menu_icon_item,
+        primary_button_sm, render_toast, soft_button_sm,
+    },
     ui_primitives::{FS_META, StudioPalette, macos_traffic_pad, titlebar_row, ui_font},
 };
 
@@ -253,80 +256,97 @@ impl KarWorkbench {
 
     pub(crate) fn render_desktop_mode_switch(
         &self,
-        compact: bool,
         s: &StudioPalette,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Div {
+        const MODES: [(DesktopMode, &str, ProIcon); 2] = [
+            (DesktopMode::Kwork, "Kwork", ProIcon::Thread),
+            (DesktopMode::Ide, "IDE", ProIcon::Code),
+        ];
+
+        let menu = Menu::DesktopModePicker;
+        let open = self.open_menu == Some(menu);
+        let current = usize::from(self.ide_active());
+        let label = MODES[current].1;
         let loc = self.ui_locale;
-        if compact {
-            let (mode, label, icon) = if self.ide_active() {
-                (
-                    DesktopMode::Kwork,
-                    loc.pick("切换到 Kwork", "Switch to Kwork"),
-                    ProIcon::Thread,
-                )
-            } else {
-                (
-                    DesktopMode::Ide,
-                    loc.pick("切换到 IDE", "Switch to IDE"),
-                    ProIcon::Code,
-                )
-            };
-            return icon_button_sm("desktop-mode-compact", icon, label, s)
-                .on_press(cx, move |this, window, cx| {
-                    this.set_desktop_mode(mode, window, cx)
-                })
-                .into_any_element();
-        }
-        div()
-            .id("desktop-mode-selector")
-            .flex()
-            .items_center()
-            .flex_none()
-            .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(8.))
-            .bg(s.soft)
-            .children(
-                [(DesktopMode::Kwork, "Kwork"), (DesktopMode::Ide, "IDE")].map(|(mode, label)| {
-                    let active = self.desktop_mode == mode;
-                    Tactile::ghost(("desktop-mode", mode as usize), s)
-                        .h(px(24.))
-                        .px(px(8.))
-                        .radius(6.)
-                        .lit(active)
-                        .lit_fill(s.card)
-                        .aria(if mode == DesktopMode::Ide {
-                            loc.pick("切换到 IDE", "Switch to IDE")
-                        } else {
-                            loc.pick("切换到 Kwork", "Switch to Kwork")
-                        })
-                        .text_size(px(12.))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active { s.ink } else { s.muted })
-                        .child(label)
+        let focus = window
+            .use_keyed_state("desktop-mode-picker-focus", cx, |_, cx| cx.focus_handle().tab_stop(true))
+            .read(cx)
+            .clone();
+        let cursor = window.use_keyed_state("desktop-mode-picker-selection", cx, |_, _| 0usize);
+        let selection = cursor.clone();
+        let trigger = Tactile::ghost("desktop-mode-picker", s)
+            .h(px(28.))
+            .px(px(6.))
+            .gap(px(4.))
+            .lit(open)
+            .expanded(open)
+            .track_focus(&focus)
+            .aria(format!("{} · {label}", loc.pick("切换工作模式", "Switch workspace mode")))
+            .text_size(s.font_size(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .ink(s.ink, s.ink)
+            .child(label)
+            .child(pro_icon(ProIcon::ChevronDown, 11., s.muted))
+            .on_press(cx, move |this, window, cx| {
+                focus.focus(window, cx);
+                selection.update(cx, |index, _| *index = usize::from(this.ide_active()));
+                this.toggle_menu(menu, cx);
+            });
+        let highlighted = *cursor.read(cx);
+        let rows = MODES.into_iter().enumerate().map(|(index, (mode, label, icon))| {
+            div()
+                .debug_selector(move || format!("desktop-switch-to-{label}"))
+                .child(
+                    menu_icon_item(("desktop-mode-option", index), icon, label, s)
+                        .lit(index == highlighted)
+                        .when(index == current, |row| row.child(menu_check(s)))
                         .on_press(cx, move |this, window, cx| {
-                            this.set_desktop_mode(mode, window, cx)
-                        })
-                        .map(|button| {
-                            div()
-                                .flex_none()
-                                .debug_selector(move || {
-                                    match mode {
-                                        DesktopMode::Kwork => "desktop-switch-to-kwork",
-                                        DesktopMode::Ide => "desktop-switch-to-ide",
-                                    }
-                                    .into()
-                                })
-                                .child(button)
-                        })
-                }),
-            )
-            .into_any_element()
+                            this.close_menu(cx);
+                            this.set_desktop_mode(mode, window, cx);
+                        }),
+                )
+                .into_any_element()
+        }).collect();
+        menu_host(trigger, self.render_menu(menu, MenuPlacement::BelowStart, 144., rows, s, cx))
+            .debug_selector(|| "desktop-mode-switch".into())
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if this.open_menu != Some(menu) {
+                    if !matches!(key, "up" | "down") {
+                        return;
+                    }
+                    cursor.update(cx, |index, _| *index = usize::from(this.ide_active()));
+                    this.toggle_menu(menu, cx);
+                } else {
+                    match key {
+                        "escape" => this.close_menu(cx),
+                        "enter" | "space" => {
+                            let mode = MODES[*cursor.read(cx)].0;
+                            this.close_menu(cx);
+                            this.set_desktop_mode(mode, window, cx);
+                        }
+                        "up" | "down" | "home" | "end" => {
+                            cursor.update(cx, |index, _| {
+                                *index = match key {
+                                    "home" => 0,
+                                    "end" => MODES.len() - 1,
+                                    "up" => (*index + MODES.len() - 1) % MODES.len(),
+                                    _ => (*index + 1) % MODES.len(),
+                                };
+                            });
+                            cx.notify();
+                        }
+                        _ => return,
+                    }
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
     }
 
     pub(super) fn handle_ide_keyboard(
@@ -434,7 +454,7 @@ impl KarWorkbench {
             .border_b_1()
             .border_color(s.line_soft)
             .bg(s.tray)
-            .child(self.render_desktop_mode_switch(false, s, cx))
+            .child(self.render_desktop_mode_switch(s, window, cx))
             .child(div().w(px(1.)).h(px(18.)).flex_none().bg(s.line_soft))
             .child(if compact {
                 icon_button_sm(
@@ -982,7 +1002,7 @@ mod tests {
 
     #[cfg(all(unix, debug_assertions))]
     #[::core::prelude::v1::test]
-    fn mode_switch_buttons_keep_both_interactive_shells_alive() {
+    fn mode_picker_keeps_both_interactive_shells_alive() {
         use crate::prefs::SidebarMode;
         use std::{
             sync::Arc,
@@ -1022,7 +1042,13 @@ mod tests {
             })
         });
         window.run_until_parked();
-        let ide_button = window.debug_bounds("desktop-switch-to-ide").unwrap();
+        let mode_picker = window.debug_bounds("desktop-mode-switch").unwrap();
+        window.simulate_click(mode_picker.center(), Modifiers::default());
+        window.update(|_, cx| {
+            assert_eq!(view.read(cx).open_menu, Some(Menu::DesktopModePicker));
+            assert!(!view.read(cx).ide_active());
+        });
+        let ide_button = window.debug_bounds("desktop-switch-to-IDE").unwrap();
         window.simulate_click(ide_button.center(), Modifiers::default());
         let ide_shell = window.update(|_, cx| {
             view.update(cx, |wb, cx| {
@@ -1038,8 +1064,9 @@ mod tests {
             })
         });
         window.run_until_parked();
-        let kwork_button = window.debug_bounds("desktop-switch-to-kwork").unwrap();
-        window.simulate_click(kwork_button.center(), Modifiers::default());
+        let mode_picker = window.debug_bounds("desktop-mode-switch").unwrap();
+        window.simulate_click(mode_picker.center(), Modifiers::default());
+        window.simulate_keystrokes("home enter");
         let command = "printf '%s' \"$KWORK_SWITCH_PROBE\" > switch-proof.txt";
         window.update(|_, cx| {
             let wb = view.read(cx);
@@ -1051,8 +1078,14 @@ mod tests {
             restored.send_line(command).unwrap();
         });
         window.run_until_parked();
-        let ide_button = window.debug_bounds("desktop-switch-to-ide").unwrap();
-        window.simulate_click(ide_button.center(), Modifiers::default());
+        let mode_picker = window.debug_bounds("desktop-mode-switch").unwrap();
+        window.simulate_click(mode_picker.center(), Modifiers::default());
+        window.simulate_keystrokes("escape");
+        window.update(|_, cx| {
+            assert!(view.read(cx).open_menu.is_none());
+            assert!(!view.read(cx).ide_active());
+        });
+        window.simulate_keystrokes("down end enter");
         window.update(|_, cx| {
             let wb = view.read(cx);
             assert!(wb.ide_active());

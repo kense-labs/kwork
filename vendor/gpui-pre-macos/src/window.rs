@@ -730,7 +730,13 @@ impl MacWindowState {
                 let Some(buttons) = self.traffic_light_buttons() else {
                     return;
                 };
-                let Some(titlebar_container) = Self::titlebar_container(&buttons.close) else {
+                // SAFETY: The button is AppKit's live standard close button, and both
+                // superview lookups retain their result.
+                let Some((button_container, titlebar_container)) = (unsafe {
+                    buttons.close.superview().and_then(|view| {
+                        view.superview().map(|titlebar| (view, titlebar))
+                    })
+                }) else {
                     return;
                 };
 
@@ -748,22 +754,21 @@ impl MacWindowState {
                 titlebar_frame.size.height = container_height.to_f64();
                 titlebar_frame.origin.y = (window_height - container_height).to_f64();
 
-                let minimize_x = traffic_light_position.x + button_width + button_padding;
-                let zoom_x = minimize_x + button_width + button_padding;
-
                 titlebar_container.setFrame(titlebar_frame);
-                buttons.close.setFrameOrigin(NSPoint::new(
-                    traffic_light_position.x.to_f64(),
-                    traffic_light_position.y.to_f64(),
-                ));
-                buttons.minimize.setFrameOrigin(NSPoint::new(
-                    minimize_x.to_f64(),
-                    traffic_light_position.y.to_f64(),
-                ));
-                buttons.zoom.setFrameOrigin(NSPoint::new(
-                    zoom_x.to_f64(),
-                    traffic_light_position.y.to_f64(),
-                ));
+                // The requested inset is from the window top. The inner view that
+                // owns the buttons can itself be offset inside the titlebar.
+                let close_in_window = NSRect::new(
+                    NSPoint::new(
+                        traffic_light_position.x.to_f64(),
+                        (window_height - traffic_light_position.y - button_height).to_f64(),
+                    ),
+                    close_frame.size,
+                );
+                let close_origin = button_container.convertRect_fromView(close_in_window, None).origin;
+                let stride = (button_width + button_padding).to_f64();
+                buttons.close.setFrameOrigin(close_origin);
+                buttons.minimize.setFrameOrigin(NSPoint::new(close_origin.x + stride, close_origin.y));
+                buttons.zoom.setFrameOrigin(NSPoint::new(close_origin.x + 2. * stride, close_origin.y));
 
                 titlebar_container.updateTrackingAreas();
                 buttons.close.updateTrackingAreas();

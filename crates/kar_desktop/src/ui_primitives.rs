@@ -58,9 +58,8 @@ pub(crate) const MACOS_TITLEBAR_CENTER_Y: f32 = 20.;
 // The system controls end at 72 pt; 10 more to the button slot equalizes the visible icon gaps.
 pub const MACOS_TRAFFIC_LIGHT_PAD: f32 = 82.;
 pub const SIDEBAR_W: f32 = 284.0;
-/// Ultra-slim logo-only Mini Icon Rail width; clears macOS traffic lights (`12..71.5pt`)
-/// with balanced ~14.5pt breathing room before the vertical divider.
-pub const SIDEBAR_RAIL_W: f32 = 86.0;
+/// Width of the shared workspace navigation rail in either sidebar state.
+pub const SIDEBAR_RAIL_W: f32 = 46.0;
 pub(crate) const DIVIDER_HIT_WIDTH: f32 = 13.;
 pub(crate) const FOLDED_GRIP_HIT_WIDTH: f32 = 28.;
 pub const SHEET_GUTTER: f32 = 1.0;
@@ -727,130 +726,6 @@ pub fn render_doc_outline_icon(kind: OfficeKind, side: f32, color: Hsla) -> AnyE
         OfficeKind::Pdf => SVG_PDF_CHIP,
     };
     pro_symbol("0 0 24 24", path, side, color)
-}
-
-struct SidebarCrestHost {
-    dark: bool,
-    running: bool,
-    timer: Option<Task<()>>,
-}
-
-impl SidebarCrestHost {
-    fn sync(&mut self, dark: bool, running: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.dark = dark;
-        if self.running != running {
-            self.running = running;
-            if running {
-                self.timer = Some(cx.spawn_in(window, async move |weak, cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(42))
-                            .await;
-                        let Ok(()) = weak.update(cx, |host, cx| {
-                            if host.running {
-                                cx.notify();
-                            }
-                        }) else {
-                            break;
-                        };
-                    }
-                }));
-            } else {
-                self.timer = None;
-            }
-        }
-    }
-}
-
-impl Render for SidebarCrestHost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        use kui::components::gradient_floor::GradientFloor;
-        let stops = if self.dark {
-            [0xd47a3e, 0xf78652, 0xc75162]
-        } else {
-            [0xffb967, 0xfe875a, 0xdc5b62]
-        };
-        GradientFloor::new("sidebar-brand-floor")
-            .top_anchored()
-            .over_backdrop()
-            .with_blur_scale(0.45)
-            .with_self_request_frame(false)
-            .with_height(px(96.))
-            .with_radius(px(0.))
-            .with_speed(5.4)
-            .with_background(rgb(if self.dark { 0x101010 } else { 0xf5f5f5 }).into())
-            .with_colors(stops.map(|color| rgb(color).into()))
-            .paused(!self.running)
-    }
-}
-
-/// A fixed paper grain and an isolated warm KUI crest anchored to the top of the sidebar.
-///
-/// Rendering the crest inside a keyed `Entity<SidebarCrestHost>` with a constant reference width
-/// guarantees: (1) ambient motion never triggers full `KarWorkbench::render` at 120 Hz, and
-/// (2) switching `Expanded ↔ Mini Rail ↔ Hidden` keeps `GradientFloor`'s aspect cache hot with
-/// zero mid-flight CPU Gaussian blur re-rasterization.
-pub(crate) fn sidebar_texture(
-    s: &StudioPalette,
-    width: f32,
-    running: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> Div {
-    static GRAIN: [OnceLock<Arc<RenderImage>>; 2] = [const { OnceLock::new() }; 2];
-    let grain = GRAIN[s.dark as usize].get_or_init(|| {
-        let noise = image::RgbaImage::from_fn(384, 1024, |x, y| {
-            let n =
-                (x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263)).wrapping_mul(2246822519);
-            let shade = |v: u32| {
-                let offset = (v & 7) as u8 / 2;
-                if s.dark { 2 + offset } else { 247 + offset }
-            };
-            image::Rgba([shade(n >> 24), shade(n >> 16), shade(n >> 8), 255])
-        });
-        Arc::new(RenderImage::new([image::Frame::new(noise)]))
-    });
-    let host = window.use_keyed_state("sidebar-brand-crest-host", cx, |_, _| SidebarCrestHost {
-        dark: s.dark,
-        running: false,
-        timer: None,
-    });
-    let needs_sync = {
-        let h = host.read(cx);
-        h.dark != s.dark || h.running != running
-    };
-    if needs_sync {
-        host.update(cx, |h, cx| h.sync(s.dark, running, window, cx));
-    }
-    // Bleed the luminous top and sides past the bounds to avoid texture atlas fringe,
-    // and pin width >= SIDEBAR_W so Expanded ↔ Mini Rail transitions never invalidate the blur cache.
-    let bleed = 4.;
-    let pinned_crest_w = SIDEBAR_W.max(width) + 2. * bleed;
-    // One clipped image keeps Metal's atlas filtering away from visible tile edges.
-    div()
-        .absolute()
-        .inset_0()
-        .overflow_hidden()
-        .bg(material::sidebar_surface(s))
-        .child(
-            img(grain.clone())
-                .opacity(if material::native_glass() { 0.03 } else { 0.40 })
-                .absolute()
-                .left(px(-2.))
-                .top(px(-2.))
-                .w(px(width.max(384.) + 4.))
-                .h(px(f32::from(window.viewport_size().height).max(1024.) + 4.))
-                .object_fit(ObjectFit::Fill),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(-bleed))
-                .left(px(-bleed))
-                .w(px(pinned_crest_w))
-                .opacity(if s.dark { 0.76 } else { 0.94 })
-                .child(host),
-        )
 }
 
 /// Kense emblem and desktop product wordmark.

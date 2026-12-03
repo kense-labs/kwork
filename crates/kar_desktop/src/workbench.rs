@@ -82,7 +82,7 @@ use crate::{
     office_host::{OfficeEditorView, OfficeTab, clean_doc_para_text, materialize_coedit_demo_files},
     prefs::{DesktopMode, SidebarMode},
     remote_link::{PeerRole, QueueCopyError, RemoteAction, RemoteExtendedSnapshot, RemoteHostTelemetry, now_epoch_ms},
-    schedules::{ScheduleCadence, ScheduleRegistry, ScheduleRunOutcome, ScheduledTask, workflow},
+    schedules::{ScheduleCadence, ScheduleRegistry, ScheduledTask, workflow},
     studio_hub::{
         DiagLevel, DiagLogRing, DiffHunkData, GitWorkspaceSnapshot, GlobalSearchHit, InventoryTab,
         ProjectRegistry, TerminalRunRecord, UsageAnalyticsSnapshot, WorkspaceFilePreview,
@@ -279,6 +279,7 @@ pub enum Menu {
     SidebarFilter,
     SidebarRecentFilter,
     SidebarMore,
+    DesktopModePicker,
     ProjectFolderActions(Uuid),
     ThreadActions(Uuid),
     RecentThreadActions(Uuid),
@@ -315,6 +316,7 @@ impl Menu {
             Self::SidebarFilter => "menu-sidebar-filter",
             Self::SidebarRecentFilter => "menu-sidebar-recent-filter",
             Self::SidebarMore => "menu-sidebar-more",
+            Self::DesktopModePicker => "menu-desktop-mode-picker",
             Self::ProjectFolderActions(_) => "menu-sidebar-project-folder",
             Self::ThreadActions(_) => "menu-sidebar-thread-actions",
             Self::RecentThreadActions(_) => "menu-sidebar-recent-actions",
@@ -674,9 +676,9 @@ pub struct KarWorkbench {
     /// Smooth 0.0 -> 1.0 transition between Split and Full-Width Browser (`SHELL_SETTLE`).
     pub(crate) browser_full_anim: Slide,
     pub(crate) browser_full_animated_target: bool,
-    /// Fraction of the inline sidebar present in the layout. Overlay drawers reserve no space.
-    pub(crate) inline_sidebar_reveal: f32,
-    /// Current inline sidebar width in logical points (`0`, `86`, or `sidebar_width`).
+    /// Whether the conversation list and its titlebar controls are currently drawn.
+    sidebar_details_visible: bool,
+    /// Current inline sidebar width, excluding a narrow-window drawer.
     pub(crate) inline_sidebar_width: f32,
     pub(crate) sidebar_show_search: bool,
     /// Latched constant `WKWebView` & chat/stage layout widths during animated sidebar/dock
@@ -995,7 +997,6 @@ pub struct KarWorkbench {
     pub desktop_update_report: Option<crate::forge_devices_voice::DesktopAppUpdateReport>,
     pub agent_update_statuses: BTreeMap<String, (String, bool)>,
     pub(crate) onboarding: crate::ui_onboarding::Onboarding,
-    pub(crate) onboarding_provider: Option<String>,
     pub(crate) provider_sign_in: provider_sign_in::ProviderSignIn,
     pub editing_schedule_id: Option<String>,
     pub chat_search_open: bool,
@@ -1035,7 +1036,16 @@ fn build_composer_run_styler() -> kui::primitives::editor::RunStyler {
 }
 
 impl KarWorkbench {
-    pub fn new(mut config: WorkbenchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(config: WorkbenchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_onboarding(config, Default::default(), window, cx)
+    }
+
+    pub(crate) fn new_with_onboarding(
+        mut config: WorkbenchConfig,
+        onboarding: crate::ui_onboarding::Onboarding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         config.workspace_dir = crate::studio_hub::normalize_project_path(&config.workspace_dir);
         config.resume_last_chat &= config.subscribe_http.is_none()
             && !config.start_demo_chat && !config.start_brief_demo && !config.start_coedit_demo
@@ -1104,7 +1114,10 @@ impl KarWorkbench {
         let initial_sidebar_mode = if config.start_sidebar_rail {
             SidebarMode::Rail
         } else {
-            loaded_prefs.effective_sidebar_mode(default_sidebar_open)
+            match loaded_prefs.effective_sidebar_mode(default_sidebar_open) {
+                SidebarMode::Hidden => SidebarMode::Rail,
+                mode => mode,
+            }
         };
         let initial_sidebar_open = initial_sidebar_mode.is_visible();
         let initial_sidebar_w = match initial_sidebar_mode {
@@ -1860,9 +1873,11 @@ impl KarWorkbench {
         bridge.send(KarCommand::SyncAgentSpaceSnapshot(Box::new(
             agent_space.clone(),
         )));
-        bridge.send(KarCommand::GitHubAccount(
-            crate::kar_bridge::GitHubAccountAction::StartupCheck,
-        ));
+        if !onboarding.requires_github() {
+            bridge.send(KarCommand::GitHubAccount(
+                crate::kar_bridge::GitHubAccountAction::StartupCheck,
+            ));
+        }
 
         let mut this = Self {
             config: config.clone(),
@@ -1912,7 +1927,7 @@ impl KarWorkbench {
             dock_reveal: Slide::new(if initial_layout == WorkspaceLayoutMode::ChatFocus { 0. } else { 1. }),
             browser_full_anim: Slide::new(0.),
             browser_full_animated_target: false,
-            inline_sidebar_reveal: (initial_sidebar_w / sidebar_width.max(1.)).clamp(0., 1.),
+            sidebar_details_visible: initial_sidebar_mode.is_expanded(),
             inline_sidebar_width: initial_sidebar_w,
             sidebar_show_search: false,
             browser_slide_pinned_w: None,
@@ -2198,8 +2213,7 @@ impl KarWorkbench {
             managed_worktrees: Vec::new(),
             desktop_update_report: None,
             agent_update_statuses: BTreeMap::new(),
-            onboarding: Default::default(),
-            onboarding_provider: None,
+            onboarding,
             provider_sign_in: Default::default(),
             editing_schedule_id: None,
             chat_search_open: false,
@@ -2891,29 +2905,35 @@ impl KarWorkbench {
     }
 
     pub(crate) fn dismiss_compact_sidebar(&mut self, cx: &mut Context<Self>) {
-        if self.previous_window_width < COMPACT_WORKSPACE_WIDTH && self.sidebar_open {
+        if self.previous_window_width < COMPACT_WORKSPACE_WIDTH && self.sidebar_mode.is_expanded() {
             self.set_sidebar_open(false, cx);
         }
     }
 
     pub fn is_sidebar_rail(&self) -> bool {
-        self.sidebar_mode == SidebarMode::Rail
-            && self.previous_window_width >= COMPACT_WORKSPACE_WIDTH
+        self.sidebar_mode.is_rail()
+    }
+
+    pub(crate) fn workspace_titlebar_inset(&self, window: &Window) -> f32 {
+        (self.workspace_titlebar_leading_edge(window) - self.inline_sidebar_width).max(20.)
+    }
+
+    pub(crate) fn workspace_titlebar_leading_edge(&self, window: &Window) -> f32 {
+        if self.sidebar_details_visible {
+            return crate::ui_primitives::macos_traffic_pad(window);
+        }
+        // Leave room for the expand button, the mode label, and the gap after the picker.
+        self.rail_titlebar_start(window) + 112.
+    }
+
+    fn rail_titlebar_start(&self, window: &Window) -> f32 {
+        crate::ui_primitives::macos_traffic_pad(window)
+            .max(SIDEBAR_RAIL_W + crate::ui_primitives::TITLEBAR_EDGE_INSET)
     }
 
     pub fn set_sidebar_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         let compact = self.previous_window_width < COMPACT_WORKSPACE_WIDTH;
-        let effective = if compact {
-            if mode == SidebarMode::Rail {
-                SidebarMode::Expanded
-            } else {
-                mode
-            }
-        } else if mode == SidebarMode::Hidden {
-            SidebarMode::Rail
-        } else {
-            mode
-        };
+        let effective = if mode == SidebarMode::Hidden { SidebarMode::Rail } else { mode };
         if self.sidebar_mode == effective && self.sidebar_open == effective.is_visible() {
             return;
         }
@@ -2951,30 +2971,13 @@ impl KarWorkbench {
     }
 
     pub fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        let compact = self.previous_window_width < COMPACT_WORKSPACE_WIDTH;
-        self.set_sidebar_mode(
-            if open {
-                SidebarMode::Expanded
-            } else if compact {
-                SidebarMode::Hidden
-            } else {
-                SidebarMode::Rail
-            },
-            cx,
-        );
+        self.set_sidebar_mode(if open { SidebarMode::Expanded } else { SidebarMode::Rail }, cx);
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        let compact = self.previous_window_width < COMPACT_WORKSPACE_WIDTH;
-        let next = if compact {
-            if self.sidebar_mode.is_visible() {
-                SidebarMode::Hidden
-            } else {
-                SidebarMode::Expanded
-            }
-        } else {
-            self.sidebar_mode.next_cycle()
-        };
+        let next = self.sidebar_mode.next_cycle();
+        self.restore_sidebar_after_resize = false;
+        self.close_menu(cx);
         self.prefs.sidebar_mode = Some(next);
         self.prefs.sidebar_open = Some(next.is_visible());
         self.save_prefs();
@@ -5363,6 +5366,9 @@ impl KarWorkbench {
                     _ => {}
                 }
                 self.github_auth_status = status;
+                if was_authenticating {
+                    self.finish_github_onboarding(window, cx);
+                }
             }
             KarBridgeEvent::GitHubCliAvailabilityChanged(available) => {
                 self.github_gh_cli_available = available;
@@ -5663,13 +5669,6 @@ impl KarWorkbench {
                 chat_id: id, action: crate::kar_bridge::SidebarAction::Visit(at),
             });
         }
-    }
-
-    pub(crate) fn has_running_task(&self) -> bool {
-        self.turn_in_progress()
-            || self.prompt_attempts.values().any(|attempt| attempt.in_flight)
-            || self.schedule_registry.tasks.iter().any(|t| t.history.iter().any(|r| r.outcome == ScheduleRunOutcome::Admitted))
-            || self.terminal_runs.iter().any(|run| run.running)
     }
 
     /// Scoped strictly to the currently open chat so switching chats or pressing `⌘N`
@@ -9728,13 +9727,11 @@ impl KarWorkbench {
 impl Render for KarWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_frame_count = self.render_frame_count.wrapping_add(1);
-        if !self.ide_active() && let Some(screen) = self.onboarding_view(window, cx) {
+        if (self.onboarding.requires_github() || !self.ide_active())
+            && let Some(screen) = self.onboarding_view(window, cx)
+        {
             self.hide_all_browser_webviews();
-            let s = StudioPalette::get(cx);
-            return div().relative().size_full().child(screen)
-                .child(div().absolute().top(px(4.)).left(px(crate::ui_primitives::macos_traffic_pad(window)))
-                    .child(self.render_desktop_mode_switch(false, &s, cx)))
-                .into_any_element();
+            return screen;
         }
         let overlay_open = self.settings_open
             || self.handoff_sheet_open
@@ -9775,17 +9772,9 @@ impl Render for KarWorkbench {
         let crossed_split = self.layout_mode != WorkspaceLayoutMode::ChatFocus
             && window_w < AUTO_COLLAPSE_RAIL_WIDTH
             && self.previous_window_width >= AUTO_COLLAPSE_RAIL_WIDTH;
-        let should_auto_collapse = (self.sidebar_open && crossed_compact)
-            || (self.sidebar_mode == SidebarMode::Expanded && crossed_split);
+        let should_auto_collapse = self.sidebar_mode.is_expanded() && (crossed_compact || crossed_split);
         if should_auto_collapse {
-            self.set_sidebar_mode(
-                if compact {
-                    SidebarMode::Hidden
-                } else {
-                    SidebarMode::Rail
-                },
-                cx,
-            );
+            self.set_sidebar_mode(SidebarMode::Rail, cx);
             self.restore_sidebar_after_resize = true;
         } else if self.restore_sidebar_after_resize
             && !compact
@@ -9812,7 +9801,7 @@ impl Render for KarWorkbench {
             let _ = self.exit_browser_video_fullscreen(cx);
         }
         let video_fs = show_doc && self.is_browser_video_fullscreen();
-        let drawer_active = compact && self.sidebar_open && !video_fs;
+        let drawer_active = compact && self.sidebar_mode.is_expanded() && !video_fs;
         if drawer_active
             && self.drawer_return_focus.is_none()
             && !overlay_open
@@ -9849,29 +9838,16 @@ impl Render for KarWorkbench {
         } else {
             self.sidebar_width.min(sidebar_limit)
         };
-        let sidebar_w = if compact {
-            self.sidebar_anim.get(window, cx).clamp(0., SIDEBAR_W)
+        let sidebar_w = if compact && !drawer_active {
+            SIDEBAR_RAIL_W
         } else {
-            self.sidebar_anim
-                .get(window, cx)
-                .clamp(SIDEBAR_RAIL_W, expanded_rail_width)
+            self.sidebar_anim.get(window, cx).clamp(SIDEBAR_RAIL_W, expanded_rail_width)
         };
-        // Continuous Grok-Dashboard morph progress: `0.0` = compact icon rail (`SIDEBAR_RAIL_W`),
-        // `1.0` = full expanded sidebar (`expanded_rail_width`).
-        let sidebar_expand_t = if compact {
-            1.
-        } else {
-            ((sidebar_w - SIDEBAR_RAIL_W) / (expanded_rail_width - SIDEBAR_RAIL_W).max(1.))
-                .clamp(0., 1.)
-        };
-        let rail_width = if compact {
-            SIDEBAR_W
-        } else {
-            sidebar_w
-        };
-        let rail_reveal = (sidebar_w / expanded_rail_width.max(1.)).clamp(0., 1.);
-        self.inline_sidebar_reveal = if compact { 0. } else { rail_reveal };
-        self.inline_sidebar_width = if compact { 0. } else { sidebar_w };
+        let rail_space = if compact { SIDEBAR_RAIL_W } else { sidebar_w };
+        let expand_progress = (sidebar_w - SIDEBAR_RAIL_W)
+            / (expanded_rail_width - SIDEBAR_RAIL_W).max(1.);
+        self.sidebar_details_visible = drawer_active || (!compact && expand_progress >= 0.62);
+        self.inline_sidebar_width = rail_space;
         if self.browser.full_stage != self.browser_full_animated_target {
             self.browser_full_animated_target = self.browser.full_stage;
             self.browser_full_anim.reset(f32::from(self.browser.full_stage));
@@ -9978,7 +9954,6 @@ impl Render for KarWorkbench {
             0.
         };
 
-        let rail_space = if compact { 0. } else { sidebar_w };
         let usable = (window_w - rail_space).max(1.);
         let split_span = resize::chat_span((usable - SHEET_GUTTER).max(1.), self.split_anim.get(window, cx));
         // Constrain the open layout once, then reveal it from zero. Applying the document
@@ -10004,14 +9979,10 @@ impl Render for KarWorkbench {
             0.
         };
         let chat_w = (usable - revealed_width).max(0.);
-        let target_sidebar_w = if compact {
-            if self.sidebar_open { SIDEBAR_W } else { 0. }
+        let target_sidebar_w = if compact || self.sidebar_mode.is_rail() {
+            SIDEBAR_RAIL_W
         } else {
-            match self.sidebar_mode {
-                SidebarMode::Expanded => expanded_rail_width,
-                SidebarMode::Rail => SIDEBAR_RAIL_W,
-                SidebarMode::Hidden => 0.,
-            }
+            expanded_rail_width
         };
         let sidebar_in_flight =
             !compact && self.pane_drag.is_none() && (sidebar_w - target_sidebar_w).abs() > 1.0;
@@ -10021,7 +9992,7 @@ impl Render for KarWorkbench {
             && (dock_reveal - target_dock_reveal).abs() > 0.012;
         let layout_sliding = full_in_flight || sidebar_in_flight || dock_in_flight;
 
-        let target_usable = (window_w - if compact { 0. } else { target_sidebar_w }).max(1.);
+        let target_usable = (window_w - target_sidebar_w).max(1.);
         let target_split =
             resize::chat_span((target_usable - SHEET_GUTTER).max(1.), self.split_ratio);
         let target_dock_w = if self.browser.full_stage {
@@ -10061,10 +10032,8 @@ impl Render for KarWorkbench {
         let pinned_chat_layout_w = if full_in_flight {
             let split_rail = if self.restore_sidebar_after_browser_full {
                 expanded_rail_width
-            } else if self.sidebar_open {
-                rail_width
             } else {
-                0.
+                rail_space
             };
             let split_usable = (window_w - split_rail).max(1.);
             let split_ref = resize::chat_span(
@@ -10117,8 +10086,7 @@ impl Render for KarWorkbench {
             (term_drawer_h > 0.5).then(|| self.render_bottom_terminal_drawer(&s, window, cx));
         let doc_left_x = rail_space + if single_dock { 0. } else { chat_w + gutter_w };
         let doc_view = show_doc.then(|| self.render_office_pane(dock_w, doc_left_x, single_dock, window, cx));
-        let sidebar_view = (sidebar_w > 0.5)
-            .then(|| self.render_sidebar(rail_width, sidebar_expand_t, window, cx));
+        let sidebar_view = self.render_sidebar(self.sidebar_details_visible, window, cx);
 
         // An in-flight split is narrower than its draggable minimum. Until the visible
         // boundary reaches that minimum, a drag would snap to a different width.
@@ -10288,32 +10256,18 @@ impl Render for KarWorkbench {
             .flex()
             .child(stage_inner);
 
-        let rail = sidebar_view.map(|sidebar| {
-            div()
-                .relative()
-                .w(px(sidebar_w))
-                .h_full()
-                .flex_none()
-                .when(compact, |d| d.bg(s.stage))
-                .overflow_hidden()
-                .child(if compact {
-                    div()
-                        .absolute()
-                        .right_0()
-                        .top_0()
-                        .w(px(rail_width))
-                        .h_full()
-                        .child(sidebar)
-                } else {
-                    // Anchor left so Grok-style icons smoothly glide into center instead of
-                    // sliding off the left edge during collapse/expand.
-                    div()
-                        .w_full()
-                        .h_full()
-                        .child(sidebar)
-                })
-        });
-        let (inline_rail, drawer_rail) = if compact { (None, rail) } else { (rail, None) };
+        let rail = div()
+            .relative()
+            .w(px(sidebar_w))
+            .h_full()
+            .flex_none()
+            .overflow_hidden()
+            .child(sidebar_view);
+        let (inline_rail, drawer_rail) = if drawer_active {
+            (Some(div().w(px(rail_space)).flex_none()), Some(rail))
+        } else {
+            (Some(rail), None)
+        };
 
         let command_palette = self.render_command_palette_modal(&s, window, cx);
         let settings_sheet = self.render_settings_modal(&s, window, cx);
@@ -10321,7 +10275,7 @@ impl Render for KarWorkbench {
         let side_question_sheet = self.render_side_question_modal(&s, window, cx);
         let issue_sheet = self.render_github_issue_modal(&s, window, cx);
         let toast_layer = render_toast(self.toast.as_ref(), &s, window, cx);
-        let delete_undo = if self.sidebar_open { None } else { self.render_delete_undo(&s, cx) };
+        let delete_undo = if self.sidebar_details_visible { None } else { self.render_delete_undo(&s, cx) };
 
         div()
             .id("kar-workbench-root")
@@ -10466,7 +10420,7 @@ impl Render for KarWorkbench {
                         return;
                     }
                     if this.previous_window_width < COMPACT_WORKSPACE_WIDTH
-                        && this.sidebar_open
+                        && this.sidebar_mode.is_expanded()
                         && !any_modal_open
                         && !this.pty_focus.is_focused(window)
                         && !this.browser.address_editor.read(cx).focus.is_focused(window)
@@ -10535,9 +10489,28 @@ impl Render for KarWorkbench {
                 )
             })
             .children(right_toggle)
-            .when(!self.sidebar_open && !video_fs, |root| {
-                root.child(div().absolute().left(px(crate::ui_primitives::macos_traffic_pad(window))).top(px(toggle_top)).occlude()
-                    .child(self.render_desktop_mode_switch(true, &s, cx)))
+            .when(!self.sidebar_details_visible && !video_fs, |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .left(px(self.rail_titlebar_start(window)))
+                        .top(px(titlebar_center_y(window) - 14.))
+                        .h(px(28.))
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            icon_button_sm(
+                                "rail-expand-sidebar",
+                                ProIcon::SidebarLeft,
+                                self.ui_locale.pick("展开侧边栏  ⌘.", "Expand sidebar  ⌘."),
+                                &s,
+                            )
+                            .on_press(cx, |this, _, cx| this.toggle_sidebar(cx)),
+                        )
+                        .child(self.render_desktop_mode_switch(&s, window, cx)),
+                )
             })
             .when(video_fs, |d| {
                 let fs_backing = self

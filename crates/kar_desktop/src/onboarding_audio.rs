@@ -1,4 +1,4 @@
-//! Non-blocking pure-SFX audio engine for the first-run Link Start film and tactile SAO-inspired UI chimes.
+//! Non-blocking pure-SFX audio engine for the optional Link Start film and tactile SAO-inspired UI chimes.
 //! Opening or releasing an output device never blocks the GPUI main thread, including when the
 //! user skips before Core Audio has finished starting or when no output route exists.
 //! Pure synthesized sound effects only — zero spoken voice cues.
@@ -64,26 +64,17 @@ struct SharedState {
     next_seq: AtomicU64,
 }
 
-/// Kept alive only while the onboarding surface is active. Pre-warming on the Welcome screen
-/// eliminates Core Audio's 150-300 ms route-open latency when the user clicks "Sign in".
+/// Kept alive while the optional welcome film is active.
 pub(crate) struct IntroAudio {
     state: Arc<SharedState>,
     wake: mpsc::Sender<()>,
 }
 
 impl IntroAudio {
-    pub(crate) fn prewarm() -> Self {
-        Self::new_inner(false)
-    }
-
     pub(crate) fn start_film() -> Self {
-        Self::new_inner(true)
-    }
-
-    fn new_inner(start_immediately: bool) -> Self {
         let now = Instant::now();
         let state = Arc::new(SharedState {
-            film_run: Mutex::new(start_immediately.then_some((1, now))),
+            film_run: Mutex::new(Some((1, now))),
             film_stopped: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             sfx_cmd: AtomicU64::new(0),
@@ -102,22 +93,6 @@ impl IntroAudio {
             log::debug!("Could not start intro audio thread: {error}");
         }
         Self { state, wake }
-    }
-
-    pub(crate) fn play_film(&self) {
-        let seq = self.state.next_seq.fetch_add(1, Ordering::Relaxed);
-        self.state.film_stopped.store(false, Ordering::Release);
-        if let Ok(mut slot) = self.state.film_run.lock() {
-            *slot = Some((seq, Instant::now()));
-        }
-        let _ = self.wake.send(());
-    }
-
-    pub(crate) fn stop_film(&self) {
-        self.state.film_stopped.store(true, Ordering::Release);
-        if let Ok(mut slot) = self.state.film_run.lock() {
-            *slot = None;
-        }
     }
 
     pub(crate) fn play_sfx(&self, sfx: UiSfx) {

@@ -3591,7 +3591,7 @@ impl KarWorkbench {
     }
 
     /// Left margin (logical pt) preserved uncovered when a browser video enters in-window
-    /// fullscreen: `SIDEBAR_RAIL_W` (`86pt`) whenever the sidebar is locked in Mini Icon Rail
+    /// fullscreen: `SIDEBAR_RAIL_W` whenever the sidebar is in rail mode
     /// mode so the user can watch widescreen/fullscreen video while monitoring agent spinners
     /// and `?` permission/question badges on the left; `0.0` otherwise.
     pub(crate) fn browser_video_fullscreen_left_inset(&self) -> f32 {

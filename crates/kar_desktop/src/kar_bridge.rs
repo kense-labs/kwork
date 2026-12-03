@@ -7143,6 +7143,7 @@ fn spawn_github_account_action(
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut cmd = tokio::process::Command::new("gh");
                 cmd.env("PATH", augmented_path_os())
+                    .kill_on_drop(true)
                     // Prevent `gh` from racing with Kwork's own `cx.open_url(...)` browser launch.
                     .env("BROWSER", "true")
                     .env("GH_BROWSER", "true")
@@ -7231,6 +7232,10 @@ fn spawn_github_account_action(
                         Some(res)
                     }
                 };
+                if matches!(&outcome, Some(Err(_))) {
+                    // Close the child's pipes before joining their readers on timeout.
+                    let _ = child.kill().await;
+                }
                 drop(stdin_guard);
                 let _ = err_task.await;
                 let _ = out_task.await;
@@ -7308,7 +7313,6 @@ fn spawn_github_account_action(
                         });
                     }
                     Err(_) => {
-                        let _ = child.kill().await;
                         let _ = evt_tx.send_blocking(KarBridgeEvent::GitHubAccountUpdated {
                             status: GitHubAuthStatus::Error(
                                 "GitHub 登录等待超时，请重试".into(),

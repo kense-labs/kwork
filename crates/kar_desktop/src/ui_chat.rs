@@ -69,7 +69,7 @@ use crate::{
         CTRL_H, CTRL_SM_H, DotTone, FS_CHAT_TOOL, FS_CONTROL, FS_META, FS_READ, FS_TAG, FS_UI,
         HEADER_H, ICON, ICON_SM, ICON_XS, LH_CHAT_TOOL, LH_CONTROL, LH_META, LH_READ, LH_UI,
         R_CARD, R_CTRL, R_HERO, R_PILL, R_SM, R_XS, ROW_H, StudioPalette, UiLocale,
-        THREAD_PAD, TITLEBAR_BUTTON_GAP, TITLEBAR_EDGE_INSET, card_box, clean_display_doc_name, frosted_card, macos_traffic_pad, mono_font,
+        THREAD_PAD, TITLEBAR_BUTTON_GAP, TITLEBAR_EDGE_INSET, card_box, clean_display_doc_name, frosted_card, mono_font,
         render_bg_layers_icon,
         render_file_diff_icon, render_folder_icon, render_git_branch_icon,
         render_office_chip,
@@ -872,27 +872,13 @@ impl KarWorkbench {
                 | ChatAccessMode::ArchivedReadOnly { .. }
         );
 
-        let rail_hidden = 1. - self.inline_sidebar_reveal;
-        let tool_gap = 7.;
-        let base_pad = 20.0;
-        let in_mini_rail = self.is_sidebar_rail();
-        let (left_pad, collapsed_slot_w) = if in_mini_rail {
-            // In Mini Rail mode (`86pt`), macOS traffic lights stay comfortably inside the rail,
-            // so the thread title aligns cleanly with standard leading padding right past the divider.
-            (base_pad, 0.0)
-        } else {
-            let traffic_extra = macos_traffic_pad(window) - base_pad;
-            (
-                base_pad + traffic_extra * rail_hidden,
-                (CTRL_SM_H + tool_gap) * rail_hidden,
-            )
-        };
+        let left_pad = self.workspace_titlebar_inset(window);
         // Leave room for the thread title and the panel controls when the sidebar tools move here.
         // Snap the leading edge once in window coordinates, as the rail and the
         // space vacated by its controls animate in opposite directions.
         let scale = window.scale_factor();
         let snap = |x: f32| (x * scale).round() / scale;
-        let title_inset = snap(pane_left + left_pad + collapsed_slot_w) - snap(pane_left);
+        let title_inset = snap(pane_left + left_pad) - snap(pane_left);
         let title_lane = pane_w - title_inset;
         let compact_at = if on_start_screen { 232. } else { 272. };
         let project_room = (title_lane - compact_at).max(0.);
@@ -1154,28 +1140,7 @@ impl KarWorkbench {
                     .child(self.thread_details_toggle(s, cx))
                     .child(terminal),
             )
-            .when(collapsed_slot_w > 0., |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(left_pad))
-                        .top(px(crate::ui_primitives::titlebar_center_y(window) - CTRL_SM_H / 2.))
-                        .h(px(CTRL_SM_H))
-                        .w(px(collapsed_slot_w))
-                        .flex_none()
-                        .overflow_hidden()
-                        .opacity(rail_hidden)
-                        .flex()
-                        .items_center()
-                        .child(
-                            icon_button_sm("chat-new", ProIcon::NewChat,
-                                loc.pick("新建对话  ⌘N", "New thread  ⌘N"), s)
-                                .on_press(cx, |this, window, cx| {
-                                    this.start_new_chat(window, cx)
-                                }),
-                        ),
-                )
-            })
+
     }
 
     pub(crate) fn thread_details_toggle(&self, s: &StudioPalette, cx: &mut Context<Self>) -> Tactile {

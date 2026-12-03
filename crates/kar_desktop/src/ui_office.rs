@@ -26,7 +26,7 @@ use crate::{
     ui_primitives::{
         CTRL_H, CTRL_SM_H, DotTone, FS_CONTROL, FS_META, FS_TAG, FS_UI, ICON_SM, ICON_XS,
         LH_META, R_CARD, R_CTRL, R_PILL, R_SM, ROW_H, StudioPalette, TITLEBAR_BUTTON_GAP,
-        TITLEBAR_EDGE_INSET, clean_display_doc_name, macos_traffic_pad, mono_font,
+        TITLEBAR_EDGE_INSET, clean_display_doc_name, mono_font,
         render_file_diff_icon, render_folder_icon, render_office_chip,
         render_sample_tag, tnum_features,
     },
@@ -72,7 +72,7 @@ impl KarWorkbench {
         let has_more = is_office_surface && active_tab.is_some() && !active_is_demo;
         let supports_full_stage = self.right_surface_supports_full_stage();
         let dock_full = supports_full_stage && self.browser.full_stage;
-        let left_pad = (macos_traffic_pad(window) - doc_left_x).max(10.);
+        let left_pad = (self.workspace_titlebar_leading_edge(window) - doc_left_x).max(10.);
         let right_pad = TITLEBAR_EDGE_INSET + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
 
         let mut right_ctrl_w = 34.0; // `+` button & gap

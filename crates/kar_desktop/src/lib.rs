@@ -61,7 +61,6 @@ pub mod ui_motion;
 pub mod ui_office;
 mod ui_onboarding;
 mod ui_onboarding_film;
-mod ui_onboarding_providers;
 pub mod ui_plugins;
 pub mod ui_primitives;
 pub mod ui_remote;
