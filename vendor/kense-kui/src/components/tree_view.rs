@@ -107,6 +107,7 @@ pub struct TreeView {
     visible_cache: Vec<Entry>,
     scroll: UniformListScrollHandle,
     selected: Option<SharedString>,
+    hovered: Option<SharedString>,
     focus: FocusHandle,
     appearance: BranchRows<Entry>,
     opened: Option<SharedString>,
@@ -144,6 +145,7 @@ impl TreeView {
             visible_cache: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             selected: None,
+            hovered: None,
             appearance: Default::default(),
             opened: None,
             settled_once: false,
@@ -218,8 +220,17 @@ impl TreeView {
         self.focus.clone()
     }
 
+    pub fn hovered_id(&self) -> Option<&SharedString> {
+        self.hovered.as_ref()
+    }
+
     fn rebuild_visible(&mut self) {
         self.visible_cache = self.visible();
+        if let Some(hovered) = self.hovered.as_ref()
+            && !self.visible_cache.iter().any(|entry| &entry.id == hovered)
+        {
+            self.hovered = None;
+        }
     }
 
     fn scroll_selected_into_view(&self) {
@@ -272,6 +283,7 @@ impl TreeView {
             id: id.clone(),
             expanded,
         });
+        cx.notify();
     }
     fn select(&mut self, id: SharedString, cx: &mut Context<Self>) {
         if self.selected.as_ref() != Some(&id) {
@@ -377,6 +389,7 @@ impl Render for TreeView {
                         let id = entry.id.clone();
                         let open = tree.expanded.contains(&id);
                         let selected = tree.selected.as_ref() == Some(&id);
+                        let hovered = !selected && tree.hovered.as_ref() == Some(&id);
                         let branch = entry.branch;
                         let active_icon = if open {
                             entry.open_icon.unwrap_or(entry.icon)
@@ -390,6 +403,7 @@ impl Render for TreeView {
                             entry.name_color.unwrap_or(st.ink)
                         };
                         let context_id = id.clone();
+                        let hover_id = id.clone();
                         let mut row_el = div()
                             .id(id.clone())
                             .w_full()
@@ -401,7 +415,18 @@ impl Render for TreeView {
                             .role(Role::TreeItem)
                             .aria_selected(selected)
                             .when(branch, |d| d.aria_expanded(open))
-                            .cursor_pointer();
+                            .cursor_pointer()
+                            .on_hover(cx.listener(move |tree, inside: &bool, _, cx| {
+                                if *inside {
+                                    if tree.hovered.as_ref() != Some(&hover_id) {
+                                        tree.hovered = Some(hover_id.clone());
+                                        cx.notify();
+                                    }
+                                } else if tree.hovered.as_ref() == Some(&hover_id) {
+                                    tree.hovered = None;
+                                    cx.notify();
+                                }
+                            }));
 
                         for guide_depth in 0..entry.depth {
                             let gx = 6. + base_pad + 5. + indent_step * guide_depth as f32;
@@ -444,7 +469,7 @@ impl Render for TreeView {
                                             .bg(st.selected_accent),
                                     )
                             })
-                            .when(!selected, |d| d.hover(|h| h.bg(st.hover_bg)))
+                            .when(hovered, |d| d.bg(st.hover_bg))
                             .when(branch, |d| {
                                 d.child(
                                     div()
@@ -522,6 +547,11 @@ impl Render for TreeView {
                 .text_color(st.ink)
                 .track_focus(&self.focus)
                 .tab_stop(true)
+                .on_hover(cx.listener(|tree, inside: &bool, _, cx| {
+                    if !*inside && tree.hovered.take().is_some() {
+                        cx.notify();
+                    }
+                }))
                 .on_key_down(cx.listener(|s, e, _, cx| s.key(e, cx)))
                 .child(list);
         }
@@ -628,6 +658,8 @@ impl Render for TreeView {
                 } else {
                     entry.name_color.unwrap_or(st.ink)
                 };
+                let hovered = !selected && self.hovered.as_ref() == Some(&id);
+                let hover_id = id.clone();
                 let mut row_el = div()
                     .id(id.clone())
                     .w_full()
@@ -640,7 +672,18 @@ impl Render for TreeView {
                     .role(Role::TreeItem)
                     .aria_selected(selected)
                     .when(branch, |d| d.aria_expanded(open))
-                    .cursor_pointer();
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |tree, inside: &bool, _, cx| {
+                        if *inside {
+                            if tree.hovered.as_ref() != Some(&hover_id) {
+                                tree.hovered = Some(hover_id.clone());
+                                cx.notify();
+                            }
+                        } else if tree.hovered.as_ref() == Some(&hover_id) {
+                            tree.hovered = None;
+                            cx.notify();
+                        }
+                    }));
 
                 // Vertical indent guides for every ancestor depth level.
                 for guide_depth in 0..entry.depth {
@@ -684,7 +727,7 @@ impl Render for TreeView {
                                     .bg(st.selected_accent),
                             )
                     })
-                    .when(!selected, |d| d.hover(|h| h.bg(st.hover_bg)))
+                    .when(hovered, |d| d.bg(st.hover_bg))
                     .when(branch, |d| {
                         d.child(
                             div()

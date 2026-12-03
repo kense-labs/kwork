@@ -203,6 +203,7 @@ pub struct JsonViewer {
     copied: Option<(usize, bool, bool)>,
     copy_generation: u64,
     max_height: f32,
+    full_width: bool,
 }
 impl EventEmitter<JsonCopied> for JsonViewer {}
 impl JsonViewer {
@@ -268,6 +269,7 @@ impl JsonViewer {
             copied: None,
             copy_generation: 0,
             max_height: 420.,
+            full_width: false,
         };
         viewer.rebuild();
         viewer
@@ -278,6 +280,11 @@ impl JsonViewer {
         if height.is_finite() {
             self.max_height = height.max(ROW)
         }
+        self
+    }
+    /// Stretch the inspector to fill its parent container's width instead of a fixed viewport cap.
+    pub fn with_full_width(mut self) -> Self {
+        self.full_width = true;
         self
     }
     /// Choose an already registered monospace font for keys, values and paths.
@@ -914,6 +921,7 @@ impl Render for JsonViewer {
             .id("json-tree")
             .debug_selector(|| "JSON tree".into())
             .relative()
+            .w_full()
             .role(Role::Tree)
             .aria_label(tr(cx, "JSON tree", "JSON 树"))
             .track_focus(&self.focus)
@@ -922,8 +930,19 @@ impl Render for JsonViewer {
             .p(px(6.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .on_scroll(cx.listener(|s, _, _, cx| {
+            .on_scroll(cx.listener(|s, ev: &ScrollEvent, w, cx| {
                 s.flight = None;
+                let dy = ev.delta.pixel_delta(w.line_height()).y;
+                // GPUI's built-in overflow_y_scroll handler updates scroll_offset before
+                // bubbling into on_scroll, so reconstruct the pre-event offset to check bounds.
+                let prev_y = -(s.scroll.offset().y - dy);
+                let max_y = s.scroll.max_offset().y;
+                let can_scroll = max_y > px(0.5)
+                    && ((dy > px(0.) && prev_y > px(0.5))
+                        || (dy < px(0.) && prev_y + px(0.5) < max_y));
+                if can_scroll {
+                    cx.stop_propagation();
+                }
                 cx.notify()
             }))
             .on_key_down(cx.listener(Self::key));
@@ -1002,6 +1021,22 @@ impl Render for JsonViewer {
         } else {
             n.kind.name().into()
         };
+        let scrollbar = (extent > self.max_height + 1.).then(|| {
+            let track_h = (self.max_height - 12.).max(16.);
+            let thumb_h = ((self.max_height / extent) * track_h)
+                .clamp(22., track_h);
+            let max_scroll = (extent - self.max_height).max(1.);
+            let ratio = (offset / max_scroll).clamp(0., 1.);
+            let thumb_top = 6. + (track_h - thumb_h) * ratio;
+            div()
+                .absolute()
+                .top(px(thumb_top))
+                .right(px(3.))
+                .w(px(4.))
+                .h(px(thumb_h))
+                .rounded(px(2.))
+                .bg(p.faint.opacity(0.42))
+        });
         let footer = row()
             .w_full()
             .gap(px(10.))
@@ -1017,9 +1052,17 @@ impl Render for JsonViewer {
             .when(!page, |r| r.child(self.copy_key(id, true, true, cx)));
         panel(cx)
             .id("json-viewer")
-            .w(fit(w, 522.))
+            .when(self.full_width, |d| d.w_full().min_w_0())
+            .when(!self.full_width, |d| d.w(fit(w, 522.)))
             .child(self.toolbar(w, cx))
-            .child(column().relative().child(list).child(monitor))
+            .child(
+                column()
+                    .w_full()
+                    .relative()
+                    .child(list)
+                    .child(monitor)
+                    .children(scrollbar),
+            )
             .child(footer)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 if s.query.read(cx).focus.is_focused(w) && e.keystroke.key == "down" {

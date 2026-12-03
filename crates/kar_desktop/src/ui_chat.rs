@@ -6078,15 +6078,15 @@ impl KarWorkbench {
                 });
             process = process.child(toggle);
             if has_work && work_fold.mounted() {
+                // Keep the expanded activity disclosure at its natural height inside the main
+                // chat timeline so expanded tool details (JsonViewer, diffs, logs) are never
+                // sliced off by a 320px nested scroll trap.
                 let content = div()
                     .id(SharedString::from(format!("turn-work-scroll-{turn_id}")))
                     .w_full()
                     .min_w_0()
-                    .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .pl(px(14.))
-                    .pr(px(8.))
+                    .pr(px(4.))
                     .pt(px(4.))
                     .pb(px(4.))
                     .flex()
@@ -7013,8 +7013,11 @@ impl KarWorkbench {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .when(in_rail, |d| d.h_full().bg(crate::ui_primitives::material::panel_surface(s)))
+            .when(in_rail, |d| {
+                d.h_full()
+                    .bg(crate::ui_primitives::material::panel_surface(s))
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+            })
             .when(!in_rail, |d| {
                 d.rounded(px(12.)).border_1().border_color(s.line).bg(s.surface)
             })

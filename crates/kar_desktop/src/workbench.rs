@@ -8450,6 +8450,16 @@ impl KarWorkbench {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if !self.command_palette_open {
+            return self.render_modal(
+                "kar-command-palette",
+                false,
+                f32::from(window.viewport_size().height) * 0.1,
+                div().into_any_element(),
+                |this, window, cx| this.close_command_palette(window, cx),
+                cx,
+            );
+        }
         let loc = self.ui_locale;
         let viewport = window.viewport_size();
         let items = self.filtered_palette_items();

@@ -1098,7 +1098,7 @@ impl KarWorkbench {
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        .child(tree.clone()),
+                        .child(tree.clone().cached(div().size_full().style().clone())),
                 );
             }
         }
@@ -1603,5 +1603,126 @@ mod tests {
         );
         assert!(rows.contains_key(&id(Path::new("src/main.rs"), "file")));
         assert!(rows.contains_key(&id(Path::new("src/lib.rs"), "file")));
+    }
+
+    #[::core::prelude::v1::test]
+    fn ide_file_explorer_hover_tracks_every_mouse_move_smoothly() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join("nested")).unwrap();
+        let names = [
+            "alpha.rs",
+            "beta.rs",
+            "gamma.rs",
+            "delta.rs",
+            "epsilon.rs",
+            "zeta.rs",
+        ];
+        let big_source = (0..400)
+            .map(|i| format!("pub fn item_{i}(x: usize) -> usize {{ x + {i} }}\n"))
+            .collect::<String>();
+        for name in &names {
+            std::fs::write(workspace.join(name), &big_source).unwrap();
+        }
+        std::fs::write(workspace.join("nested/child.rs"), "pub fn child() {}\n").unwrap();
+        let config = WorkbenchConfig {
+            workspace_dir: workspace.clone(),
+            chat_dir: root.join("chats"),
+            docs_dir: root.join("docs"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let (view, window) =
+            app.add_window_view(|window, cx| KarWorkbench::new(config, window, cx));
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                wb.ensure_ide_explorer(&workspace, window, cx);
+                wb.open_workspace_code_tab(PathBuf::from("alpha.rs"), cx);
+            });
+        });
+        window.run_until_parked();
+        let _ = window.refresh();
+        window.run_until_parked();
+
+        // Sweep the pointer vertically down the File Explorer column (x = 120px) and verify
+        // every distinct row immediately updates `TreeView::hovered_id()` on mouse move.
+        let mut seen = Vec::new();
+        for step in 0..14 {
+            let y = 115.0 + step as f32 * 25.0;
+            window.simulate_mouse_move(point(px(120.), px(y)), None, Modifiers::default());
+            window.run_until_parked();
+            let hovered = window.read(|cx| {
+                view.read(cx)
+                    .ide_surface
+                    .explorer
+                    .tree
+                    .as_ref()
+                    .and_then(|t| t.read(cx).hovered_id().cloned())
+            });
+            if let Some(h) = hovered
+                && seen.last() != Some(&h)
+            {
+                seen.push(h);
+            }
+        }
+        assert!(
+            seen.len() >= 5,
+            "expected mouse sweep across KDE File Explorer to immediately track at least 5 distinct rows, saw {:?}",
+            seen
+        );
+        for name in &names[..4] {
+            let expected = id(Path::new(name), "file");
+            assert!(
+                seen.contains(&expected),
+                "expected hovered sequence {:?} to include {name} ({expected})",
+                seen
+            );
+        }
+
+        // Moving horizontally within the same row keeps hover locked cleanly on that row.
+        let last_seen = seen.last().cloned().unwrap();
+        let stay_y = 115.0 + 6.0 * 25.0;
+        window.simulate_mouse_move(point(px(90.), px(stay_y)), None, Modifiers::default());
+        window.run_until_parked();
+        let first_h = window.read(|cx| {
+            view.read(cx)
+                .ide_surface
+                .explorer
+                .tree
+                .as_ref()
+                .and_then(|t| t.read(cx).hovered_id().cloned())
+        });
+        assert!(first_h.is_some(), "expected hovered row at y={stay_y}, prev={last_seen}");
+        window.simulate_mouse_move(point(px(150.), px(stay_y)), None, Modifiers::default());
+        window.run_until_parked();
+        let same_h = window.read(|cx| {
+            view.read(cx)
+                .ide_surface
+                .explorer
+                .tree
+                .as_ref()
+                .and_then(|t| t.read(cx).hovered_id().cloned())
+        });
+        assert_eq!(same_h, first_h);
+
+        // Moving pointer out of the File Explorer into the code editor must immediately clear hover.
+        window.simulate_mouse_move(point(px(520.), px(220.)), None, Modifiers::default());
+        window.run_until_parked();
+        let after_leave = window.read(|cx| {
+            view.read(cx)
+                .ide_surface
+                .explorer
+                .tree
+                .as_ref()
+                .and_then(|t| t.read(cx).hovered_id().cloned())
+        });
+        assert_eq!(
+            after_leave, None,
+            "moving cursor out of the File Explorer should immediately clear row hover"
+        );
     }
 }

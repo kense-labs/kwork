@@ -2152,6 +2152,7 @@ impl KarWorkbench {
                         let comp = plugin.component_summary(loc);
                         row = row.child(
                             card_box(&s)
+                                .id(SharedString::from(format!("inst-pl-card-{}", plugin.id)))
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(12.))
@@ -2269,6 +2270,7 @@ impl KarWorkbench {
                         let sk_name = sk.name.clone();
                         row = row.child(
                             card_box(&s)
+                                .id(SharedString::from(format!("local-sk-card-{}", sk.name)))
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(12.))

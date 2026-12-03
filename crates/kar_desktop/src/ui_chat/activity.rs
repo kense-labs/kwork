@@ -1135,15 +1135,26 @@ impl KarWorkbench {
                 if let Some(strip) = tabs.take() {
                     box_el = box_el.child(div().flex().child(strip));
                 }
-                let viewer = self.tool_json_viewers.borrow_mut().entry(id.clone()).or_insert_with(|| {
-                    cx.new(|cx| JsonViewer::new(label, value, window, cx).with_max_height(180.))
-                }).clone();
+                let viewer_key = format!("{id}-{loc:?}");
+                let viewer = self
+                    .tool_json_viewers
+                    .borrow_mut()
+                    .entry(viewer_key)
+                    .or_insert_with(|| {
+                        let mono = mono_font(cx);
+                        cx.new(|cx| {
+                            JsonViewer::new(label, value, window, cx)
+                                .with_max_height(260.)
+                                .with_full_width()
+                                .with_font_family(mono)
+                        })
+                    })
+                    .clone();
                 box_el = box_el.child(
                     div()
                         .id(SharedString::from(format!("{id}-json-wrap")))
                         .w_full()
                         .min_w_0()
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .child(viewer),
                 );
                 continue;
@@ -1155,13 +1166,31 @@ impl KarWorkbench {
                 window,
                 cx,
             );
+            let scroll_state = window.use_keyed_state(
+                SharedString::from(format!("{id}-scroll-handle")),
+                cx,
+                |_, _| ScrollHandle::new(),
+            );
+            let scroll_handle = scroll_state.read(cx).clone();
+            let scroll_check = scroll_handle.clone();
             let view = div()
                 .id(SharedString::from(id))
                 .w_full()
                 .min_w_0()
-                .max_h(px(160.))
+                .max_h(px(200.))
                 .overflow_y_scroll()
-                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .track_scroll(&scroll_handle)
+                .on_scroll(move |ev: &ScrollEvent, win, cx| {
+                    let dy = ev.delta.pixel_delta(win.line_height()).y;
+                    let prev_y = -(scroll_check.offset().y - dy);
+                    let max_y = scroll_check.max_offset().y;
+                    let can_scroll = max_y > px(0.5)
+                        && ((dy > px(0.) && prev_y > px(0.5))
+                            || (dy < px(0.) && prev_y + px(0.5) < max_y));
+                    if can_scroll {
+                        cx.stop_propagation();
+                    }
+                })
                 .tab_stop(true)
                 .font_family(mono_font(cx))
                 .text_size(px(code_size))

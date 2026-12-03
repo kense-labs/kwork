@@ -888,6 +888,7 @@ impl KarWorkbench {
                             cx.new(|cx| {
                                 JsonViewer::new(t.name.clone(), t.schema_json.clone(), window, cx)
                                     .with_max_height(260.)
+                                    .with_full_width()
                             })
                         })
                         .clone()

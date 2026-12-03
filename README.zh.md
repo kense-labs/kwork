@@ -2,7 +2,7 @@
 
 Kwrok 是用 Rust 和 GPUI 构建的 Kar 原生桌面工作台。在智能体的回复里点击文件名，就能在对话旁查看改了哪些行，接着在原对话里追问。
 
-**[下载 Apple Silicon 版 (v0.1.2)](https://github.com/kense-labs/kwork/releases/download/v0.1.2/Kwork-0.1.2-macOS-arm64.dmg)** · [官方网站](https://kense-labs.github.io/kwork/) · [审查一次改动](#审查一次改动) · [离线听写](#离线听写) · [从源码构建](#从源码构建) · [English](README.md)
+**[下载 Apple Silicon 版 (v0.1.3)](https://github.com/kense-labs/kwork/releases/download/v0.1.3/Kwork-0.1.3-macOS-arm64.dmg)** · [官方网站](https://kense-labs.github.io/kwork/) · [审查一次改动](#审查一次改动) · [离线听写](#离线听写) · [从源码构建](#从源码构建) · [English](README.md)
 
 <p align="center">
   <img src="docs/images/kwrok-workbench.png" width="960" alt="Kwrok 工作台，项目对话右侧展开了 src/reading_time.rs 的 Git 差异" /><br>
@@ -11,7 +11,7 @@ Kwrok 是用 Rust 和 GPUI 构建的 Kar 原生桌面工作台。在智能体的
 
 ## 安装
 
-打开 DMG，将 **Kwork** 拖入「应用程序」。本版本适用于搭载 Apple Silicon 的 Mac。发布页提供 SHA-256 校验值和签名说明。[查看发行说明 (v0.1.2)](https://github.com/kense-labs/kwork/releases/tag/v0.1.2)
+打开 DMG，将 **Kwork** 拖入「应用程序」。本版本适用于搭载 Apple Silicon 的 Mac。发布页提供 SHA-256 校验值和签名说明。[查看发行说明 (v0.1.3)](https://github.com/kense-labs/kwork/releases/tag/v0.1.3)
 
 选择一个项目文件夹即可开始。Kwrok 内置默认智能体运行环境；也可以在「设置 → 智能体与账号」中连接外部智能体，点「设为默认」后新建对话就会使用该智能体。
 

@@ -32,6 +32,72 @@ use crate::{
     workbench::{GitSubMode, KarWorkbench, Menu},
 };
 
+/// Entity wrapper around `gpui_kit::component::input::Editor` so the code editor pane
+/// can be mounted with GPUI's `Entity::cached(...)`. Hovering in the File Explorer or
+/// toolbar then reuses the editor's cached prepaint and GPU paint primitives in O(1)
+/// instead of re-shaping syntax-highlighted lines on every mouse-move frame.
+struct CachedCodeEditor {
+    editor: Entity<gpui_kit::component::input::EditorState>,
+    aria_label: SharedString,
+    _subs: Vec<Subscription>,
+}
+
+impl CachedCodeEditor {
+    fn new(
+        editor: Entity<gpui_kit::component::input::EditorState>,
+        aria_label: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            editor,
+            aria_label,
+            _subs: Vec::new(),
+        };
+        this.bind_subscriptions(cx);
+        this
+    }
+
+    fn bind_subscriptions(&mut self, cx: &mut Context<Self>) {
+        self._subs.clear();
+        self._subs.push(cx.observe(&self.editor, |_, _, cx| cx.notify()));
+        self._subs.push(cx.observe_global::<gpui_kit::base::Theme>(|_, cx| cx.notify()));
+        self._subs.push(cx.observe_global::<crate::ActiveIdeTheme>(|_, cx| cx.notify()));
+    }
+
+    fn needs_sync(
+        &self,
+        editor: &Entity<gpui_kit::component::input::EditorState>,
+        aria_label: &str,
+    ) -> bool {
+        self.editor.entity_id() != editor.entity_id() || self.aria_label.as_ref() != aria_label
+    }
+
+    fn sync(
+        &mut self,
+        editor: Entity<gpui_kit::component::input::EditorState>,
+        aria_label: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        if self.needs_sync(&editor, &aria_label) {
+            self.editor = editor;
+            self.aria_label = aria_label;
+            self.bind_subscriptions(cx);
+            cx.notify();
+        }
+    }
+}
+
+impl Render for CachedCodeEditor {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui_kit::component::input::Editor::new(&self.editor)
+            .size_full()
+            .appearance(false)
+            .bordered(false)
+            .h(relative(1.))
+            .aria_label(self.aria_label.clone())
+    }
+}
+
 pub fn build_branch_graph_options(snap: &GitWorkspaceSnapshot) -> BranchGraphOptions {
     let base_branch = if snap.default_branch.is_empty() {
         "main".to_owned()
@@ -1594,21 +1660,34 @@ impl KarWorkbench {
                     .child(format!("{} {error}", loc.pick("保存失败。", "Save failed."))),
             ))
             .child(match editor {
-                Some(editor) if !show_diff => div()
-                    .id(("kwrok-source-editor", pane_slot))
-                    .key_context("KwrokSourceEditor")
-                    .flex_1().min_h_0().min_w_0().overflow_hidden()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |wb, _, _, cx| wb.focus_ide_split_slot(pane_slot, cx)),
-                    )
-                    .child(gpui_kit::component::input::Editor::new(&editor)
-                        .size_full()
-                        .appearance(false)
-                        .bordered(false)
-                        .h(relative(1.))
-                        .aria_label(key))
-                    .into_any_element(),
+                Some(editor) if !show_diff => {
+                    let cached_slot = window.use_keyed_state(
+                        SharedString::from(format!("kwrok-cached-source-editor-{pane_slot}")),
+                        cx,
+                        |_, cx| {
+                            let label: SharedString = key.clone().into();
+                            cx.new(|cx| CachedCodeEditor::new(editor.clone(), label, cx))
+                        },
+                    );
+                    let editor_view = cached_slot.read(cx).clone();
+                    if editor_view.read(cx).needs_sync(&editor, &key) {
+                        let label: SharedString = key.clone().into();
+                        editor_view.update(cx, |view, cx| view.sync(editor.clone(), label, cx));
+                    }
+                    div()
+                        .id(("kwrok-source-editor", pane_slot))
+                        .key_context("KwrokSourceEditor")
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |wb, _, _, cx| wb.focus_ide_split_slot(pane_slot, cx)),
+                        )
+                        .child(editor_view.cached(div().size_full().style().clone()))
+                        .into_any_element()
+                }
                 editor => div()
                     .id(("kar-code-preview-scroll", pane_slot))
                     .w_full()

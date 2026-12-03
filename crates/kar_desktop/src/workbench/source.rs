@@ -52,6 +52,7 @@ pub(super) struct SourceDocument {
     pub(super) breakpoint_markers: GutterDecorationCollection,
     pub(super) language_sync: Option<Task<()>>,
     disk_text: String,
+    disk_crlf: bool,
     saved_text: String,
     revision: Option<u64>,
     retargeted: bool,
@@ -469,7 +470,7 @@ impl KarWorkbench {
     pub(crate) fn active_source_line_ending(&self) -> Option<&'static str> {
         let path = self.active_source_path()?;
         let doc = self.source_documents.get(&self.source_key(&path))?;
-        let crlf = doc.crlf_override.unwrap_or_else(|| uses_crlf(&doc.disk_text));
+        let crlf = doc.crlf_override.unwrap_or(doc.disk_crlf);
         Some(if crlf { "CRLF" } else { "LF" })
     }
 
@@ -481,7 +482,7 @@ impl KarWorkbench {
         let Some(doc) = self.source_documents.get_mut(&key) else {
             return;
         };
-        let disk_crlf = uses_crlf(&doc.disk_text);
+        let disk_crlf = doc.disk_crlf;
         let current = doc.crlf_override.unwrap_or(disk_crlf);
         let next = !current;
         doc.crlf_override = Some(next);
@@ -1047,6 +1048,7 @@ impl KarWorkbench {
             editor.create_gutter_decorations_collection(Vec::new(), cx)
         });
         self.connect_language_document(&key, &editor, cx);
+        let disk_crlf = uses_crlf(&preview.content);
         self.source_documents.insert(
             key.clone(),
             SourceDocument {
@@ -1054,6 +1056,7 @@ impl KarWorkbench {
                 breakpoint_markers,
                 language_sync: None,
                 disk_text: preview.content.clone(),
+                disk_crlf,
                 saved_text: text,
                 revision: preview.revision,
                 retargeted: false,
@@ -1091,7 +1094,7 @@ impl KarWorkbench {
                 let text_differs = !editor.read(cx).text().bytes().eq(doc.saved_text.bytes());
                 let eol_differs = doc
                     .crlf_override
-                    .is_some_and(|want| want != uses_crlf(&doc.disk_text));
+                    .is_some_and(|want| want != doc.disk_crlf);
                 let dirty = text_differs || eol_differs;
                 if dirty != doc.dirty {
                     doc.dirty = dirty;
@@ -1155,9 +1158,7 @@ impl KarWorkbench {
             return;
         }
         let edited = doc.editor.read(cx).value();
-        let target_crlf = doc
-            .crlf_override
-            .unwrap_or_else(|| uses_crlf(&doc.disk_text));
+        let target_crlf = doc.crlf_override.unwrap_or(doc.disk_crlf);
         let text = if target_crlf {
             edited.replace("\r\n", "\n").replace('\n', "\r\n")
         } else {
@@ -1198,6 +1199,7 @@ impl KarWorkbench {
                     .text()
                     .bytes()
                     .eq(doc.saved_text.bytes());
+                doc.disk_crlf = uses_crlf(&text);
                 doc.disk_text = text;
                 doc.crlf_override = None;
                 if let Some(preview) = preview {
