@@ -423,51 +423,72 @@ impl KarWorkbench {
                 row.severity.label(loc),
                 row.message
             );
+            let fix_place = place.clone();
             list = list.child(
-                Tactile::ghost(("ide-problem", index), s)
+                div()
                     .w_full()
-                    .h(px(26.))
-                    .px(px(5.))
-                    .gap(px(7.))
-                    .justify_start()
-                    .text_size(px(FS_META))
-                    .aria(aria.clone())
-                    .tip(aria)
-                    .child(pro_icon(
-                        if row.severity == Severity::Error {
-                            ProIcon::Close
-                        } else {
-                            ProIcon::AlertTriangle
-                        },
-                        11.5,
-                        row.severity.color(s),
-                    ))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
                     .child(
-                        div()
+                        Tactile::ghost(("ide-problem", index), s)
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .child(row.message.clone()),
+                            .h(px(26.))
+                            .px(px(5.))
+                            .gap(px(7.))
+                            .justify_start()
+                            .text_size(px(FS_META))
+                            .aria(aria.clone())
+                            .tip(aria)
+                            .child(pro_icon(
+                                if row.severity == Severity::Error {
+                                    ProIcon::Close
+                                } else {
+                                    ProIcon::AlertTriangle
+                                },
+                                11.5,
+                                row.severity.color(s),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(row.message.clone()),
+                            )
+                            .when_some(row.code.clone(), |row, code| {
+                                row.child(
+                                    div()
+                                        .max_w(px(80.))
+                                        .truncate()
+                                        .text_color(s.muted)
+                                        .child(code),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .max_w(px(214.))
+                                    .truncate()
+                                    .text_color(s.muted)
+                                    .child(path),
+                            )
+                            .on_press(cx, move |this, window, cx| {
+                                this.open_source_at(place.clone(), window, cx)
+                            }),
                     )
-                    .when_some(row.code.clone(), |row, code| {
-                        row.child(
-                            div()
-                                .max_w(px(80.))
-                                .truncate()
-                                .text_color(s.muted)
-                                .child(code),
-                        )
-                    })
                     .child(
-                        div()
-                            .max_w(px(214.))
-                            .truncate()
-                            .text_color(s.muted)
-                            .child(path),
-                    )
-                    .on_press(cx, move |this, window, cx| {
-                        this.open_source_at(place.clone(), window, cx)
-                    }),
+                        Tactile::ghost(("ide-problem-fix", index), s)
+                            .size(px(22.))
+                            .flex_none()
+                            .justify_center()
+                            .tip(loc.pick("跳转并快速修复", "Jump & Quick Fix"))
+                            .child(pro_icon(ProIcon::Sparkles, 11., s.pro.amber_ink))
+                            .on_press(cx, move |this, window, cx| {
+                                this.open_source_at(fix_place.clone(), window, cx);
+                                this.trigger_code_actions_active_source(window, cx);
+                            }),
+                    ),
             );
         }
         if total > 400 {

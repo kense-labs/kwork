@@ -120,6 +120,44 @@ impl IdeKeymapPreset {
             (_, OpenFolder) => "⌘O",
             (_, OpenSettings) => "⌘,",
             (_, OpenPlugins) => "⌘⇧X",
+            (Self::IntelliJIdea, QuickFix) => "⌥↩",
+            (_, QuickFix) => "⌘.",
+            (Self::IntelliJIdea, ShowHover) => "⌃Q",
+            (_, ShowHover) => "⌃Q",
+            (_, ShowSignatureHelp) => "⌘⇧Space",
+            (Self::VsCode, SelectNextOccurrence) => "⌘D",
+            (Self::IntelliJIdea, SelectNextOccurrence) => "⌃⇧G",
+            (Self::VisualStudio, SelectNextOccurrence) => "⌥⇧.",
+            (_, SelectAllOccurrences) => "⌘⇧L",
+            (_, WorkspaceSymbols) => "⌘T",
+            (_, CallHierarchy) => "⌃⌥H",
+            (_, TypeHierarchy) => "⌃⇧H",
+            (_, GoToTypeDefinition) => "⌘⇧B",
+            (_, GoToImplementation) => "⌘⌥B",
+            (_, ExtractVariable) => "⌘⌥V",
+            (_, ExtractFunction) => "⌘⌥M",
+            (_, OrganizeImports) => "⌃⌥O",
+            (_, ToggleMinimap) => "⌥⇧M",
+            (_, ToggleInlayHints) => "⌥⇧I",
+            (_, UnfoldAll) => "⌘⇧+",
+            (_, DebugRunToCursor) => "⌥F9",
+            (_, SetNextStatement) => "⌃⇧F10",
+            (_, AttachToProcess) => "⌥⌘P",
+            (_, InlineVariable) => "⌥⌘N",
+            (_, MoveTypeToFile) => "⌥⌘F",
+            (_, ChangeSignature) => "⌘F6",
+            (_, AddCursorAbove) => "⌥⌘↑",
+            (_, AddCursorBelow) => "⌥⌘↓",
+            (_, ExpandSelection) => "⌃⇧→",
+            (_, ShrinkSelection) => "⌃⇧←",
+            (_, ToggleDatabase) => "⌃⌥D",
+            (_, ToggleLiveTests) => "⌃⌥T",
+            (_, ToggleHotReload) => "⌃⌥R",
+            (_, ToggleProfiler) => "⌘⇧Y",
+            (_, ToggleProjectProperties) => "⌥↩",
+            (_, ToggleVisualDesigner) => "⌃⌥V",
+            (_, ExpandMacro) => "⌥⌘E",
+            (_, CycleLayoutPreset) => "⌘⌥0",
         }
     }
 }
@@ -159,6 +197,202 @@ pub enum IdeAction {
     OpenFolder,
     OpenSettings,
     OpenPlugins,
+    QuickFix,
+    ShowHover,
+    ShowSignatureHelp,
+    SelectNextOccurrence,
+    SelectAllOccurrences,
+    WorkspaceSymbols,
+    CallHierarchy,
+    TypeHierarchy,
+    GoToTypeDefinition,
+    GoToImplementation,
+    ExtractVariable,
+    ExtractFunction,
+    InlineVariable,
+    MoveTypeToFile,
+    ChangeSignature,
+    OrganizeImports,
+    AddCursorAbove,
+    AddCursorBelow,
+    ExpandSelection,
+    ShrinkSelection,
+    ToggleMinimap,
+    ToggleInlayHints,
+    UnfoldAll,
+    DebugRunToCursor,
+    SetNextStatement,
+    AttachToProcess,
+    ToggleHotReload,
+    ToggleDatabase,
+    ToggleLiveTests,
+    ToggleProfiler,
+    ToggleProjectProperties,
+    ToggleVisualDesigner,
+    ExpandMacro,
+    CycleLayoutPreset,
+}
+
+impl IdeAction {
+    /// Parse an action name from user `custom_keybindings` or plugin `plugin.json`
+    /// (accepts snake_case, kebab-case, PascalCase, and short aliases).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let compact: String = name
+            .trim()
+            .chars()
+            .filter(|c| *c != '_' && *c != '-' && !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match compact.as_str() {
+            "quickopen" | "quickopenfile" => Some(Self::QuickOpenFile),
+            "findaction" | "commandpalette" => Some(Self::FindAction),
+            "filestructure" | "outline" => Some(Self::FileStructure),
+            "gotodefinition" => Some(Self::GoToDefinition),
+            "findusages" | "references" => Some(Self::FindUsages),
+            "renamesymbol" | "rename" => Some(Self::RenameSymbol),
+            "formatcode" | "format" => Some(Self::FormatCode),
+            "findinfiles" => Some(Self::FindInFiles),
+            "gotoline" => Some(Self::GoToLine),
+            "duplicateline" => Some(Self::DuplicateLine),
+            "deleteline" => Some(Self::DeleteLine),
+            "togglelinecomment" => Some(Self::ToggleLineComment),
+            "movelineup" => Some(Self::MoveLineUp),
+            "movelinedown" => Some(Self::MoveLineDown),
+            "toggleexplorer" => Some(Self::ToggleExplorer),
+            "openproblems" => Some(Self::OpenProblems),
+            "toggleterminal" => Some(Self::ToggleTerminal),
+            "opengitchanges" => Some(Self::OpenGitChanges),
+            "buildproject" | "build" => Some(Self::BuildProject),
+            "runproject" | "run" => Some(Self::RunProject),
+            "debugstart" | "debugstartorcontinue" | "debug" => Some(Self::DebugStartOrContinue),
+            "debugstop" => Some(Self::DebugStop),
+            "togglebreakpoint" | "debugtogglebreakpoint" => Some(Self::DebugToggleBreakpoint),
+            "debugstepover" => Some(Self::DebugStepOver),
+            "debugstepinto" => Some(Self::DebugStepInto),
+            "debugstepout" => Some(Self::DebugStepOut),
+            "save" => Some(Self::Save),
+            "saveall" => Some(Self::SaveAll),
+            "closetab" => Some(Self::CloseTab),
+            "newfile" => Some(Self::NewFile),
+            "openfolder" => Some(Self::OpenFolder),
+            "opensettings" => Some(Self::OpenSettings),
+            "openplugins" => Some(Self::OpenPlugins),
+            "quickfix" | "codeactions" => Some(Self::QuickFix),
+            "showhover" => Some(Self::ShowHover),
+            "signaturehelp" | "showsignaturehelp" => Some(Self::ShowSignatureHelp),
+            "selectnextoccurrence" => Some(Self::SelectNextOccurrence),
+            "selectalloccurrences" => Some(Self::SelectAllOccurrences),
+            "workspacesymbols" => Some(Self::WorkspaceSymbols),
+            "callhierarchy" => Some(Self::CallHierarchy),
+            "typehierarchy" => Some(Self::TypeHierarchy),
+            "gototypedefinition" => Some(Self::GoToTypeDefinition),
+            "gotoimplementation" => Some(Self::GoToImplementation),
+            "extractvariable" => Some(Self::ExtractVariable),
+            "extractfunction" => Some(Self::ExtractFunction),
+            "inlinevariable" => Some(Self::InlineVariable),
+            "movetypetofile" => Some(Self::MoveTypeToFile),
+            "changesignature" => Some(Self::ChangeSignature),
+            "organizeimports" => Some(Self::OrganizeImports),
+            "addcursorabove" => Some(Self::AddCursorAbove),
+            "addcursorbelow" => Some(Self::AddCursorBelow),
+            "expandselection" | "smartselectexpand" => Some(Self::ExpandSelection),
+            "shrinkselection" | "smartselectshrink" => Some(Self::ShrinkSelection),
+            "toggleminimap" => Some(Self::ToggleMinimap),
+            "toggleinlayhints" => Some(Self::ToggleInlayHints),
+            "unfoldall" => Some(Self::UnfoldAll),
+            "debugruntocursor" => Some(Self::DebugRunToCursor),
+            "setnextstatement" => Some(Self::SetNextStatement),
+            "attachtoprocess" => Some(Self::AttachToProcess),
+            "togglehotreload" => Some(Self::ToggleHotReload),
+            "toggledatabase" => Some(Self::ToggleDatabase),
+            "togglelivetests" => Some(Self::ToggleLiveTests),
+            "toggleprofiler" => Some(Self::ToggleProfiler),
+            "toggleprojectproperties" => Some(Self::ToggleProjectProperties),
+            "togglevisualdesigner" | "visualdesigner" => Some(Self::ToggleVisualDesigner),
+            "expandmacro" => Some(Self::ExpandMacro),
+            "cyclelayoutpreset" => Some(Self::CycleLayoutPreset),
+            _ => None,
+        }
+    }
+}
+
+/// Normalize any human-written keybinding string (`Cmd+Shift+P`, `shift-cmd-p`, `alt-enter`)
+/// into canonical modifier order: `cmd-ctrl-alt-shift-<key>`.
+pub fn normalize_keystroke_id(raw: &str) -> String {
+    let mut cmd = false;
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut main_key = String::new();
+    for part in raw.split(['-', '+']).map(str::trim).filter(|p| !p.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "cmd" | "super" | "meta" | "platform" => cmd = true,
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "opt" | "option" => alt = true,
+            "shift" => shift = true,
+            other => main_key = other.to_string(),
+        }
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if cmd {
+        parts.push("cmd");
+    }
+    if ctrl {
+        parts.push("ctrl");
+    }
+    if alt {
+        parts.push("alt");
+    }
+    if shift {
+        parts.push("shift");
+    }
+    if !main_key.is_empty() {
+        parts.push(&main_key);
+    }
+    parts.join("-")
+}
+
+/// Format a `Keystroke` into canonical lowercase string (`cmd-shift-p`, `alt-enter`, `ctrl-q`)
+/// for matching user/plugin custom keybindings.
+pub fn format_keystroke_id(ks: &Keystroke) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if ks.modifiers.platform {
+        parts.push("cmd");
+    }
+    if ks.modifiers.control {
+        parts.push("ctrl");
+    }
+    if ks.modifiers.alt {
+        parts.push("alt");
+    }
+    if ks.modifiers.shift {
+        parts.push("shift");
+    }
+    parts.push(ks.key.as_str());
+    parts.join("-").to_ascii_lowercase()
+}
+
+/// Resolve keystroke checking user/plugin custom keybinding overrides first, then preset defaults.
+pub fn resolve_ide_keystroke_with_custom(
+    preset: IdeKeymapPreset,
+    ks: &Keystroke,
+    editor_focused: bool,
+    debugging_active: bool,
+    custom: &std::collections::BTreeMap<String, String>,
+) -> Option<IdeAction> {
+    if !custom.is_empty() {
+        let id = format_keystroke_id(ks);
+        if let Some(action_name) = custom.get(&id).or_else(|| {
+            custom
+                .iter()
+                .find(|(k, _)| normalize_keystroke_id(k) == id)
+                .map(|(_, v)| v)
+        }) && let Some(action) = IdeAction::from_name(action_name)
+        {
+            return Some(action);
+        }
+    }
+    resolve_ide_keystroke(preset, ks, editor_focused, debugging_active)
 }
 
 /// Resolve a keystroke in IDE mode using the active keymap preset, preserving intuitive
@@ -291,6 +525,9 @@ pub fn resolve_ide_keystroke(
             if cmd && !shift && !alt && key == "b" {
                 return Some(IdeAction::ToggleExplorer);
             }
+            if cmd && !shift && !alt && key == "d" && editor_focused {
+                return Some(IdeAction::SelectNextOccurrence);
+            }
             if cmd && shift && !alt && key == "o" {
                 return Some(IdeAction::FileStructure);
             }
@@ -313,6 +550,81 @@ pub fn resolve_ide_keystroke(
     }
 
     // 2. Universal & cross-compatible IDE bindings (never override preset bindings above).
+    if editor_focused && ((!cmd && !shift && alt && key == "enter") || (cmd && !shift && !alt && key == ".")) {
+        return Some(IdeAction::QuickFix);
+    }
+    if editor_focused && cfg!(target_os = "macos") && ctrl && !plat && !shift && !alt && key == "q" {
+        return Some(IdeAction::ShowHover);
+    }
+    if editor_focused && cmd && shift && !alt && key == "space" {
+        return Some(IdeAction::ShowSignatureHelp);
+    }
+    if editor_focused && cmd && shift && !alt && key == "l" {
+        return Some(IdeAction::SelectAllOccurrences);
+    }
+    if editor_focused && !cmd && shift && alt && key == "." {
+        return Some(IdeAction::SelectNextOccurrence);
+    }
+    if cmd && !shift && !alt && key == "t" {
+        return Some(IdeAction::WorkspaceSymbols);
+    }
+    if ctrl && alt && !shift && !plat && key == "h" {
+        return Some(IdeAction::CallHierarchy);
+    }
+    if ctrl && shift && !alt && !plat && key == "h" {
+        return Some(IdeAction::TypeHierarchy);
+    }
+    if editor_focused && cmd && shift && !alt && key == "b" {
+        return Some(IdeAction::GoToTypeDefinition);
+    }
+    if editor_focused && cmd && !shift && alt && key == "b" {
+        return Some(IdeAction::GoToImplementation);
+    }
+    if editor_focused && cmd && !shift && alt && key == "v" {
+        return Some(IdeAction::ExtractVariable);
+    }
+    if editor_focused && cmd && !shift && alt && key == "m" {
+        return Some(IdeAction::ExtractFunction);
+    }
+    if editor_focused && cmd && !shift && alt && key == "n" {
+        return Some(IdeAction::InlineVariable);
+    }
+    if editor_focused && cmd && !shift && alt && key == "e" {
+        return Some(IdeAction::ExpandMacro);
+    }
+    if ctrl && alt && !shift && !plat && key == "v" {
+        return Some(IdeAction::ToggleVisualDesigner);
+    }
+    if editor_focused && cmd && !shift && !alt && key == "f6" {
+        return Some(IdeAction::ChangeSignature);
+    }
+    if editor_focused && cmd && !shift && alt && key == "up" {
+        return Some(IdeAction::AddCursorAbove);
+    }
+    if editor_focused && cmd && !shift && alt && key == "down" {
+        return Some(IdeAction::AddCursorBelow);
+    }
+    if editor_focused && ctrl && alt && !shift && !plat && key == "o" {
+        return Some(IdeAction::OrganizeImports);
+    }
+    if !cmd && !shift && alt && key == "f9" && editor_focused {
+        return Some(IdeAction::DebugRunToCursor);
+    }
+    if ctrl && shift && !alt && !plat && key == "right" && editor_focused {
+        return Some(IdeAction::ExpandSelection);
+    }
+    if ctrl && shift && !alt && !plat && key == "left" && editor_focused {
+        return Some(IdeAction::ShrinkSelection);
+    }
+    if ctrl && shift && !alt && !plat && key == "f10" && editor_focused {
+        return Some(IdeAction::SetNextStatement);
+    }
+    if cmd && alt && !shift && key == "p" {
+        return Some(IdeAction::AttachToProcess);
+    }
+    if cmd && !shift && alt && key == "0" {
+        return Some(IdeAction::CycleLayoutPreset);
+    }
     if cmd && !shift && !alt && key == "/" && editor_focused {
         return Some(IdeAction::ToggleLineComment);
     }
@@ -636,5 +948,55 @@ mod tests {
         assert_eq!(parse_go_to_line("999", 10), Some((9, 0)));
         assert_eq!(parse_go_to_line("0", 10), None);
         assert_eq!(parse_go_to_line("abc", 10), None);
+    }
+
+    #[test]
+    fn custom_plugin_keybindings_and_new_visual_studio_actions_resolve() {
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert("Shift+Cmd+P".to_string(), "ToggleProfiler".to_string());
+        let vs = IdeKeymapPreset::VisualStudio;
+        let vscode = IdeKeymapPreset::VsCode;
+        // Custom override wins regardless of modifier ordering / casing (`Shift+Cmd+P` == `cmd-shift-p`).
+        assert_eq!(
+            resolve_ide_keystroke_with_custom(vs, &ks("p", true, false, false, true), true, false, &custom),
+            Some(IdeAction::ToggleProfiler)
+        );
+        // Workspace symbols (Cmd+T), Multi-cursor (VS Code Cmd+D, universal Cmd+Shift+L), Quick Fix (Alt+Enter)
+        assert_eq!(
+            resolve_ide_keystroke_with_custom(vs, &ks("t", true, false, false, false), true, false, &custom),
+            Some(IdeAction::WorkspaceSymbols)
+        );
+        assert_eq!(
+            resolve_ide_keystroke_with_custom(vscode, &ks("d", true, false, false, false), true, false, &custom),
+            Some(IdeAction::SelectNextOccurrence)
+        );
+        assert_eq!(
+            resolve_ide_keystroke_with_custom(vs, &ks("l", true, false, false, true), true, false, &custom),
+            Some(IdeAction::SelectAllOccurrences)
+        );
+        assert_eq!(
+            resolve_ide_keystroke_with_custom(vs, &ks("enter", false, false, true, false), true, false, &custom),
+            Some(IdeAction::QuickFix)
+        );
+        assert_eq!(IdeAction::from_name("ExtractVariable"), Some(IdeAction::ExtractVariable));
+        assert_eq!(IdeAction::from_name("cycle_layout_preset"), Some(IdeAction::CycleLayoutPreset));
+        assert_eq!(IdeAction::from_name("ExpandSelection"), Some(IdeAction::ExpandSelection));
+        assert_eq!(IdeAction::from_name("shrink_selection"), Some(IdeAction::ShrinkSelection));
+        assert_eq!(
+            resolve_ide_keystroke_with_custom(vs, &ks("right", false, true, false, true), true, false, &custom),
+            Some(IdeAction::ExpandSelection)
+        );
+        assert_eq!(
+            resolve_ide_keystroke_with_custom(vs, &ks("left", false, true, false, true), true, false, &custom),
+            Some(IdeAction::ShrinkSelection)
+        );
+        assert_eq!(
+            resolve_ide_keystroke_with_custom(vs, &ks("f10", false, true, false, true), true, false, &custom),
+            Some(IdeAction::SetNextStatement)
+        );
+        assert_eq!(
+            resolve_ide_keystroke_with_custom(vs, &ks("p", true, false, true, false), true, false, &custom),
+            Some(IdeAction::AttachToProcess)
+        );
     }
 }

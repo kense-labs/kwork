@@ -1,6 +1,6 @@
 //! Preview and apply semantic renames to local IDE drafts.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use gpui::{prelude::*, *};
 use gpui_kit::component::input::RopeExt;
@@ -10,10 +10,10 @@ use lsp_types::Position;
 use super::KarWorkbench;
 use crate::{
     ide_language::Language,
-    ide_refactor::{RenameFile, RenameRequest, verify_unopened},
+    ide_refactor::{RenameFile, RenameRequest, build_unified_diff_preview, verify_unopened},
     kar_bridge::KarCommand,
-    ui_motion::{primary_button_sm, soft_button_sm},
-    ui_primitives::{FS_META, FS_UI, StudioPalette},
+    ui_motion::{Tactile, primary_button_sm, soft_button_sm},
+    ui_primitives::{FS_META, FS_UI, StudioPalette, mono_font},
 };
 
 #[derive(Default)]
@@ -21,6 +21,7 @@ pub(super) struct SymbolRename {
     editor: Option<Entity<Editor>>,
     origin: Option<Origin>,
     phase: Phase,
+    excluded_files: BTreeSet<PathBuf>,
     task: Option<Task<()>>,
 }
 
@@ -53,6 +54,7 @@ impl SymbolRename {
 
     fn clear_preview(&mut self) {
         self.task = None;
+        self.excluded_files.clear();
         self.phase = Phase::Editing;
     }
 }
@@ -180,7 +182,7 @@ impl KarWorkbench {
         let workspace = self.panel_workspace.clone();
         let key = (workspace.clone(), path.clone());
         let loc = self.ui_locale;
-        let Some((client, _)) = self.language_document(&key) else {
+        let Some((client, uri)) = self.language_document(&key) else {
             self.notify_toast(
                 loc.pick(
                     "请先为当前文件启用本机语言服务。",
@@ -200,15 +202,21 @@ impl KarWorkbench {
             );
             return;
         }
-        let Some(source) = self.source_editor(&path) else {
+        let Some(source_entity) = self.source_editor(&path) else {
             return;
         };
-        let source = source.read(cx);
+        let (pos, raw_text, offset) = source_entity.read_with(cx, |s, _| {
+            (s.cursor_position(), s.text().to_string(), s.cursor())
+        });
+        let local_word = crate::ide_index::identifier_at(&raw_text, offset)
+            .map(|(_, w)| w)
+            .unwrap_or_default();
+        let origin_text: Arc<str> = Arc::from(raw_text);
         let origin = Origin {
             workspace,
             path,
-            position: source.cursor_position(),
-            text: Arc::from(source.text().to_string()),
+            position: pos,
+            text: origin_text.clone(),
         };
         if self.ide_surface.rename.editor.is_none() {
             let label = loc.pick("新的符号名称", "New symbol name");
@@ -237,11 +245,39 @@ impl KarWorkbench {
         self.ide_surface.rename.clear_preview();
         if let Some(input) = &self.ide_surface.rename.editor {
             input.update(cx, |editor, cx| {
-                editor.set_value("", window, cx);
+                editor.set_value(local_word.clone(), window, cx);
                 editor.set_label(loc.pick("新的符号名称", "New symbol name"));
                 editor.set_placeholder(loc.pick("输入新名称", "Enter a new name"));
                 editor.focus(window, cx);
             });
+            // Refine pre-filled name with LSP prepareRename if supported.
+            if client.prepare_rename {
+                let input_weak = input.downgrade();
+                let initial = local_word;
+                cx.spawn_in(window, async move |_, cx| {
+                    let prepared = cx
+                        .background_spawn(async move {
+                            crate::ide_refactor::prepare_rename_placeholder(
+                                client,
+                                uri,
+                                origin_text,
+                                pos,
+                            )
+                            .await
+                        })
+                        .await;
+                    if let Some(ph) = prepared
+                        && ph != initial
+                    {
+                        let _ = input_weak.update_in(cx, |ed, window, cx| {
+                            if ed.value() == initial {
+                                ed.set_value(ph, window, cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
         }
         cx.notify();
     }
@@ -340,9 +376,22 @@ impl KarWorkbench {
         if !matches!(rename.phase, Phase::Ready(_)) {
             return;
         }
-        let Phase::Ready(files) = std::mem::replace(&mut rename.phase, Phase::Applying) else {
+        let Phase::Ready(all_files) = std::mem::replace(&mut rename.phase, Phase::Applying) else {
             return;
         };
+        let files: Vec<RenameFile> = all_files
+            .into_iter()
+            .filter(|f| !rename.excluded_files.contains(&f.path))
+            .collect();
+        if files.is_empty() {
+            rename.phase = Phase::Error(
+                self.ui_locale
+                    .pick("请至少勾选一个要修改的文件。", "Select at least one file to apply.")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let workspace = origin.workspace.clone();
         let checked_workspace = workspace.clone();
         let verified = cx.background_spawn(async move {
@@ -454,56 +503,83 @@ impl KarWorkbench {
                     .flex()
                     .flex_col()
                     .gap(px(4.));
-                for file in files {
+                for (file_idx, file) in files.iter().enumerate() {
+                    let included = !rename.excluded_files.contains(&file.path);
+                    let toggle_path = file.path.clone();
                     list = list.child(
                         div()
                             .pt(px(5.))
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(file.path.display().to_string()),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Tactile::ghost(("rename-file-check", file_idx), s)
+                                    .size(px(18.))
+                                    .justify_center()
+                                    .lit(included)
+                                    .child(if included { "✓" } else { "○" })
+                                    .on_press(cx, move |this, _, cx| {
+                                        if !this.ide_surface.rename.excluded_files.remove(&toggle_path) {
+                                            this.ide_surface.rename.excluded_files.insert(toggle_path.clone());
+                                        }
+                                        cx.notify();
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if included { s.ink } else { s.muted })
+                                    .child(file.path.display().to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(s.muted)
+                                    .child(format!("{} edits", file.rows.len())),
+                            ),
                     );
-                    for row in file.rows.iter().take(12) {
+                    if !included {
+                        continue;
+                    }
+                    let diff_lines = build_unified_diff_preview(&file.before, &file.after, 18);
+                    for dl in diff_lines {
+                        let (bg, fg, prefix) = match dl.kind {
+                            '-' => (s.pro.red_soft, s.pro.red_ink, "-"),
+                            '+' => (s.pro.green_soft, s.pro.green_ink, "+"),
+                            _ => (s.soft, s.muted, " "),
+                        };
                         list = list.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .rounded(px(4.))
+                                .rounded(px(3.))
                                 .px(px(5.))
-                                .py(px(2.))
-                                .bg(s.soft)
+                                .py(px(1.5))
+                                .bg(bg)
+                                .font_family(mono_font(cx))
+                                .text_size(px(11.))
                                 .child(
                                     div()
-                                        .min_w(px(29.))
+                                        .min_w(px(28.))
                                         .flex_none()
+                                        .text_right()
                                         .text_color(s.muted)
-                                        .child(row.line.to_string()),
+                                        .child(dl.line_no.to_string()),
                                 )
+                                .child(div().w(px(10.)).flex_none().text_color(fg).child(prefix))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_color(s.pro.red_ink)
-                                        .child(row.from.clone()),
-                                )
-                                .child(div().flex_none().text_color(s.muted).child("→"))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(s.pro.green_ink)
-                                        .child(row.to.clone()),
+                                        .text_color(fg)
+                                        .child(dl.text),
                                 ),
                         );
-                    }
-                    if file.rows.len() > 12 {
-                        list = list.child(div().text_color(s.muted).child(format!(
-                            "+{} {}",
-                            file.rows.len() - 12,
-                            loc.pick("处改动", "more changes")
-                        )));
                     }
                 }
                 content = content

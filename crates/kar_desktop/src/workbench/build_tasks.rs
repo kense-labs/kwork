@@ -281,6 +281,30 @@ fn msbuild_diagnostic(workspace: &Path, output: &str) -> Option<BuildDiagnostic>
 }
 
 impl KarWorkbench {
+    pub(crate) fn set_unified_build_release(&mut self, release: bool, cx: &mut Context<Self>) {
+        self.prefs.ide_build_release = release;
+        let ws = self.effective_workspace_dir();
+        let entry = self.prefs.launch_profiles.entry(ws).or_default();
+        entry.dotnet_configuration = if release {
+            crate::dotnet_project::Configuration::Release
+        } else {
+            crate::dotnet_project::Configuration::Debug
+        };
+        self.save_prefs();
+        cx.notify();
+    }
+
+    pub(crate) fn check_selected_workspace(&mut self, cx: &mut Context<Self>) {
+        let root = self.effective_workspace_dir();
+        match ProjectSystem::detect(&root, self.active_source_path().as_deref()) {
+            Some(ProjectSystem::Cargo) => self.start_cargo_task(CargoTask::Check, cx),
+            Some(ProjectSystem::Dotnet) => self.build_dotnet(false, cx),
+            Some(ProjectSystem::Cmake) => self.build_cmake(false, cx),
+            Some(ProjectSystem::K) => self.start_k_task(super::klang::KTask::Check, cx),
+            None => self.missing_build_manifest(cx),
+        }
+    }
+
     pub(super) fn start_cargo_task(&mut self, task: CargoTask, cx: &mut Context<Self>) {
         let root = self.effective_workspace_dir();
         if !self.can_start_build_task(&root, ProjectSystem::Cargo.manifest(), cx) {

@@ -31,6 +31,14 @@ pub(crate) fn build_arguments(build: &Path, target: Option<&str>) -> Vec<OsStrin
 }
 
 pub(crate) async fn configure(workspace: &Path, build: &Path) -> Result<Vec<CmakeTarget>> {
+    configure_with_config(workspace, build, false).await
+}
+
+pub(crate) async fn configure_with_config(
+    workspace: &Path,
+    build: &Path,
+    release: bool,
+) -> Result<Vec<CmakeTarget>> {
     ensure!(
         workspace.join("CMakeLists.txt").is_file(),
         "No CMakeLists.txt in this workspace"
@@ -41,6 +49,11 @@ pub(crate) async fn configure(workspace: &Path, build: &Path) -> Result<Vec<Cmak
         .context("Could not create the CMake File API query directory")?;
     std::fs::write(query.join("codemodel-v2"), [])
         .context("Could not write the CMake File API query")?;
+    let build_type_arg = if release {
+        "-DCMAKE_BUILD_TYPE=Release"
+    } else {
+        "-DCMAKE_BUILD_TYPE=Debug"
+    };
     let result = tokio::time::timeout(
         Duration::from_secs(120),
         tokio::process::Command::new("cmake")
@@ -51,7 +64,7 @@ pub(crate) async fn configure(workspace: &Path, build: &Path) -> Result<Vec<Cmak
             .args([
                 "-G",
                 "Unix Makefiles",
-                "-DCMAKE_BUILD_TYPE=Debug",
+                build_type_arg,
                 "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
                 "-DCMAKE_COLOR_DIAGNOSTICS=OFF",
             ])

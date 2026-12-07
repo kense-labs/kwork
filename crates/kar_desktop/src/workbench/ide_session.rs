@@ -19,12 +19,22 @@ struct Cursor {
     column: usize,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+struct SavedSplit {
+    vertical: bool,
+    ratio: f32,
+    secondary_file: Option<PathBuf>,
+    #[serde(default)]
+    secondary_tabs: Vec<PathBuf>,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Session {
     tabs: Vec<PathBuf>,
     active: Option<PathBuf>,
     cursor: Option<Cursor>,
+    split: Option<SavedSplit>,
 }
 
 impl Session {
@@ -131,11 +141,23 @@ impl KarWorkbench {
                     })
                 })
         });
+        let split = self.ide_surface.split.as_ref().map(|sp| SavedSplit {
+            vertical: sp.direction == super::ide_surface::IdeSplitDirection::Vertical,
+            ratio: sp.ratio,
+            secondary_file: sp.secondary_file.clone().filter(|p| session_path(p)),
+            secondary_tabs: sp
+                .secondary_tabs
+                .iter()
+                .filter(|p| session_path(p))
+                .cloned()
+                .collect(),
+        });
         let path = self.ide_session_path(&self.panel_workspace);
         if let Err(error) = (Session {
             tabs,
             active,
             cursor,
+            split,
         })
         .save(&path)
         {
@@ -148,12 +170,45 @@ impl KarWorkbench {
             return;
         };
         session.keep_existing_files(&self.panel_workspace);
+        let saved_split = session.split.take();
         let active = session.active.or_else(|| session.tabs.last().cloned());
         self.ide_surface.restoring_tabs = session.tabs;
         self.sort_restored_ide_tabs();
         for path in self.ide_surface.restoring_tabs.clone() {
             if !self.open_code_tabs.contains_key(&path) {
                 self.request_restored_source(path);
+            }
+        }
+        if let Some(sp) = saved_split {
+            let valid_sec_tabs: Vec<PathBuf> = sp
+                .secondary_tabs
+                .into_iter()
+                .filter(|p| self.panel_workspace.join(p).is_file())
+                .collect();
+            let sec_file = sp
+                .secondary_file
+                .filter(|p| self.panel_workspace.join(p).is_file())
+                .or_else(|| valid_sec_tabs.last().cloned());
+            if let Some(sec_path) = sec_file {
+                for p in &valid_sec_tabs {
+                    if !self.open_code_tabs.contains_key(p) {
+                        self.request_restored_source(p.clone());
+                    }
+                }
+                if !self.open_code_tabs.contains_key(&sec_path) {
+                    self.request_restored_source(sec_path.clone());
+                }
+                self.ide_surface.split = Some(super::ide_surface::IdeSplitState {
+                    direction: if sp.vertical {
+                        super::ide_surface::IdeSplitDirection::Vertical
+                    } else {
+                        super::ide_surface::IdeSplitDirection::Horizontal
+                    },
+                    secondary_file: Some(sec_path),
+                    secondary_tabs: valid_sec_tabs,
+                    ratio: sp.ratio.clamp(0.22, 0.78),
+                    active_pane: super::ide_surface::IdeSplitFocus::Primary,
+                });
             }
         }
         let Some(active) = active else {

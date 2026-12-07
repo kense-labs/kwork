@@ -285,6 +285,66 @@ impl KarWorkbench {
         cx.notify();
     }
 
+    pub(crate) fn toggle_live_unit_testing(&mut self, cx: &mut Context<Self>) {
+        self.live_unit_testing = !self.live_unit_testing;
+        let on = self.live_unit_testing;
+        self.notify_toast(
+            if on {
+                self.ui_locale.pick(
+                    "已开启实时单元测试（保存源码后自动运行工作区测试）",
+                    "Live Unit Testing enabled (saving source auto-runs workspace tests)",
+                )
+            } else {
+                self.ui_locale.pick("已关闭实时单元测试", "Live Unit Testing disabled")
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn maybe_run_live_tests_on_save(&mut self, cx: &mut Context<Self>) {
+        if !self.live_unit_testing {
+            return;
+        }
+        let ws = self.effective_workspace_dir();
+        let busy = self
+            .test_explorer
+            .sessions
+            .get(&ws)
+            .is_some_and(|s| s.job.is_some());
+        if !busy {
+            self.run_tests(Run::All, cx);
+        }
+    }
+
+    pub(crate) fn refresh_workspace_coverage(&mut self, cx: &mut Context<Self>) {
+        let ws = self.effective_workspace_dir();
+        if let Some(report) = crate::ide_git_merge::discover_workspace_coverage(&ws) {
+            let pct = report.overall_percentage();
+            let files = report.files.len();
+            self.coverage_report = Some(report);
+            self.sync_coverage_markers(cx);
+            self.notify_toast(
+                format!(
+                    "{}: {pct:.1}% ({files} files)",
+                    self.ui_locale.pick("已加载代码覆盖率", "Loaded code coverage")
+                ),
+                cx,
+            );
+        } else {
+            self.coverage_report = None;
+            self.sync_coverage_markers(cx);
+            self.notify_toast(
+                self.ui_locale.pick(
+                    "未找到 lcov.info 或 coverage.cobertura.xml，请先运行覆盖率采集（如 cargo llvm-cov --lcov --output-path lcov.info）",
+                    "No lcov.info or coverage.cobertura.xml found (run e.g. `cargo llvm-cov --lcov --output-path lcov.info`)",
+                ),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
     pub(crate) fn render_test_explorer(
         &self,
         s: &StudioPalette,
@@ -373,6 +433,36 @@ impl KarWorkbench {
                         s,
                     )
                     .on_press(cx, |this, _, cx| this.discover_tests(cx)),
+                )
+                .child(
+                    soft_button_sm(
+                        "toggle-live-unit-tests",
+                        if self.live_unit_testing {
+                            loc.pick("实时测试 ●", "Live Test ●")
+                        } else {
+                            loc.pick("实时测试", "Live Test")
+                        },
+                        s,
+                    )
+                    .lit(self.live_unit_testing)
+                    .on_press(cx, |this, _, cx| this.toggle_live_unit_testing(cx)),
+                )
+                .child(
+                    soft_button_sm(
+                        "load-code-coverage",
+                        if let Some(ref rep) = self.coverage_report {
+                            format!(
+                                "{} {:.0}%",
+                                loc.pick("覆盖率", "Cov"),
+                                rep.overall_percentage()
+                            )
+                        } else {
+                            loc.pick("覆盖率", "Coverage").to_string()
+                        },
+                        s,
+                    )
+                    .lit(self.coverage_report.is_some())
+                    .on_press(cx, |this, _, cx| this.refresh_workspace_coverage(cx)),
                 )
                 .when(total > 0, |bar| {
                     bar.child(
@@ -506,11 +596,92 @@ impl KarWorkbench {
             selected.and_then(|key| session.catalog.cases.iter().find(|case| &case.key == key));
         let result = case.and_then(|case| session.results.get(&case.key));
         let detailed = self.render_test_details(case, result, session, s, cx);
+        let coverage_strip = self.coverage_report.as_ref().map(|rep| {
+            let mut pills = div()
+                .id("test-coverage-strip")
+                .flex_none()
+                .h(px(28.))
+                .px(px(8.))
+                .border_b_1()
+                .border_color(s.line_soft)
+                .bg(s.tray)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .overflow_x_scroll()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(s.pro.green_ink)
+                        .child(format!(
+                            "{} {:.1}% ({})",
+                            loc.pick("代码覆盖率", "Coverage"),
+                            rep.overall_percentage(),
+                            rep.source_label
+                        )),
+                );
+            for (ix, (rel, fc)) in rep.files.iter().take(12).enumerate() {
+                let pct = fc.percentage();
+                let open_rel = rel.clone();
+                let badge_col = if pct >= 80.0 {
+                    s.pro.green_ink
+                } else if pct >= 50.0 {
+                    s.pro.amber_ink
+                } else {
+                    s.pro.red_ink
+                };
+                let short_name = rel
+                    .file_name()
+                    .unwrap_or(rel.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                pills = pills.child(
+                    div()
+                        .id(("cov-file-pill", ix))
+                        .flex_none()
+                        .cursor_pointer()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(badge_col.opacity(0.35))
+                        .bg(s.card)
+                        .hover(|h| h.bg(s.soft))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |wb, _, window, cx| {
+                                wb.open_workspace_code_tab(open_rel.clone(), cx);
+                                wb.focus_source_editor(&open_rel, window, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(s.ink)
+                                .child(short_name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge_col)
+                                .child(format!("{pct:.0}%")),
+                        ),
+                );
+            }
+            pills
+        });
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(controls)
+            .when_some(coverage_strip, |col, strip| col.child(strip))
             .child(
                 div()
                     .flex()

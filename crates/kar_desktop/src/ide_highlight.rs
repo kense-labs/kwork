@@ -959,6 +959,33 @@ fn brace_fold_ranges(text: &str) -> Vec<FoldRange> {
         }
         i += 1;
     }
+    if ranges.is_empty() {
+        // Indentation-based fold fallback for Python, YAML, Markdown, TOML sections, etc.
+        let lines: Vec<&str> = text.lines().collect();
+        for (start, &raw) in lines.iter().enumerate() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let base_indent = raw.len() - raw.trim_start().len();
+            let mut end = start;
+            for (j, &next) in lines.iter().enumerate().skip(start + 1) {
+                let nt = next.trim();
+                if nt.is_empty() {
+                    continue;
+                }
+                let indent = next.len() - next.trim_start().len();
+                if indent > base_indent {
+                    end = j;
+                } else {
+                    break;
+                }
+            }
+            if end.saturating_sub(start) >= 2 {
+                ranges.push(FoldRange::new(start, end));
+            }
+        }
+    }
     ranges.sort_by_key(|r| r.start_line);
     ranges.dedup_by_key(|r| r.start_line);
     ranges
@@ -1142,5 +1169,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn indentation_folding_folds_python_and_yaml_blocks() {
+        let py = "\
+class Engine:
+    def start(self):
+        x = 1
+        y = 2
+        return x + y
+
+    def stop(self):
+        return None
+";
+        let ranges = brace_fold_ranges(py);
+        assert!(
+            ranges.iter().any(|r| r.start_line == 0 && r.end_line >= 6),
+            "Expected outer class fold range, got {ranges:?}"
+        );
+        assert!(
+            ranges.iter().any(|r| r.start_line == 1 && r.end_line >= 4),
+            "Expected method fold range, got {ranges:?}"
+        );
     }
 }

@@ -553,6 +553,14 @@ pub struct DesktopPreferences {
     pub ide_show_whitespaces: bool,
     #[serde(default)]
     pub ide_build_release: bool,
+    #[serde(default = "default_true")]
+    pub ide_minimap: bool,
+    #[serde(default = "default_true")]
+    pub ide_inlay_hints: bool,
+    #[serde(default = "default_true")]
+    pub ide_auto_start_lsp: bool,
+    #[serde(default)]
+    pub ide_dock_layout: crate::ide_layout::IdeDockLayout,
     pub(crate) sidebar_recents_open: bool,
     pub(crate) sidebar_recent_filter: RecentChatFilter,
     pub sidebar_open: Option<bool>,
@@ -691,6 +699,10 @@ impl Default for DesktopPreferences {
             ide_word_wrap: false,
             ide_show_whitespaces: false,
             ide_build_release: false,
+            ide_minimap: true,
+            ide_inlay_hints: true,
+            ide_auto_start_lsp: true,
+            ide_dock_layout: crate::ide_layout::IdeDockLayout::default(),
             sidebar_recents_open: false,
             sidebar_recent_filter: RecentChatFilter::All,
             sidebar_mode: None,
@@ -818,6 +830,7 @@ impl DesktopPreferences {
         prefs.active_project_filter = prefs.active_project_filter.as_deref()
             .map(crate::studio_hub::normalize_project_path);
         prefs.code_font_size = prefs.code_font_size.clamp(11.0, 18.0);
+        prefs.ide_dock_layout.ensure_all_registered();
         prefs.bottom_terminal_h = prefs.bottom_terminal_h.clamp(176.0, 640.0);
         prefs.ide_explorer_w = prefs.ide_explorer_w.clamp(180.0, 440.0);
         prefs.ide_activity_order = normalize_ide_activity_order(&prefs.ide_activity_order);

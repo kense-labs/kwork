@@ -340,7 +340,7 @@ pub enum KarCommand {
         env: std::collections::BTreeMap<String, String>,
     },
     LoadCargoTargets { workspace: PathBuf },
-    ConfigureCmake { workspace: PathBuf },
+    ConfigureCmake { workspace: PathBuf, release: bool },
     LoadDotnetProjects {
         workspace: PathBuf,
         requested: Option<PathBuf>,
@@ -351,7 +351,7 @@ pub enum KarCommand {
         id: Uuid,
         workspace: PathBuf,
         target: crate::debugger::DebugTarget,
-        breakpoints: std::collections::BTreeMap<PathBuf, Vec<u32>>,
+        breakpoints: crate::debugger::Breakpoints,
     },
     /// Stop a running workspace shell command in the integrated Right-Dock Terminal.
     KillWorkspaceCommand {
@@ -5957,11 +5957,12 @@ async fn worker_loop(
                     let _ = events.send(KarBridgeEvent::DotnetProjectsLoaded { workspace, result }).await;
                 });
             }
-            KarCommand::ConfigureCmake { workspace } => {
+            KarCommand::ConfigureCmake { workspace, release } => {
                 let events = state.evt_tx.clone();
                 tokio::spawn(async move {
                     let build = crate::cmake_project::build_directory(&workspace);
-                    let result = crate::cmake_project::configure(&workspace, &build).await
+                    let result = crate::cmake_project::configure_with_config(&workspace, &build, release)
+                        .await
                         .map_err(|error| format!("{error:#}"));
                     let _ = events.send(KarBridgeEvent::CmakeConfigured { workspace, result }).await;
                 });

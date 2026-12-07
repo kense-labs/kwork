@@ -98,6 +98,252 @@ impl Render for CachedCodeEditor {
     }
 }
 
+/// Interactive canvas-drawn Code Minimap mounted alongside the code editor in KDE.
+/// Observes only `EditorState` and `ActiveIdeTheme` so GPUI `.cached(...)` skips
+/// repaints completely while hovering elsewhere in the workbench.
+struct CodeMinimap {
+    editor: Entity<gpui_kit::component::input::EditorState>,
+    dragging: bool,
+    last_bounds: Bounds<Pixels>,
+    _subs: Vec<Subscription>,
+}
+
+impl CodeMinimap {
+    fn new(
+        editor: Entity<gpui_kit::component::input::EditorState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            editor,
+            dragging: false,
+            last_bounds: Bounds::default(),
+            _subs: Vec::new(),
+        };
+        this.bind_subscriptions(cx);
+        this
+    }
+
+    fn bind_subscriptions(&mut self, cx: &mut Context<Self>) {
+        self._subs.clear();
+        self._subs.push(cx.observe(&self.editor, |_, _, cx| cx.notify()));
+        self._subs.push(cx.observe_global::<crate::ActiveIdeTheme>(|_, cx| cx.notify()));
+    }
+
+    fn sync(&mut self, editor: Entity<gpui_kit::component::input::EditorState>, cx: &mut Context<Self>) {
+        if self.editor.entity_id() != editor.entity_id() {
+            self.editor = editor;
+            self.bind_subscriptions(cx);
+            cx.notify();
+        }
+    }
+
+    fn scroll_to_mouse(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let h = f32::from(self.last_bounds.size.height);
+        if h <= 1.0 {
+            return;
+        }
+        let rel_y = ((f32::from(position.y - self.last_bounds.origin.y)) / h).clamp(0.0, 1.0);
+        self.editor.update(cx, |ed, cx| {
+            use gpui_kit::component::input::RopeExt as _;
+            let total_lines = ed.text().lines_len().max(1) as f32;
+            let lh = f32::from(ed.line_height().unwrap_or(px(20.))).max(12.0);
+            let visible_rows = ed
+                .visible_row_range()
+                .map(|r| r.end.saturating_sub(r.start) as f32)
+                .unwrap_or(30.0);
+            let max_scroll = ((total_lines - visible_rows * 0.5).max(0.0)) * lh;
+            let target_y = -(rel_y * max_scroll);
+            let cur = ed.scroll_offset();
+            ed.set_scroll_offset(Point::new(cur.x, px(target_y)), cx);
+        });
+    }
+}
+
+impl Render for CodeMinimap {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::ide_theme::parse_hex_hsla;
+        use gpui_kit::component::input::RopeExt as _;
+        let theme = cx.global::<crate::ActiveIdeTheme>().0.clone();
+        let bg = parse_hex_hsla(&theme.surfaces.editor_bg, 0x282C34);
+        let line_border = parse_hex_hsla(&theme.surfaces.border, 0x181A1F);
+        let ink_base = parse_hex_hsla(&theme.surfaces.foreground, 0xABB2BF);
+        let kw_color = parse_hex_hsla(&theme.syntax.keyword, 0xC678DD);
+        let str_color = parse_hex_hsla(&theme.syntax.string, 0x98C379);
+        let cmt_color = parse_hex_hsla(&theme.syntax.comment, 0x5C6370);
+        let fn_color = parse_hex_hsla(&theme.syntax.function, 0x61AFEF);
+        let accent = parse_hex_hsla(&theme.surfaces.accent, 0x61AFEF);
+
+        // Snapshot compact line summaries (max 400 sampled lines for O(1) 120fps paint).
+        let (sampled_lines, total_lines, vis_range, diag_lines) =
+            self.editor.read_with(cx, |ed, _| {
+                let rope = ed.text();
+                let total = rope.lines_len().max(1);
+                let step = (total / 400).max(1);
+                let mut samples: Vec<(usize, u8, u8, u8)> = Vec::with_capacity(total.min(400));
+                let mut row = 0usize;
+                while row < total {
+                    let slice = rope.slice_line(row).to_string();
+                    let indent = slice
+                        .bytes()
+                        .take_while(|b| *b == b' ' || *b == b'\t')
+                        .count()
+                        .min(32) as u8;
+                    let trimmed = slice.trim();
+                    let len = trimmed.len().min(96) as u8;
+                    let kind = if trimmed.starts_with("//")
+                        || trimmed.starts_with('#')
+                        || trimmed.starts_with("/*")
+                    {
+                        1 // comment
+                    } else if trimmed.starts_with("pub ")
+                        || trimmed.starts_with("fn ")
+                        || trimmed.starts_with("struct ")
+                        || trimmed.starts_with("class ")
+                        || trimmed.starts_with("impl ")
+                        || trimmed.starts_with("def ")
+                        || trimmed.starts_with("func ")
+                    {
+                        2 // keyword/decl
+                    } else if trimmed.contains('"') {
+                        3 // string
+                    } else if trimmed.contains('(') {
+                        4 // call/fn
+                    } else {
+                        0
+                    };
+                    samples.push((row, indent, len, kind));
+                    row += step;
+                }
+                let vis = ed.visible_row_range().unwrap_or(0..total.min(40));
+                let mut diags: Vec<(usize, bool)> = Vec::new();
+                if let Some(set) = ed.diagnostics() {
+                    for d in set.iter().take(80) {
+                        let line = rope.offset_to_position(d.range.start).line as usize;
+                        let is_err = matches!(
+                            d.severity,
+                            gpui_kit::base::input::DiagnosticSeverity::Error
+                        );
+                        diags.push((line, is_err));
+                    }
+                }
+                (samples, total, vis, diags)
+            });
+
+        let weak = cx.weak_entity();
+        div()
+            .id("kde-code-minimap")
+            .w(px(72.))
+            .h_full()
+            .flex_none()
+            .bg(bg)
+            .border_l_1()
+            .border_color(line_border)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.dragging = true;
+                    this.scroll_to_mouse(ev.position, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.dragging {
+                    this.scroll_to_mouse(ev.position, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.dragging = false;
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let _ = weak.update(cx, |this, _| {
+                            this.last_bounds = bounds;
+                        });
+                        bounds
+                    },
+                    move |bounds, _, window, _cx| {
+                        let h = f32::from(bounds.size.height);
+                        let w = f32::from(bounds.size.width);
+                        if h <= 4.0 || w <= 4.0 {
+                            return;
+                        }
+                        let total_f = total_lines as f32;
+                        let row_pitch = (h / total_f).clamp(1.2, 3.0);
+                        let map_h = (total_f * row_pitch).min(h);
+                        let scale_y = map_h / total_f;
+
+                        // Viewport highlight box
+                        let vis_top = (vis_range.start as f32 * scale_y).clamp(0.0, h);
+                        let vis_bot = (vis_range.end as f32 * scale_y).clamp(vis_top + 12.0, h);
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.origin.x, bounds.origin.y + px(vis_top)),
+                                size(bounds.size.width, px((vis_bot - vis_top).max(12.0))),
+                            ),
+                            accent.opacity(0.14),
+                        ));
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.origin.x, bounds.origin.y + px(vis_top)),
+                                size(px(2.), px((vis_bot - vis_top).max(12.0))),
+                            ),
+                            accent.opacity(0.65),
+                        ));
+
+                        // Miniature syntax-tinted code lines
+                        for &(row, indent, len, kind) in &sampled_lines {
+                            if len == 0 {
+                                continue;
+                            }
+                            let y = row as f32 * scale_y;
+                            if y > h - 1.0 {
+                                break;
+                            }
+                            let x = 6.0 + (indent as f32 * 0.8).min(w * 0.35);
+                            let bar_w = ((len as f32) * 0.62).clamp(4.0, (w - x - 6.0).max(4.0));
+                            let color = match kind {
+                                1 => cmt_color.opacity(0.35),
+                                2 => kw_color.opacity(0.62),
+                                3 => str_color.opacity(0.55),
+                                4 => fn_color.opacity(0.50),
+                                _ => ink_base.opacity(0.32),
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                                    size(px(bar_w), px(1.5)),
+                                ),
+                                color,
+                            ));
+                        }
+
+                        // Diagnostic tick marks on right edge
+                        for &(line, is_err) in &diag_lines {
+                            let y = (line as f32 * scale_y).clamp(0.0, h - 2.0);
+                            let color: Hsla = if is_err {
+                                rgb(0xE06C75).into()
+                            } else {
+                                rgb(0xE5C07B).into()
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.origin.x + px(w - 5.0), bounds.origin.y + px(y)),
+                                    size(px(4.), px(2.5)),
+                                ),
+                                color,
+                            ));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
 pub fn build_branch_graph_options(snap: &GitWorkspaceSnapshot) -> BranchGraphOptions {
     let base_branch = if snap.default_branch.is_empty() {
         "main".to_owned()
@@ -1193,83 +1439,341 @@ impl KarWorkbench {
             .when_some(inline_patch, |d, patch| d.child(patch))
     }
 
+    #[cfg(test)]
+    pub(crate) fn refresh_commit_graph(&mut self, cx: &mut Context<Self>) {
+        let ws = self.effective_workspace_dir();
+        self.commit_graph = crate::ide_git_merge::load_commit_graph(&ws, 80);
+        self.commit_graph_workspace = Some(ws);
+        self.commit_graph_loading = false;
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_commit_graph_async(&mut self, cx: &mut Context<Self>) {
+        let ws = self.effective_workspace_dir();
+        self.commit_graph_workspace = Some(ws.clone());
+        self.commit_graph_loading = true;
+        cx.notify();
+        self.commit_graph_task = Some(cx.spawn(async move |this, cx| {
+            let ws_bg = ws.clone();
+            let rows = cx
+                .background_spawn(async move {
+                    crate::ide_git_merge::load_commit_graph(&ws_bg, 80)
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.commit_graph_workspace.as_deref() == Some(ws.as_path()) {
+                    wb.commit_graph = rows;
+                    wb.commit_graph_loading = false;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn render_git_graph_section(
-        &self,
+        &mut self,
         snap: &GitWorkspaceSnapshot,
         s: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let loc = self.ui_locale;
+        let ws = self.effective_workspace_dir();
+        if !snap.is_demo && self.commit_graph_workspace.as_deref() != Some(ws.as_path()) {
+            self.refresh_commit_graph_async(cx);
+        }
+
+        let lane_palette: [Hsla; 6] = [
+            rgb(0x61AFEF).into(),
+            rgb(0x98C379).into(),
+            rgb(0xC678DD).into(),
+            rgb(0xE5C07B).into(),
+            rgb(0x56B6C2).into(),
+            rgb(0xE06C75).into(),
+        ];
+
+        let graph_rows = self.commit_graph.clone();
+        let has_graph = !graph_rows.is_empty();
+
         let mut commits_card = frosted_card(s)
             .w_full()
             .p(px(14.))
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(4.))
             .child(
                 div()
-                    .text_size(px(FS_META))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(s.ink)
-                    .child(self.ui_locale.pick("最近提交记录", "Recent commits")),
-            );
-
-        if snap.commits.is_empty() {
-            return crate::ui_primitives::pane_empty(
-                render_git_branch_icon(20., s.muted),
-                self.ui_locale.pick("还没有提交", "No commits yet"),
-                self.ui_locale.pick(
-                    "提交暂存的更改后，可以在这里查看历史记录。",
-                    "Commit your staged changes to start the history.",
-                ),
-                s,
-            )
-            .into_any_element();
-        }
-        for c in &snap.commits {
-            commits_card = commits_card.child(
-                div()
-                    .py(px(5.))
-                    .border_t_1()
-                    .border_color(s.line_soft)
+                    .pb(px(4.))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(R_SM))
-                                    .bg(s.soft)
-                                    .font_family(mono_font(cx))
-                                    .text_size(px(FS_TAG))
-                                    .text_color(s.muted)
-                                    .child(c.hash.clone()),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
                                     .text_size(px(FS_META))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(s.ink)
-                                    .child(c.message.clone()),
-                            ),
+                                    .child(loc.pick(
+                                        "多分支拓扑提交图 (Commit Graph)",
+                                        "Topological Commit Graph",
+                                    )),
+                            )
+                            .when(self.commit_graph_loading, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(FS_TAG))
+                                        .text_color(s.primary)
+                                        .child(loc.pick("正在后台加载…", "Loading…")),
+                                )
+                            })
+                            .when(has_graph && !self.commit_graph_loading, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(R_PILL))
+                                        .bg(s.soft)
+                                        .text_size(px(FS_TAG))
+                                        .text_color(s.muted)
+                                        .child(format!("{} commits", graph_rows.len())),
+                                )
+                            }),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(FS_TAG))
-                            .text_color(s.faint)
-                            .child(format!("{} · {}", c.author, c.date)),
+                        crate::ui_motion::soft_button_sm(
+                            "git-graph-refresh",
+                            loc.pick("刷新提交图", "Refresh Graph"),
+                            s,
+                        )
+                        .disabled(self.commit_graph_loading)
+                        .on_press(cx, |this, _, cx| this.refresh_commit_graph_async(cx)),
                     ),
             );
+
+        if !has_graph && snap.commits.is_empty() {
+            return crate::ui_primitives::pane_empty(
+                render_git_branch_icon(20., s.muted),
+                loc.pick("还没有提交", "No commits yet"),
+                loc.pick(
+                    "提交暂存的更改后，可以在这里查看多分支拓扑提交图。",
+                    "Commit your staged changes to view the topological commit graph.",
+                ),
+                s,
+            )
+            .into_any_element();
+        }
+
+        if has_graph {
+            let max_lanes = graph_rows
+                .iter()
+                .map(|r| r.lane_count.max(r.lane + 1))
+                .max()
+                .unwrap_or(1)
+                .clamp(1, 8);
+            let rail_w = (max_lanes as f32 * 14.0 + 10.0).max(24.0);
+
+            for (idx, row) in graph_rows.iter().enumerate() {
+                let active_lane = row.lane.min(max_lanes - 1);
+                let lane_count = row.lane_count.max(active_lane + 1).min(max_lanes);
+                let node_color = lane_palette[active_lane % lane_palette.len()];
+                let is_merge = row.is_merge;
+                let has_head = row.refs.iter().any(|r| r.contains("HEAD"));
+
+                let mut graph_cell = div()
+                    .relative()
+                    .w(px(rail_w))
+                    .h(px(28.))
+                    .flex_none();
+
+                // Draw vertical lane rails for all active lanes in this row.
+                for l in 0..lane_count {
+                    let rail_x = 8.0 + l as f32 * 14.0;
+                    let rail_col = lane_palette[l % lane_palette.len()];
+                    graph_cell = graph_cell.child(
+                        div()
+                            .absolute()
+                            .left(px(rail_x))
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.))
+                            .bg(rail_col.opacity(if l == active_lane { 0.85 } else { 0.38 })),
+                    );
+                }
+                // Merge connector bar to adjacent lane when commit has 2+ parents.
+                if is_merge && active_lane + 1 < max_lanes {
+                    let conn_x = 9.0 + active_lane as f32 * 14.0;
+                    graph_cell = graph_cell.child(
+                        div()
+                            .absolute()
+                            .left(px(conn_x))
+                            .top(px(13.))
+                            .w(px(14.))
+                            .h(px(2.))
+                            .bg(node_color.opacity(0.75)),
+                    );
+                }
+                // Commit node dot (hollow ring for merge commits, solid pill for HEAD/regular).
+                let dot_x = 4.0 + active_lane as f32 * 14.0;
+                graph_cell = graph_cell.child(
+                    div()
+                        .absolute()
+                        .left(px(dot_x))
+                        .top(px(9.))
+                        .size(px(10.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(node_color)
+                        .bg(if is_merge { s.card } else { node_color }),
+                );
+
+                let mut refs_row = div().flex().items_center().gap(px(4.)).flex_none();
+                for (r_ix, rf) in row.refs.iter().take(4).enumerate() {
+                    let is_tag = rf.starts_with("tag:");
+                    let is_head_ref = rf.contains("HEAD");
+                    let badge_bg = if is_head_ref {
+                        s.primary.opacity(0.22)
+                    } else if is_tag {
+                        s.pro.amber_soft
+                    } else {
+                        node_color.opacity(0.18)
+                    };
+                    let badge_fg = if is_head_ref {
+                        s.primary
+                    } else if is_tag {
+                        s.pro.amber_ink
+                    } else {
+                        node_color
+                    };
+                    refs_row = refs_row.child(
+                        div()
+                            .id(("git-graph-ref", idx * 8 + r_ix))
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(badge_fg.opacity(0.4))
+                            .bg(badge_bg)
+                            .font_family(mono_font(cx))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_fg)
+                            .child(rf.clone()),
+                    );
+                }
+
+                let full_hash = row.hash.clone();
+                commits_card = commits_card.child(
+                    div()
+                        .id(("git-graph-row", idx))
+                        .h(px(28.))
+                        .px(px(4.))
+                        .rounded(px(4.))
+                        .border_t_1()
+                        .border_color(s.line_soft.opacity(0.6))
+                        .when(has_head, |d| d.bg(s.primary.opacity(0.06)))
+                        .hover(|h| h.bg(s.soft.opacity(0.7)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |wb, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(full_hash.clone()));
+                                wb.notify_toast(
+                                    format!(
+                                        "{}: {}",
+                                        wb.ui_locale.pick("已复制提交哈希", "Copied commit hash"),
+                                        &full_hash[..full_hash.len().min(10)]
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(graph_cell)
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(R_SM))
+                                .bg(s.soft)
+                                .font_family(mono_font(cx))
+                                .text_size(px(FS_TAG))
+                                .text_color(node_color)
+                                .child(row.short_hash.clone()),
+                        )
+                        .when(!row.refs.is_empty(), |r| r.child(refs_row))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(FS_META))
+                                .when(has_head, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .text_color(s.ink)
+                                .child(row.subject.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(FS_TAG))
+                                .text_color(s.faint)
+                                .child(format!("{} · {}", row.author, row.relative_time)),
+                        ),
+                );
+            }
+        } else {
+            for c in &snap.commits {
+                commits_card = commits_card.child(
+                    div()
+                        .py(px(5.))
+                        .border_t_1()
+                        .border_color(s.line_soft)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(R_SM))
+                                        .bg(s.soft)
+                                        .font_family(mono_font(cx))
+                                        .text_size(px(FS_TAG))
+                                        .text_color(s.muted)
+                                        .child(c.hash.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(FS_META))
+                                        .text_color(s.ink)
+                                        .child(c.message.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(FS_TAG))
+                                .text_color(s.faint)
+                                .child(format!("{} · {}", c.author, c.date)),
+                        ),
+                );
+            }
         }
 
         if !snap.is_demo {
@@ -1436,6 +1940,16 @@ impl KarWorkbench {
         let reload_label = loc.pick("从磁盘重载", "Reload from disk");
         let bp_hint = self.prefs.ide_keymap.hint(crate::ide_keymap::IdeAction::DebugToggleBreakpoint);
         let fmt_hint = self.prefs.ide_keymap.hint(crate::ide_keymap::IdeAction::FormatCode);
+        let active_cursor_line = editor
+            .as_ref()
+            .map(|ed| ed.read(cx).cursor_position().line as usize)
+            .unwrap_or(0);
+        let enclosing_symbols = if self.ide_active() {
+            self.workspace_index
+                .enclosing_symbols(&preview.rel_path, active_cursor_line)
+        } else {
+            Vec::new()
+        };
         let path_segments: Vec<String> = preview
             .rel_path
             .iter()
@@ -1454,7 +1968,7 @@ impl KarWorkbench {
                 if ix > 0 {
                     row = row.child(pro_icon(ProIcon::ChevronRight, 10., s.faint));
                 }
-                let is_last = ix == last_idx;
+                let is_last = ix == last_idx && enclosing_symbols.is_empty();
                 row = row.child(
                     div()
                         .when(is_last, |d| d.min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(s.ink))
@@ -1462,6 +1976,53 @@ impl KarWorkbench {
                         .text_size(px(FS_META))
                         .child(seg),
                 );
+            }
+            for (sym_ix, sym) in enclosing_symbols.into_iter().take(2).enumerate() {
+                let sym_path = sym.rel_path.clone();
+                let sym_line = sym.line;
+                let sym_col = sym.column;
+                row = row
+                    .child(pro_icon(ProIcon::ChevronRight, 10., s.faint))
+                    .child(
+                        div()
+                            .id(("kde-crumb-sym", pane_slot * 16 + sym_ix))
+                            .flex_none()
+                            .cursor_pointer()
+                            .px(px(4.))
+                            .rounded(px(3.))
+                            .hover(|h| h.bg(s.soft))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |wb, _, window, cx| {
+                                    wb.open_source_at(
+                                        crate::workbench::SourceLocation {
+                                            path: sym_path.clone(),
+                                            line: sym_line,
+                                            column: sym_col,
+                                            utf16_column: false,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(s.pro.accent_info)
+                                    .child(sym.kind.short_badge()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(FS_META))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(s.ink)
+                                    .child(sym.name),
+                            ),
+                    );
             }
             row.into_any_element()
         } else {
@@ -1552,7 +2113,28 @@ impl KarWorkbench {
                     )
                 })
                 .when(in_ide, |bar| {
+                    let qf_hint = self.prefs.ide_keymap.hint(crate::ide_keymap::IdeAction::QuickFix);
+                    let qf_tip = format!("{} · {qf_hint}", loc.pick("快速修复与重构", "Quick Fix & Refactor"));
+                    let minimap_on = self.prefs.ide_minimap;
+                    let minimap_tip = if minimap_on {
+                        loc.pick("隐藏代码微缩图", "Hide Minimap")
+                    } else {
+                        loc.pick("显示代码微缩图", "Show Minimap")
+                    };
                     bar.child(
+                        Tactile::ghost(("editor-quick-fix", pane_slot), s)
+                            .size(px(24.))
+                            .flex_none()
+                            .justify_center()
+                            .aria(qf_tip.clone())
+                            .tip(qf_tip)
+                            .child(pro_icon(ProIcon::Sparkles, 13., s.pro.amber_ink))
+                            .on_press(cx, move |wb, window, cx| {
+                                wb.focus_ide_split_slot(pane_slot, cx);
+                                wb.trigger_code_actions_active_source(window, cx);
+                            }),
+                    )
+                    .child(
                         Tactile::ghost(("editor-inline-find", pane_slot), s)
                             .size(px(24.))
                             .flex_none()
@@ -1563,6 +2145,24 @@ impl KarWorkbench {
                             .on_press(cx, move |wb, window, cx| {
                                 wb.focus_ide_split_slot(pane_slot, cx);
                                 wb.dispatch_editor_find(window, cx);
+                            }),
+                    )
+                    .child(
+                        Tactile::ghost(("editor-toggle-minimap", pane_slot), s)
+                            .size(px(24.))
+                            .flex_none()
+                            .justify_center()
+                            .aria(minimap_tip)
+                            .tip(minimap_tip)
+                            .child(pro_icon(
+                                ProIcon::Grid,
+                                13.,
+                                if minimap_on { s.pro.accent_info } else { s.muted },
+                            ))
+                            .on_press(cx, |wb, _, cx| {
+                                wb.prefs.ide_minimap = !wb.prefs.ide_minimap;
+                                wb.save_prefs();
+                                cx.notify();
                             }),
                     )
                 })
@@ -1579,17 +2179,26 @@ impl KarWorkbench {
                             wb.toggle_source_breakpoint(cx);
                         }),
                 )
-                .when_some(language_server, |bar, (label, busy, language)| bar.child(
-                    Tactile::ghost(("workspace-language-server", pane_slot), s)
-                        .size(px(24.))
-                        .flex_none()
-                        .justify_center()
-                        .aria(label)
-                        .tip(label)
-                        .disabled(busy)
-                        .child(pro_icon(ProIcon::Bolt, ICON_SM, s.muted))
-                        .on_press(cx, move |wb, _, cx| wb.toggle_language(language, cx)),
-                ))
+                .when_some(language_server, |bar, (label, busy, language)| {
+                    let is_ready = self
+                        .language_document(&(self.effective_workspace_dir(), rel_path.clone()))
+                        .is_some();
+                    bar.child(
+                        Tactile::ghost(("workspace-language-server", pane_slot), s)
+                            .size(px(24.))
+                            .flex_none()
+                            .justify_center()
+                            .aria(label.clone())
+                            .tip(label)
+                            .disabled(busy)
+                            .child(pro_icon(
+                                ProIcon::Bolt,
+                                ICON_SM,
+                                if is_ready { s.pro.green_ink } else { s.muted },
+                            ))
+                            .on_press(cx, move |wb, _, cx| wb.toggle_language(language, cx)),
+                    )
+                })
                 .when(can_format && !in_ide, |bar| {
                     bar.child(Tactile::ghost(("format-workspace-source", pane_slot), s)
                         .size(px(24.)).flex_none().justify_center().aria(fmt_tip.clone()).tip(fmt_tip).disabled(saving)
@@ -1674,18 +2283,654 @@ impl KarWorkbench {
                         let label: SharedString = key.clone().into();
                         editor_view.update(cx, |view, cx| view.sync(editor.clone(), label, cx));
                     }
+
+                    let show_minimap = self.ide_active() && self.prefs.ide_minimap && pane_width >= 520.;
+                    let minimap_el = show_minimap.then(|| {
+                        let minimap_slot = window.use_keyed_state(
+                            SharedString::from(format!("kwrok-cached-minimap-{pane_slot}")),
+                            cx,
+                            |_, cx| cx.new(|cx| CodeMinimap::new(editor.clone(), cx)),
+                        );
+                        let minimap_view = minimap_slot.read(cx).clone();
+                        minimap_view.update(cx, |m, cx| m.sync(editor.clone(), cx));
+                        minimap_view.cached(div().w(px(72.)).h_full().style().clone())
+                    });
+
+                    // Inline virtual-text Inlay Hints anchored cleanly right beside each visible line's code.
+                    let source_key = (self.effective_workspace_dir(), rel_path.clone());
+                    let inlay_overlay = if self.ide_active() && self.prefs.ide_inlay_hints {
+                        self.inlay_hints.get(&source_key).and_then(|hints| {
+                            if hints.is_empty() {
+                                return None;
+                            }
+                            let font_px = self.prefs.code_font_size.clamp(11., 22.);
+                            let char_w = font_px * 0.61;
+                            let gutter_px = 58.0;
+                            let right_margin = if show_minimap { 84.0 } else { 18.0 };
+                            let max_x = (pane_width - right_margin - 120.0).max(gutter_px + 40.0);
+                            let (vis_range, lh, line_widths) = editor.read_with(cx, |ed, _| {
+                                use gpui_kit::component::input::RopeExt as _;
+                                let rope = ed.text();
+                                let vis = ed.visible_row_range().unwrap_or(0..60);
+                                let total = rope.lines_len();
+                                let mut widths: std::collections::HashMap<usize, usize> =
+                                    std::collections::HashMap::new();
+                                for h in hints {
+                                    if h.line >= vis.start && h.line < vis.end && h.line < total {
+                                        widths.entry(h.line).or_insert_with(|| {
+                                            rope.slice_line(h.line)
+                                                .chars()
+                                                .take_while(|c| *c != '\r' && *c != '\n')
+                                                .count()
+                                        });
+                                    }
+                                }
+                                (
+                                    vis,
+                                    f32::from(ed.line_height().unwrap_or(px(20.))).max(14.0),
+                                    widths,
+                                )
+                            });
+                            let mut visible_badges: Vec<(f32, f32, String)> = Vec::new();
+                            let mut by_line: std::collections::BTreeMap<usize, Vec<&str>> =
+                                std::collections::BTreeMap::new();
+                            for h in hints {
+                                if h.line >= vis_range.start && h.line < vis_range.end {
+                                    by_line.entry(h.line).or_default().push(h.label.as_str());
+                                }
+                            }
+                            for (line, parts) in by_line {
+                                let y = (line - vis_range.start) as f32 * lh + 2.0;
+                                let cols = line_widths.get(&line).copied().unwrap_or(0) as f32;
+                                let x = (gutter_px + cols * char_w + 12.0).min(max_x);
+                                visible_badges.push((x, y, parts.join(" · ")));
+                            }
+                            if visible_badges.is_empty() {
+                                return None;
+                            }
+                            let mut layer = div()
+                                .absolute()
+                                .inset_0()
+                                .overflow_hidden();
+                            for (x, y, text) in visible_badges {
+                                layer = layer.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(x))
+                                        .top(px(y))
+                                        .max_w(px(220.))
+                                        .truncate()
+                                        .px(px(5.))
+                                        .py(px(0.5))
+                                        .rounded(px(3.))
+                                        .bg(s.soft.opacity(0.72))
+                                        .font_family(mono_font(cx))
+                                        .text_size(px((font_px - 2.0).max(10.0)))
+                                        .text_color(s.muted.opacity(0.88))
+                                        .child(text),
+                                );
+                            }
+                            Some(layer)
+                        })
+                    } else {
+                        None
+                    };
+
+                    // Caret-anchored Signature Help floating popover.
+                    let sig_overlay = self
+                        .signature_help
+                        .as_ref()
+                        .filter(|sh| sh.key == source_key)
+                        .and_then(|sh| {
+                            let sig = sh.current()?;
+                            let active_idx = sig
+                                .active_parameter
+                                .map(|p| p as usize)
+                                .or(sh.active_parameter);
+                            let total = sh.signatures.len();
+                            let current_idx = sh.active_signature + 1;
+                            let doc_text = sig.documentation.as_ref().map(|d| match d {
+                                lsp_types::Documentation::String(st) => st.clone(),
+                                lsp_types::Documentation::MarkupContent(mc) => mc.value.clone(),
+                            });
+                            let active_param_label = active_idx.and_then(|idx| {
+                                sig.parameters.as_ref()?.get(idx).map(|p| match &p.label {
+                                    lsp_types::ParameterLabel::Simple(s) => s.clone(),
+                                    lsp_types::ParameterLabel::LabelOffsets([a, b]) => sig
+                                        .label
+                                        .get((*a as usize)..(*b as usize))
+                                        .unwrap_or("")
+                                        .to_string(),
+                                })
+                            });
+                            Some(
+                                div()
+                                    .id(("kde-signature-help", pane_slot))
+                                    .absolute()
+                                    .top(px(8.))
+                                    .left(px(48.))
+                                    .max_w(px(520.))
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .rounded(px(7.))
+                                    .bg(s.surface)
+                                    .border_1()
+                                    .border_color(s.pro.accent_info.opacity(0.55))
+                                    .shadow_md()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .font_family(mono_font(cx))
+                                                    .text_size(px(12.))
+                                                    .text_color(s.ink)
+                                                    .child(sig.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .when(total > 1, |row| {
+                                                        row.child(
+                                                            Tactile::ghost(("sig-prev", pane_slot), s)
+                                                                .size(px(18.))
+                                                                .justify_center()
+                                                                .child(pro_icon(ProIcon::ChevronUp, 11., s.muted))
+                                                                .on_press(cx, |wb, _, cx| wb.cycle_signature_help(-1, cx)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .text_color(s.muted)
+                                                                .child(format!("{current_idx}/{total}")),
+                                                        )
+                                                        .child(
+                                                            Tactile::ghost(("sig-next", pane_slot), s)
+                                                                .size(px(18.))
+                                                                .justify_center()
+                                                                .child(pro_icon(ProIcon::ChevronDown, 11., s.muted))
+                                                                .on_press(cx, |wb, _, cx| wb.cycle_signature_help(1, cx)),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        Tactile::ghost(("sig-close", pane_slot), s)
+                                                            .size(px(18.))
+                                                            .justify_center()
+                                                            .child(pro_icon(ProIcon::Close, 11., s.muted))
+                                                            .on_press(cx, |wb, _, cx| wb.dismiss_signature_help(cx)),
+                                                    ),
+                                            ),
+                                    )
+                                    .when_some(active_param_label, |col, param| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .text_size(px(11.))
+                                                .child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(3.))
+                                                        .bg(s.pro.accent_info.opacity(0.16))
+                                                        .text_color(s.pro.accent_info)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(loc.pick("当前参数", "Active param")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(mono_font(cx))
+                                                        .text_color(s.ink)
+                                                        .child(param),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(doc_text.filter(|d| !d.trim().is_empty()), |col, doc| {
+                                        col.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(s.muted)
+                                                .child(doc.chars().take(180).collect::<String>()),
+                                        )
+                                    }),
+                            )
+                        });
+
+                    // 3-Way Git Merge Conflict Resolver (zero-allocation cached hunks from SourceDocument).
+                    let merge_conflicts_panel = {
+                        let hunks = self.source_conflict_hunks(rel_path).to_vec();
+                        if hunks.is_empty() {
+                            None
+                        } else {
+                            let collapsed = self.source_conflict_banner_collapsed(rel_path);
+                            let conflict_count = hunks.len();
+                            let p_toggle = rel_path.clone();
+                            let p_all_cur = rel_path.clone();
+                            let p_all_inc = rel_path.clone();
+                            let p_all_both = rel_path.clone();
+                            let p_stage = rel_path.clone();
+                            let ws_stage = self.effective_workspace_dir();
+                            let cards = (!collapsed).then(|| {
+                                let mut cards = div()
+                                    .id(("kde-merge-conflict-list", pane_slot))
+                                    .max_h(px(210.))
+                                    .overflow_y_scroll()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.));
+                                for hunk in hunks {
+                                    let h_idx = hunk.index;
+                                    let jump_line = hunk.start_line + 1;
+                                    let p_jump = rel_path.clone();
+                                    let p_c = rel_path.clone();
+                                    let p_i = rel_path.clone();
+                                    let p_b = rel_path.clone();
+                                    let cur_preview: String = hunk
+                                        .current_text
+                                        .lines()
+                                        .take(4)
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let inc_preview: String = hunk
+                                        .incoming_text
+                                        .lines()
+                                        .take(4)
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let base_preview = hunk.base_text.as_ref().map(|b| {
+                                        b.lines().take(3).collect::<Vec<_>>().join("\n")
+                                    });
+                                    cards = cards.child(
+                                        div()
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(s.pro.amber_ink.opacity(0.45))
+                                            .bg(s.stage)
+                                            .p(px(6.))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(5.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .id(("merge-hunk-jump", pane_slot * 256 + h_idx))
+                                                            .cursor_pointer()
+                                                            .px(px(4.))
+                                                            .py(px(1.))
+                                                            .rounded(px(3.))
+                                                            .hover(|h| h.bg(s.soft))
+                                                            .text_size(px(11.))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(s.pro.amber_ink)
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |wb, _, win, cx| {
+                                                                    wb.open_source_at(
+                                                                        crate::workbench::SourceLocation {
+                                                                            path: p_jump.clone(),
+                                                                            line: jump_line,
+                                                                            column: 1,
+                                                                            utf16_column: false,
+                                                                        },
+                                                                        win,
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .child(format!(
+                                                                "↗ #{} · L{}–L{} ({} ↔ {})",
+                                                                h_idx + 1,
+                                                                hunk.start_line + 1,
+                                                                hunk.end_line + 1,
+                                                                hunk.current_label,
+                                                                hunk.incoming_label,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .child(
+                                                                crate::ui_motion::soft_button_sm(
+                                                                    ("merge-accept-cur", pane_slot * 256 + h_idx),
+                                                                    loc.pick("采用当前 (Ours)", "Accept Current"),
+                                                                    s,
+                                                                )
+                                                                .on_press(cx, move |wb, win, cx| {
+                                                                    wb.resolve_merge_conflict_in_editor(
+                                                                        &p_c,
+                                                                        Some(h_idx),
+                                                                        crate::ide_git_merge::MergeChoice::Current,
+                                                                        win,
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                crate::ui_motion::soft_button_sm(
+                                                                    ("merge-accept-inc", pane_slot * 256 + h_idx),
+                                                                    loc.pick("采用传入 (Theirs)", "Accept Incoming"),
+                                                                    s,
+                                                                )
+                                                                .on_press(cx, move |wb, win, cx| {
+                                                                    wb.resolve_merge_conflict_in_editor(
+                                                                        &p_i,
+                                                                        Some(h_idx),
+                                                                        crate::ide_git_merge::MergeChoice::Incoming,
+                                                                        win,
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                crate::ui_motion::soft_button_sm(
+                                                                    ("merge-accept-both", pane_slot * 256 + h_idx),
+                                                                    loc.pick("保留两者", "Accept Both"),
+                                                                    s,
+                                                                )
+                                                                .on_press(cx, move |wb, win, cx| {
+                                                                    wb.resolve_merge_conflict_in_editor(
+                                                                        &p_b,
+                                                                        Some(h_idx),
+                                                                        crate::ide_git_merge::MergeChoice::Both,
+                                                                        win,
+                                                                        cx,
+                                                                    );
+                                                                }),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .rounded(px(4.))
+                                                            .border_1()
+                                                            .border_color(s.pro.green_ink.opacity(0.35))
+                                                            .bg(s.pro.green_soft.opacity(0.55))
+                                                            .p(px(5.))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(s.pro.green_ink)
+                                                                    .child(format!("Current ({})", hunk.current_label)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(mono_font(cx))
+                                                                    .text_size(px(11.))
+                                                                    .text_color(s.ink)
+                                                                    .child(if cur_preview.is_empty() {
+                                                                        "(empty)".to_owned()
+                                                                    } else {
+                                                                        cur_preview
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .when_some(base_preview, |row, base| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .rounded(px(4.))
+                                                                .border_1()
+                                                                .border_color(s.line_soft)
+                                                                .bg(s.soft.opacity(0.6))
+                                                                .p(px(5.))
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(2.))
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.))
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(s.muted)
+                                                                        .child("Base (Common Ancestor)"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .font_family(mono_font(cx))
+                                                                        .text_size(px(11.))
+                                                                        .text_color(s.muted)
+                                                                        .child(base),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .rounded(px(4.))
+                                                            .border_1()
+                                                            .border_color(s.pro.accent_info.opacity(0.35))
+                                                            .bg(s.pro.accent_info.opacity(0.10))
+                                                            .p(px(5.))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(s.pro.accent_info)
+                                                                    .child(format!("Incoming ({})", hunk.incoming_label)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(mono_font(cx))
+                                                                    .text_size(px(11.))
+                                                                    .text_color(s.ink)
+                                                                    .child(if inc_preview.is_empty() {
+                                                                        "(empty)".to_owned()
+                                                                    } else {
+                                                                        inc_preview
+                                                                    }),
+                                                            ),
+                                                    ),
+                                            ),
+                                    );
+                                }
+                                cards
+                            });
+                            Some(
+                                div()
+                                    .w_full()
+                                    .flex_none()
+                                    .border_b_1()
+                                    .border_color(s.pro.amber_ink.opacity(0.5))
+                                    .bg(s.pro.amber_soft.opacity(0.35))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .px(px(10.))
+                                            .py(px(5.))
+                                            .when(!collapsed, |d| {
+                                                d.border_b_1().border_color(s.line_soft)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .child(
+                                                        Tactile::ghost(("merge-toggle-collapse", pane_slot), s)
+                                                            .size(px(20.))
+                                                            .justify_center()
+                                                            .child(pro_icon(
+                                                                if collapsed {
+                                                                    ProIcon::ChevronRight
+                                                                } else {
+                                                                    ProIcon::ChevronDown
+                                                                },
+                                                                11.5,
+                                                                s.pro.amber_ink,
+                                                            ))
+                                                            .on_press(cx, move |wb, _, cx| {
+                                                                wb.toggle_source_conflict_banner(&p_toggle, cx);
+                                                            }),
+                                                    )
+                                                    .child(pro_icon(ProIcon::AlertTriangle, 13., s.pro.amber_ink))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(FS_META))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(s.pro.amber_ink)
+                                                            .child(format!(
+                                                                "{conflict_count} {}",
+                                                                loc.pick(
+                                                                    "处三路合并冲突 (3-Way Merge Resolver)",
+                                                                    "merge conflicts (3-Way Merge Resolver)"
+                                                                )
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        crate::ui_motion::soft_button_sm(
+                                                            ("merge-all-cur", pane_slot),
+                                                            loc.pick("全部当前", "All Current"),
+                                                            s,
+                                                        )
+                                                        .on_press(cx, move |wb, win, cx| {
+                                                            wb.resolve_merge_conflict_in_editor(
+                                                                &p_all_cur,
+                                                                None,
+                                                                crate::ide_git_merge::MergeChoice::Current,
+                                                                win,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        crate::ui_motion::soft_button_sm(
+                                                            ("merge-all-inc", pane_slot),
+                                                            loc.pick("全部传入", "All Incoming"),
+                                                            s,
+                                                        )
+                                                        .on_press(cx, move |wb, win, cx| {
+                                                            wb.resolve_merge_conflict_in_editor(
+                                                                &p_all_inc,
+                                                                None,
+                                                                crate::ide_git_merge::MergeChoice::Incoming,
+                                                                win,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        crate::ui_motion::soft_button_sm(
+                                                            ("merge-all-both", pane_slot),
+                                                            loc.pick("全部保留两者", "All Both"),
+                                                            s,
+                                                        )
+                                                        .on_press(cx, move |wb, win, cx| {
+                                                            wb.resolve_merge_conflict_in_editor(
+                                                                &p_all_both,
+                                                                None,
+                                                                crate::ide_git_merge::MergeChoice::Both,
+                                                                win,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        crate::ui_motion::primary_button_sm(
+                                                            ("merge-save-stage", pane_slot),
+                                                            loc.pick("保存并暂存", "Save & Stage"),
+                                                            s,
+                                                        )
+                                                        .on_press(cx, move |wb, _, cx| {
+                                                            wb.save_workspace_source(&p_stage, cx);
+                                                            wb.bridge.send(KarCommand::GitStagePaths {
+                                                                workspace: ws_stage.clone(),
+                                                                paths: vec![p_stage.clone()],
+                                                            });
+                                                            wb.notify_toast(
+                                                                wb.ui_locale.pick(
+                                                                    "已保存并暂存合并解决结果",
+                                                                    "Saved & staged resolved merge file",
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .when_some(cards, |col, c| col.child(c)),
+                            )
+                        }
+                    };
+
                     div()
                         .id(("kwrok-source-editor", pane_slot))
                         .key_context("KwrokSourceEditor")
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .min_w_0()
                         .overflow_hidden()
+                        .flex()
+                        .flex_col()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |wb, _, _, cx| wb.focus_ide_split_slot(pane_slot, cx)),
                         )
-                        .child(editor_view.cached(div().size_full().style().clone()))
+                        .when_some(merge_conflicts_panel, |col, panel| col.child(panel))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0()
+                                .flex()
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .child(editor_view.cached(div().size_full().style().clone()))
+                                        .when_some(inlay_overlay, |d, layer| d.child(layer))
+                                        .when_some(sig_overlay, |d, popup| d.child(popup)),
+                                )
+                                .when_some(minimap_el, |row, map| row.child(map)),
+                        )
                         .into_any_element()
                 }
                 editor => div()
@@ -1707,6 +2952,48 @@ impl KarWorkbench {
                     .into_any_element(),
             })
             .into_any_element()
+    }
+
+    pub(crate) fn resolve_merge_conflict_in_editor(
+        &mut self,
+        rel_path: &Path,
+        hunk_index: Option<usize>,
+        choice: crate::ide_git_merge::MergeChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.source_editor(rel_path) else {
+            return false;
+        };
+        let current = editor.read(cx).value().to_string();
+        let next = match hunk_index {
+            Some(idx) => crate::ide_git_merge::resolve_hunk(&current, idx, choice),
+            None => crate::ide_git_merge::resolve_all_hunks(&current, choice),
+        };
+        let Some(updated) = next else {
+            return false;
+        };
+        editor.update(cx, |ed, cx| {
+            ed.replace_all(&updated, window, cx);
+        });
+        self.update_source_conflict_hunks(rel_path, &updated);
+        let remaining = self.source_conflict_hunks(rel_path).len();
+        let loc = self.ui_locale;
+        self.notify_toast(
+            if remaining == 0 {
+                loc.pick("所有合并冲突已解决", "All merge conflicts resolved")
+                    .to_owned()
+            } else {
+                format!(
+                    "{} ({remaining} {})",
+                    loc.pick("已解决当前冲突块", "Resolved conflict hunk"),
+                    loc.pick("处剩余", "remaining")
+                )
+            },
+            cx,
+        );
+        cx.notify();
+        true
     }
 
     pub fn pin_git_changes_to_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {

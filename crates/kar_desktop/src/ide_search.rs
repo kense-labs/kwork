@@ -17,16 +17,18 @@ use regex::{Regex, RegexBuilder};
 
 use crate::studio_hub::MAX_EDITABLE_SOURCE_BYTES;
 
-const MATCH_LIMIT: usize = 300;
+const MATCH_LIMIT: usize = 1000;
 const MAX_PATTERN_BYTES: usize = 4096;
 const CONTEXT_BEFORE: usize = 8;
 const CONTEXT_AFTER: usize = 64;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SearchOptions {
     pub(crate) match_case: bool,
     pub(crate) whole_word: bool,
     pub(crate) regex: bool,
+    pub(crate) include_glob: String,
+    pub(crate) exclude_glob: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -68,10 +70,12 @@ pub(crate) fn search(
     if query.is_empty() || cancelled.load(Ordering::Relaxed) {
         return Ok(results);
     }
-    let pattern = compile_pattern(query, options)?;
+    let pattern = compile_pattern(query, &options)?;
     if !workspace.is_dir() {
         return Err(SearchError::UnreadableWorkspace);
     }
+    let include_filters = parse_glob_list(&options.include_glob);
+    let exclude_filters = parse_glob_list(&options.exclude_glob);
     let walker = WalkBuilder::new(workspace)
         .require_git(false)
         .parents(false)
@@ -101,6 +105,15 @@ pub(crate) fn search(
         let Ok(relative) = entry.path().strip_prefix(workspace) else {
             continue;
         };
+        let rel_str = relative.to_string_lossy();
+        if !include_filters.is_empty()
+            && !include_filters.iter().any(|g| glob_matches(g, &rel_str))
+        {
+            continue;
+        }
+        if exclude_filters.iter().any(|g| glob_matches(g, &rel_str)) {
+            continue;
+        }
         let text = match overlays.get(relative) {
             Some(overlay) => Arc::clone(overlay),
             None => {
@@ -148,7 +161,78 @@ pub(crate) fn search(
     Ok(results)
 }
 
-fn compile_pattern(query: &str, options: SearchOptions) -> Result<Regex, SearchError> {
+/// Replace all pattern matches inside `text`, returning `(updated_text, replacements_count)`.
+pub(crate) fn replace_in_text(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    options: &SearchOptions,
+) -> Result<(String, usize), SearchError> {
+    if query.is_empty() {
+        return Ok((text.to_string(), 0));
+    }
+    let pattern = compile_pattern(query, options)?;
+    let count = pattern.find_iter(text).count();
+    if count == 0 {
+        return Ok((text.to_string(), 0));
+    }
+    let replaced = if options.regex {
+        pattern.replace_all(text, replacement).into_owned()
+    } else {
+        pattern
+            .replace_all(text, regex::NoExpand(replacement))
+            .into_owned()
+    };
+    Ok((replaced, count))
+}
+
+fn parse_glob_list(raw: &str) -> Vec<String> {
+    raw.split([',', ';'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Simple wildcard glob matcher (`*`, `?`, and substring path match for bare names like `tests/`).
+pub(crate) fn glob_matches(glob: &str, path: &str) -> bool {
+    let g = glob.replace('\\', "/").to_ascii_lowercase();
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    if !g.contains('*') && !g.contains('?') {
+        return p.contains(&g);
+    }
+    let pat = g.replace("**/", "*");
+    let file_name = p.rsplit('/').next().unwrap_or(&p);
+    wildcard_match(&pat, &p) || (!pat.contains('/') && wildcard_match(&pat, file_name))
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn compile_pattern(query: &str, options: &SearchOptions) -> Result<Regex, SearchError> {
     if query.len() > MAX_PATTERN_BYTES {
         return Err(SearchError::PatternTooLong);
     }
@@ -232,7 +316,7 @@ mod tests {
             ..SearchOptions::default()
         };
         let stop = AtomicBool::new(false);
-        let results = search(workspace, "needle", options, &overlays, &stop).unwrap();
+        let results = search(workspace, "needle", options.clone(), &overlays, &stop).unwrap();
         assert_eq!(results.count, 3);
         assert_eq!(results.files[0].path, Path::new("helper.k"));
         let matches = &results.files[1].matches;
@@ -246,7 +330,7 @@ mod tests {
             std::fs::write(outside.path(), "needle")?;
             std::os::unix::fs::symlink(outside.path(), workspace.join("link.k"))?;
             assert_eq!(
-                search(workspace, "needle", options, &overlays, &stop)
+                search(workspace, "needle", options.clone(), &overlays, &stop)
                     .unwrap()
                     .count,
                 3
@@ -260,7 +344,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         std::fs::write(
             root.path().join("main.k"),
-            format!("ITEM01\n{}", "item02\n".repeat(310)),
+            format!("ITEM01\n{}", "item02\n".repeat(MATCH_LIMIT + 10)),
         )?;
         let overlays = BTreeMap::new();
         let stop = AtomicBool::new(false);
@@ -268,13 +352,15 @@ mod tests {
             match_case: true,
             regex: true,
             whole_word: false,
+            include_glob: String::new(),
+            exclude_glob: String::new(),
         };
-        let matches = search(root.path(), r"item\d+", options, &overlays, &stop).unwrap();
+        let matches = search(root.path(), r"item\d+", options.clone(), &overlays, &stop).unwrap();
         assert_eq!(matches.count, MATCH_LIMIT);
         assert!(matches.truncated);
         assert_eq!(matches.files[0].matches[0].line, 1);
         assert!(matches!(
-            search(root.path(), "(", options, &overlays, &stop),
+            search(root.path(), "(", options.clone(), &overlays, &stop),
             Err(SearchError::Pattern(_))
         ));
         stop.store(true, Ordering::Relaxed);
@@ -284,6 +370,46 @@ mod tests {
                 .count,
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn glob_filters_and_replace_in_text_handle_plain_case_whole_word_and_regex() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("src"))?;
+        std::fs::create_dir_all(root.path().join("tests"))?;
+        std::fs::write(root.path().join("src/engine.rs"), "fn alpha() { alpha_beta(); }\n")?;
+        std::fs::write(root.path().join("tests/engine_test.rs"), "fn alpha() {}\n")?;
+        std::fs::write(root.path().join("README.md"), "alpha docs\n")?;
+
+        let overlays = BTreeMap::new();
+        let stop = AtomicBool::new(false);
+        let opts = SearchOptions {
+            match_case: false,
+            regex: false,
+            whole_word: true,
+            include_glob: "*.rs".into(),
+            exclude_glob: "tests/**".into(),
+        };
+        let res = search(root.path(), "alpha", opts.clone(), &overlays, &stop).unwrap();
+        assert_eq!(res.files.len(), 1);
+        assert_eq!(res.files[0].path, Path::new("src/engine.rs"));
+        assert_eq!(res.count, 1, "whole_word must skip alpha_beta");
+
+        let (replaced, count) = replace_in_text("fn alpha() { alpha_beta(); }", "alpha", "gamma", &opts).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(replaced, "fn gamma() { alpha_beta(); }");
+
+        let rx_opts = SearchOptions {
+            match_case: true,
+            regex: true,
+            whole_word: false,
+            include_glob: String::new(),
+            exclude_glob: String::new(),
+        };
+        let (rx_out, rx_count) = replace_in_text("v1=10, v2=20", r"v(\d+)=(\d+)", "k$1:$2", &rx_opts).unwrap();
+        assert_eq!(rx_count, 2);
+        assert_eq!(rx_out, "k1:10, k2:20");
         Ok(())
     }
 }

@@ -8,8 +8,13 @@ use std::{
 
 use anyhow::Context as _;
 use gpui::*;
-use gpui_kit::component::input::{
-    EditorState, GutterDecorationCollection, InputEvent, Position, RopeExt,
+use gpui_kit::{
+    base::input::DiagnosticSeverity,
+    component::input::{
+        EditorState, GutterDecoration, GutterDecorationCollection, InputEvent,
+        OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position,
+        RopeExt, TextDecoration, TextDecorationCollection, ToggleCodeActions,
+    },
 };
 use uuid::Uuid;
 
@@ -27,6 +32,10 @@ pub(crate) fn init_source_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f12", GoToDefinition, source),
         KeyBinding::new("ctrl-space", ShowCompletions, source),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-.", ToggleCodeActions, source),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-.", ToggleCodeActions, source),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-f", Search, source),
         #[cfg(target_os = "macos")]
@@ -50,6 +59,15 @@ pub(super) struct PendingSourceRead {
 pub(super) struct SourceDocument {
     pub(super) editor: Entity<EditorState>,
     pub(super) breakpoint_markers: GutterDecorationCollection,
+    pub(super) overview_markers: OverviewRulerDecorationCollection,
+    pub(super) execution_line_markers: TextDecorationCollection,
+    pub(super) execution_gutter_markers: GutterDecorationCollection,
+    pub(super) coverage_markers: GutterDecorationCollection,
+    pub(super) multi_cursor_ranges: Vec<std::ops::Range<usize>>,
+    pub(super) ast_selection_stack: Vec<std::ops::Range<usize>>,
+    pub(super) conflict_hunks: Vec<crate::ide_git_merge::MergeConflictHunk>,
+    pub(super) conflict_banner_collapsed: bool,
+    pub(super) edit_generation: u64,
     pub(super) language_sync: Option<Task<()>>,
     disk_text: String,
     disk_crlf: bool,
@@ -579,6 +597,764 @@ impl KarWorkbench {
         self.dispatch_active_editor_action(&gpui_kit::component::input::Replace, window, cx);
     }
 
+    pub(crate) fn trigger_code_actions_active_source(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_active_editor_action(&ToggleCodeActions, window, cx);
+    }
+
+    pub(crate) fn trigger_completions_active_source(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_active_editor_action(&gpui_kit::component::input::ShowCompletions, window, cx);
+    }
+
+    pub(crate) fn unfold_all_active_source(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        if let Some(editor) = self.active_focused_source_editor() {
+            editor.update(cx, |ed, cx| {
+                ed.set_folding(false, window, cx);
+                ed.set_folding(true, window, cx);
+            });
+            let key = self.source_key(&path);
+            self.refresh_folding_ranges(&key, cx);
+            self.notify_toast(
+                self.ui_locale.pick("已展开当前文件全部折叠块", "Unfolded all regions"),
+                cx,
+            );
+        }
+    }
+
+    /// Multi-cursor: select word under caret, or add the next matching occurrence as a new cursor.
+    pub(crate) fn select_next_occurrence(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let key = self.source_key(&path);
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let (text, selected, cursor) = editor.read_with(cx, |ed, _| {
+            (ed.value().to_string(), ed.selected_range(), ed.cursor())
+        });
+        if selected.start == selected.end {
+            // Select the word at caret first.
+            if let Some((word_range, _)) = crate::ide_index::identifier_at(&text, cursor) {
+                editor.update(cx, |ed, cx| ed.set_selected_range(word_range.clone(), cx));
+                if let Some(doc) = self.source_documents.get_mut(&key) {
+                    doc.multi_cursor_ranges = vec![word_range];
+                }
+            }
+            return;
+        }
+        let needle = text[selected.clone()].to_string();
+        if needle.is_empty() {
+            return;
+        }
+        let existing = self
+            .source_documents
+            .get(&key)
+            .map(|d| d.multi_cursor_ranges.clone())
+            .unwrap_or_default();
+        let mut tracked = if existing.contains(&selected) {
+            existing
+        } else {
+            vec![selected.clone()]
+        };
+        let search_from = tracked.last().map(|r| r.end).unwrap_or(selected.end);
+        let next_match = find_next_match(&text, &needle, search_from, &tracked);
+        if let Some(next_range) = next_match {
+            editor.update(cx, |ed, cx| ed.add_selection(next_range.clone(), cx));
+            tracked.push(next_range);
+            if let Some(doc) = self.source_documents.get_mut(&key) {
+                doc.multi_cursor_ranges = tracked;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Multi-cursor: select every occurrence of the active selection or word under caret.
+    pub(crate) fn select_all_occurrences(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let key = self.source_key(&path);
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let (text, selected, cursor) = editor.read_with(cx, |ed, _| {
+            (ed.value().to_string(), ed.selected_range(), ed.cursor())
+        });
+        let needle = if selected.start < selected.end {
+            text[selected].to_string()
+        } else if let Some((_, w)) = crate::ide_index::identifier_at(&text, cursor) {
+            w
+        } else {
+            return;
+        };
+        if needle.is_empty() {
+            return;
+        }
+        let mut ranges = Vec::new();
+        let mut offset = 0;
+        while let Some(rel) = text[offset..].find(&needle) {
+            let s = offset + rel;
+            let e = s + needle.len();
+            ranges.push(s..e);
+            offset = e;
+            if ranges.len() >= 200 {
+                break;
+            }
+        }
+        if let Some(first) = ranges.first().cloned() {
+            editor.update(cx, |ed, cx| {
+                ed.set_selected_range(first, cx);
+                for extra in ranges.iter().skip(1) {
+                    ed.add_selection(extra.clone(), cx);
+                }
+            });
+            let count = ranges.len();
+            if let Some(doc) = self.source_documents.get_mut(&key) {
+                doc.multi_cursor_ranges = ranges;
+            }
+            let msg = match self.ui_locale {
+                crate::ui_primitives::UiLocale::Zh => format!("已选中全部 {count} 处匹配（多光标）"),
+                crate::ui_primitives::UiLocale::En => format!("Selected all {count} occurrences (multi-cursor)"),
+            };
+            self.notify_toast(msg, cx);
+        }
+    }
+
+    /// Multi-cursor: add an extra caret directly above or below the current cursor at the same column (`⌥⌘↑` / `⌥⌘↓`).
+    pub(crate) fn add_cursor_vertical(&mut self, up: bool, cx: &mut Context<Self>) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let key = self.source_key(&path);
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let (target_range, existing_base) = editor.read_with(cx, |ed, _| {
+            let rope = ed.text();
+            let total_lines = rope.lines_len();
+            let cur_pos = ed.cursor_position();
+            let cur_line = cur_pos.line as usize;
+            let next_line = if up {
+                cur_line.checked_sub(1)
+            } else if cur_line + 1 < total_lines {
+                Some(cur_line + 1)
+            } else {
+                None
+            };
+            let base_off = ed.cursor();
+            let next_off = next_line.map(|ln| {
+                let line_len = rope
+                    .slice_line(ln)
+                    .to_string()
+                    .trim_end_matches(['\r', '\n'])
+                    .chars()
+                    .map(char::len_utf16)
+                    .sum::<usize>() as u32;
+                let col = cur_pos.character.min(line_len);
+                rope.position_to_offset(&Position::new(ln as u32, col))
+            });
+            (next_off.map(|o| o..o), base_off..base_off)
+        });
+        if let Some(range) = target_range {
+            editor.update(cx, |ed, cx| ed.add_selection(range.clone(), cx));
+            if let Some(doc) = self.source_documents.get_mut(&key) {
+                if doc.multi_cursor_ranges.is_empty() {
+                    doc.multi_cursor_ranges.push(existing_base);
+                }
+                if !doc.multi_cursor_ranges.contains(&range) {
+                    doc.multi_cursor_ranges.push(range);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    /// Rectangular / Box Column Selection across `start_line..=end_line` between `col_start..col_end`.
+    pub(crate) fn select_column_block(
+        &mut self,
+        start_line: usize,
+        end_line: usize,
+        col_start: u32,
+        col_end: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let key = self.source_key(&path);
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let (lo_line, hi_line) = if start_line <= end_line {
+            (start_line, end_line)
+        } else {
+            (end_line, start_line)
+        };
+        let (lo_col, hi_col) = if col_start <= col_end {
+            (col_start, col_end)
+        } else {
+            (col_end, col_start)
+        };
+        let ranges: Vec<std::ops::Range<usize>> = editor.read_with(cx, |ed, _| {
+            let rope = ed.text();
+            let total = rope.lines_len();
+            let mut out = Vec::new();
+            for ln in lo_line..=hi_line.min(total.saturating_sub(1)) {
+                let line_len = rope
+                    .slice_line(ln)
+                    .to_string()
+                    .trim_end_matches(['\r', '\n'])
+                    .chars()
+                    .map(char::len_utf16)
+                    .sum::<usize>() as u32;
+                let s = rope.position_to_offset(&Position::new(ln as u32, lo_col.min(line_len)));
+                let e = rope.position_to_offset(&Position::new(ln as u32, hi_col.min(line_len)));
+                out.push(s..e);
+            }
+            out
+        });
+        if let Some(first) = ranges.first().cloned() {
+            editor.update(cx, |ed, cx| {
+                ed.set_selected_range(first, cx);
+                for r in ranges.iter().skip(1) {
+                    ed.add_selection(r.clone(), cx);
+                }
+            });
+            if let Some(doc) = self.source_documents.get_mut(&key) {
+                doc.multi_cursor_ranges = ranges;
+            }
+            cx.notify();
+        }
+    }
+
+    /// Convert the current multi-line selection into a Visual Studio rectangular Column/Box Selection.
+    pub(crate) fn select_column_box_from_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let (start_pos, end_pos) = editor.read_with(cx, |ed, _| {
+            let sel = ed.selected_range();
+            let rope = ed.text();
+            (
+                rope.offset_to_position(sel.start),
+                rope.offset_to_position(sel.end),
+            )
+        });
+        let end_line = if end_pos.line > start_pos.line {
+            end_pos.line as usize
+        } else {
+            (start_pos.line as usize).saturating_add(3)
+        };
+        let col_end = if end_pos.character != start_pos.character {
+            end_pos.character
+        } else {
+            start_pos.character
+        };
+        self.select_column_block(
+            start_pos.line as usize,
+            end_line,
+            start_pos.character,
+            col_end,
+            cx,
+        );
+    }
+
+    /// Number of active cursors in the currently focused source editor (>= 1 when an editor is active).
+    pub(crate) fn active_source_cursor_count(&self) -> usize {
+        let Some(path) = self.active_source_path() else {
+            return 0;
+        };
+        let key = self.source_key(&path);
+        self.source_documents
+            .get(&key)
+            .map(|doc| doc.multi_cursor_ranges.len().max(1))
+            .unwrap_or(0)
+    }
+
+    /// Collapse multi-cursors back to a single primary caret (called on `Escape`).
+    pub(crate) fn collapse_multi_cursors_active_source(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.active_source_path() else {
+            return false;
+        };
+        let key = self.source_key(&path);
+        let Some(doc) = self.source_documents.get_mut(&key) else {
+            return false;
+        };
+        if doc.multi_cursor_ranges.len() <= 1 {
+            return false;
+        }
+        let primary = doc
+            .multi_cursor_ranges
+            .first()
+            .cloned()
+            .unwrap_or(0..0);
+        doc.multi_cursor_ranges.clear();
+        let editor = doc.editor.clone();
+        editor.update(cx, |ed, cx| {
+            ed.set_selected_range(primary.end..primary.end, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    /// Tree-sitter AST Smart Expand Selection (`⌃⇧→`):
+    /// Walks syntactically outward (`ident` → `call` → `statement` → `block` → `fn`).
+    pub(crate) fn ast_expand_active_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.active_source_path() else {
+            return false;
+        };
+        let key = self.source_key(&path);
+        let Some(editor) = self.active_focused_source_editor() else {
+            return false;
+        };
+        let (source, current) = editor.read_with(cx, |ed, _| {
+            let sel = ed.selected_range();
+            let cur = if sel.is_empty() {
+                let c = ed.cursor();
+                c..c
+            } else {
+                sel
+            };
+            (ed.value().to_string(), cur)
+        });
+        let Some(expanded) = crate::ide_ast::ast_expand_selection(&path, &source, current.clone())
+        else {
+            return false;
+        };
+        if let Some(doc) = self.source_documents.get_mut(&key) {
+            if doc.ast_selection_stack.last() != Some(&current) {
+                doc.ast_selection_stack.push(current);
+            }
+            if doc.ast_selection_stack.len() > 32 {
+                doc.ast_selection_stack.remove(0);
+            }
+        }
+        editor.update(cx, |ed, cx| {
+            ed.set_selected_range(expanded, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    /// Tree-sitter AST Smart Shrink Selection (`⌃⇧←`): restores the previous inner syntactic span.
+    pub(crate) fn ast_shrink_active_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.active_source_path() else {
+            return false;
+        };
+        let key = self.source_key(&path);
+        let prev = self
+            .source_documents
+            .get_mut(&key)
+            .and_then(|doc| doc.ast_selection_stack.pop());
+        let Some(prev_range) = prev else {
+            return false;
+        };
+        let Some(editor) = self.active_focused_source_editor() else {
+            return false;
+        };
+        editor.update(cx, |ed, cx| {
+            ed.set_selected_range(prev_range, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    /// Zero-allocation access to cached 3-Way Git merge conflict hunks for `path`.
+    pub(crate) fn source_conflict_hunks(
+        &self,
+        path: &Path,
+    ) -> &[crate::ide_git_merge::MergeConflictHunk] {
+        self.source_documents
+            .get(&self.source_key(path))
+            .map(|doc| doc.conflict_hunks.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn source_conflict_banner_collapsed(&self, path: &Path) -> bool {
+        self.source_documents
+            .get(&self.source_key(path))
+            .is_some_and(|doc| doc.conflict_banner_collapsed)
+    }
+
+    pub(crate) fn toggle_source_conflict_banner(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(doc) = self.source_documents.get_mut(&self.source_key(path)) {
+            doc.conflict_banner_collapsed = !doc.conflict_banner_collapsed;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_source_conflict_hunks(&mut self, path: &Path, text: &str) {
+        if let Some(doc) = self.source_documents.get_mut(&self.source_key(path)) {
+            doc.conflict_hunks = crate::ide_git_merge::parse_conflict_hunks(text);
+        }
+    }
+
+    pub(crate) fn ide_inline_variable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let cursor = editor.read_with(cx, |ed, _| ed.cursor());
+        let p_fb = path.clone();
+        self.try_lsp_compiler_refactor(
+            &path,
+            cursor..cursor,
+            "refactor.inline",
+            &["inline"],
+            move |wb, window, cx| wb.ide_inline_variable_local(&p_fb, window, cx),
+            window,
+            cx,
+        );
+    }
+
+    fn ide_inline_variable_local(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let (text, cursor) = editor.read_with(cx, |ed, _| (ed.value().to_string(), ed.cursor()));
+        let Some((updated, name)) =
+            crate::ide_refactor::inline_variable_text(&text, cursor, path)
+        else {
+            self.notify_toast(
+                self.ui_locale.pick(
+                    "请将光标放在可内联的局部变量声明或引用上。",
+                    "Place cursor on a local variable declaration or usage to inline it.",
+                ),
+                cx,
+            );
+            return;
+        };
+        editor.update(cx, |ed, cx| {
+            ed.replace_all(&updated, window, cx);
+            ed.focus(window, cx);
+        });
+        self.notify_toast(
+            format!(
+                "{} `{name}`",
+                self.ui_locale.pick("已内联局部变量", "Inlined local variable")
+            ),
+            cx,
+        );
+    }
+
+    pub(crate) fn ide_move_type_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let (text, cursor) = editor.read_with(cx, |ed, _| (ed.value().to_string(), ed.cursor()));
+        let Some(plan) = crate::ide_refactor::plan_move_type_to_file(&text, cursor, &path) else {
+            self.notify_toast(
+                self.ui_locale.pick(
+                    "请将光标放在 struct / enum / trait / class / interface 声明行上。",
+                    "Place cursor on a struct / enum / trait / class / interface declaration line.",
+                ),
+                cx,
+            );
+            return;
+        };
+        let target_abs = self.effective_workspace_dir().join(&plan.target_rel_path);
+        if target_abs.exists() {
+            self.notify_warning(
+                format!(
+                    "{}: {}",
+                    self.ui_locale.pick("目标文件已存在", "Target file already exists"),
+                    plan.target_rel_path.display()
+                ),
+                cx,
+            );
+            return;
+        }
+        if let Some(parent) = target_abs.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(err) = std::fs::write(&target_abs, &plan.new_file_content) {
+            self.notify_warning(format!("Move Type failed: {err}"), cx);
+            return;
+        }
+        editor.update(cx, |ed, cx| {
+            ed.replace_all(&plan.updated_source, window, cx);
+            ed.focus(window, cx);
+        });
+        self.refresh_ide_files(cx);
+        self.refresh_workspace_index(cx);
+        self.open_workspace_code_tab(plan.target_rel_path.clone(), cx);
+        self.notify_toast(
+            format!(
+                "{} `{}` → {}",
+                self.ui_locale.pick("已迁移类型", "Moved type"),
+                plan.type_name,
+                plan.target_rel_path.display()
+            ),
+            cx,
+        );
+    }
+
+    pub(crate) fn ide_extract_variable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let range = editor.read_with(cx, |ed, _| ed.selected_range());
+        let p_fb = path.clone();
+        self.try_lsp_compiler_refactor(
+            &path,
+            range,
+            "refactor.extract",
+            &["variable", "local", "const"],
+            move |wb, window, cx| wb.ide_extract_variable_local(&p_fb, window, cx),
+            window,
+            cx,
+        );
+    }
+
+    fn ide_extract_variable_local(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let (text, range) = editor.read_with(cx, |ed, _| (ed.value().to_string(), ed.selected_range()));
+        let Some((updated, caret_off)) =
+            crate::ide_refactor::extract_variable_text(&text, range, path, "extracted")
+        else {
+            self.notify_toast(
+                self.ui_locale.pick(
+                    "请先选中同一行内的表达式再提取变量。",
+                    "Select a single-line expression first to extract a variable.",
+                ),
+                cx,
+            );
+            return;
+        };
+        editor.update(cx, |ed, cx| {
+            ed.replace_all(&updated, window, cx);
+            ed.set_selected_range(caret_off..(caret_off + "extracted".len()), cx);
+            ed.focus(window, cx);
+        });
+        self.notify_toast(
+            self.ui_locale.pick("已提取变量 `extracted`（可直接输入重命名）", "Extracted variable `extracted`"),
+            cx,
+        );
+    }
+
+    pub(crate) fn ide_extract_function(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let range = editor.read_with(cx, |ed, _| ed.selected_range());
+        let p_fb = path.clone();
+        self.try_lsp_compiler_refactor(
+            &path,
+            range,
+            "refactor.extract",
+            &["function", "method"],
+            move |wb, window, cx| wb.ide_extract_function_local(&p_fb, window, cx),
+            window,
+            cx,
+        );
+    }
+
+    fn ide_extract_function_local(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let (text, range) = editor.read_with(cx, |ed, _| (ed.value().to_string(), ed.selected_range()));
+        let Some((updated, _)) =
+            crate::ide_refactor::extract_function_text(&text, range, path, "extracted_helper")
+        else {
+            self.notify_toast(
+                self.ui_locale.pick(
+                    "请先选中要提取的代码段再提取函数。",
+                    "Select statements first to extract a function.",
+                ),
+                cx,
+            );
+            return;
+        };
+        editor.update(cx, |ed, cx| {
+            ed.replace_all(&updated, window, cx);
+            ed.focus(window, cx);
+        });
+        self.notify_toast(
+            self.ui_locale.pick("已提取函数 `extracted_helper`", "Extracted function `extracted_helper`"),
+            cx,
+        );
+    }
+
+    pub(crate) fn ide_organize_imports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_source_path() else {
+            return;
+        };
+        let p_fb = path.clone();
+        self.try_lsp_compiler_refactor(
+            &path,
+            0..0,
+            "source.organizeImports",
+            &["organize", "import", "sort"],
+            move |wb, window, cx| wb.ide_organize_imports_local(&p_fb, window, cx),
+            window,
+            cx,
+        );
+    }
+
+    fn ide_organize_imports_local(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.active_focused_source_editor() else {
+            return;
+        };
+        let text = editor.read(cx).value().to_string();
+        if let Some(updated) = crate::ide_refactor::organize_imports_text(&text, path) {
+            editor.update(cx, |ed, cx| {
+                ed.replace_all(&updated, window, cx);
+                ed.focus(window, cx);
+            });
+            self.notify_toast(
+                self.ui_locale.pick("已整理并去重导入语句", "Organized imports"),
+                cx,
+            );
+        } else {
+            self.notify_toast(
+                self.ui_locale.pick("导入语句已是有序状态", "Imports are already organized"),
+                cx,
+            );
+        }
+    }
+
+    /// Paint diagnostics (right lane) and breakpoints (left lane) on the editor scrollbar track.
+    pub(super) fn sync_overview_ruler(&mut self, key: &SourceKey, cx: &mut Context<Self>) {
+        let Some(doc) = self.source_documents.get(key) else {
+            return;
+        };
+        let editor = doc.editor.clone();
+        let overview = doc.overview_markers.clone();
+        let bp_lines = self.breakpoint_lines_for_overview(key);
+        let mut marks = Vec::new();
+        editor.read_with(cx, |ed, _| {
+            let rope = ed.text();
+            if let Some(diags) = ed.diagnostics() {
+                for entry in diags.iter() {
+                    let color: Hsla = match entry.severity {
+                        DiagnosticSeverity::Error => rgb(0xE06C75).into(),
+                        DiagnosticSeverity::Warning => rgb(0xE5C07B).into(),
+                        DiagnosticSeverity::Info => rgb(0x61AFEF).into(),
+                        DiagnosticSeverity::Hint => rgb(0x98C379).into(),
+                    };
+                    marks.push(
+                        OverviewRulerDecoration::new(entry.range.clone())
+                            .with_lane(OverviewRulerLane::Right)
+                            .with_color(color),
+                    );
+                }
+            }
+            for (line_1based, color) in bp_lines {
+                let row = (line_1based as usize).saturating_sub(1);
+                if row < rope.lines_len() {
+                    let start = rope.line_start_offset(row);
+                    let end = rope.line_end_offset(row).max(start);
+                    marks.push(
+                        OverviewRulerDecoration::new(start..end)
+                            .with_lane(OverviewRulerLane::Left)
+                            .with_color(color),
+                    );
+                }
+            }
+        });
+        overview.set(marks, cx);
+    }
+
+    /// Paint Visual Studio-style yellow/amber execution line highlight when paused in the debugger.
+    pub(super) fn sync_execution_line_markers(&mut self, cx: &mut Context<Self>) {
+        let paused_loc = self.debug_active_frame_location();
+        let keys: Vec<SourceKey> = self.source_documents.keys().cloned().collect();
+        for key in keys {
+            let Some(doc) = self.source_documents.get(&key) else {
+                continue;
+            };
+            let line_markers = doc.execution_line_markers.clone();
+            let gutter_markers = doc.execution_gutter_markers.clone();
+            let editor = doc.editor.clone();
+            let hit_line = paused_loc
+                .as_ref()
+                .filter(|(ws, rel, _)| ws == &key.0 && rel == &key.1)
+                .map(|(_, _, line_1based)| (*line_1based as usize).saturating_sub(1));
+            if let Some(row) = hit_line {
+                let range = editor.read_with(cx, |ed, _| {
+                    let rope = ed.text();
+                    if row < rope.lines_len() {
+                        let start = rope.line_start_offset(row);
+                        let end = rope.line_end_offset(row).max(start);
+                        Some(start..end)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(range) = range {
+                    let bg = Hsla::from(rgb(0xE5C07B)).opacity(0.22);
+                    let gutter_color: Hsla = rgb(0xE5C07B).into();
+                    line_markers.set(
+                        vec![TextDecoration::new(
+                            range.clone(),
+                            HighlightStyle {
+                                background_color: Some(bg),
+                                ..Default::default()
+                            },
+                        )],
+                        cx,
+                    );
+                    gutter_markers.set(
+                        vec![GutterDecoration::new(range).with_color(gutter_color)],
+                        cx,
+                    );
+                    continue;
+                }
+            }
+            line_markers.clear(cx);
+            gutter_markers.clear(cx);
+        }
+    }
+
     pub(super) fn active_source_path(&self) -> Option<PathBuf> {
         if self.ide_active()
             && self.ide_surface.is_secondary_split_active()
@@ -961,8 +1737,10 @@ impl KarWorkbench {
     ) {
         location.path = self.workspace_source_path(location.path);
         let path = location.path.clone();
+        let target_pos = (location.line, location.column);
         self.pending_source_navigation = Some(location);
         self.open_workspace_code_tab(path.clone(), cx);
+        self.record_ide_nav_with_pos(&path, Some(target_pos));
         if self.open_code_tabs.contains_key(&path) {
             self.place_source_cursor(&path, window, cx);
         }
@@ -1044,16 +1822,43 @@ impl KarWorkbench {
             input
         });
         let changes = Self::subscribe_source_changes(&editor, key.clone(), cx);
-        let breakpoint_markers = editor.update(cx, |editor, cx| {
-            editor.create_gutter_decorations_collection(Vec::new(), cx)
+        let (
+            breakpoint_markers,
+            overview_markers,
+            execution_line_markers,
+            execution_gutter_markers,
+            coverage_markers,
+        ) = editor.update(cx, |editor, cx| {
+            (
+                editor.create_gutter_decorations_collection(Vec::new(), cx),
+                editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
+                editor.create_decorations_collection(Vec::new(), cx),
+                editor.create_gutter_decorations_collection(Vec::new(), cx),
+                editor.create_gutter_decorations_collection(Vec::new(), cx),
+            )
         });
         self.connect_language_document(&key, &editor, cx);
+        self.maybe_auto_start_language(&key, cx);
         let disk_crlf = uses_crlf(&preview.content);
+        let conflict_hunks = if crate::ide_git_merge::has_conflict_markers(&text) {
+            crate::ide_git_merge::parse_conflict_hunks(&text)
+        } else {
+            Vec::new()
+        };
         self.source_documents.insert(
             key.clone(),
             SourceDocument {
                 editor,
                 breakpoint_markers,
+                overview_markers,
+                execution_line_markers,
+                execution_gutter_markers,
+                coverage_markers,
+                multi_cursor_ranges: Vec::new(),
+                ast_selection_stack: Vec::new(),
+                conflict_hunks,
+                conflict_banner_collapsed: false,
+                edit_generation: 0,
                 language_sync: None,
                 disk_text: preview.content.clone(),
                 disk_crlf,
@@ -1071,6 +1876,143 @@ impl KarWorkbench {
             },
         );
         self.paint_breakpoints(&key, cx);
+        self.sync_overview_ruler(&key, cx);
+        self.sync_execution_line_markers(cx);
+        self.sync_coverage_markers(cx);
+    }
+
+    /// Paint green (covered) / red (uncovered) vertical gutter indicators from `self.coverage_report`.
+    pub(crate) fn sync_coverage_markers(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self.coverage_report.clone() else {
+            for doc in self.source_documents.values() {
+                doc.coverage_markers.set(Vec::new(), cx);
+            }
+            return;
+        };
+        let ws = self.effective_workspace_dir();
+        let green: Hsla = rgb(0x98C379).into();
+        let red: Hsla = rgb(0xE06C75).into();
+        for ((doc_ws, rel_path), doc) in &self.source_documents {
+            if doc_ws != &ws {
+                continue;
+            }
+            let Some(file_cov) = report.files.get(rel_path) else {
+                doc.coverage_markers.set(Vec::new(), cx);
+                continue;
+            };
+            let marks: Vec<GutterDecoration> = doc.editor.read_with(cx, |ed, _| {
+                let rope = ed.text();
+                let total = rope.lines_len();
+                file_cov
+                    .lines
+                    .iter()
+                    .filter_map(|(&ln_1, &hits)| {
+                        let ln0 = ln_1.saturating_sub(1) as usize;
+                        if ln0 >= total {
+                            return None;
+                        }
+                        let start = rope.position_to_offset(&Position::new(ln0 as u32, 0));
+                        let end = rope
+                            .position_to_offset(&Position::new((ln0 + 1).min(total) as u32, 0))
+                            .max(start);
+                        let color = if hits > 0 { green } else { red };
+                        Some(GutterDecoration::new(start..end).with_color(color.opacity(0.85)))
+                    })
+                    .collect()
+            });
+            doc.coverage_markers.set(marks, cx);
+        }
+    }
+
+    fn run_programmable_plugin_on_save(
+        &mut self,
+        rel_path: PathBuf,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        let has_script_plugins = self.ide_plugin_manifests.iter().any(|m| {
+            m.entrypoint.is_some()
+                && crate::ide_plugins::is_extension_enabled(&self.prefs.ide_disabled_plugins, &m.id)
+        });
+        if !has_script_plugins {
+            return;
+        }
+        let chat_dir = self.config.chat_dir.clone();
+        let manifests = self.ide_plugin_manifests.clone();
+        let disabled = self.prefs.ide_disabled_plugins.clone();
+        let ws = self.effective_workspace_dir();
+        let req = crate::ide_plugin_runtime::PluginHookRequest {
+            hook: "on_save".into(),
+            workspace: ws.display().to_string(),
+            file: Some(rel_path.display().to_string()),
+            content: Some(content),
+            prefix: None,
+            line: None,
+        };
+        let diag_key = (ws.clone(), rel_path.clone());
+        cx.spawn(async move |this, cx| {
+            let (responses, logs) = cx
+                .background_spawn(async move {
+                    crate::ide_plugin_runtime::dispatch_plugins_for_hook(
+                        &chat_dir, &manifests, &disabled, &req,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.plugin_runtime_logs.extend(logs);
+                if wb.plugin_runtime_logs.len() > 60 {
+                    let excess = wb.plugin_runtime_logs.len() - 60;
+                    wb.plugin_runtime_logs.drain(..excess);
+                }
+                let mut lsp_diags: Vec<lsp_types::Diagnostic> = Vec::new();
+                for resp in &responses {
+                    for d in &resp.diagnostics {
+                        let sev = match d.severity.to_ascii_lowercase().as_str() {
+                            "error" => lsp_types::DiagnosticSeverity::ERROR,
+                            "info" | "information" => lsp_types::DiagnosticSeverity::INFORMATION,
+                            "hint" => lsp_types::DiagnosticSeverity::HINT,
+                            _ => lsp_types::DiagnosticSeverity::WARNING,
+                        };
+                        let pos = lsp_types::Position::new(d.line as u32, d.column as u32);
+                        let end = lsp_types::Position::new(d.line as u32, (d.column + 12) as u32);
+                        lsp_diags.push(lsp_types::Diagnostic {
+                            range: lsp_types::Range::new(pos, end),
+                            severity: Some(sev),
+                            source: Some("kde-plugin".into()),
+                            message: d.message.clone(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                let diag_count = lsp_diags.len();
+                if diag_count > 0 {
+                    if let Some(doc) = wb.source_documents.get(&diag_key) {
+                        let ed = doc.editor.clone();
+                        ed.update(cx, |editor, cx| {
+                            let rope = editor.text().clone();
+                            if let Some(diags) = editor.diagnostics_mut() {
+                                if diags.is_empty() {
+                                    diags.reset(&rope);
+                                }
+                                diags.extend(lsp_diags);
+                            }
+                            cx.notify();
+                        });
+                        wb.sync_overview_ruler(&diag_key, cx);
+                    }
+                    wb.notify_toast(
+                        format!(
+                            "{} ({diag_count})",
+                            wb.ui_locale
+                                .pick("脚本插件发现诊断提示", "Script plugin diagnostics")
+                        ),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn subscribe_source_changes(
@@ -1082,16 +2024,31 @@ impl KarWorkbench {
             if !matches!(event, InputEvent::Change) {
                 return;
             }
-            editor.update(cx, |editor, cx| {
-                if let Some(diagnostics) = editor.diagnostics_mut()
-                    && !diagnostics.is_empty()
-                {
-                    diagnostics.clear();
-                    cx.notify();
-                }
-            });
+            // Only eagerly clear stale diagnostics when no live LSP server is connected to refresh them;
+            // when LSP is active, keep squiggles steady until the debounced sync returns fresh ones!
+            if this.language_document(&change_key).is_none() {
+                editor.update(cx, |editor, cx| {
+                    if let Some(diagnostics) = editor.diagnostics_mut()
+                        && !diagnostics.is_empty()
+                    {
+                        diagnostics.clear();
+                        cx.notify();
+                    }
+                });
+            }
             if let Some(doc) = this.source_documents.get_mut(&change_key) {
-                let text_differs = !editor.read(cx).text().bytes().eq(doc.saved_text.bytes());
+                doc.edit_generation = doc.edit_generation.wrapping_add(1);
+                doc.multi_cursor_ranges.clear();
+                doc.ast_selection_stack.clear();
+                let rope_text = editor.read(cx).text().clone();
+                // Fast check for merge conflict markers (re-parses hunks ONLY on actual edits, never on render!).
+                let may_have_conflict = !doc.conflict_hunks.is_empty()
+                    || rope_text.len() <= 512 * 1024 && rope_text.to_string().contains("<<<<<<<");
+                if may_have_conflict {
+                    let buf = rope_text.to_string();
+                    doc.conflict_hunks = crate::ide_git_merge::parse_conflict_hunks(&buf);
+                }
+                let text_differs = !rope_text.bytes().eq(doc.saved_text.bytes());
                 let eol_differs = doc
                     .crlf_override
                     .is_some_and(|want| want != doc.disk_crlf);
@@ -1103,6 +2060,7 @@ impl KarWorkbench {
             }
             this.sync_split_mirror_from_primary(&change_key, &editor, cx);
             this.track_edited_breakpoints(&change_key, cx);
+            this.sync_overview_ruler(&change_key, cx);
             this.sync_language_document(&change_key, cx);
             if change_key.0 == this.panel_workspace {
                 this.refresh_ide_search(cx);
@@ -1215,12 +2173,21 @@ impl KarWorkbench {
                             .get_mut()
                             .remove(&format!("tab-patch-{}", path.to_string_lossy()));
                     } else if let Some(tabs) = self.other_code_workspaces.get_mut(&workspace) {
-                        tabs.previews.insert(path, preview);
+                        tabs.previews.insert(path.clone(), preview);
                     }
                 }
+                let in_current = workspace == self.panel_workspace;
+                let saved_copy = doc.saved_text.clone();
+                let saved_rel = path.clone();
                 self.bridge
                     .send(KarCommand::RefreshGitWorkspace { workspace });
                 self.language_source_did_save(&key);
+                if in_current && self.ide_active() {
+                    self.refresh_workspace_index(cx);
+                    self.maybe_hot_reload_on_save(cx);
+                    self.maybe_run_live_tests_on_save(cx);
+                    self.run_programmable_plugin_on_save(saved_rel, saved_copy, cx);
+                }
             }
             Err(error) => {
                 doc.error = Some(error);
@@ -1404,6 +2371,28 @@ impl KarWorkbench {
         .detach();
         false
     }
+}
+
+fn find_next_match(
+    text: &str,
+    needle: &str,
+    search_from: usize,
+    existing: &[std::ops::Range<usize>],
+) -> Option<std::ops::Range<usize>> {
+    let scan = |start_at: usize| -> Option<std::ops::Range<usize>> {
+        let mut pos = start_at.min(text.len());
+        while let Some(rel) = text[pos..].find(needle) {
+            let s = pos + rel;
+            let e = s + needle.len();
+            let candidate = s..e;
+            if !existing.iter().any(|r| r == &candidate) {
+                return Some(candidate);
+            }
+            pos = e;
+        }
+        None
+    };
+    scan(search_from).or_else(|| scan(0))
 }
 
 #[cfg(test)]

@@ -24,12 +24,15 @@ use crate::{
     kar_bridge::{KarBridgeEvent, augmented_path_os},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Language {
     Rust,
     Cpp,
     Csharp,
     K,
+    TypeScript,
+    Python,
+    Go,
 }
 
 impl Language {
@@ -40,7 +43,34 @@ impl Language {
             "k" | "K" => Some(Self::K),
             "c" | "h" | "cc" | "cpp" | "cxx" | "C" | "hh" | "hpp" | "hxx" | "H" | "inl" | "ixx"
             | "cppm" => Some(Self::Cpp),
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Self::TypeScript),
+            "py" | "pyi" => Some(Self::Python),
+            "go" => Some(Self::Go),
             _ => None,
+        }
+    }
+
+    pub(crate) fn extension_id(self) -> &'static str {
+        match self {
+            Self::Rust => "lang.rust",
+            Self::Cpp => "lang.cpp",
+            Self::Csharp => "lang.dotnet",
+            Self::K => "lang.klang",
+            Self::TypeScript => "lang.typescript",
+            Self::Python => "lang.python",
+            Self::Go => "lang.go",
+        }
+    }
+
+    pub(crate) fn display_name(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::Cpp => "C/C++",
+            Self::Csharp => "C#",
+            Self::K => "K",
+            Self::TypeScript => "TypeScript/JS",
+            Self::Python => "Python",
+            Self::Go => "Go",
         }
     }
 
@@ -51,16 +81,54 @@ impl Language {
             Self::Cpp => "cpp",
             Self::Csharp => "csharp",
             Self::K => "klang",
+            Self::TypeScript => {
+                let p = uri.path();
+                if p.ends_with(".tsx") {
+                    "typescriptreact"
+                } else if p.ends_with(".jsx") {
+                    "javascriptreact"
+                } else if p.ends_with(".js") || p.ends_with(".mjs") || p.ends_with(".cjs") {
+                    "javascript"
+                } else {
+                    "typescript"
+                }
+            }
+            Self::Python => "python",
+            Self::Go => "go",
         }
     }
 
-    fn executable(self) -> &'static str {
+    pub(crate) fn executable(self) -> &'static str {
         match self {
             Self::Rust => "rust-analyzer",
             Self::Cpp => "clangd",
             Self::Csharp => "roslyn-language-server",
             Self::K => "k",
+            Self::TypeScript => "typescript-language-server",
+            Self::Python => "basedpyright-langserver",
+            Self::Go => "gopls",
         }
+    }
+
+    /// Fast PATH probe so auto-start only spawns servers that actually exist on the machine.
+    pub(crate) fn is_available_on_path(self) -> bool {
+        let exe = self.executable();
+        let path_os = augmented_path_os();
+        std::env::split_paths(&path_os).any(|dir| {
+            let candidate = dir.join(exe);
+            if candidate.is_file() {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                if dir.join(format!("{exe}.exe")).is_file()
+                    || dir.join(format!("{exe}.cmd")).is_file()
+                {
+                    return true;
+                }
+            }
+            false
+        })
     }
 
     fn install_hint(self) -> &'static str {
@@ -71,6 +139,11 @@ impl Language {
                 "Install the .NET 10 runtime and the official roslyn-language-server .NET tool"
             }
             Self::K => "Install the Kense Labs K toolchain and make k available on PATH",
+            Self::TypeScript => {
+                "Install it with npm i -g typescript-language-server typescript"
+            }
+            Self::Python => "Install it with pip install basedpyright (or pyright)",
+            Self::Go => "Install it with go install golang.org/x/tools/gopls@latest",
         }
     }
 
@@ -103,6 +176,9 @@ impl Language {
         if self == Self::K {
             command.arg("lsp");
         }
+        if self == Self::TypeScript || self == Self::Python {
+            command.arg("--stdio");
+        }
         command
     }
 }
@@ -113,7 +189,20 @@ pub struct LanguageClient {
     pub(crate) document_symbols: bool,
     pub(crate) references: bool,
     pub(crate) rename: bool,
+    pub(crate) prepare_rename: bool,
     pub(crate) formatting: bool,
+    pub(crate) code_actions: bool,
+    pub(crate) code_action_resolve: bool,
+    pub(crate) signature_help: bool,
+    pub(crate) inlay_hints: bool,
+    pub(crate) workspace_symbol: bool,
+    pub(crate) call_hierarchy: bool,
+    pub(crate) type_hierarchy: bool,
+    pub(crate) type_definition: bool,
+    pub(crate) implementation: bool,
+    pub(crate) folding_range: bool,
+    pub(crate) document_color: bool,
+    pub(crate) semantic_tokens_legend: Option<lsp_types::SemanticTokensLegend>,
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +286,15 @@ impl LanguageClient {
         let _ = self
             .sender
             .try_send(CommandToServer::ConfigureKEntry { path });
+    }
+
+    pub(crate) async fn request_workspace(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value> {
+        self.request_with_temporary_documents(Vec::new(), Vec::new(), method, params)
+            .await
     }
 
     pub(crate) async fn request(
@@ -326,16 +424,70 @@ async fn run(
             "initializationOptions": initialization_options,
             "capabilities": {
                 "general": {"positionEncodings": ["utf-16"]},
-                "workspace": {"workspaceFolders": true, "configuration": true, "diagnostics": {"refreshSupport": true},
-                    "workspaceEdit": {"documentChanges": true}},
+                "workspace": {
+                    "workspaceFolders": true,
+                    "configuration": true,
+                    "symbol": {"dynamicRegistration": false},
+                    "diagnostics": {"refreshSupport": true},
+                    "workspaceEdit": {"documentChanges": true},
+                    "executeCommand": {"dynamicRegistration": false}
+                },
                 "textDocument": {
-                    "completion": {"completionItem": {"snippetSupport": false}},
+                    "completion": {
+                        "completionItem": {
+                            "snippetSupport": false,
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "resolveSupport": {"properties": ["documentation", "detail", "additionalTextEdits"]}
+                        }
+                    },
                     "definition": {"linkSupport": true},
+                    "typeDefinition": {"linkSupport": true},
+                    "implementation": {"linkSupport": true},
                     "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                     "references": {"dynamicRegistration": false},
-                    "rename": {"dynamicRegistration": false, "prepareSupport": false},
+                    "rename": {"dynamicRegistration": false, "prepareSupport": true},
                     "formatting": {"dynamicRegistration": false},
                     "hover": {"contentFormat": ["markdown", "plaintext"]},
+                    "signatureHelp": {
+                        "signatureInformation": {
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "parameterInformation": {"labelOffsetSupport": true},
+                            "activeParameterSupport": true
+                        }
+                    },
+                    "codeAction": {
+                        "dynamicRegistration": false,
+                        "isPreferredSupport": true,
+                        "resolveSupport": {"properties": ["edit", "command"]},
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": [
+                                    "", "quickfix", "refactor", "refactor.extract",
+                                    "refactor.inline", "refactor.rewrite", "source",
+                                    "source.organizeImports", "source.fixAll"
+                                ]
+                            }
+                        }
+                    },
+                    "inlayHint": {"dynamicRegistration": false},
+                    "callHierarchy": {"dynamicRegistration": false},
+                    "typeHierarchy": {"dynamicRegistration": false},
+                    "foldingRange": {"dynamicRegistration": false, "lineFoldingOnly": true},
+                    "colorProvider": {"dynamicRegistration": false},
+                    "semanticTokens": {
+                        "requests": {"range": true, "full": false},
+                        "tokenTypes": [
+                            "namespace", "type", "class", "enum", "interface", "struct",
+                            "typeParameter", "parameter", "variable", "property", "enumMember",
+                            "event", "function", "method", "macro", "keyword", "modifier",
+                            "comment", "string", "number", "regexp", "operator", "decorator"
+                        ],
+                        "tokenModifiers": [
+                            "declaration", "definition", "readonly", "static", "deprecated",
+                            "abstract", "async", "modification", "documentation", "defaultLibrary"
+                        ],
+                        "formats": ["relative"]
+                    },
                     "publishDiagnostics": {"versionSupport": true},
                     "diagnostic": {"dynamicRegistration": false}
                 }
@@ -354,6 +506,21 @@ async fn run(
         }).await.context("Timed out starting language server")??;
         let capabilities = &initialized["capabilities"];
         let supports = |name: &str| capabilities[name] == true || capabilities[name].is_object();
+        let prepare_rename = capabilities["renameProvider"]
+            .as_object()
+            .and_then(|o| o.get("prepareProvider"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let code_action_resolve = capabilities["codeActionProvider"]
+            .as_object()
+            .and_then(|o| o.get("resolveProvider"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let semantic_tokens_legend = capabilities["semanticTokensProvider"]
+            .as_object()
+            .filter(|o| o.get("range").is_some_and(|r| r == &Value::Bool(true) || r.is_object()))
+            .and_then(|o| o.get("legend"))
+            .and_then(|l| serde_json::from_value::<lsp_types::SemanticTokensLegend>(l.clone()).ok());
         let diagnostics = capabilities["diagnosticProvider"].as_object();
         let diagnostic_identifier = diagnostics.and_then(|provider| provider.get("identifier")).and_then(Value::as_str);
         write_message(&mut writer, &notification("initialized", json!({}))).await?;
@@ -365,7 +532,20 @@ async fn run(
                 document_symbols: supports("documentSymbolProvider"),
                 references: supports("referencesProvider"),
                 rename: supports("renameProvider"),
+                prepare_rename,
                 formatting: supports("documentFormattingProvider"),
+                code_actions: supports("codeActionProvider"),
+                code_action_resolve,
+                signature_help: supports("signatureHelpProvider"),
+                inlay_hints: supports("inlayHintProvider"),
+                workspace_symbol: supports("workspaceSymbolProvider"),
+                call_hierarchy: supports("callHierarchyProvider"),
+                type_hierarchy: supports("typeHierarchyProvider"),
+                type_definition: supports("typeDefinitionProvider"),
+                implementation: supports("implementationProvider"),
+                folding_range: supports("foldingRangeProvider"),
+                document_color: supports("colorProvider"),
+                semantic_tokens_legend,
             },
         })).await.map_err(|_| anyhow!("The editor is closed"))?;
 
@@ -770,6 +950,7 @@ mod tests {
                         "Expected a declaration in the unsaved helper: {navigation:?}"
                     );
                 }
+                _ => {}
             }
         }
         let changed = source.replace("answer()", "unknown_probe()");

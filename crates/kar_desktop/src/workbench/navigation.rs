@@ -128,6 +128,55 @@ impl KarWorkbench {
         };
         let workspace = self.panel_workspace.clone();
         let key = (workspace.clone(), path.clone());
+        let Some(editor) = self.source_editor(&path) else {
+            return;
+        };
+        let (source_text, cursor_offset, position) = editor.read_with(cx, |ed, _| {
+            (ed.value().to_string(), ed.cursor(), ed.cursor_position())
+        });
+
+        let lsp_ready = self
+            .language_document(&key)
+            .filter(|(c, _)| mode.supported(c));
+
+        // Call Hierarchy & Type Hierarchy always work immediately via LSP + local WorkspaceIndex fallback!
+        if lsp_ready.is_none() && mode.supports_local_fallback() {
+            let index = self.workspace_index.clone();
+            let rel_path = path.clone();
+            let overlays: std::collections::HashMap<std::path::PathBuf, Arc<str>> = self
+                .source_documents
+                .iter()
+                .filter(|((ws, _), _)| ws == &workspace)
+                .map(|((_, rel), doc)| (rel.clone(), Arc::<str>::from(doc.editor.read(cx).value().to_string())))
+                .collect();
+            self.ide_surface.navigation.state = State::Busy;
+            self.ide_surface.navigation.task = Some(cx.spawn(async move |this, cx| {
+                let (origin, results) = cx
+                    .background_spawn(async move {
+                        ide_navigation::local_hierarchy(
+                            mode,
+                            &index,
+                            &rel_path,
+                            &source_text,
+                            cursor_offset,
+                            position.line as usize,
+                            &overlays,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |wb, cx| {
+                    if wb.ide_surface.navigation.mode != Some(mode) {
+                        return;
+                    }
+                    wb.ide_surface.navigation.origin = origin;
+                    wb.ide_surface.navigation.state = State::Results(results);
+                    cx.notify();
+                });
+            }));
+            cx.notify();
+            return;
+        }
+
         let Some(language) = Language::for_path(&path) else {
             self.ide_surface.navigation.state = State::Unavailable;
             cx.notify();
@@ -149,24 +198,19 @@ impl KarWorkbench {
             cx.notify();
             return;
         }
-        let Some(editor) = self.source_editor(&path) else {
-            return;
-        };
-        let source = editor.read(cx);
-        let position = source.cursor_position();
         let filename = path
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
         self.ide_surface.navigation.origin = Some(match mode {
             NavigationMode::Outline => filename.into_owned(),
-            NavigationMode::References => format!(
+            _ => format!(
                 "{filename}:{}:{}",
                 position.line + 1,
                 position.character + 1
             ),
         });
-        let source = Arc::<str>::from(source.text().to_string());
+        let source = Arc::<str>::from(source_text);
         let mut documents = vec![(uri.clone(), source)];
         if mode == NavigationMode::References {
             documents.extend(
@@ -227,21 +271,39 @@ impl KarWorkbench {
             (
                 NavigationMode::References,
                 "ide-references-tab",
-                loc.pick("查找引用", "Find references"),
+                loc.pick("引用", "Refs"),
                 ProIcon::Link,
+            ),
+            (
+                NavigationMode::CallHierarchyIncoming,
+                "ide-callers-tab",
+                loc.pick("调用方", "Callers"),
+                ProIcon::ArrowLeft,
+            ),
+            (
+                NavigationMode::CallHierarchyOutgoing,
+                "ide-callees-tab",
+                loc.pick("被调方", "Callees"),
+                ProIcon::ArrowRight,
+            ),
+            (
+                NavigationMode::TypeHierarchy,
+                "ide-types-tab",
+                loc.pick("类型层级", "Types"),
+                ProIcon::Grid,
             ),
         ] {
             header = header.child(
                 Tactile::ghost(id, s)
-                    .h(px(25.))
-                    .px(px(7.))
-                    .text_size(px(FS_META))
+                    .h(px(24.))
+                    .px(px(5.))
+                    .text_size(px(11.))
                     .lit(navigation.mode == Some(mode))
                     .aria(label)
                     .tip(label)
-                    .when(width >= 192., |button| button.child(label))
-                    .when(width < 192., |button| {
-                        button.child(pro_icon(icon, 13., s.text))
+                    .when(width >= 260., |button| button.child(label))
+                    .when(width < 260., |button| {
+                        button.child(pro_icon(icon, 12., s.text))
                     })
                     .on_press(cx, move |this, _, cx| this.open_code_navigation(mode, cx)),
             );

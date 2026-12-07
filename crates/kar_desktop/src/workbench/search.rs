@@ -18,7 +18,7 @@ use kui::primitives::{
 use super::{KarWorkbench, build_tasks::SourceLocation};
 use crate::{
     ide_search::{self, SearchError, SearchOptions, SearchResults},
-    ui_motion::{Tactile, icon_button_sm},
+    ui_motion::{Tactile, icon_button_sm, soft_button_sm},
     ui_primitives::{FS_META, FS_UI, StudioPalette},
 };
 
@@ -26,6 +26,10 @@ use crate::{
 pub(super) struct WorkspaceSearch {
     pub(super) visible: bool,
     editor: Option<Entity<Editor>>,
+    replace_editor: Option<Entity<Editor>>,
+    include_editor: Option<Entity<Editor>>,
+    exclude_editor: Option<Entity<Editor>>,
+    show_replace_and_filters: bool,
     options: SearchOptions,
     request: Option<Arc<AtomicBool>>,
     results: Option<Result<SearchResults, SearchError>>,
@@ -110,6 +114,44 @@ impl KarWorkbench {
             .detach();
             self.ide_surface.search.editor = Some(editor);
         }
+        if self.ide_surface.search.replace_editor.is_none() {
+            let loc = self.ui_locale;
+            let replace_ed = cx.new(|cx| {
+                let mut ed = Editor::new(loc.pick("替换为", "Replace with"), InputMode::Single, window, cx);
+                ed.set_placeholder(loc.pick("替换为…", "Replace with…"));
+                ed.font_size = FS_META;
+                ed
+            });
+            let include_ed = cx.new(|cx| {
+                let mut ed = Editor::new(loc.pick("包含文件", "Files to include"), InputMode::Single, window, cx);
+                ed.set_placeholder(loc.pick("包含 (*.rs, src/)", "Include (*.rs, src/)"));
+                ed.font_size = FS_META;
+                ed
+            });
+            cx.subscribe_in(&include_ed, window, |this, ed, ev: &EditEvent, _, cx| {
+                if matches!(ev, EditEvent::Changed | EditEvent::Submitted) {
+                    this.ide_surface.search.options.include_glob = ed.read(cx).value().to_string();
+                    this.refresh_ide_search(cx);
+                }
+            })
+            .detach();
+            let exclude_ed = cx.new(|cx| {
+                let mut ed = Editor::new(loc.pick("排除文件", "Files to exclude"), InputMode::Single, window, cx);
+                ed.set_placeholder(loc.pick("排除 (tests/, *.lock)", "Exclude (tests/, *.lock)"));
+                ed.font_size = FS_META;
+                ed
+            });
+            cx.subscribe_in(&exclude_ed, window, |this, ed, ev: &EditEvent, _, cx| {
+                if matches!(ev, EditEvent::Changed | EditEvent::Submitted) {
+                    this.ide_surface.search.options.exclude_glob = ed.read(cx).value().to_string();
+                    this.refresh_ide_search(cx);
+                }
+            })
+            .detach();
+            self.ide_surface.search.replace_editor = Some(replace_ed);
+            self.ide_surface.search.include_editor = Some(include_ed);
+            self.ide_surface.search.exclude_editor = Some(exclude_ed);
+        }
         let search = &mut self.ide_surface.search;
         let was_visible = search.visible;
         search.visible = true;
@@ -143,7 +185,7 @@ impl KarWorkbench {
         else {
             return;
         };
-        let options = search.options;
+        let options = search.options.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         search.request = Some(cancelled.clone());
         let executor = cx.background_executor().clone();
@@ -229,6 +271,69 @@ impl KarWorkbench {
         };
         self.open_source_at(location, window, cx);
         cx.notify();
+    }
+
+    fn replace_all_ide_search_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self
+            .ide_surface
+            .search
+            .editor
+            .as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+        if query.is_empty() {
+            return;
+        }
+        let replacement = self
+            .ide_surface
+            .search
+            .replace_editor
+            .as_ref()
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default();
+        let options = self.ide_surface.search.options.clone();
+        let files: Vec<std::path::PathBuf> = match &self.ide_surface.search.results {
+            Some(Ok(res)) => res.files.iter().map(|f| f.path.clone()).collect(),
+            _ => return,
+        };
+        let workspace = self.effective_workspace_dir();
+        let mut changed_files = 0usize;
+        let mut total_replacements = 0usize;
+
+        for rel in files {
+            if let Some(editor) = self.source_editor(&rel) {
+                let text = editor.read(cx).value().to_string();
+                if let Ok((updated, count)) =
+                    ide_search::replace_in_text(&text, &query, &replacement, &options)
+                    && count > 0
+                {
+                    editor.update(cx, |ed, cx| ed.replace_all(&updated, window, cx));
+                    changed_files += 1;
+                    total_replacements += count;
+                }
+            } else {
+                let abs = workspace.join(&rel);
+                if let Some(text) = ide_search::read_text(&abs)
+                    && let Ok((updated, count)) =
+                        ide_search::replace_in_text(&text, &query, &replacement, &options)
+                    && count > 0
+                    && std::fs::write(&abs, &updated).is_ok()
+                {
+                    changed_files += 1;
+                    total_replacements += count;
+                }
+            }
+        }
+        self.refresh_ide_search(cx);
+        let msg = match self.ui_locale {
+            crate::ui_primitives::UiLocale::Zh => {
+                format!("已在 {changed_files} 个文件中完成 {total_replacements} 处替换")
+            }
+            crate::ui_primitives::UiLocale::En => {
+                format!("Replaced {total_replacements} occurrences across {changed_files} files")
+            }
+        };
+        self.notify_toast(msg, cx);
     }
 
     pub(super) fn render_ide_search(
@@ -442,6 +547,19 @@ impl KarWorkbench {
                     )
                     .child(
                         icon_button_sm(
+                            "ide-search-toggle-replace",
+                            ProIcon::Sliders,
+                            loc.pick("替换与文件过滤", "Replace & file filters"),
+                            s,
+                        )
+                        .on_press(cx, |this, _, cx| {
+                            this.ide_surface.search.show_replace_and_filters =
+                                !this.ide_surface.search.show_replace_and_filters;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        icon_button_sm(
                             "ide-search-refresh",
                             ProIcon::Refresh,
                             loc.pick("重新搜索", "Search again"),
@@ -465,6 +583,82 @@ impl KarWorkbench {
                         .border_color(s.line_strong)
                         .bg(s.surface)
                         .child(editor.clone()),
+                )
+            })
+            .when(search.show_replace_and_filters, |panel| {
+                let replace_ed = search.replace_editor.clone();
+                let include_ed = search.include_editor.clone();
+                let exclude_ed = search.exclude_editor.clone();
+                let has_matches = matches!(&search.results, Some(Ok(r)) if r.count > 0);
+                panel.child(
+                    div()
+                        .mx(px(9.))
+                        .mb(px(5.))
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .when_some(replace_ed, |col, ed| {
+                            col.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .min_h(px(26.))
+                                            .px(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(s.line_soft)
+                                            .bg(s.surface)
+                                            .child(ed),
+                                    )
+                                    .child(
+                                        soft_button_sm(
+                                            "ide-search-replace-all",
+                                            loc.pick("全部替换", "Replace All"),
+                                            s,
+                                        )
+                                        .disabled(!has_matches)
+                                        .on_press(cx, |this, window, cx| {
+                                            this.replace_all_ide_search_matches(window, cx)
+                                        }),
+                                    ),
+                            )
+                        })
+                        .when_some(include_ed, |col, ed| {
+                            col.child(
+                                div()
+                                    .min_h(px(24.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(s.line_soft)
+                                    .bg(s.surface)
+                                    .child(ed),
+                            )
+                        })
+                        .when_some(exclude_ed, |col, ed| {
+                            col.child(
+                                div()
+                                    .min_h(px(24.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(s.line_soft)
+                                    .bg(s.surface)
+                                    .child(ed),
+                            )
+                        }),
                 )
             })
             .child(options)

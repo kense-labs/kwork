@@ -6,6 +6,7 @@
 
 mod aster_plan;
 mod build_tasks;
+pub(crate) mod database;
 mod file_explorer;
 mod debug;
 mod ide_plugins_panel;
@@ -18,6 +19,9 @@ mod klang;
 mod language;
 mod navigation;
 mod problems;
+pub(crate) mod profiler;
+pub(crate) mod project_props;
+pub(crate) mod visual_designer;
 mod refactor;
 mod search;
 pub(crate) use hardware::speech_suffix;
@@ -37,6 +41,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{prelude::*, *};
@@ -291,6 +296,7 @@ pub enum Menu {
     IdeMenuDebug,
     IdeMenuTest,
     IdeBuildConfig,
+    IdeLayoutPreset,
     IdeStatusKeymap,
     IdeStatusTheme,
     IdeStatusLanguage,
@@ -336,6 +342,7 @@ impl Menu {
             Self::IdeMenuDebug => "menu-ide-debug",
             Self::IdeMenuTest => "menu-ide-test",
             Self::IdeBuildConfig => "menu-ide-build-config",
+            Self::IdeLayoutPreset => "menu-ide-layout-preset",
             Self::IdeStatusKeymap => "menu-ide-status-keymap",
             Self::IdeStatusTheme => "menu-ide-status-theme",
             Self::IdeStatusLanguage => "menu-ide-status-language",
@@ -917,6 +924,20 @@ pub struct KarWorkbench {
     pending_source_navigation: Option<SourceLocation>,
     pending_source_reads: BTreeMap<PathBuf, source::PendingSourceRead>,
     language_servers: BTreeMap<(PathBuf, crate::ide_language::Language), language::LanguageState>,
+    language_auto_attempted: BTreeSet<(PathBuf, crate::ide_language::Language)>,
+    pub(crate) workspace_index: Arc<crate::ide_index::WorkspaceIndex>,
+    workspace_index_task: Option<Task<()>>,
+    pub(crate) ide_plugin_manifests: Vec<crate::ide_plugins::IdePluginManifest>,
+    pub(crate) signature_help: Option<language::SignatureHelpPopup>,
+    signature_help_task: Option<Task<()>>,
+    pub(crate) inlay_hints: BTreeMap<source::SourceKey, Vec<language::InlayHintBadge>>,
+    inlay_hints_task: Option<Task<()>>,
+    pub(crate) workspace_symbol_modal_open: bool,
+    pub(crate) workspace_symbol_query: String,
+    pub(crate) workspace_symbol_editor: Option<Entity<Editor>>,
+    pub(crate) workspace_symbol_selected: usize,
+    pub(crate) workspace_symbol_lsp_results: Vec<crate::ide_index::WorkspaceSymbol>,
+    workspace_symbol_task: Option<Task<()>>,
     pub(crate) code_block_cache: BTreeMap<String, Entity<CodeBlock>>,
     pub(crate) patch_review_cache: RefCell<BTreeMap<String, Entity<PatchReview>>>,
     pub(crate) tool_json_viewers: RefCell<BTreeMap<String, Entity<JsonViewer>>>,
@@ -927,6 +948,24 @@ pub struct KarWorkbench {
     pub(crate) build_task_diagnostics: BTreeMap<Uuid, build_tasks::BuildTaskDiagnostics>,
     pub(crate) reveal_build_task: bool,
     debugger: debug::DebugWorkbench,
+    pub(crate) profiler: profiler::ProfilerWorkbench,
+    pub(crate) project_props: project_props::ProjectPropsWorkbench,
+    pub(crate) database: database::DatabaseWorkbench,
+    pub(crate) visual_designer: visual_designer::VisualDesignerWorkbench,
+    pub(crate) macro_expansion_modal: Option<(String, String)>,
+    pub(crate) coverage_report: Option<crate::ide_git_merge::CoverageReport>,
+    pub(crate) live_unit_testing: bool,
+    pub(crate) commit_graph: Vec<crate::ide_git_merge::CommitGraphRow>,
+    pub(crate) commit_graph_workspace: Option<PathBuf>,
+    pub(crate) commit_graph_loading: bool,
+    pub(crate) commit_graph_task: Option<Task<()>>,
+    pub(crate) lsp_restart_attempts: std::collections::HashMap<(PathBuf, crate::ide_language::Language), (u8, std::time::Instant)>,
+    pub(crate) plugin_runtime_logs: Vec<crate::ide_plugin_runtime::PluginExecutionLog>,
+    pub(crate) change_sig_open: bool,
+    pub(crate) change_sig_decl_path: Option<PathBuf>,
+    pub(crate) change_sig_original: Option<crate::ide_refactor::FunctionSignature>,
+    pub(crate) change_sig_name_input: Option<Entity<Editor>>,
+    pub(crate) change_sig_params_input: Option<Entity<Editor>>,
     desktop_mode: DesktopMode,
     ide_surface: ide_surface::IdeSurface,
     test_explorer: test_explorer::TestExplorer,
@@ -1242,12 +1281,34 @@ impl KarWorkbench {
                     this.cmd_scroll.set_offset(point(px(0.), px(0.)));
                     this.global_search_hits.clear();
                     let q = this.cmd_query.trim().to_owned();
-                    if q.chars().count() >= 2 {
-                        this.bridge.send(KarCommand::GlobalSearch {
-                            workspace: this.effective_workspace_dir(),
-                            query: q,
-                            files_only: this.ide_active(),
-                        });
+                    if this.ide_active() && q.starts_with('#') {
+                        let sym_q = q.trim_start_matches('#').trim();
+                        this.global_search_hits = this
+                            .workspace_index
+                            .search_symbols(sym_q, 16)
+                            .into_iter()
+                            .map(|sym| GlobalSearchHit::FileContent {
+                                rel_path: sym.rel_path,
+                                line: sym.line + 1,
+                                snippet: format!("[{}] {}", sym.kind.short_badge(), sym.signature),
+                            })
+                            .collect();
+                    } else {
+                        if this.ide_active() && !q.is_empty() {
+                            this.global_search_hits = this
+                                .workspace_index
+                                .search_files(&q, 12)
+                                .into_iter()
+                                .map(|rel_path| GlobalSearchHit::FilePath { rel_path })
+                                .collect();
+                        }
+                        if q.chars().count() >= 2 {
+                            this.bridge.send(KarCommand::GlobalSearch {
+                                workspace: this.effective_workspace_dir(),
+                                query: q,
+                                files_only: this.ide_active(),
+                            });
+                        }
                     }
                     cx.notify();
                 }
@@ -2143,6 +2204,20 @@ impl KarWorkbench {
             pending_source_navigation: None,
             pending_source_reads: BTreeMap::new(),
             language_servers: BTreeMap::new(),
+            language_auto_attempted: BTreeSet::new(),
+            workspace_index: Arc::new(crate::ide_index::WorkspaceIndex::default()),
+            workspace_index_task: None,
+            ide_plugin_manifests: crate::ide_plugins::load_installed_manifests(&config.chat_dir),
+            signature_help: None,
+            signature_help_task: None,
+            inlay_hints: BTreeMap::new(),
+            inlay_hints_task: None,
+            workspace_symbol_modal_open: false,
+            workspace_symbol_query: String::new(),
+            workspace_symbol_editor: None,
+            workspace_symbol_selected: 0,
+            workspace_symbol_lsp_results: Vec::new(),
+            workspace_symbol_task: None,
             code_block_cache: BTreeMap::new(),
             patch_review_cache: RefCell::default(),
             tool_json_viewers: RefCell::default(),
@@ -2153,6 +2228,24 @@ impl KarWorkbench {
             build_task_diagnostics: BTreeMap::new(),
             reveal_build_task: false,
             debugger: debug::DebugWorkbench::default(),
+            profiler: profiler::ProfilerWorkbench::default(),
+            project_props: project_props::ProjectPropsWorkbench::default(),
+            database: database::DatabaseWorkbench::default(),
+            visual_designer: visual_designer::VisualDesignerWorkbench::default(),
+            macro_expansion_modal: None,
+            coverage_report: None,
+            live_unit_testing: false,
+            commit_graph: Vec::new(),
+            commit_graph_workspace: None,
+            commit_graph_loading: false,
+            commit_graph_task: None,
+            lsp_restart_attempts: std::collections::HashMap::new(),
+            plugin_runtime_logs: Vec::new(),
+            change_sig_open: false,
+            change_sig_decl_path: None,
+            change_sig_original: None,
+            change_sig_name_input: None,
+            change_sig_params_input: None,
             desktop_mode: DesktopMode::Kwork,
             ide_surface: ide_surface::IdeSurface::default(),
             test_explorer: test_explorer::TestExplorer::default(),
@@ -2262,6 +2355,7 @@ impl KarWorkbench {
         if this.prefs.desktop_mode == DesktopMode::Ide {
             this.set_desktop_mode(DesktopMode::Ide, window, cx);
         }
+        this.refresh_workspace_index(cx);
         if config.open_office_gallery {
             this.bridge.send(KarCommand::RefreshWorkspaceTree {
                 workspace: config.workspace_dir.clone(),
@@ -3788,19 +3882,55 @@ impl KarWorkbench {
 
     fn filtered_palette_items(&self) -> Vec<&'static PaletteItem> {
         let q = self.cmd_query.trim().to_lowercase();
+        if q.starts_with('#') {
+            return Vec::new();
+        }
         PALETTE_ITEMS
             .iter()
             .filter(|item|item.id!="side_question" || self.supports_side_question())
-            .filter(|item| !matches!(item.id, "ide_search" | "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" | "ide_new_file" | "ide_new_folder" | "ide_rename_entry") || self.ide_active())
+            .filter(|item| !matches!(item.id,
+                "ide_search" | "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" |
+                "ide_new_file" | "ide_new_folder" | "ide_rename_entry" |
+                "ide_workspace_symbols" | "ide_call_hierarchy" | "ide_type_hierarchy" |
+                "ide_type_definition" | "ide_implementation" | "ide_quick_fix" |
+                "ide_extract_variable" | "ide_extract_function" | "ide_organize_imports" |
+                "ide_inline_variable" | "ide_move_type_to_file" | "ide_change_signature" |
+                "ide_add_cursor_above" | "ide_add_cursor_below" |
+                "ide_expand_selection" | "ide_shrink_selection" |
+                "ide_attach_process" | "ide_set_next_stmt" | "ide_hot_reload" |
+                "ide_database" | "ide_live_tests" | "ide_load_coverage" | "ide_new_script_plugin" |
+                "ide_expand_macro" | "ide_visual_designer" | "ide_dotnet_hot_reload" | "ide_new_persistent_plugin" |
+                "ide_select_next_occ" | "ide_select_all_occ" | "ide_toggle_minimap" |
+                "ide_toggle_inlay_hints" | "ide_unfold_all" | "ide_profiler" |
+                "ide_project_props" | "ide_right_dock" | "ide_layout_vs" |
+                "ide_layout_dual" | "ide_layout_modern" | "ide_layout_zen" |
+                "ide_new_window" | "ide_run_to_cursor" |
+                "ts_language" | "python_language" | "go_language"
+            ) || self.ide_active())
             .filter(|item| item.id != "ide_rename_entry" || self.can_rename_ide_selection())
             .filter(|item| !self.ide_active() || matches!(item.id,
                 "pick_workspace" | "save_doc" | "files_dock" | "git_workbench" | "terminal_dock" | "ide_search" |
                 "ide_outline" | "ide_references" | "ide_symbol_rename" | "ide_problems" | "ide_format" | "ide_new_file" | "ide_new_folder" | "ide_rename_entry" |
+                "ide_workspace_symbols" | "ide_call_hierarchy" | "ide_type_hierarchy" |
+                "ide_type_definition" | "ide_implementation" | "ide_quick_fix" |
+                "ide_extract_variable" | "ide_extract_function" | "ide_organize_imports" |
+                "ide_inline_variable" | "ide_move_type_to_file" | "ide_change_signature" |
+                "ide_add_cursor_above" | "ide_add_cursor_below" |
+                "ide_expand_selection" | "ide_shrink_selection" |
+                "ide_attach_process" | "ide_set_next_stmt" | "ide_hot_reload" |
+                "ide_database" | "ide_live_tests" | "ide_load_coverage" | "ide_new_script_plugin" |
+                "ide_expand_macro" | "ide_visual_designer" | "ide_dotnet_hot_reload" | "ide_new_persistent_plugin" |
+                "ide_select_next_occ" | "ide_select_all_occ" | "ide_toggle_minimap" |
+                "ide_toggle_inlay_hints" | "ide_unfold_all" | "ide_profiler" |
+                "ide_project_props" | "ide_right_dock" | "ide_layout_vs" |
+                "ide_layout_dual" | "ide_layout_modern" | "ide_layout_zen" |
+                "ide_new_window" | "ide_run_to_cursor" |
                 "build_project" | "debug_start" | "launch_profiles" | "test_explorer" | "toggle_theme" | "open_settings" |
                 "cargo_check" | "cargo_build" | "cargo_test" | "cargo_targets" | "cargo_run" |
                 "cmake_targets" | "cmake_build" | "cmake_test" | "cmake_run" |
                 "dotnet_projects" | "dotnet_build" | "dotnet_test" | "dotnet_run" |
                 "rust_language" | "cpp_language" | "csharp_language" | "k_language" |
+                "ts_language" | "python_language" | "go_language" |
                 "k_entry" | "k_check" | "k_build" | "k_run" | "k_run_native" | "k_test"
             ))
             .filter(|item| {
@@ -3812,12 +3942,36 @@ impl KarWorkbench {
             .collect()
     }
 
+    fn filtered_plugin_palette_commands(&self) -> Vec<(String, crate::ide_plugins::PluginCommandSpec)> {
+        if !self.ide_active() {
+            return Vec::new();
+        }
+        let q = self.cmd_query.trim().to_lowercase();
+        if q.starts_with('#') {
+            return Vec::new();
+        }
+        crate::ide_plugins::collect_active_commands(
+            &self.ide_plugin_manifests,
+            &self.prefs.ide_disabled_plugins,
+        )
+        .into_iter()
+        .filter(|(plugin_name, cmd)| {
+            q.is_empty()
+                || cmd.title.to_lowercase().contains(&q)
+                || cmd.id.to_lowercase().contains(&q)
+                || cmd.shell_command.to_lowercase().contains(&q)
+                || plugin_name.to_lowercase().contains(&q)
+        })
+        .collect()
+    }
+
     fn can_prompt_from_palette(&self) -> bool {
         !self.ide_active() && (self.access_mode.is_writable() || matches!(self.access_mode, ChatAccessMode::NoneSelected))
     }
 
     fn confirm_selected_palette_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let items = self.filtered_palette_items();
+        let plugin_cmds = self.filtered_plugin_palette_commands();
         let trimmed = self.cmd_query.trim().to_owned();
         let searching = !trimmed.is_empty();
         let has_ask = searching && self.can_prompt_from_palette();
@@ -3826,7 +3980,7 @@ impl KarWorkbench {
         } else {
             Vec::new()
         };
-        let total = items.len() + shown_hits.len() + usize::from(has_ask);
+        let total = items.len() + plugin_cmds.len() + shown_hits.len() + usize::from(has_ask);
         if total == 0 {
             self.close_command_palette(window, cx);
             return;
@@ -3836,8 +3990,11 @@ impl KarWorkbench {
         if ix < items.len() {
             let cmd_id = items[ix].id;
             self.execute_command_id(cmd_id, window, cx);
-        } else if ix < items.len() + shown_hits.len() {
-            let hit = &shown_hits[ix - items.len()];
+        } else if ix < items.len() + plugin_cmds.len() {
+            let cmd = plugin_cmds[ix - items.len()].1.clone();
+            self.execute_plugin_palette_command(&cmd, window, cx);
+        } else if ix < items.len() + plugin_cmds.len() + shown_hits.len() {
+            let hit = &shown_hits[ix - items.len() - plugin_cmds.len()];
             match hit {
                 GlobalSearchHit::FilePath { rel_path } => {
                     self.open_workspace_any_file(rel_path.clone(), window, cx);
@@ -3856,6 +4013,29 @@ impl KarWorkbench {
         cx.notify();
     }
 
+    fn execute_plugin_palette_command(
+        &mut self,
+        cmd: &crate::ide_plugins::PluginCommandSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(hook_cmd) = cmd.hook_command.as_deref() {
+            if let Some(plugin_id) = self
+                .ide_plugin_manifests
+                .iter()
+                .find(|m| m.commands.iter().any(|c| c.id == cmd.id))
+                .map(|m| m.id.clone())
+            {
+                self.run_plugin_hook_command(plugin_id, hook_cmd.to_string(), cx);
+                return;
+            }
+        }
+        if !cmd.shell_command.trim().is_empty() {
+            self.show_ide_terminal(cx);
+            self.run_terminal_command_str(cmd.shell_command.clone(), window, cx);
+        }
+    }
+
     fn execute_command_id(&mut self, cmd_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         match cmd_id {
             "new_chat" => self.start_new_chat(window, cx),
@@ -3872,6 +4052,137 @@ impl KarWorkbench {
             "ide_new_file" => self.open_ide_create_entry(crate::ide_files::EntryKind::File, window, cx),
             "ide_new_folder" => self.open_ide_create_entry(crate::ide_files::EntryKind::Directory, window, cx),
             "ide_rename_entry" => self.open_ide_rename_entry(window, cx),
+            "ide_workspace_symbols" => self.open_workspace_symbols_modal(window, cx),
+            "ide_call_hierarchy" => {
+                self.ide_surface.plugins_open = false;
+                self.open_code_navigation(crate::ide_navigation::NavigationMode::CallHierarchyIncoming, cx);
+            }
+            "ide_type_hierarchy" => {
+                self.ide_surface.plugins_open = false;
+                self.open_code_navigation(crate::ide_navigation::NavigationMode::TypeHierarchy, cx);
+            }
+            "ide_type_definition" => {
+                self.go_to_lsp_navigation_target("textDocument/typeDefinition", window, cx);
+            }
+            "ide_implementation" => {
+                self.go_to_lsp_navigation_target("textDocument/implementation", window, cx);
+            }
+            "ide_quick_fix" => self.trigger_code_actions_active_source(window, cx),
+            "ide_extract_variable" => {
+                self.ide_extract_variable(window, cx);
+            }
+            "ide_extract_function" => {
+                self.ide_extract_function(window, cx);
+            }
+            "ide_organize_imports" => {
+                self.ide_organize_imports(window, cx);
+            }
+            "ide_inline_variable" => {
+                self.ide_inline_variable(window, cx);
+            }
+            "ide_move_type_to_file" => {
+                self.ide_move_type_to_file(window, cx);
+            }
+            "ide_change_signature" => {
+                self.open_change_signature_modal(window, cx);
+            }
+            "ide_add_cursor_above" => {
+                self.add_cursor_vertical(true, cx);
+            }
+            "ide_add_cursor_below" => {
+                self.add_cursor_vertical(false, cx);
+            }
+            "ide_expand_selection" => {
+                self.ast_expand_active_selection(cx);
+            }
+            "ide_shrink_selection" => {
+                self.ast_shrink_active_selection(cx);
+            }
+            "ide_attach_process" => {
+                self.open_attach_to_process(window, cx);
+            }
+            "ide_set_next_stmt" => {
+                self.debug_set_next_statement(cx);
+            }
+            "ide_hot_reload" => {
+                self.toggle_hot_reload(cx);
+            }
+            "ide_database" => {
+                self.focus_ide_tool_window(crate::ide_layout::IdeToolWindowId::Database, window, cx);
+            }
+            "ide_live_tests" => {
+                self.toggle_live_unit_testing(cx);
+            }
+            "ide_load_coverage" => {
+                self.refresh_workspace_coverage(cx);
+            }
+            "ide_new_script_plugin" => {
+                self.create_programmable_plugin_and_reload(cx);
+            }
+            "ide_new_persistent_plugin" => {
+                self.create_persistent_plugin_and_reload(cx);
+            }
+            "ide_expand_macro" => {
+                self.expand_macro_active_source(window, cx);
+            }
+            "ide_visual_designer" => {
+                self.focus_ide_tool_window(
+                    crate::ide_layout::IdeToolWindowId::VisualDesigner,
+                    window,
+                    cx,
+                );
+            }
+            "ide_dotnet_hot_reload" => {
+                self.start_dotnet_inprocess_hot_reload(window, cx);
+            }
+            "ide_select_next_occ" => {
+                self.select_next_occurrence(cx);
+            }
+            "ide_select_all_occ" => {
+                self.select_all_occurrences(cx);
+            }
+            "ide_toggle_minimap" => {
+                self.prefs.ide_minimap = !self.prefs.ide_minimap;
+                self.save_prefs();
+            }
+            "ide_toggle_inlay_hints" => {
+                self.prefs.ide_inlay_hints = !self.prefs.ide_inlay_hints;
+                if !self.prefs.ide_inlay_hints {
+                    self.inlay_hints.clear();
+                } else {
+                    self.refresh_inlay_hints_active(cx);
+                }
+                self.save_prefs();
+            }
+            "ide_unfold_all" => self.unfold_all_active_source(window, cx),
+            "ide_profiler" => {
+                self.focus_ide_tool_window(crate::ide_layout::IdeToolWindowId::Profiler, window, cx);
+            }
+            "ide_project_props" => {
+                self.focus_ide_tool_window(
+                    crate::ide_layout::IdeToolWindowId::ProjectProperties,
+                    window,
+                    cx,
+                );
+            }
+            "ide_right_dock" => self.toggle_ide_right_dock(cx),
+            "ide_layout_vs" => {
+                self.apply_ide_layout_preset(crate::ide_layout::IdeLayoutPreset::VisualStudio, cx);
+            }
+            "ide_layout_dual" => {
+                self.apply_ide_layout_preset(crate::ide_layout::IdeLayoutPreset::DualSide, cx);
+            }
+            "ide_layout_modern" => {
+                self.apply_ide_layout_preset(crate::ide_layout::IdeLayoutPreset::ModernDefault, cx);
+            }
+            "ide_layout_zen" => {
+                self.apply_ide_layout_preset(crate::ide_layout::IdeLayoutPreset::ZenFocus, cx);
+            }
+            "ide_new_window" => self.open_new_ide_window(cx),
+            "ide_run_to_cursor" => self.debug_run_to_cursor(cx),
+            "ts_language" => self.toggle_language(crate::ide_language::Language::TypeScript, cx),
+            "python_language" => self.toggle_language(crate::ide_language::Language::Python, cx),
+            "go_language" => self.toggle_language(crate::ide_language::Language::Go, cx),
             "pick_attachment" => self.pick_attachments(window, cx),
             "open_file" => self.pick_documents(window, cx),
             "save_doc" => {
@@ -5001,12 +5312,39 @@ impl KarWorkbench {
                 }
             }
             KarBridgeEvent::GlobalSearchResults { workspace, query, hits } => {
-                if workspace == self.panel_workspace && self.cmd_query.trim() == query.trim() {
-                    self.global_search_hits = if self.ide_active() {
-                        hits.into_iter().filter(|hit| !matches!(hit, GlobalSearchHit::ChatMessage { .. })).collect()
+                if workspace == self.panel_workspace
+                    && self.cmd_query.trim() == query.trim()
+                    && !(self.ide_active() && query.trim().starts_with('#'))
+                {
+                    if self.ide_active() {
+                        let mut merged: Vec<GlobalSearchHit> = self
+                            .workspace_index
+                            .search_files(query.trim(), 10)
+                            .into_iter()
+                            .map(|rel_path| GlobalSearchHit::FilePath { rel_path })
+                            .collect();
+                        let mut seen_paths: std::collections::HashSet<PathBuf> = merged
+                            .iter()
+                            .filter_map(|h| match h {
+                                GlobalSearchHit::FilePath { rel_path } => Some(rel_path.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        for hit in hits {
+                            match hit {
+                                GlobalSearchHit::ChatMessage { .. } => {}
+                                GlobalSearchHit::FilePath { ref rel_path } => {
+                                    if seen_paths.insert(rel_path.clone()) {
+                                        merged.push(hit);
+                                    }
+                                }
+                                GlobalSearchHit::FileContent { .. } => merged.push(hit),
+                            }
+                        }
+                        self.global_search_hits = merged;
                     } else {
-                        hits
-                    };
+                        self.global_search_hits = hits;
+                    }
                 }
             }
             KarBridgeEvent::UsageAnalyticsUpdated(analytics) => {
@@ -5832,6 +6170,9 @@ impl KarWorkbench {
         self.workspace_tree.clear();
         self.workspace_tree_view = None;
         self.switch_source_workspaces(previous, &workspace);
+        self.signature_help = None;
+        self.inlay_hints.clear();
+        self.refresh_workspace_index(cx);
         self.code_block_cache.clear();
         self.patch_review_cache.get_mut()
             .retain(|key, _| key.starts_with("turn-patch-"));
@@ -7852,6 +8193,36 @@ impl KarWorkbench {
             cx.stop_propagation();
             return;
         }
+        if self.workspace_symbol_modal_open && !cmd && key == "escape" {
+            self.close_workspace_symbols_modal(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.macro_expansion_modal.is_some() && !cmd && key == "escape" {
+            self.macro_expansion_modal = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.change_sig_open && !cmd && key == "escape" {
+            self.close_change_signature_modal(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.ide_surface.goto_line_open && !cmd && key == "escape" {
+            self.close_ide_goto_line(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.signature_help.is_some() && !cmd && key == "escape" {
+            self.dismiss_signature_help(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.ide_active() && !cmd && key == "escape" && self.collapse_multi_cursors_active_source(cx) {
+            cx.stop_propagation();
+            return;
+        }
 
         // In IDE mode, route through the active IDE keymap plugin (default: IntelliJ IDEA)
         // while keeping `⌘Q` quit safety intact.
@@ -8463,6 +8834,7 @@ impl KarWorkbench {
         let loc = self.ui_locale;
         let viewport = window.viewport_size();
         let items = self.filtered_palette_items();
+        let plugin_cmds = self.filtered_plugin_palette_commands();
         let trimmed = self.cmd_query.trim().to_owned();
         let searching = !trimmed.is_empty();
         let has_ask = searching && self.can_prompt_from_palette();
@@ -8471,7 +8843,7 @@ impl KarWorkbench {
         } else {
             0
         };
-        let total = items.len() + hit_count + usize::from(has_ask);
+        let total = items.len() + plugin_cmds.len() + hit_count + usize::from(has_ask);
         let selected = if total > 0 {
             self.cmd_selected_ix.min(total - 1)
         } else {
@@ -8548,7 +8920,7 @@ impl KarWorkbench {
             );
         }
 
-        if searching && !self.global_search_hits.is_empty() {
+        if !plugin_cmds.is_empty() {
             if selected >= items.len() {
                 selected_child += 1;
             }
@@ -8560,20 +8932,76 @@ impl KarWorkbench {
                     .text_size(s.font_size(FS_META))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(s.muted)
-                    .child(if self.ide_active() {
-                        loc.pick("本地文件", "Local files")
+                    .child(loc.pick("插件命令", "Plugin commands")),
+            );
+            for (p_ix, (plugin_name, cmd)) in plugin_cmds.iter().enumerate() {
+                let row_ix = items.len() + p_ix;
+                let active = selected == row_ix;
+                let cmd_clone = cmd.clone();
+                list = list.child(
+                    Self::palette_option(("cmd-plugin-item", p_ix), row_ix, active, s, cx)
+                        .child(pro_icon(
+                            if cmd.hook_command.is_some() {
+                                ProIcon::Bolt
+                            } else {
+                                ProIcon::Terminal
+                            },
+                            ICON_SM,
+                            if active { s.ink } else { s.primary },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(s.font_size(FS_UI))
+                                .line_height(s.line_height(LH_UI))
+                                .text_color(if active { s.ink } else { s.text })
+                                .child(cmd.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(s.font_size(FS_TAG))
+                                .text_color(s.muted)
+                                .child(plugin_name.clone()),
+                        )
+                        .on_click(cx.listener(move |this, _, win, cx| {
+                            this.accept_command_palette(win, cx);
+                            this.execute_plugin_palette_command(&cmd_clone, win, cx);
+                        })),
+                );
+            }
+        }
+
+        let hits_base = items.len() + plugin_cmds.len();
+        if searching && !self.global_search_hits.is_empty() {
+            if selected >= hits_base {
+                selected_child += 1;
+            }
+            list = list.child(
+                div()
+                    .px(px(10.))
+                    .pt(px(if hits_base == 0 { 2. } else { 10. }))
+                    .pb(px(4.))
+                    .text_size(s.font_size(FS_META))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(s.muted)
+                    .child(if self.ide_active() && trimmed.starts_with('#') {
+                        loc.pick("工作区符号", "Workspace symbols")
+                    } else if self.ide_active() {
+                        loc.pick("本地文件 (模糊搜索 · 输入 # 搜符号)", "Local files (Fuzzy · # for symbols)")
                     } else {
                         loc.pick("工作区文件与历史对话命中", "Files and threads")
                     }),
             );
             for (h_ix, hit) in self.global_search_hits.iter().take(12).enumerate() {
-                let hit_active = selected == items.len() + h_ix;
+                let hit_active = selected == hits_base + h_ix;
                 match hit {
                     GlobalSearchHit::FilePath { rel_path } => {
                         let rel = rel_path.clone();
                         let label = rel.display().to_string();
                         list = list.child(
-                            Self::palette_option(("cmd-hit-path", h_ix), items.len() + h_ix, hit_active, s, cx)
+                            Self::palette_option(("cmd-hit-path", h_ix), hits_base + h_ix, hit_active, s, cx)
                                 .child(pro_icon(ProIcon::PageDoc, ICON_SM, s.pro.accent_info))
                                 .child(
                                     div()
@@ -8606,7 +9034,7 @@ impl KarWorkbench {
                         let title = format!("{}:{line}", rel.display());
                         let sub = snippet.clone();
                         list = list.child(
-                            Self::palette_option(("cmd-hit-line", h_ix), items.len() + h_ix, hit_active, s, cx)
+                            Self::palette_option(("cmd-hit-line", h_ix), hits_base + h_ix, hit_active, s, cx)
                                 .child(pro_icon(ProIcon::Search, ICON_SM, s.muted))
                                 .child(
                                     div()
@@ -8632,7 +9060,7 @@ impl KarWorkbench {
                         let cid = *chat_id;
                         let desc = format!("[{role_label}] {chat_title}: {snippet}");
                         list = list.child(
-                            Self::palette_option(("cmd-hit-msg", h_ix), items.len() + h_ix, hit_active, s, cx)
+                            Self::palette_option(("cmd-hit-msg", h_ix), hits_base + h_ix, hit_active, s, cx)
                                 .child(pro_icon(ProIcon::Sparkles, ICON_SM, s.pro.purple))
                                 .child(
                                     div()
@@ -8654,7 +9082,7 @@ impl KarWorkbench {
         }
 
         if has_ask {
-            let ask_ix = items.len() + hit_count;
+            let ask_ix = hits_base + hit_count;
             let active = selected == ask_ix;
             if active {
                 selected_child += 1;
@@ -10922,6 +11350,402 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         shortcut: if cfg!(target_os = "macos") { "⇧⌘M" } else { "Ctrl+Shift+M" },
         icon: ProIcon::AlertTriangle,
         keywords: "problem diagnostics compiler warning errors 问题 诊断 构建",
+    },
+    PaletteItem {
+        id: "ide_workspace_symbols",
+        label: "跳转到工作区符号",
+        label_en: "Go to Symbol in Workspace",
+        section: "工作区",
+        shortcut: if cfg!(target_os = "macos") { "⌘T" } else { "Ctrl+T" },
+        icon: ProIcon::Search,
+        keywords: "workspace symbol struct class fn method 符号 跳转 搜索",
+    },
+    PaletteItem {
+        id: "ide_call_hierarchy",
+        label: "查看调用层次结构 (Call Hierarchy)",
+        label_en: "Show Call Hierarchy",
+        section: "工作区",
+        shortcut: "⌃⌥H",
+        icon: ProIcon::GitBranch,
+        keywords: "call hierarchy callers callees incoming outgoing 调用链 层次",
+    },
+    PaletteItem {
+        id: "ide_type_hierarchy",
+        label: "查看类型层次结构 (Type Hierarchy)",
+        label_en: "Show Type Hierarchy",
+        section: "工作区",
+        shortcut: "⌃H",
+        icon: ProIcon::Grid,
+        keywords: "type hierarchy supertypes subtypes trait class interface 类型 继承",
+    },
+    PaletteItem {
+        id: "ide_type_definition",
+        label: "转到类型定义",
+        label_en: "Go to Type Definition",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Code,
+        keywords: "type definition goto 类型定义",
+    },
+    PaletteItem {
+        id: "ide_implementation",
+        label: "转到实现",
+        label_en: "Go to Implementation",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Code,
+        keywords: "implementation trait interface goto 实现",
+    },
+    PaletteItem {
+        id: "ide_quick_fix",
+        label: "快速修复 / 代码操作",
+        label_en: "Quick Fix / Code Actions",
+        section: "工作区",
+        shortcut: "⌥↵",
+        icon: ProIcon::Bolt,
+        keywords: "quick fix lightbulb code action refactor 快速修复 灯泡",
+    },
+    PaletteItem {
+        id: "ide_extract_variable",
+        label: "重构: 提取为变量",
+        label_en: "Refactor: Extract Variable",
+        section: "工作区",
+        shortcut: "⌥⌘V",
+        icon: ProIcon::Code,
+        keywords: "refactor extract variable let 重构 提取 变量",
+    },
+    PaletteItem {
+        id: "ide_extract_function",
+        label: "重构: 提取为函数",
+        label_en: "Refactor: Extract Function",
+        section: "工作区",
+        shortcut: "⌥⌘M",
+        icon: ProIcon::Code,
+        keywords: "refactor extract function method 重构 提取 函数 方法",
+    },
+    PaletteItem {
+        id: "ide_organize_imports",
+        label: "重构: 整理导入",
+        label_en: "Refactor: Organize Imports",
+        section: "工作区",
+        shortcut: "⌃⌥O",
+        icon: ProIcon::List,
+        keywords: "refactor organize sort imports use using 重构 整理 导入",
+    },
+    PaletteItem {
+        id: "ide_inline_variable",
+        label: "重构: 内联局部变量 (Inline Variable)",
+        label_en: "Refactor: Inline Variable",
+        section: "工作区",
+        shortcut: "⌥⌘N",
+        icon: ProIcon::Code,
+        keywords: "refactor inline variable let const 重构 内联 变量",
+    },
+    PaletteItem {
+        id: "ide_move_type_to_file",
+        label: "重构: 移动类型到独立文件 (Move Type)",
+        label_en: "Refactor: Move Type to Own File",
+        section: "工作区",
+        shortcut: "⌥⌘F",
+        icon: ProIcon::PageDoc,
+        keywords: "refactor move type struct class file 重构 移动 文件",
+    },
+    PaletteItem {
+        id: "ide_change_signature",
+        label: "重构: 更改函数签名 (Change Signature)",
+        label_en: "Refactor: Change Signature",
+        section: "工作区",
+        shortcut: "⌘F6",
+        icon: ProIcon::Sliders,
+        keywords: "refactor change signature params function 重构 签名 参数",
+    },
+    PaletteItem {
+        id: "ide_add_cursor_above",
+        label: "多光标: 在上方添加光标",
+        label_en: "Multi-Cursor: Add Cursor Above",
+        section: "工作区",
+        shortcut: "⌥⌘↑",
+        icon: ProIcon::ArrowUp,
+        keywords: "multi cursor column above 多光标 上方 列选择",
+    },
+    PaletteItem {
+        id: "ide_add_cursor_below",
+        label: "多光标: 在下方添加光标",
+        label_en: "Multi-Cursor: Add Cursor Below",
+        section: "工作区",
+        shortcut: "⌥⌘↓",
+        icon: ProIcon::ArrowDown,
+        keywords: "multi cursor column below 多光标 下方 列选择",
+    },
+    PaletteItem {
+        id: "ide_expand_selection",
+        label: "智能选择: 扩大 AST 语法选区 (Expand Selection)",
+        label_en: "Smart Select: Expand AST Selection",
+        section: "工作区",
+        shortcut: "⌃⇧→",
+        icon: ProIcon::Expand,
+        keywords: "expand selection ast smart syntax 扩大 选择 语法树",
+    },
+    PaletteItem {
+        id: "ide_shrink_selection",
+        label: "智能选择: 缩小 AST 语法选区 (Shrink Selection)",
+        label_en: "Smart Select: Shrink AST Selection",
+        section: "工作区",
+        shortcut: "⌃⇧←",
+        icon: ProIcon::ArrowLeft,
+        keywords: "shrink selection ast smart syntax 缩小 选择 语法树",
+    },
+    PaletteItem {
+        id: "ide_attach_process",
+        label: "调试: 附加到进程 / Core Dump",
+        label_en: "Debug: Attach to Process / Core Dump",
+        section: "工作区",
+        shortcut: "⌥⌘P",
+        icon: ProIcon::Activity,
+        keywords: "debug attach process pid core dump lldb 调试 附加 进程",
+    },
+    PaletteItem {
+        id: "ide_set_next_stmt",
+        label: "调试: 设置下一语句 (Set Next Statement)",
+        label_en: "Debug: Set Next Statement",
+        section: "工作区",
+        shortcut: "⌃⇧F10",
+        icon: ProIcon::ArrowRight,
+        keywords: "debug set next statement jump ip 调试 跳转 执行行",
+    },
+    PaletteItem {
+        id: "ide_hot_reload",
+        label: "调试: 切换热重载 (Hot Reload)",
+        label_en: "Debug: Toggle Hot Reload",
+        section: "工作区",
+        shortcut: "⌃⌥R",
+        icon: ProIcon::Bolt,
+        keywords: "debug hot reload edit continue 调试 热重载",
+    },
+    PaletteItem {
+        id: "ide_database",
+        label: "打开数据库浏览器 (SQLite)",
+        label_en: "Open Database Explorer (SQLite)",
+        section: "视图",
+        shortcut: "⌃⌥D",
+        icon: ProIcon::Database,
+        keywords: "database sql sqlite table query 数据库 表 查询",
+    },
+    PaletteItem {
+        id: "ide_live_tests",
+        label: "测试: 切换实时单元测试 (Live Unit Testing)",
+        label_en: "Test: Toggle Live Unit Testing",
+        section: "工作区",
+        shortcut: "⌃⌥T",
+        icon: ProIcon::Check,
+        keywords: "live unit test auto run 实时测试 自动测试",
+    },
+    PaletteItem {
+        id: "ide_load_coverage",
+        label: "测试: 加载代码覆盖率高亮 (LCOV / Cobertura)",
+        label_en: "Test: Load Code Coverage Highlights",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Activity,
+        keywords: "coverage lcov cobertura gutter 覆盖率 测试",
+    },
+    PaletteItem {
+        id: "ide_new_script_plugin",
+        label: "插件: 创建可编程脚本插件 (Python/JS Runtime)",
+        label_en: "Plugins: Create Programmable Script Plugin",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Sparkles,
+        keywords: "plugin script runtime python js sandbox 插件 脚本 扩展",
+    },
+    PaletteItem {
+        id: "ide_select_next_occ",
+        label: "多光标: 添加下一个匹配项",
+        label_en: "Multi-Cursor: Add Next Occurrence",
+        section: "工作区",
+        shortcut: if cfg!(target_os = "macos") { "⌘D" } else { "Ctrl+D" },
+        icon: ProIcon::Plus,
+        keywords: "multi cursor select next occurrence 多光标 选区",
+    },
+    PaletteItem {
+        id: "ide_select_all_occ",
+        label: "多光标: 选择全部匹配项",
+        label_en: "Multi-Cursor: Select All Occurrences",
+        section: "工作区",
+        shortcut: if cfg!(target_os = "macos") { "⇧⌘L" } else { "Ctrl+Shift+L" },
+        icon: ProIcon::List,
+        keywords: "multi cursor select all occurrences 多光标 全部",
+    },
+    PaletteItem {
+        id: "ide_toggle_minimap",
+        label: "切换代码缩略图 (Minimap)",
+        label_en: "Toggle Code Minimap",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::Grid,
+        keywords: "minimap overview editor 缩略图 小地图",
+    },
+    PaletteItem {
+        id: "ide_toggle_inlay_hints",
+        label: "切换内联类型提示 (Inlay Hints)",
+        label_en: "Toggle Inlay Hints",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::Sparkles,
+        keywords: "inlay hints type parameter 内联 提示",
+    },
+    PaletteItem {
+        id: "ide_unfold_all",
+        label: "展开全部代码折叠",
+        label_en: "Unfold All Regions",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::Expand,
+        keywords: "fold unfold expand regions 折叠 展开",
+    },
+    PaletteItem {
+        id: "ide_profiler",
+        label: "打开性能分析器 (Profiler)",
+        label_en: "Open Performance Profiler",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::Activity,
+        keywords: "profiler cpu memory flame sample perf 性能 分析 采样 火焰图",
+    },
+    PaletteItem {
+        id: "ide_project_props",
+        label: "打开项目属性与依赖管理",
+        label_en: "Open Project Properties & Packages",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::ProjectFolder,
+        keywords: "project properties dependencies cargo nuget cmake launch.json 项目 属性 依赖 包管理",
+    },
+    PaletteItem {
+        id: "ide_right_dock",
+        label: "切换右侧检查器停靠栏",
+        label_en: "Toggle Right Inspector Dock",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::SidebarRight,
+        keywords: "right dock inspector layout panel 右侧 停靠 面板",
+    },
+    PaletteItem {
+        id: "ide_layout_vs",
+        label: "布局预设: Visual Studio (右侧资源管理器)",
+        label_en: "Layout Preset: Visual Studio",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::Grid,
+        keywords: "layout preset visual studio dock 布局 预设",
+    },
+    PaletteItem {
+        id: "ide_layout_dual",
+        label: "布局预设: 双侧工作台",
+        label_en: "Layout Preset: Dual-Side Focus",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::Grid,
+        keywords: "layout preset dual side dock 布局 预设 双侧",
+    },
+    PaletteItem {
+        id: "ide_layout_modern",
+        label: "布局预设: 现代默认",
+        label_en: "Layout Preset: Modern Default",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::Grid,
+        keywords: "layout preset modern default dock 布局 预设 默认",
+    },
+    PaletteItem {
+        id: "ide_layout_zen",
+        label: "布局预设: 专注模式 (Zen)",
+        label_en: "Layout Preset: Zen Focus",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::Grid,
+        keywords: "layout preset zen focus distraction free 布局 专注",
+    },
+    PaletteItem {
+        id: "ide_new_window",
+        label: "新建 KDE 窗口",
+        label_en: "New IDE Window",
+        section: "视图",
+        shortcut: "",
+        icon: ProIcon::ExternalArrow,
+        keywords: "new window multi window ide 新建 窗口 多窗口",
+    },
+    PaletteItem {
+        id: "ide_expand_macro",
+        label: "宏递归展开检查器 (LSP / AST)",
+        label_en: "Expand Macro Recursively (LSP / AST)",
+        section: "代码",
+        shortcut: "⌥⌘E",
+        icon: ProIcon::Code,
+        keywords: "expand macro rust-analyzer preprocessor 宏展开 宏",
+    },
+    PaletteItem {
+        id: "ide_visual_designer",
+        label: "打开可视化 UI / 着色器设计器",
+        label_en: "Open Visual UI & Shader Designer",
+        section: "视图",
+        shortcut: "⌃⌥V",
+        icon: ProIcon::Sparkles,
+        keywords: "visual designer html jsx xaml svg shader wgsl glsl 可视化 设计器 着色器",
+    },
+    PaletteItem {
+        id: "ide_dotnet_hot_reload",
+        label: "启动 .NET 进程内 IL 热重载 (dotnet watch)",
+        label_en: "Start .NET In-Process IL Hot Reload (dotnet watch)",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Bolt,
+        keywords: "dotnet hot reload watch csharp il edit and continue 热重载",
+    },
+    PaletteItem {
+        id: "ide_new_persistent_plugin",
+        label: "新建常驻 JSON-RPC 插件 (Persistent Host)",
+        label_en: "New Persistent JSON-RPC Host Plugin",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Bolt,
+        keywords: "persistent plugin host jsonrpc extension 常驻 插件",
+    },
+    PaletteItem {
+        id: "ide_run_to_cursor",
+        label: "调试: 运行到光标处",
+        label_en: "Debug: Run to Cursor",
+        section: "工作区",
+        shortcut: "⌥F9",
+        icon: ProIcon::Play,
+        keywords: "debug run to cursor breakpoint 调试 运行到光标",
+    },
+    PaletteItem {
+        id: "ts_language",
+        label: "切换 TypeScript / JS 语言服务",
+        label_en: "Toggle TypeScript / JS Language Server",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Code,
+        keywords: "typescript javascript ts js lsp language server 语言服务",
+    },
+    PaletteItem {
+        id: "python_language",
+        label: "切换 Python 语言服务 (pyright)",
+        label_en: "Toggle Python Language Server",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Code,
+        keywords: "python pyright lsp language server 语言服务",
+    },
+    PaletteItem {
+        id: "go_language",
+        label: "切换 Go 语言服务 (gopls)",
+        label_en: "Toggle Go Language Server",
+        section: "工作区",
+        shortcut: "",
+        icon: ProIcon::Code,
+        keywords: "go golang gopls lsp language server 语言服务",
     },
     PaletteItem {
         id: "ide_format",
