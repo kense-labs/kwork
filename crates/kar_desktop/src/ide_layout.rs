@@ -204,7 +204,9 @@ impl IdeDockLayout {
                 right_panels: vec![
                     IdeToolWindowId::Explorer,
                     IdeToolWindowId::ProjectProperties,
+                    IdeToolWindowId::VisualDesigner,
                     IdeToolWindowId::Profiler,
+                    IdeToolWindowId::Database,
                 ],
                 bottom_panels: vec![
                     IdeToolWindowId::Problems,
@@ -232,7 +234,9 @@ impl IdeDockLayout {
                     IdeToolWindowId::Navigation,
                     IdeToolWindowId::Debug,
                     IdeToolWindowId::ProjectProperties,
+                    IdeToolWindowId::VisualDesigner,
                     IdeToolWindowId::Profiler,
+                    IdeToolWindowId::Database,
                 ],
                 bottom_panels: vec![
                     IdeToolWindowId::Problems,
@@ -324,19 +328,19 @@ impl IdeDockLayout {
         self.right_panels.retain(|&p| p != id);
         self.bottom_panels.retain(|&p| p != id);
 
-        if self.left_active == Some(id) {
+        if self.left_active == Some(id) || self.left_panels.is_empty() {
             self.left_active = self.left_panels.first().copied();
             if self.left_panels.is_empty() {
                 self.left_open = false;
             }
         }
-        if self.right_active == Some(id) {
+        if self.right_active == Some(id) || self.right_panels.is_empty() {
             self.right_active = self.right_panels.first().copied();
             if self.right_panels.is_empty() {
                 self.right_open = false;
             }
         }
-        if self.bottom_active == Some(id) {
+        if self.bottom_active == Some(id) || self.bottom_panels.is_empty() {
             self.bottom_active = self.bottom_panels.first().copied();
             if self.bottom_panels.is_empty() {
                 self.bottom_open = false;
@@ -368,9 +372,12 @@ impl IdeDockLayout {
             IdeToolWindowId::Explorer,
             IdeToolWindowId::Search,
             IdeToolWindowId::Navigation,
+            IdeToolWindowId::Changes,
             IdeToolWindowId::Plugins,
             IdeToolWindowId::ProjectProperties,
+            IdeToolWindowId::VisualDesigner,
             IdeToolWindowId::Profiler,
+            IdeToolWindowId::Database,
             IdeToolWindowId::Problems,
             IdeToolWindowId::Output,
             IdeToolWindowId::Terminal,
@@ -382,7 +389,10 @@ impl IdeDockLayout {
                 || self.bottom_panels.contains(&id);
             if !present {
                 match id {
-                    IdeToolWindowId::ProjectProperties | IdeToolWindowId::Profiler => {
+                    IdeToolWindowId::ProjectProperties
+                    | IdeToolWindowId::VisualDesigner
+                    | IdeToolWindowId::Profiler
+                    | IdeToolWindowId::Database => {
                         self.right_panels.push(id);
                     }
                     IdeToolWindowId::Problems
@@ -396,7 +406,7 @@ impl IdeDockLayout {
                 }
             }
         }
-        self.right_width = self.right_width.clamp(220.0, 520.0);
+        self.right_width = self.right_width.clamp(220.0, 460.0);
     }
 }
 

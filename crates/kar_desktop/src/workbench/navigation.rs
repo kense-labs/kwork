@@ -128,7 +128,7 @@ impl KarWorkbench {
         };
         let workspace = self.panel_workspace.clone();
         let key = (workspace.clone(), path.clone());
-        let Some(editor) = self.source_editor(&path) else {
+        let Some(editor) = self.active_focused_source_editor() else {
             return;
         };
         let (source_text, cursor_offset, position) = editor.read_with(cx, |ed, _| {
@@ -260,7 +260,8 @@ impl KarWorkbench {
             .gap(px(3.))
             .px(px(7.))
             .h(px(37.))
-            .flex_none();
+            .flex_none()
+            .overflow_hidden();
         for (mode, id, label, icon) in [
             (
                 NavigationMode::Outline,
@@ -301,8 +302,8 @@ impl KarWorkbench {
                     .lit(navigation.mode == Some(mode))
                     .aria(label)
                     .tip(label)
-                    .when(width >= 260., |button| button.child(label))
-                    .when(width < 260., |button| {
+                    .when(width >= 295., |button| button.child(label))
+                    .when(width < 295., |button| {
                         button.child(pro_icon(icon, 12., s.text))
                     })
                     .on_press(cx, move |this, _, cx| this.open_code_navigation(mode, cx)),
@@ -352,6 +353,15 @@ impl KarWorkbench {
                 .to_owned(),
             State::Results(results) => match navigation.mode {
                 Some(NavigationMode::Outline) => navigation.origin.clone().unwrap_or_default(),
+                Some(NavigationMode::CallHierarchyIncoming) => {
+                    format!("{} {}", results.items.len(), loc.pick("处调用方", "incoming callers"))
+                }
+                Some(NavigationMode::CallHierarchyOutgoing) => {
+                    format!("{} {}", results.items.len(), loc.pick("处被调方", "outgoing callees"))
+                }
+                Some(NavigationMode::TypeHierarchy) => {
+                    format!("{} {}", results.items.len(), loc.pick("个相关类型", "related types"))
+                }
                 _ => {
                     let count = results.items.len();
                     format!(
@@ -552,6 +562,7 @@ mod tests {
             app.add_window_view(|window, cx| KarWorkbench::new(config, window, cx));
         window.update(|window, cx| {
             view.update(cx, |wb, cx| {
+                wb.prefs.ide_auto_start_lsp = false;
                 wb.set_desktop_mode(DesktopMode::Ide, window, cx);
                 let mut preview =
                     workspace_preview(&workspace, "main.k".into(), source.into(), false);

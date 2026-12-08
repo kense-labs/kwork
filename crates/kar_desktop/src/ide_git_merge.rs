@@ -94,7 +94,14 @@ pub fn parse_conflict_hunks(text: &str) -> Vec<MergeConflictHunk> {
                 current_label,
                 mut current_lines,
             } => {
-                if trimmed.starts_with("|||||||") {
+                if let Some(lbl) = trimmed.strip_prefix("<<<<<<<") {
+                    State::Current {
+                        start_line: line_no,
+                        start_byte: byte_pos,
+                        current_label: lbl.trim().to_string(),
+                        current_lines: Vec::new(),
+                    }
+                } else if trimmed.starts_with("|||||||") {
                     State::Base {
                         start_line,
                         start_byte,
@@ -102,7 +109,7 @@ pub fn parse_conflict_hunks(text: &str) -> Vec<MergeConflictHunk> {
                         current_lines,
                         base_lines: Vec::new(),
                     }
-                } else if trimmed.starts_with("=======") {
+                } else if trimmed == "=======" {
                     State::Incoming {
                         start_line,
                         start_byte,
@@ -128,7 +135,14 @@ pub fn parse_conflict_hunks(text: &str) -> Vec<MergeConflictHunk> {
                 current_lines,
                 mut base_lines,
             } => {
-                if trimmed.starts_with("=======") {
+                if let Some(lbl) = trimmed.strip_prefix("<<<<<<<") {
+                    State::Current {
+                        start_line: line_no,
+                        start_byte: byte_pos,
+                        current_label: lbl.trim().to_string(),
+                        current_lines: Vec::new(),
+                    }
+                } else if trimmed == "=======" {
                     State::Incoming {
                         start_line,
                         start_byte,
@@ -156,7 +170,14 @@ pub fn parse_conflict_hunks(text: &str) -> Vec<MergeConflictHunk> {
                 base_lines,
                 mut incoming_lines,
             } => {
-                if let Some(lbl) = trimmed.strip_prefix(">>>>>>>") {
+                if let Some(lbl) = trimmed.strip_prefix("<<<<<<<") {
+                    State::Current {
+                        start_line: line_no,
+                        start_byte: byte_pos,
+                        current_label: lbl.trim().to_string(),
+                        current_lines: Vec::new(),
+                    }
+                } else if let Some(lbl) = trimmed.strip_prefix(">>>>>>>") {
                     hunks.push(MergeConflictHunk {
                         index: hunks.len(),
                         start_line,
@@ -909,5 +930,25 @@ ddd444\x1fddd4\x1f\x1fAlice\x1f1h ago\x1ftag: v0.1.0\x1fInitial commit
         assert_eq!(tsv.columns, vec!["id", "label"]);
         assert_eq!(tsv.rows.len(), 2);
         assert_eq!(tsv.rows[1][1], "Beta");
+    }
+
+    #[test]
+    fn conflict_parser_ignores_decorative_equals_and_recovers_from_unclosed_marker() {
+        let raw = "\
+// Mention of <<<<<<< in a comment
+fn demo() {
+<<<<<<< HEAD
+    // ======= Section Banner =======
+    let a = 1;
+=======
+    let a = 2;
+>>>>>>> feat
+}
+";
+        let hunks = parse_conflict_hunks(raw);
+        assert_eq!(hunks.len(), 1);
+        assert!(hunks[0].current_text.contains("Section Banner"));
+        assert!(hunks[0].current_text.contains("let a = 1;"));
+        assert!(hunks[0].incoming_text.contains("let a = 2;"));
     }
 }

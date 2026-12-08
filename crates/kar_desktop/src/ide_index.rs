@@ -112,6 +112,9 @@ pub struct WorkspaceIndex {
     pub root: PathBuf,
     pub files: Vec<PathBuf>,
     pub symbols: Vec<WorkspaceSymbol>,
+    /// Separate `impl Trait for Type` relations for Type Hierarchy without duplicating
+    /// phantom `Struct` symbols in `self.symbols` / Go-to-Symbol search.
+    impl_edges: Vec<WorkspaceSymbol>,
     /// Per-file symbol indices into `self.symbols`.
     by_file: HashMap<PathBuf, Vec<usize>>,
     /// Lowercase symbol name -> indices into `self.symbols`.
@@ -125,6 +128,7 @@ impl WorkspaceIndex {
     pub fn build(root: &Path, revision: u64) -> Self {
         let mut files = Vec::new();
         let mut symbols = Vec::new();
+        let mut impl_edges = Vec::new();
 
         let walker = WalkBuilder::new(root)
             .hidden(false)
@@ -174,7 +178,9 @@ impl WorkspaceIndex {
                     .unwrap_or(false)
                 && let Ok(text) = std::fs::read_to_string(abs)
             {
-                symbols.extend(extract_symbols(&rel_buf, &text));
+                let (file_syms, file_impls) = extract_symbols_and_impls(&rel_buf, &text);
+                symbols.extend(file_syms);
+                impl_edges.extend(file_impls);
             }
             if files.len() >= MAX_INDEXED_FILES {
                 break;
@@ -186,6 +192,7 @@ impl WorkspaceIndex {
             root: root.to_path_buf(),
             files,
             symbols,
+            impl_edges,
             by_file: HashMap::new(),
             by_name: HashMap::new(),
             revision,
@@ -201,8 +208,11 @@ impl WorkspaceIndex {
             self.files.sort();
         }
         self.symbols.retain(|s| s.rel_path != rel_path);
+        self.impl_edges.retain(|s| s.rel_path != rel_path);
         if is_symbol_source_file(rel_path) && (text.len() as u64) <= MAX_SYMBOL_FILE_BYTES {
-            self.symbols.extend(extract_symbols(rel_path, text));
+            let (file_syms, file_impls) = extract_symbols_and_impls(rel_path, text);
+            self.symbols.extend(file_syms);
+            self.impl_edges.extend(file_impls);
         }
         self.revision = self.revision.wrapping_add(1);
         self.rebuild_lookups();
@@ -488,7 +498,7 @@ impl WorkspaceIndex {
         let mut seen_super = HashSet::new();
         let mut seen_sub = HashSet::new();
 
-        for sym in &self.symbols {
+        for sym in self.symbols.iter().chain(self.impl_edges.iter()) {
             if sym.name == type_name {
                 for base in &sym.supertypes {
                     if seen_super.insert(base.clone()) {
@@ -669,6 +679,10 @@ impl WorkspaceIndex {
 
     /// Build a rich Markdown hover card from the workspace symbol index when LSP is unavailable.
     pub fn local_hover_markdown(&self, symbol: &str, language_id: &str) -> Option<String> {
+        // Never show cross-language code symbol hovers inside markup/data/doc files (e.g. SVG `x2`).
+        if !is_code_language_id(language_id) {
+            return None;
+        }
         let defs = self.definitions_by_name(symbol);
         if defs.is_empty() {
             return None;
@@ -895,31 +909,73 @@ pub fn is_symbol_source_file(path: &Path) -> bool {
     )
 }
 
+pub fn is_code_language_id(lang: &str) -> bool {
+    matches!(
+        lang.trim().to_ascii_lowercase().as_str(),
+        "rust"
+            | "rs"
+            | "c"
+            | "cpp"
+            | "c++"
+            | "csharp"
+            | "c#"
+            | "cs"
+            | "klang"
+            | "k"
+            | "typescript"
+            | "ts"
+            | "tsx"
+            | "javascript"
+            | "js"
+            | "jsx"
+            | "python"
+            | "py"
+            | "go"
+            | "java"
+            | "kotlin"
+            | "kt"
+            | "swift"
+    )
+}
+
 /// Extract structural symbols, enclosing block ranges, and type relations from source text.
 pub fn extract_symbols(rel_path: &Path, text: &str) -> Vec<WorkspaceSymbol> {
+    extract_symbols_and_impls(rel_path, text).0
+}
+
+/// Extract structural symbols AND separate `impl Trait for Type` edges (so Go-to-Symbol never
+/// lists duplicate phantom Struct entries for trait impls while Type Hierarchy retains all edges).
+fn extract_symbols_and_impls(
+    rel_path: &Path,
+    text: &str,
+) -> (Vec<WorkspaceSymbol>, Vec<WorkspaceSymbol>) {
     let ext = rel_path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let lines: Vec<&str> = text.lines().collect();
-    let brace_ends = compute_brace_end_lines(&lines);
+    let raw_lines: Vec<&str> = text.lines().collect();
+    let clean_lines = strip_comments_and_strings_per_line(text, &ext);
+    let clean_refs: Vec<&str> = clean_lines.iter().map(String::as_str).collect();
+    let brace_ends = compute_brace_end_lines(&clean_refs);
     let indent_ends = if ext == "py" {
-        compute_indent_end_lines(&lines)
+        compute_indent_end_lines(&clean_refs)
     } else {
         Vec::new()
     };
 
     let mut symbols = Vec::new();
+    let mut impl_edges = Vec::new();
     // Track active container scopes: (container_name, end_line).
     let mut containers: Vec<(String, usize)> = Vec::new();
 
-    for (idx, &raw_line) in lines.iter().enumerate() {
+    for (idx, clean_line) in clean_lines.iter().enumerate() {
         while containers.last().is_some_and(|(_, end)| idx > *end) {
             containers.pop();
         }
-        let trimmed = raw_line.trim();
+        let raw_line = raw_lines.get(idx).copied().unwrap_or("");
+        let trimmed = clean_line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with("//")
             || trimmed.starts_with('#')
@@ -937,7 +993,8 @@ pub fn extract_symbols(rel_path: &Path, text: &str) -> Vec<WorkspaceSymbol> {
         let current_container = containers.last().map(|(n, _)| n.clone());
 
         if let Some(parsed) = parse_symbol_line(trimmed, &ext, current_container.as_deref()) {
-            let col = raw_line.find(&parsed.name).unwrap_or(0);
+            let col = find_ident_col(raw_line, &parsed.name);
+            let raw_trimmed = raw_line.trim();
             let is_container = matches!(
                 parsed.kind,
                 IndexedSymbolKind::Struct
@@ -949,9 +1006,10 @@ pub fn extract_symbols(rel_path: &Path, text: &str) -> Vec<WorkspaceSymbol> {
             ) || parsed.opens_container_name.is_some();
 
             if let Some(scope_name) = parsed.opens_container_name {
-                // `impl Trait for Type` records a type relation AND opens container scope.
+                // `impl Trait for Type` records a type relation in `impl_edges` AND opens container scope
+                // without duplicating `Type` as a phantom `Struct` in Go-to-Symbol search.
                 if let Some((trait_name, for_type)) = parsed.impl_relation {
-                    symbols.push(WorkspaceSymbol {
+                    impl_edges.push(WorkspaceSymbol {
                         name: for_type.clone(),
                         kind: IndexedSymbolKind::Struct,
                         container: current_container,
@@ -959,7 +1017,7 @@ pub fn extract_symbols(rel_path: &Path, text: &str) -> Vec<WorkspaceSymbol> {
                         line: idx,
                         column: col,
                         end_line,
-                        signature: truncate_excerpt(trimmed, 120),
+                        signature: truncate_excerpt(raw_trimmed, 120),
                         supertypes: vec![trait_name],
                     });
                 }
@@ -978,7 +1036,7 @@ pub fn extract_symbols(rel_path: &Path, text: &str) -> Vec<WorkspaceSymbol> {
                 line: idx,
                 column: col,
                 end_line,
-                signature: truncate_excerpt(trimmed, 120),
+                signature: truncate_excerpt(raw_trimmed, 120),
                 supertypes: parsed.supertypes,
             });
             if is_container && end_line > idx {
@@ -987,7 +1045,261 @@ pub fn extract_symbols(rel_path: &Path, text: &str) -> Vec<WorkspaceSymbol> {
         }
     }
 
-    symbols
+    (symbols, impl_edges)
+}
+
+fn find_ident_col(line: &str, name: &str) -> usize {
+    if name.is_empty() {
+        return 0;
+    }
+    let bytes = line.as_bytes();
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(rel) = line[start..].find(name) {
+        let pos = start + rel;
+        let end = pos + name.len();
+        let left_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let right_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return pos;
+        }
+        start = pos + 1;
+        while start < bytes.len() && !line.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    line.find(name).unwrap_or(0)
+}
+
+/// Produce per-line code views with comments, regular strings, Rust raw strings (`r#"..."#`),
+/// char literals (`'{'`), JS template literals (`` `...` ``), and Python triple-quoted strings
+/// blanked out across lines so neither brace-depth tracking nor symbol extraction ever matches
+/// embedded JS/HTML/test fixtures or comments.
+fn strip_comments_and_strings_per_line(text: &str, ext: &str) -> Vec<String> {
+    let is_rust = ext == "rs" || ext == "k";
+    let is_python = ext == "py";
+    let is_js_ts = matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs");
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LexState {
+        Code,
+        BlockComment(usize), // nesting depth (Rust supports nested `/* /* */ */`)
+        DoubleString,
+        RustRawString(usize), // number of `#` delimiters
+        JsTemplate,
+        PyTripleDouble,
+        PyTripleSingle,
+    }
+
+    let mut out = Vec::new();
+    let mut state = LexState::Code;
+
+    for line in text.lines() {
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        let mut buf = String::with_capacity(len);
+        let mut i = 0usize;
+
+        while i < len {
+            match state {
+                LexState::Code => {
+                    let b = bytes[i];
+                    if is_python && b == b'#' {
+                        break;
+                    }
+                    if !is_python && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                        break;
+                    }
+                    if !is_python && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        state = LexState::BlockComment(1);
+                        i += 2;
+                        continue;
+                    }
+                    if is_python
+                        && i + 2 < len
+                        && ((b == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"')
+                            || (b == b'\'' && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\''))
+                    {
+                        state = if b == b'"' {
+                            LexState::PyTripleDouble
+                        } else {
+                            LexState::PyTripleSingle
+                        };
+                        i += 3;
+                        continue;
+                    }
+                    // Rust raw string: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+                    if is_rust && (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r')) {
+                        let left_boundary = i == 0
+                            || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                        if left_boundary {
+                            let r_pos = if b == b'r' { i } else { i + 1 };
+                            let mut j = r_pos + 1;
+                            let mut hashes = 0usize;
+                            while j < len && bytes[j] == b'#' {
+                                hashes += 1;
+                                j += 1;
+                            }
+                            if j < len && bytes[j] == b'"' {
+                                state = LexState::RustRawString(hashes);
+                                buf.push('"');
+                                buf.push('"');
+                                i = j + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    if b == b'"' {
+                        state = LexState::DoubleString;
+                        buf.push('"');
+                        buf.push('"');
+                        i += 1;
+                        continue;
+                    }
+                    if is_js_ts && b == b'`' {
+                        state = LexState::JsTemplate;
+                        buf.push('"');
+                        buf.push('"');
+                        i += 1;
+                        continue;
+                    }
+                    // Single-quoted strings (JS/TS/Python) or char literals (Rust/C/C++/C#/Java/Go).
+                    if b == b'\'' {
+                        if is_js_ts || is_python {
+                            i += 1;
+                            while i < len {
+                                if bytes[i] == b'\\' {
+                                    i = (i + 2).min(len);
+                                } else if bytes[i] == b'\'' {
+                                    i += 1;
+                                    break;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            buf.push(' ');
+                            continue;
+                        } else {
+                            // Char literal like `'{'`, `'\''`, `'\x7f'`, `'\u{1234}'` — distinguish from Rust lifetime `'a`.
+                            if i + 1 < len && bytes[i + 1] == b'\\' {
+                                let mut j = i + 2;
+                                if j < len {
+                                    j += 1;
+                                }
+                                while j < len && bytes[j] != b'\'' && j - i <= 12 {
+                                    j += 1;
+                                }
+                                if j < len && bytes[j] == b'\'' {
+                                    buf.push(' ');
+                                    i = j + 1;
+                                    continue;
+                                }
+                            } else if let Some(ch) = line[i + 1..].chars().next() {
+                                let close = i + 1 + ch.len_utf8();
+                                if close < len && bytes[close] == b'\'' {
+                                    buf.push(' ');
+                                    i = close + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ch) = line[i..].chars().next() {
+                        buf.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                LexState::BlockComment(depth) => {
+                    if is_rust && bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                        state = LexState::BlockComment(depth + 1);
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                        state = if depth <= 1 {
+                            LexState::Code
+                        } else {
+                            LexState::BlockComment(depth - 1)
+                        };
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                LexState::DoubleString => {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                    } else if bytes[i] == b'"' {
+                        state = LexState::Code;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                LexState::RustRawString(hashes) => {
+                    if bytes[i] == b'"' {
+                        let mut matched = 0usize;
+                        while matched < hashes
+                            && i + 1 + matched < len
+                            && bytes[i + 1 + matched] == b'#'
+                        {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            state = LexState::Code;
+                            i += 1 + hashes;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                LexState::JsTemplate => {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                    } else if bytes[i] == b'`' {
+                        state = LexState::Code;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                LexState::PyTripleDouble => {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                    } else if i + 2 < len
+                        && bytes[i] == b'"'
+                        && bytes[i + 1] == b'"'
+                        && bytes[i + 2] == b'"'
+                    {
+                        state = LexState::Code;
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                LexState::PyTripleSingle => {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                    } else if i + 2 < len
+                        && bytes[i] == b'\''
+                        && bytes[i + 1] == b'\''
+                        && bytes[i + 2] == b'\''
+                    {
+                        state = LexState::Code;
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        // Single-line double-quoted strings in JS/TS/Python/C/C++/Go/Java/C# do not span unescaped newlines.
+        if state == LexState::DoubleString && !is_rust {
+            state = LexState::Code;
+        }
+        out.push(buf);
+    }
+    out
 }
 
 struct ParsedLine {
@@ -1111,12 +1423,29 @@ fn parse_rust_or_k_line(trimmed: &str, container: Option<&str>) -> Option<Parsed
             impl_relation: None,
         });
     }
-    if let Some(r) = trimmed
-        .strip_prefix("pub const ")
-        .or_else(|| trimmed.strip_prefix("const "))
+    // Rust/K `const` declarations (including `pub(crate) const FOO: T = ...`), ignoring `const fn`
+    // and JS-style `const x = ...` (Rust/K constants always carry a type annotation `:`).
+    let mut vis_only = trimmed;
+    loop {
+        if let Some(r) = vis_only.strip_prefix("pub(")
+            && let Some((_, after)) = r.split_once(')')
+        {
+            vis_only = after.trim_start();
+            continue;
+        }
+        if let Some(r) = vis_only.strip_prefix("pub ") {
+            vis_only = r.trim_start();
+            continue;
+        }
+        break;
+    }
+    if let Some(r) = vis_only.strip_prefix("const ")
+        && !r.starts_with("fn ")
+        && !r.starts_with("unsafe ")
     {
-        if !r.starts_with("fn ") {
-            let name = take_ident(r)?;
+        let name = take_ident(r)?;
+        let after_name = r[name.len()..].trim_start();
+        if after_name.starts_with(':') {
             return Some(ParsedLine {
                 name,
                 kind: IndexedSymbolKind::Constant,
@@ -1871,10 +2200,39 @@ pub fn call_context_at(text: &str, offset: usize) -> Option<(String, usize)> {
     let mut depth = 0i32;
     let mut commas = 0usize;
     let mut open_pos = None;
+    let mut in_quote: Option<u8> = None;
     let mut i = bytes.len();
     while i > 0 {
         i -= 1;
-        match bytes[i] {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == q {
+                // Count preceding backslashes to see if this quote is escaped.
+                let mut bs = 0usize;
+                let mut k = i;
+                while k > 0 && bytes[k - 1] == b'\\' {
+                    bs += 1;
+                    k -= 1;
+                }
+                if bs % 2 == 0 {
+                    in_quote = None;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                // Check if this closing quote is escaped.
+                let mut bs = 0usize;
+                let mut k = i;
+                while k > 0 && bytes[k - 1] == b'\\' {
+                    bs += 1;
+                    k -= 1;
+                }
+                if bs % 2 == 0 {
+                    in_quote = Some(b);
+                }
+            }
             b')' => depth += 1,
             b'(' => {
                 if depth == 0 {
@@ -2045,6 +2403,89 @@ impl MetalRenderer {
             callers.len(),
             50,
             "Incoming call hierarchy must scale cleanly with result cap across 2,000 callers"
+        );
+    }
+
+    #[test]
+    fn raw_strings_comments_and_non_code_hover_do_not_pollute_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/webview.rs"),
+            r#####"
+pub(crate) const REAL_CONST: usize = 42;
+pub struct RealStruct;
+impl std::fmt::Display for RealStruct {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ok")
+    }
+}
+/*
+struct FakeInBlockComment;
+pub fn fake_in_comment() {}
+*/
+// const FAKE_LINE_COMMENT: i32 = 1;
+const JS_BUNDLE: &str = r#"
+const x2 = Math.min(vw, r.right);
+function fakeInsideRawString() { return 1; }
+"#;
+"#####,
+        )
+        .unwrap();
+
+        let index = WorkspaceIndex::build(root, 1);
+        assert!(
+            index.search_symbols("x2", 20).is_empty(),
+            "JS inside Rust raw string must never be indexed as a workspace symbol"
+        );
+        assert!(
+            index.search_symbols("fake", 20).is_empty(),
+            "Comments and raw strings must never produce fake symbols"
+        );
+        let const_hits = index.search_symbols("REAL_CONST", 10);
+        assert!(
+            const_hits
+                .iter()
+                .any(|s| s.name == "REAL_CONST" && s.kind == IndexedSymbolKind::Constant),
+            "pub(crate) const REAL_CONST must be indexed as Constant"
+        );
+        let struct_hits: Vec<_> = index
+            .search_symbols("RealStruct", 20)
+            .into_iter()
+            .filter(|s| s.name == "RealStruct")
+            .collect();
+        assert_eq!(
+            struct_hits.len(),
+            1,
+            "impl Trait for RealStruct must not duplicate RealStruct in workspace symbol search"
+        );
+        let (supertypes, _subtypes) = index.type_hierarchy("RealStruct");
+        assert!(
+            supertypes.iter().any(|e| e.name == "Display"),
+            "Type hierarchy must still discover impl_edges (Display)"
+        );
+
+        assert!(
+            index.local_hover_markdown("REAL_CONST", "svg").is_none(),
+            "Non-code languages like SVG must never display cross-language code hover cards"
+        );
+        assert!(
+            index.local_hover_markdown("REAL_CONST", "json").is_none(),
+            "JSON must never display cross-language code hover cards"
+        );
+        assert!(
+            index.local_hover_markdown("REAL_CONST", "rust").is_some(),
+            "Rust files should still get local hover markdown"
+        );
+
+        let src = r#"render_box("a, b; c)", 42)"#;
+        let cursor = src.find("42").unwrap();
+        let (callee, active_param) = call_context_at(src, cursor).expect("call context inside second arg");
+        assert_eq!(callee, "render_box");
+        assert_eq!(
+            active_param, 1,
+            "Commas, semicolons, and parens inside string literals must not break active_param"
         );
     }
 }

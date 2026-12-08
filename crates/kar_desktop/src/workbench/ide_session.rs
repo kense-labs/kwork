@@ -183,11 +183,11 @@ impl KarWorkbench {
             let valid_sec_tabs: Vec<PathBuf> = sp
                 .secondary_tabs
                 .into_iter()
-                .filter(|p| self.panel_workspace.join(p).is_file())
+                .filter(|p| session_path(p) && self.panel_workspace.join(p).is_file())
                 .collect();
             let sec_file = sp
                 .secondary_file
-                .filter(|p| self.panel_workspace.join(p).is_file())
+                .filter(|p| session_path(p) && self.panel_workspace.join(p).is_file())
                 .or_else(|| valid_sec_tabs.last().cloned());
             if let Some(sec_path) = sec_file {
                 for p in &valid_sec_tabs {
@@ -254,6 +254,14 @@ impl KarWorkbench {
             if let Some(destination) = relocated(tab, old, new) {
                 *tab = destination;
                 moved = true;
+            }
+        }
+        if let Some(ref mut sp) = session.split {
+            for tab in sp.secondary_tabs.iter_mut().chain(sp.secondary_file.iter_mut()) {
+                if let Some(destination) = relocated(tab, old, new) {
+                    *tab = destination;
+                    moved = true;
+                }
             }
         }
         if moved && let Err(error) = session.save(&path) {

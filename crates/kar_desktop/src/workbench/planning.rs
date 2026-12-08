@@ -434,9 +434,16 @@ impl KarWorkbench {
         if matches!(self.access_mode,ChatAccessMode::WriteController{chat_id} if chat_id==chat) {
             self.implement_plan(chat, id, cx);
         }
-        let mut transferred = plan;
-        transferred.phase = Phase::Submitted;
-        self.save_plan(owner, transferred, cx);
+        if self
+            .planning
+            .by_chat
+            .get(&chat)
+            .is_some_and(|p| p.id == id && p.phase == Phase::Submitted)
+        {
+            let mut transferred = plan;
+            transferred.phase = Phase::Submitted;
+            self.save_plan(owner, transferred, cx);
+        }
         self.planning.approval_lock = None;
         self.sync_plan_placeholder(cx);
     }

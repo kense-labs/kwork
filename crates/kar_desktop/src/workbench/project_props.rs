@@ -101,7 +101,7 @@ impl KarWorkbench {
             }
         };
         self.run_terminal_command_str(cmd, window, cx);
-        self.refresh_project_properties(cx);
+        self.schedule_project_props_refresh(cx);
     }
 
     fn run_remove_project_dependency(
@@ -116,7 +116,29 @@ impl KarWorkbench {
             _ => return,
         };
         self.run_terminal_command_str(cmd, window, cx);
-        self.refresh_project_properties(cx);
+        self.schedule_project_props_refresh(cx);
+    }
+
+    fn schedule_project_props_refresh(&mut self, cx: &mut Context<Self>) {
+        let ws = self.effective_workspace_dir();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            executor.timer(std::time::Duration::from_secs(3)).await;
+            let snap = executor
+                .spawn({
+                    let ws = ws.clone();
+                    async move { ProjectPropertiesSnapshot::inspect(&ws) }
+                })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.effective_workspace_dir() == ws {
+                    wb.project_props.workspace = Some(ws);
+                    wb.project_props.snapshot = snap;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn render_project_properties_panel(
@@ -129,7 +151,13 @@ impl KarWorkbench {
         let snap = if self.project_props.workspace.as_deref() == Some(ws.as_path()) {
             self.project_props.snapshot.clone()
         } else {
-            ProjectPropertiesSnapshot::inspect(&ws)
+            ProjectPropertiesSnapshot {
+                name: ws
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Workspace".into()),
+                ..Default::default()
+            }
         };
         let kind_label = snap
             .kind
@@ -138,6 +166,7 @@ impl KarWorkbench {
         let is_release = self.prefs.ide_build_release;
 
         let header = div()
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
@@ -148,13 +177,16 @@ impl KarWorkbench {
             .border_color(s.line_soft)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .min_w_0()
                     .child(pro_icon(ProIcon::Sliders, 13., s.pro.accent_info))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(FS_META))
@@ -163,6 +195,7 @@ impl KarWorkbench {
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -222,6 +255,7 @@ impl KarWorkbench {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.))
                         .child(
@@ -350,12 +384,59 @@ impl KarWorkbench {
                                     )
                                     .to_string()
                                 } else {
+                                    let fallback_target = match wb.project_props.snapshot.kind {
+                                        Some(ProjectKind::Dotnet) => {
+                                            crate::launch_profiles::TargetId::Dotnet {
+                                                project: PathBuf::new(),
+                                                framework: wb
+                                                    .project_props
+                                                    .snapshot
+                                                    .edition_or_tfm
+                                                    .clone(),
+                                            }
+                                        }
+                                        Some(ProjectKind::Cmake) => {
+                                            crate::launch_profiles::TargetId::Cmake {
+                                                name: wb.project_props.snapshot.name.clone(),
+                                            }
+                                        }
+                                        Some(ProjectKind::Klang) => {
+                                            crate::launch_profiles::TargetId::K {
+                                                entry: PathBuf::from("main.k"),
+                                            }
+                                        }
+                                        _ => crate::launch_profiles::TargetId::Cargo {
+                                            package: PathBuf::new(),
+                                            name: wb.project_props.snapshot.name.clone(),
+                                            example: false,
+                                        },
+                                    };
+                                    let entry = wb
+                                        .prefs
+                                        .launch_profiles
+                                        .entry(ws_import.clone())
+                                        .or_default();
+                                    let target_id = entry
+                                        .targets
+                                        .first()
+                                        .map(|t| t.target.clone())
+                                        .unwrap_or(fallback_target);
+                                    let target_profiles = entry.profiles_mut(&target_id);
+                                    let first_name = items.first().map(|(n, _)| n.clone());
+                                    for (name, opts) in items {
+                                        target_profiles.profiles.insert(name, opts);
+                                    }
+                                    if target_profiles.active.is_none() {
+                                        target_profiles.active = first_name;
+                                    }
+                                    wb.save_prefs();
+                                    cx.notify();
                                     match loc {
                                         crate::ui_primitives::UiLocale::Zh => {
-                                            format!("已读取 {count} 个启动配置（可在调试器配置中切换）")
+                                            format!("已导入并保存 {count} 个启动配置（可在调试器配置中切换）")
                                         }
                                         crate::ui_primitives::UiLocale::En => {
-                                            format!("Imported {count} portable launch profile(s)")
+                                            format!("Imported and saved {count} portable launch profile(s)")
                                         }
                                     }
                                 };
@@ -369,11 +450,32 @@ impl KarWorkbench {
                                 s,
                             )
                             .on_press(cx, move |wb, _, cx| {
-                                let default_list = vec![(
-                                    "Kwork Debug".to_string(),
-                                    crate::launch_profiles::LaunchOptions::default(),
-                                )];
-                                match export_vscode_launch_json(&ws_export, &default_list) {
+                                let mut export_list: Vec<(
+                                    String,
+                                    crate::launch_profiles::LaunchOptions,
+                                )> = wb
+                                    .prefs
+                                    .launch_profiles
+                                    .get(&ws_export)
+                                    .map(|ws_prof| {
+                                        ws_prof
+                                            .targets
+                                            .iter()
+                                            .flat_map(|t| {
+                                                t.profiles
+                                                    .iter()
+                                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if export_list.is_empty() {
+                                    export_list.push((
+                                        "Kwork Debug".to_string(),
+                                        crate::launch_profiles::LaunchOptions::default(),
+                                    ));
+                                }
+                                match export_vscode_launch_json(&ws_export, &export_list) {
                                     Ok(p) => wb.notify_toast(
                                         format!(
                                             "{}: {}",
@@ -456,7 +558,7 @@ impl KarWorkbench {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .min_h(px(26.))
+                                .h(px(26.))
                                 .px(px(6.))
                                 .flex()
                                 .items_center()
@@ -464,7 +566,7 @@ impl KarWorkbench {
                                 .border_1()
                                 .border_color(s.line_soft)
                                 .rounded(px(4.))
-                                .child(input.clone()),
+                                .child(div().flex_1().min_w_0().h_full().child(input.clone())),
                         )
                         .when(snap.kind == Some(ProjectKind::Cargo), |row| {
                             row.child(
@@ -495,6 +597,9 @@ impl KarWorkbench {
                     )
                     .on_press(cx, |wb, window, cx| {
                         wb.ensure_project_props_inputs(window, cx);
+                        if let Some(input) = &wb.project_props.add_pkg_input {
+                            input.update(cx, |ed, cx| ed.focus(window, cx));
+                        }
                         cx.notify();
                     }),
                 );
@@ -562,6 +667,24 @@ impl KarWorkbench {
                                         wb.run_remove_project_dependency(dep_name.clone(), window, cx);
                                     }),
                             )
+                        }),
+                );
+            }
+            if snap.dependencies.len() > 60 {
+                deps_card = deps_card.child(
+                    div()
+                        .pt(px(2.))
+                        .text_size(px(10.5))
+                        .text_color(s.muted)
+                        .child(match loc {
+                            crate::ui_primitives::UiLocale::Zh => format!(
+                                "已显示前 60 项，共 {} 个依赖（点击「打开配置」查看完整清单）",
+                                snap.dependencies.len()
+                            ),
+                            crate::ui_primitives::UiLocale::En => format!(
+                                "Showing first 60 of {} dependencies (open manifest for full list)",
+                                snap.dependencies.len()
+                            ),
                         }),
                 );
             }

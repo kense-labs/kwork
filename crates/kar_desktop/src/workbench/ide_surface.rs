@@ -327,9 +327,10 @@ pub(super) struct IdeSplitState {
 }
 
 pub(super) struct SplitMirrorEditor {
-    workspace: PathBuf,
-    path: PathBuf,
-    editor: Entity<gpui_kit::component::input::EditorState>,
+    pub(super) workspace: PathBuf,
+    pub(super) path: PathBuf,
+    pub(super) editor: Entity<gpui_kit::component::input::EditorState>,
+    last_synced_gen: u64,
     _changes: Subscription,
 }
 
@@ -504,8 +505,14 @@ impl KarWorkbench {
         self.ide_surface.goto_line_open = false;
         self.ide_surface.dragging_tool = None;
         self.ide_surface.dragging_tab = None;
+        self.ide_surface.explorer_drag = None;
+        self.ide_surface.right_dock_drag = None;
+        self.ide_surface.dock_drag = None;
+        self.ide_surface.split_drag = None;
         self.change_sig_open = false;
         self.macro_expansion_modal = None;
+        self.workspace_symbol_modal_open = false;
+        self.workspace_symbol_task = None;
         self.visual_designer.clear();
         self.ide_surface.workspace_valid_cache = None;
         self.ide_surface.cached_palette = None;
@@ -648,6 +655,10 @@ impl KarWorkbench {
             self.ide_surface.workspace_valid_cache = None;
             self.ide_surface.split = None;
             self.ide_surface.split_mirror = None;
+            self.close_all_overlays(cx);
+            self.ide_surface.explorer_drag = None;
+            self.ide_surface.right_dock_drag = None;
+            self.ide_surface.dock_drag = None;
             self.ide_surface.split_drag = None;
             self.ide_surface.tab_menu_target = None;
             self.ide_surface.tab_menu_secondary = false;
@@ -657,6 +668,13 @@ impl KarWorkbench {
             self.change_sig_decl_path = None;
             self.change_sig_original = None;
             self.macro_expansion_modal = None;
+            self.workspace_symbol_modal_open = false;
+            self.workspace_symbol_lsp_results.clear();
+            self.workspace_symbol_cached.clear();
+            self.workspace_symbol_task = None;
+            self.resolved_conflict_files.clear();
+            self.pending_stage_after_save.clear();
+            self.pending_quick_fix_path = None;
             self.visual_designer.clear();
             self.commit_graph.clear();
             self.commit_graph_workspace = None;
@@ -741,6 +759,7 @@ impl KarWorkbench {
         if !self.ide_active() || self.active_source_path().is_none() {
             return;
         }
+        self.close_all_overlays(cx);
         let loc = self.ui_locale;
         if self.ide_surface.goto_line_input.is_none() {
             let input = cx.new(|cx| {
@@ -757,7 +776,7 @@ impl KarWorkbench {
             cx.subscribe_in(&input, window, |wb, ed, event: &EditEvent, window, cx| match event {
                 EditEvent::Submitted => {
                     let raw = ed.read(cx).value().to_owned();
-                    wb.ide_surface.goto_line_open = false;
+                    wb.close_ide_goto_line(window, cx);
                     if !wb.jump_active_source_to_line(&raw, window, cx) {
                         wb.notify_warning(
                             wb.ui_locale
@@ -939,7 +958,12 @@ impl KarWorkbench {
             return;
         };
         let item = self.code_tab_order.remove(from_idx);
-        self.code_tab_order.insert(to_idx, item);
+        let insert_idx = if from_idx < to_idx {
+            to_idx.saturating_sub(1)
+        } else {
+            to_idx
+        };
+        self.code_tab_order.insert(insert_idx, item);
         self.checkpoint_ide_session(cx);
         cx.notify();
     }
@@ -951,6 +975,18 @@ impl KarWorkbench {
     ) {
         let layout = crate::ide_layout::IdeDockLayout::from_preset(preset);
         self.ide_surface.sidebar_hidden = !layout.left_open;
+        if !layout.left_open {
+            self.ide_surface.search.hide();
+            self.ide_surface.navigation.hide();
+            self.ide_surface.plugins_open = false;
+        } else {
+            self.ide_surface.search.hide();
+            self.ide_surface.navigation.hide();
+            self.ide_surface.plugins_open = layout.left_active == Some(IdeToolWindowId::Plugins);
+            if layout.left_active == Some(IdeToolWindowId::Navigation) {
+                self.ide_surface.navigation.mode = Some(NavigationMode::Outline);
+            }
+        }
         self.set_bottom_terminal_open(layout.bottom_open, cx);
         self.prefs.ide_dock_layout = layout;
         self.save_prefs();
@@ -992,14 +1028,15 @@ impl KarWorkbench {
         match target {
             DockZone::Left => {
                 self.ide_surface.sidebar_hidden = false;
-                if id == IdeToolWindowId::Explorer {
-                    self.ide_surface.search.hide();
-                    self.ide_surface.navigation.hide();
-                    self.ide_surface.plugins_open = false;
-                } else if id == IdeToolWindowId::Plugins {
-                    self.ide_surface.plugins_open = true;
-                    self.ide_surface.search.hide();
-                    self.ide_surface.navigation.hide();
+                self.ide_surface.search.hide();
+                self.ide_surface.navigation.hide();
+                self.ide_surface.plugins_open = id == IdeToolWindowId::Plugins;
+                if id == IdeToolWindowId::Navigation {
+                    self.ide_surface.navigation.mode = Some(NavigationMode::Outline);
+                } else if id == IdeToolWindowId::ProjectProperties {
+                    self.refresh_project_properties(cx);
+                } else if id == IdeToolWindowId::Database {
+                    self.refresh_database_explorer_async(cx);
                 }
             }
             DockZone::Right => {
@@ -1008,7 +1045,7 @@ impl KarWorkbench {
                 if id == IdeToolWindowId::ProjectProperties {
                     self.refresh_project_properties(cx);
                 } else if id == IdeToolWindowId::Database {
-                    self.refresh_database_explorer(cx);
+                    self.refresh_database_explorer_async(cx);
                 }
             }
             DockZone::Bottom => {
@@ -1036,6 +1073,7 @@ impl KarWorkbench {
                 self.ide_surface.problems.visible = false;
                 self.ide_surface.output_visible = false;
                 self.show_terminal_instead_of_debugger();
+                self.ide_surface.bottom_extra_panel = Some(IdeToolWindowId::Tests);
                 self.set_bottom_terminal_open(true, cx);
             }
             other => {
@@ -1047,7 +1085,7 @@ impl KarWorkbench {
                 if other == IdeToolWindowId::ProjectProperties {
                     self.refresh_project_properties(cx);
                 } else if other == IdeToolWindowId::Database {
-                    self.refresh_database_explorer(cx);
+                    self.refresh_database_explorer_async(cx);
                 }
                 self.set_bottom_terminal_open(true, cx);
             }
@@ -1077,9 +1115,22 @@ impl KarWorkbench {
                         self.ide_surface.navigation.hide();
                     }
                     IdeToolWindowId::Database => {
-                        self.refresh_database_explorer(cx);
+                        self.ide_surface.search.hide();
+                        self.ide_surface.navigation.hide();
+                        self.ide_surface.plugins_open = false;
+                        self.refresh_database_explorer_async(cx);
                     }
-                    _ => {}
+                    IdeToolWindowId::ProjectProperties => {
+                        self.ide_surface.search.hide();
+                        self.ide_surface.navigation.hide();
+                        self.ide_surface.plugins_open = false;
+                        self.refresh_project_properties(cx);
+                    }
+                    _ => {
+                        self.ide_surface.search.hide();
+                        self.ide_surface.navigation.hide();
+                        self.ide_surface.plugins_open = false;
+                    }
                 }
             }
             DockZone::Right => {
@@ -1088,7 +1139,7 @@ impl KarWorkbench {
                 if id == IdeToolWindowId::ProjectProperties {
                     self.refresh_project_properties(cx);
                 } else if id == IdeToolWindowId::Database {
-                    self.refresh_database_explorer(cx);
+                    self.refresh_database_explorer_async(cx);
                 }
             }
             DockZone::Bottom => {
@@ -1111,7 +1162,7 @@ impl KarWorkbench {
         if id == IdeToolWindowId::ProjectProperties {
             self.refresh_project_properties(cx);
         } else if id == IdeToolWindowId::Database {
-            self.refresh_database_explorer(cx);
+            self.refresh_database_explorer_async(cx);
         }
         let wb_entity = cx.entity();
         let title = format!("Kwork KDE · {}", id.label(self.ui_locale));
@@ -1184,20 +1235,60 @@ impl KarWorkbench {
             IdeToolWindowId::Explorer => {
                 self.render_ide_explorer(&workspace, &project, valid, width, s, cx)
             }
-            IdeToolWindowId::Search => self.render_ide_search(&workspace, width, s, cx),
+            IdeToolWindowId::Search => {
+                self.ensure_ide_search_ready(window, cx);
+                self.render_ide_search(&workspace, width, s, cx)
+            }
             IdeToolWindowId::Navigation => self.render_code_navigation(width, s, cx),
             IdeToolWindowId::Changes => self.render_git_workbench_body(width, s, window, cx),
             IdeToolWindowId::Problems => {
                 let rows = self.ide_problems(cx);
                 self.render_ide_problems(&rows, s, cx)
             }
-            IdeToolWindowId::Output => self.render_bottom_terminal_drawer(s, window, cx),
-            IdeToolWindowId::Terminal => self.render_bottom_terminal_drawer(s, window, cx),
+            IdeToolWindowId::Output => {
+                let prev_out = self.ide_surface.output_visible;
+                let prev_prob = self.ide_surface.problems.visible;
+                let prev_dbg = self.debugger.visible_in;
+                self.ide_surface.output_visible = true;
+                self.ide_surface.problems.visible = false;
+                self.debugger.visible_in = None;
+                let el = self.render_bottom_terminal_drawer(s, window, cx);
+                self.ide_surface.output_visible = prev_out;
+                self.ide_surface.problems.visible = prev_prob;
+                self.debugger.visible_in = prev_dbg;
+                el
+            }
+            IdeToolWindowId::Terminal => {
+                let prev_out = self.ide_surface.output_visible;
+                let prev_prob = self.ide_surface.problems.visible;
+                let prev_dbg = self.debugger.visible_in;
+                self.ide_surface.output_visible = false;
+                self.ide_surface.problems.visible = false;
+                self.debugger.visible_in = None;
+                let el = self.render_bottom_terminal_drawer(s, window, cx);
+                self.ide_surface.output_visible = prev_out;
+                self.ide_surface.problems.visible = prev_prob;
+                self.debugger.visible_in = prev_dbg;
+                el
+            }
             IdeToolWindowId::Debug => self.render_debugger(s, cx),
-            IdeToolWindowId::Tests => self.render_test_explorer(s, cx),
+            IdeToolWindowId::Tests => {
+                self.ensure_test_explorer_view(window, cx);
+                self.render_test_explorer(s, cx)
+            }
             IdeToolWindowId::Profiler => self.render_profiler_panel(s, cx),
-            IdeToolWindowId::ProjectProperties => self.render_project_properties_panel(s, cx),
-            IdeToolWindowId::Database => self.render_database_panel(s, window, cx),
+            IdeToolWindowId::ProjectProperties => {
+                if self.project_props.workspace.as_deref() != Some(workspace.as_path()) {
+                    self.refresh_project_properties(cx);
+                }
+                self.render_project_properties_panel(s, cx)
+            }
+            IdeToolWindowId::Database => {
+                if self.database.workspace.as_deref() != Some(workspace.as_path()) {
+                    self.refresh_database_explorer_async(cx);
+                }
+                self.render_database_panel(s, window, cx)
+            }
             IdeToolWindowId::VisualDesigner => self.render_visual_designer_panel(s, window, cx),
             IdeToolWindowId::Plugins => self.render_ide_plugins_panel(width, s, cx),
         }
@@ -1216,7 +1307,7 @@ impl KarWorkbench {
             self.notify_warning(loc.pick("请先打开源文件", "Open a source file first"), cx);
             return;
         };
-        let Some(editor) = self.source_editor(&rel_path) else {
+        let Some(editor) = self.active_focused_source_editor() else {
             return;
         };
         let (text, offset) = editor.read_with(cx, |ed, _| (ed.value().to_string(), ed.cursor()));
@@ -1230,6 +1321,7 @@ impl KarWorkbench {
             );
             return;
         };
+        self.close_all_overlays(cx);
 
         if self.change_sig_name_input.is_none() {
             let name_ed = cx.new(|cx| {
@@ -1394,7 +1486,7 @@ impl KarWorkbench {
             &param_mapping,
             &files,
         );
-        self.change_sig_open = false;
+        self.close_change_signature_modal(window, cx);
 
         if diffs.is_empty() {
             self.notify_toast(
@@ -1448,6 +1540,8 @@ impl KarWorkbench {
         let card = div()
             .id("ide-change-sig-card")
             .w(px(460.))
+            .max_w(relative(0.9))
+            .overflow_hidden()
             .rounded(px(R_MODAL))
             .border_1()
             .border_color(s.line_strong)
@@ -1457,14 +1551,17 @@ impl KarWorkbench {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(FS_UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(s.ink)
@@ -1472,6 +1569,7 @@ impl KarWorkbench {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .text_size(px(FS_TAG))
                             .text_color(s.muted)
                             .child("⌘F6"),
@@ -1498,7 +1596,7 @@ impl KarWorkbench {
                             .bg(s.surface)
                             .flex()
                             .items_center()
-                            .child(div().flex_1().min_w_0().child(name_ed)),
+                            .child(div().flex_1().min_w_0().h_full().child(name_ed)),
                     ),
             )
             .child(
@@ -1525,11 +1623,13 @@ impl KarWorkbench {
                             .bg(s.surface)
                             .flex()
                             .items_center()
-                            .child(div().flex_1().min_w_0().child(params_ed)),
+                            .child(div().flex_1().min_w_0().h_full().child(params_ed)),
                     ),
             )
             .child(
                 div()
+                    .max_h(px(64.))
+                    .overflow_hidden()
                     .px(px(8.))
                     .py(px(6.))
                     .rounded(px(R_SM))
@@ -1537,6 +1637,7 @@ impl KarWorkbench {
                     .font_family(mono_font(cx))
                     .text_size(px(FS_META))
                     .text_color(s.primary)
+                    .truncate()
                     .child(preview_sig),
             )
             .child(
@@ -1561,23 +1662,31 @@ impl KarWorkbench {
                             wb.apply_change_signature_modal(window, cx)
                         }),
                     ),
-            );
-
-        div()
-            .id("ide-change-sig-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., if s.dark { 0.42 } else { 0.16 }))
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(88.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|wb, _, window, cx| wb.close_change_signature_modal(window, cx)),
             )
-            .child(arrive(card, "ide-change-sig-in", 0, 8., cx))
-            .into_any_element()
+            .into_any_element();
+
+        self.render_modal(
+            "ide-change-sig-backdrop",
+            true,
+            88.,
+            card,
+            Self::close_change_signature_modal,
+            cx,
+        )
+    }
+
+    pub(crate) fn close_macro_expansion_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.macro_expansion_modal = None;
+        if let Some(path) = self.active_source_path() {
+            self.focus_source_editor(&path, window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
     }
 
     fn render_macro_expansion_modal(
@@ -1594,7 +1703,9 @@ impl KarWorkbench {
         let card = div()
             .id("ide-macro-expand-card")
             .w(px(580.))
+            .max_w(relative(0.9))
             .max_h(px(460.))
+            .overflow_hidden()
             .rounded(px(R_MODAL))
             .border_1()
             .border_color(s.line_strong)
@@ -1604,7 +1715,6 @@ impl KarWorkbench {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
@@ -1613,10 +1723,11 @@ impl KarWorkbench {
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .min_w_0()
                             .child(pro_icon(ProIcon::Code, 14., s.primary))
                             .child(
                                 div()
@@ -1677,31 +1788,21 @@ impl KarWorkbench {
                     )
                     .child(
                         primary_button_sm("ide-macro-close", loc.pick("关闭", "Close"), s)
-                            .on_press(cx, |wb, _, cx| {
-                                wb.macro_expansion_modal = None;
-                                cx.notify();
+                            .on_press(cx, |wb, window, cx| {
+                                wb.close_macro_expansion_modal(window, cx);
                             }),
                     ),
-            );
-
-        div()
-            .id("ide-macro-expand-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., if s.dark { 0.42 } else { 0.16 }))
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(78.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|wb, _, _, cx| {
-                    wb.macro_expansion_modal = None;
-                    cx.notify();
-                }),
             )
-            .child(arrive(card, "ide-macro-expand-in", 0, 8., cx))
-            .into_any_element()
+            .into_any_element();
+
+        self.render_modal(
+            "ide-macro-expand-backdrop",
+            true,
+            78.,
+            card,
+            Self::close_macro_expansion_modal,
+            cx,
+        )
     }
 
     /// Open the Go to Workspace Symbol modal (`Cmd+T`) backed by `WorkspaceIndex` + live LSP `workspace/symbol`.
@@ -1713,12 +1814,13 @@ impl KarWorkbench {
         if !self.ide_active() {
             return;
         }
+        self.close_all_overlays(cx);
         let loc = self.ui_locale;
         if self.workspace_symbol_editor.is_none() {
             let input = cx.new(|cx| {
                 let mut ed = Editor::new(
                     loc.pick("跳转到工作区符号", "Go to Symbol in Workspace"),
-                    InputMode::Single,
+                    InputMode::Combobox,
                     window,
                     cx,
                 );
@@ -1733,11 +1835,14 @@ impl KarWorkbench {
                 EditEvent::Changed => {
                     this.workspace_symbol_query = ed.read(cx).value().to_string();
                     this.workspace_symbol_selected = 0;
+                    this.workspace_symbol_reveal = true;
+                    this.refresh_workspace_symbol_cache();
                     this.query_lsp_workspace_symbols(cx);
                     cx.notify();
                 }
                 EditEvent::Navigate(down) => {
-                    let count = this.merged_workspace_symbols().len();
+                    this.refresh_workspace_symbol_cache();
+                    let count = this.workspace_symbol_cached.len();
                     if count > 0 {
                         if down {
                             this.workspace_symbol_selected =
@@ -1746,23 +1851,28 @@ impl KarWorkbench {
                             this.workspace_symbol_selected =
                                 (this.workspace_symbol_selected + count - 1) % count;
                         }
+                        this.workspace_symbol_reveal = true;
                         cx.notify();
                     }
                 }
                 EditEvent::Submitted => {
-                    let list = this.merged_workspace_symbols();
-                    if let Some(sym) = list.get(this.workspace_symbol_selected).cloned() {
-                        this.close_workspace_symbols_modal(window, cx);
-                        this.open_source_at(
-                            SourceLocation {
-                                path: sym.rel_path,
-                                line: sym.line,
-                                column: sym.column,
-                                utf16_column: false,
-                            },
-                            window,
-                            cx,
-                        );
+                    this.refresh_workspace_symbol_cache();
+                    let len = this.workspace_symbol_cached.len();
+                    if len > 0 {
+                        let idx = this.workspace_symbol_selected.min(len - 1);
+                        if let Some((sym, from_lsp)) = this.workspace_symbol_cached.get(idx).cloned() {
+                            this.close_workspace_symbols_modal(window, cx);
+                            this.open_source_at(
+                                SourceLocation {
+                                    path: sym.rel_path,
+                                    line: sym.line,
+                                    column: sym.column,
+                                    utf16_column: from_lsp,
+                                },
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
                 EditEvent::Escape => this.close_workspace_symbols_modal(window, cx),
@@ -1774,7 +1884,10 @@ impl KarWorkbench {
         self.workspace_symbol_modal_open = true;
         self.workspace_symbol_query.clear();
         self.workspace_symbol_selected = 0;
+        self.workspace_symbol_reveal = true;
         self.workspace_symbol_lsp_results.clear();
+        self.workspace_symbol_task = None;
+        self.refresh_workspace_symbol_cache();
         if let Some(ed) = self.workspace_symbol_editor.clone() {
             ed.update(cx, |e, cx| {
                 e.set_value("", window, cx);
@@ -1808,10 +1921,13 @@ impl KarWorkbench {
             .any_ready_language_client()
             .filter(|c| c.workspace_symbol)
         else {
+            self.workspace_symbol_task = None;
             return;
         };
         if query.is_empty() {
+            self.workspace_symbol_task = None;
             self.workspace_symbol_lsp_results.clear();
+            self.refresh_workspace_symbol_cache();
             return;
         }
         let root = self.panel_workspace.clone();
@@ -1874,11 +1990,13 @@ impl KarWorkbench {
                 .unwrap_or_default();
             let _ = this.update(cx, |wb, cx| {
                 wb.workspace_symbol_lsp_results = items;
+                wb.refresh_workspace_symbol_cache();
                 cx.notify();
             });
         }));
     }
 
+    #[cfg(test)]
     fn merged_workspace_symbols(&self) -> Vec<crate::ide_index::WorkspaceSymbol> {
         let mut out = self
             .workspace_index
@@ -1896,21 +2014,57 @@ impl KarWorkbench {
         out
     }
 
+    fn refresh_workspace_symbol_cache(&mut self) {
+        let key = (
+            self.workspace_symbol_query.clone(),
+            self.workspace_index.revision,
+            self.workspace_symbol_lsp_results.len(),
+        );
+        if self.workspace_symbol_cache_key == key && !self.workspace_symbol_cached.is_empty() {
+            return;
+        }
+        let local = self
+            .workspace_index
+            .search_symbols(&self.workspace_symbol_query, 50);
+        let mut out: Vec<(crate::ide_index::WorkspaceSymbol, bool)> =
+            local.into_iter().map(|s| (s, false)).collect();
+        let mut seen: std::collections::HashSet<(String, PathBuf, usize)> = out
+            .iter()
+            .map(|(s, _)| (s.name.clone(), s.rel_path.clone(), s.line))
+            .collect();
+        for lsp_sym in &self.workspace_symbol_lsp_results {
+            if seen.insert((lsp_sym.name.clone(), lsp_sym.rel_path.clone(), lsp_sym.line)) {
+                out.push((lsp_sym.clone(), true));
+            }
+        }
+        out.truncate(60);
+        self.workspace_symbol_cached = out;
+        self.workspace_symbol_cache_key = key;
+    }
+
     fn render_workspace_symbols_modal(
-        &self,
+        &mut self,
         s: &StudioPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if !self.workspace_symbol_modal_open {
             return div().into_any_element();
         }
+        self.refresh_workspace_symbol_cache();
         let loc = self.ui_locale;
-        let items = self.merged_workspace_symbols();
-        let selected = self.workspace_symbol_selected.min(items.len().saturating_sub(1));
+        let items = self.workspace_symbol_cached.clone();
+        let selected = self
+            .workspace_symbol_selected
+            .min(items.len().saturating_sub(1));
+        if std::mem::take(&mut self.workspace_symbol_reveal) && !items.is_empty() {
+            self.workspace_symbol_scroll.scroll_to_item(selected);
+        }
         let mut list = div()
             .id("kde-workspace-symbols-list")
+            .track_scroll(&self.workspace_symbol_scroll)
             .max_h(px(340.))
             .overflow_y_scroll()
+            .overflow_x_hidden()
             .flex()
             .flex_col()
             .gap(px(2.));
@@ -1923,7 +2077,7 @@ impl KarWorkbench {
                     .child(loc.pick("未找到匹配的工作区符号", "No matching workspace symbols")),
             );
         } else {
-            for (idx, sym) in items.into_iter().enumerate() {
+            for (idx, (sym, from_lsp)) in items.into_iter().enumerate() {
                 let path = sym.rel_path.clone();
                 let line = sym.line;
                 let col = sym.column;
@@ -1933,6 +2087,7 @@ impl KarWorkbench {
                     Tactile::ghost(("ws-sym-row", idx), s)
                         .w_full()
                         .h(px(28.))
+                        .flex_none()
                         .px(px(8.))
                         .justify_between()
                         .gap(px(8.))
@@ -1946,6 +2101,7 @@ impl KarWorkbench {
                                 .gap(px(6.))
                                 .child(
                                     div()
+                                        .flex_none()
                                         .px(px(4.))
                                         .py(px(1.))
                                         .rounded(px(3.))
@@ -1957,6 +2113,7 @@ impl KarWorkbench {
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .truncate()
                                         .font_family(mono_font(cx))
                                         .text_size(px(FS_META))
@@ -1967,6 +2124,7 @@ impl KarWorkbench {
                                 .when_some(container, |r, c| {
                                     r.child(
                                         div()
+                                            .min_w_0()
                                             .truncate()
                                             .text_size(px(11.))
                                             .text_color(s.muted)
@@ -1990,7 +2148,7 @@ impl KarWorkbench {
                                     path: path.clone(),
                                     line,
                                     column: col,
-                                    utf16_column: false,
+                                    utf16_column: from_lsp,
                                 },
                                 window,
                                 cx,
@@ -2003,6 +2161,7 @@ impl KarWorkbench {
             .id("kde-ws-sym-card")
             .w(px(580.))
             .max_w(relative(0.9))
+            .overflow_hidden()
             .rounded(px(R_MODAL))
             .bg(s.surface)
             .border_1()
@@ -2012,16 +2171,21 @@ impl KarWorkbench {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(FS_META))
+                            .text_color(s.ink)
                             .child(format!(
                                 "{} ({} {})",
                                 loc.pick("跳转到工作区符号", "Go to Symbol in Workspace"),
@@ -2039,7 +2203,8 @@ impl KarWorkbench {
             .when_some(self.workspace_symbol_editor.as_ref(), |col, ed| {
                 col.child(
                     div()
-                        .min_h(px(30.))
+                        .flex_none()
+                        .h(px(30.))
                         .px(px(8.))
                         .rounded(px(6.))
                         .bg(s.card)
@@ -2047,26 +2212,20 @@ impl KarWorkbench {
                         .border_color(s.line_strong)
                         .flex()
                         .items_center()
-                        .child(ed.clone()),
+                        .child(div().flex_1().min_w_0().h_full().child(ed.clone())),
                 )
             })
-            .child(list);
+            .child(list)
+            .into_any_element();
 
-        div()
-            .id("kde-ws-sym-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., if s.dark { 0.42 } else { 0.16 }))
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(72.))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|wb, _, window, cx| wb.close_workspace_symbols_modal(window, cx)),
-            )
-            .child(arrive(card, "kde-ws-sym-in", 0, 8., cx))
-            .into_any_element()
+        self.render_modal(
+            "kde-ws-sym-backdrop",
+            true,
+            72.,
+            card,
+            Self::close_workspace_symbols_modal,
+            cx,
+        )
     }
 
     fn close_ide_tabs_to_right(&mut self, keep: &Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -2084,23 +2243,40 @@ impl KarWorkbench {
     }
 
     fn close_all_ide_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Never tear down split state BEFORE closing tabs — if the user cancels a dirty prompt,
+        // secondary-only dirty tabs must remain visible and reachable in their tab bar!
         let mut to_close = self.code_tab_order.clone();
-        if let Some(split) = self.ide_surface.split.take() {
-            for path in split.secondary_tabs {
-                if !to_close.contains(&path) {
-                    to_close.push(path);
+        if let Some(split) = self.ide_surface.split.as_ref() {
+            for path in &split.secondary_tabs {
+                if !to_close.contains(path) {
+                    to_close.push(path.clone());
                 }
             }
         }
-        self.ide_surface.split_mirror = None;
-        self.ide_surface.split_drag = None;
+        // Close clean tabs immediately; dirty tabs prompt safely without orphaning split panes.
+        let mut clean = Vec::new();
+        let mut dirty = Vec::new();
         for path in to_close {
+            if self.source_is_dirty(&path) {
+                dirty.push(path);
+            } else {
+                clean.push(path);
+            }
+        }
+        for path in clean {
             self.close_workspace_code_tab(&path, window, cx);
+        }
+        if let Some(first_dirty) = dirty.into_iter().next() {
+            self.close_workspace_code_tab(&first_dirty, window, cx);
         }
     }
 
     pub(crate) fn ide_split_active(&self) -> bool {
         self.ide_surface.split.is_some()
+    }
+
+    pub(crate) fn is_secondary_split_active(&self) -> bool {
+        self.ide_surface.is_secondary_split_active()
     }
 
     pub(crate) fn focus_ide_split_slot(&mut self, slot: usize, cx: &mut Context<Self>) {
@@ -2264,6 +2440,12 @@ impl KarWorkbench {
             {
                 self.ide_surface.split_mirror = None;
             }
+            self.ide_surface.active_file = self.active_source_path().or_else(|| {
+                match &self.right_surface {
+                    RightPaneSurface::CodeFile(p) => Some(p.clone()),
+                    _ => None,
+                }
+            });
             self.refresh_code_outline(cx);
             cx.notify();
         } else {
@@ -2299,35 +2481,54 @@ impl KarWorkbench {
         cx: &mut Context<Self>,
     ) -> Option<Entity<gpui_kit::component::input::EditorState>> {
         use gpui_kit::component::input::RopeExt as _;
-        let primary_editor = self.source_editor(path)?;
         let workspace = self.panel_workspace.clone();
-        let primary_text = primary_editor.read(cx).value().to_string();
+        let key = (workspace.clone(), path.to_path_buf());
+        let (primary_editor, primary_gen) = self
+            .source_documents
+            .get(&key)
+            .map(|d| (d.editor.clone(), d.edit_generation))?;
 
-        if let Some(existing) = self.ide_surface.split_mirror.as_ref()
+        if let Some(existing) = self.ide_surface.split_mirror.as_mut()
             && existing.workspace == workspace
             && existing.path == path
         {
             let mirror = existing.editor.clone();
-            if !self.ide_surface.syncing_split_mirror
-                && mirror.read(cx).value().as_ref() != primary_text.as_str()
-            {
-                self.ide_surface.syncing_split_mirror = true;
-                let prev_cursor = mirror.read(cx).cursor_position();
-                mirror.update(cx, |ed, cx| {
-                    ed.set_value(primary_text, window, cx);
-                    let max_line = ed.text().lines_len().saturating_sub(1) as u32;
-                    let clamped_line = prev_cursor.line.min(max_line);
-                    ed.set_cursor_position(
-                        gpui_kit::component::input::Position::new(clamped_line, prev_cursor.character),
-                        window,
-                        cx,
-                    );
-                });
-                self.ide_surface.syncing_split_mirror = false;
+            if !self.ide_surface.syncing_split_mirror && existing.last_synced_gen != primary_gen {
+                let primary_text = primary_editor.read(cx).value().to_string();
+                existing.last_synced_gen = primary_gen;
+                if mirror.read(cx).value().as_ref() != primary_text.as_str() {
+                    self.ide_surface.syncing_split_mirror = true;
+                    let (prev_cursor, prev_scroll) =
+                        mirror.read_with(cx, |ed, _| (ed.cursor_position(), ed.scroll_offset()));
+                    mirror.update(cx, |ed, cx| {
+                        ed.set_value(primary_text, window, cx);
+                        let max_line = ed.text().lines_len().saturating_sub(1) as u32;
+                        let clamped_line = prev_cursor.line.min(max_line);
+                        let line_utf16_len = ed
+                            .text()
+                            .slice_line(clamped_line as usize)
+                            .to_string()
+                            .trim_end_matches(['\r', '\n'])
+                            .chars()
+                            .map(char::len_utf16)
+                            .sum::<usize>() as u32;
+                        ed.set_cursor_position(
+                            gpui_kit::component::input::Position::new(
+                                clamped_line,
+                                prev_cursor.character.min(line_utf16_len),
+                            ),
+                            window,
+                            cx,
+                        );
+                        ed.set_scroll_offset(prev_scroll, cx);
+                    });
+                    self.ide_surface.syncing_split_mirror = false;
+                }
             }
             return Some(mirror);
         }
 
+        let primary_text = primary_editor.read(cx).value().to_string();
         let language = self
             .open_code_tabs
             .get(path)
@@ -2362,16 +2563,48 @@ impl KarWorkbench {
                     && primary.read(cx).value().as_ref() != updated.as_str()
                 {
                     this.ide_surface.syncing_split_mirror = true;
-                    primary.update(cx, |ed, cx| ed.replace_all(updated, window, cx));
+                    let (prev_cursor, prev_scroll) =
+                        primary.read_with(cx, |ed, _| (ed.cursor_position(), ed.scroll_offset()));
+                    primary.update(cx, |ed, cx| {
+                        ed.replace_all(updated, window, cx);
+                        let max_line = ed.text().lines_len().saturating_sub(1) as u32;
+                        let clamped_line = prev_cursor.line.min(max_line);
+                        let line_utf16_len = ed
+                            .text()
+                            .slice_line(clamped_line as usize)
+                            .to_string()
+                            .trim_end_matches(['\r', '\n'])
+                            .chars()
+                            .map(char::len_utf16)
+                            .sum::<usize>() as u32;
+                        ed.set_cursor_position(
+                            gpui_kit::component::input::Position::new(
+                                clamped_line,
+                                prev_cursor.character.min(line_utf16_len),
+                            ),
+                            window,
+                            cx,
+                        );
+                        ed.set_scroll_offset(prev_scroll, cx);
+                    });
+                    if let Some(doc_gen) = this
+                        .source_documents
+                        .get(&(this.panel_workspace.clone(), target_path.clone()))
+                        .map(|d| d.edit_generation)
+                        && let Some(m) = this.ide_surface.split_mirror.as_mut()
+                    {
+                        m.last_synced_gen = doc_gen;
+                    }
                     this.ide_surface.syncing_split_mirror = false;
                 }
             },
         );
-        self.connect_language_document(&(workspace.clone(), path.to_path_buf()), &mirror, cx);
+        self.connect_language_document(&key, &mirror, cx);
         self.ide_surface.split_mirror = Some(SplitMirrorEditor {
             workspace,
             path: path.to_path_buf(),
             editor: mirror.clone(),
+            last_synced_gen: primary_gen,
             _changes: sub,
         });
         Some(mirror)
@@ -2558,7 +2791,7 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.command_palette_open || self.workspace_symbol_modal_open || ev.is_held {
+        if self.any_ide_modal_open() || self.any_dialog_open(cx) || ev.is_held {
             return false;
         }
         let editor_focused = self.focused_source_editor(window, cx);
@@ -2839,6 +3072,8 @@ impl KarWorkbench {
         let card = div()
             .id("ide-goto-line-card")
             .w(px(340.))
+            .max_w(relative(0.9))
+            .overflow_hidden()
             .rounded(px(R_MODAL))
             .border_1()
             .border_color(s.line_strong)
@@ -2848,14 +3083,17 @@ impl KarWorkbench {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(FS_META))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(s.ink)
@@ -2863,6 +3101,7 @@ impl KarWorkbench {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .text_size(px(FS_TAG))
                             .text_color(s.muted)
                             .child(self.prefs.ide_keymap.hint(IdeAction::GoToLine)),
@@ -2878,22 +3117,18 @@ impl KarWorkbench {
                     .bg(s.surface)
                     .flex()
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(input)),
-            );
-        div()
-            .id("ide-goto-line-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., if s.dark { 0.36 } else { 0.14 }))
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(74.))
-            .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
-                wb.close_ide_goto_line(window, cx);
-            }))
-            .child(arrive(card, "ide-goto-line-in", 0, 8., cx))
-            .into_any_element()
+                    .child(div().flex_1().min_w_0().h_full().child(input)),
+            )
+            .into_any_element();
+
+        self.render_modal(
+            "ide-goto-line-backdrop",
+            true,
+            74.,
+            card,
+            Self::close_ide_goto_line,
+            cx,
+        )
     }
 
     fn close_active_ide_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3084,7 +3319,7 @@ impl KarWorkbench {
         let navigation_visible = self.ide_surface.navigation.mode.is_some();
         let plugins_visible = self.ide_surface.plugins_open;
         let any_side_panel = search_visible || navigation_visible || plugins_visible || nav_visible;
-        let explorer_w = if compact {
+        let mut explorer_w = if compact {
             (width * 0.34).clamp(130., 194.)
         } else {
             self.prefs.ide_explorer_w.clamp(190., 400.)
@@ -3092,23 +3327,37 @@ impl KarWorkbench {
         let right_open = !compact
             && self.prefs.ide_dock_layout.right_open
             && !self.prefs.ide_dock_layout.right_panels.is_empty();
-        let right_w = if right_open {
+        let mut right_w = if right_open {
             self.prefs.ide_dock_layout.right_width.clamp(220., 460.)
         } else {
             0.
         };
+        // Guarantee the central editor stage always retains at least 260px on narrow windows.
+        let side_budget = (width - 44. - 260.).max(0.);
+        let total_sides = (if any_side_panel { explorer_w } else { 0. }) + right_w;
+        if total_sides > side_budget && total_sides > 1.0 {
+            let scale = side_budget / total_sides;
+            if any_side_panel {
+                explorer_w = (explorer_w * scale).max(130.);
+            }
+            if right_open {
+                right_w = (right_w * scale).max(160.);
+            }
+        }
         let pane_w = (width
             - if any_side_panel { explorer_w + 44. } else { 44. }
             - right_w)
-            .max(240.);
+            .max(180.);
+        let max_drawer_h = (height - 200.).max(110.);
+        let clamped_drawer_h = self.bottom_terminal_h.clamp(110., max_drawer_h);
         let pane_h = (height
             - 96.
             - if self.bottom_terminal_open {
-                self.bottom_terminal_h.min((height - 124.).max(148.))
+                clamped_drawer_h
             } else {
                 0.
             })
-        .max(160.);
+        .max(120.);
         let split_info = (!self.ide_surface.show_changes)
             .then(|| {
                 self.ide_surface.split.as_ref().map(|sp| {
@@ -3461,6 +3710,7 @@ impl KarWorkbench {
         let vs_toolbar = div()
             .h(px(31.))
             .flex_none()
+            .overflow_hidden()
             .px(px(10.))
             .gap(px(3.))
             .flex()
@@ -3900,6 +4150,7 @@ impl KarWorkbench {
             && !plugins_visible;
         let tests_lit = self.test_explorer_visible() && self.bottom_terminal_open;
         let terminal_lit = self.bottom_terminal_open
+            && self.ide_surface.bottom_extra_panel.is_none()
             && !self.ide_surface.problems.visible
             && !self.ide_surface.output_visible
             && !self.debugger_visible()
@@ -4063,6 +4314,7 @@ impl KarWorkbench {
                     )
                     .on_press(cx, |this, _, cx| {
                         let currently_terminal = this.bottom_terminal_open
+                            && this.ide_surface.bottom_extra_panel.is_none()
                             && !this.ide_surface.problems.visible
                             && !this.ide_surface.output_visible
                             && !this.debugger_visible()
@@ -4302,7 +4554,32 @@ impl KarWorkbench {
                             .into_any_element(),
                     )
                 }
-                _ => Some(self.render_ide_explorer(&workspace, &project, valid, explorer_w, s, cx)),
+                Some(IdeToolWindowId::Navigation) => {
+                    Some(self.render_code_navigation(explorer_w, s, cx))
+                }
+                Some(IdeToolWindowId::Search) => {
+                    self.ensure_ide_search_ready(window, cx);
+                    Some(self.render_ide_search(&workspace, explorer_w, s, cx))
+                }
+                Some(IdeToolWindowId::Plugins) => {
+                    Some(self.render_ide_plugins_panel(explorer_w, s, cx))
+                }
+                _ => {
+                    // Never render a duplicate Solution Explorer when Explorer is docked in Right Dock.
+                    if self.prefs.ide_dock_layout.zone_of(IdeToolWindowId::Explorer)
+                        == DockZone::Right
+                        && let Some(fallback) = self
+                            .prefs
+                            .ide_dock_layout
+                            .left_panels
+                            .first()
+                            .copied()
+                    {
+                        Some(self.render_ide_tool_window_body(fallback, explorer_w, s, window, cx))
+                    } else {
+                        Some(self.render_ide_explorer(&workspace, &project, valid, explorer_w, s, cx))
+                    }
+                }
             }
         } else {
             None
@@ -4432,6 +4709,7 @@ impl KarWorkbench {
                         .child(pro_icon(tab_icon, 13., tab_icon_col))
                         .child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .text_size(px(FS_META))
                                 .when(active, |d| d.font_weight(FontWeight::MEDIUM))
@@ -4704,6 +4982,7 @@ impl KarWorkbench {
                             .child(pro_icon(sec_icon, 13., sec_icon_col))
                             .child(
                                 div()
+                                    .min_w_0()
                                     .truncate()
                                     .text_size(px(FS_META))
                                     .when(sec_active, |d| d.font_weight(FontWeight::MEDIUM))
@@ -4724,7 +5003,12 @@ impl KarWorkbench {
                                     sp.secondary_file = Some(open_s.clone());
                                 }
                                 this.ide_surface.active_file = Some(open_s.clone());
-                                this.focus_source_editor(&open_s, window, cx);
+                                this.record_ide_nav(&open_s);
+                                if !this.open_code_tabs.contains_key(&open_s) {
+                                    this.request_workspace_file_read(open_s.clone());
+                                } else {
+                                    this.focus_source_editor(&open_s, window, cx);
+                                }
                                 this.refresh_code_outline(cx);
                                 cx.notify();
                             }),
@@ -4820,8 +5104,9 @@ impl KarWorkbench {
 
             match dir {
                 IdeSplitDirection::Vertical => {
-                    let span = pane_w.max(320.);
-                    let first_w = (span * ratio).clamp(180., (span - 180.).max(180.));
+                    let span = pane_w.max(180.);
+                    let min_pane = (span * 0.25).min(180.);
+                    let first_w = (span * ratio).clamp(min_pane, (span - min_pane).max(min_pane));
                     let grip = div()
                         .id("ide-split-resize-grip")
                         .w(px(4.))
@@ -4858,8 +5143,9 @@ impl KarWorkbench {
                         .into_any_element()
                 }
                 IdeSplitDirection::Horizontal => {
-                    let span = pane_h.max(240.);
-                    let first_h = (span * ratio).clamp(110., (span - 110.).max(110.));
+                    let span = pane_h.max(120.);
+                    let min_pane = (span * 0.25).min(110.);
+                    let first_h = (span * ratio).clamp(min_pane, (span - min_pane).max(min_pane));
                     let grip = div()
                         .id("ide-split-resize-grip")
                         .h(px(4.))
@@ -4960,6 +5246,7 @@ impl KarWorkbench {
                 div()
                     .id(SharedString::from(format!("{id_name}-drag")))
                     .relative()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .h_full()
@@ -4995,16 +5282,15 @@ impl KarWorkbench {
                         )
                     })
             };
-            let mut dock_header = div()
-                .h(px(30.))
-                .px(px(8.))
-                .flex_none()
+            let mut dock_tabs_strip = div()
+                .id("ide-bottom-dock-tabs-scroll")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_x_scroll()
                 .flex()
                 .items_center()
                 .gap(px(2.))
-                .border_b_1()
-                .border_color(s.line_soft)
-                .bg(s.tray)
                 .child(dock_tab(
                     "ide-dock-tab-problems",
                     IdeToolWindowId::Problems,
@@ -5117,9 +5403,10 @@ impl KarWorkbench {
                         | IdeToolWindowId::ProjectProperties
                         | IdeToolWindowId::Database
                         | IdeToolWindowId::VisualDesigner
+                        | IdeToolWindowId::Tests
                 )
             {
-                dock_header = dock_header.child(dock_tab(
+                dock_tabs_strip = dock_tabs_strip.child(dock_tab(
                     "ide-dock-tab-extra",
                     other,
                     true,
@@ -5131,38 +5418,55 @@ impl KarWorkbench {
                     cx,
                 ));
             }
-            dock_header = dock_header
-                .child(div().flex_1())
+            let dock_header = div()
+                .h(px(30.))
+                .px(px(8.))
+                .flex_none()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .border_b_1()
+                .border_color(s.line_soft)
+                .bg(s.tray)
+                .child(dock_tabs_strip)
                 .child(
-                    icon_button_sm(
-                        "ide-dock-move-right",
-                        ProIcon::SidebarRight,
-                        loc.pick("移动到右侧停靠栏", "Move to Right Dock"),
-                        s,
-                    )
-                    .on_press(cx, move |this, _, cx| {
-                        this.move_ide_tool_window(active_bottom_tool, DockZone::Right, cx);
-                    }),
-                )
-                .child(
-                    icon_button_sm(
-                        "ide-dock-float",
-                        ProIcon::ExternalArrow,
-                        loc.pick("弹出到独立浮动窗口", "Float in Detached Window"),
-                        s,
-                    )
-                    .on_press(cx, move |this, _, cx| {
-                        this.open_detached_tool_window(active_bottom_tool, cx);
-                    }),
-                )
-                .child(
-                    icon_button_sm(
-                        "ide-dock-close",
-                        ProIcon::Close,
-                        loc.pick("收起底部面板", "Hide bottom dock"),
-                        s,
-                    )
-                    .on_press(cx, |this, _, cx| this.toggle_bottom_terminal(cx)),
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            icon_button_sm(
+                                "ide-dock-move-right",
+                                ProIcon::SidebarRight,
+                                loc.pick("移动到右侧停靠栏", "Move to Right Dock"),
+                                s,
+                            )
+                            .on_press(cx, move |this, _, cx| {
+                                this.move_ide_tool_window(active_bottom_tool, DockZone::Right, cx);
+                            }),
+                        )
+                        .child(
+                            icon_button_sm(
+                                "ide-dock-float",
+                                ProIcon::ExternalArrow,
+                                loc.pick("弹出到独立浮动窗口", "Float in Detached Window"),
+                                s,
+                            )
+                            .on_press(cx, move |this, _, cx| {
+                                this.open_detached_tool_window(active_bottom_tool, cx);
+                            }),
+                        )
+                        .child(
+                            icon_button_sm(
+                                "ide-dock-close",
+                                ProIcon::Close,
+                                loc.pick("收起底部面板", "Hide bottom dock"),
+                                s,
+                            )
+                            .on_press(cx, |this, _, cx| this.toggle_bottom_terminal(cx)),
+                        ),
                 );
             let drawer = if let Some(extra) = extra_panel {
                 self.render_ide_tool_window_body(extra, pane_w, s, window, cx)
@@ -5171,7 +5475,7 @@ impl KarWorkbench {
             } else {
                 self.render_bottom_terminal_drawer(s, window, cx)
             };
-            let drawer_height = self.bottom_terminal_h.min((height - 124.).max(148.));
+            let drawer_height = clamped_drawer_h;
             let dock_grip = div()
                 .id("ide-dock-resize-grip")
                 .w_full()
@@ -5395,11 +5699,18 @@ impl KarWorkbench {
                 .h(px(20.))
                 .px(px(6.))
                 .radius(4.)
+                .flex_none()
                 .lit(open)
                 .text_size(px(FS_TAG))
                 .ink(s.muted, s.ink)
                 .tip_above(loc.pick("快速切换 KDE 主题与字体", "Quick switch KDE theme & font"))
-                .child(format!("{} · {}", ide_theme.name, active_mono))
+                .child(
+                    div()
+                        .max_w(px(150.))
+                        .truncate()
+                        .whitespace_nowrap()
+                        .child(format!("{} · {}", ide_theme.name, active_mono)),
+                )
                 .on_press(cx, move |this, _, cx| this.toggle_menu(menu, cx));
             if open {
                 menu_host(
@@ -5416,6 +5727,8 @@ impl KarWorkbench {
             .h(px(26.))
             .px(px(10.))
             .gap(px(4.))
+            .overflow_hidden()
+            .whitespace_nowrap()
             .flex()
             .items_center()
             .border_t_1()
@@ -5498,7 +5811,13 @@ impl KarWorkbench {
                         .ink(s.muted, s.ink)
                         .tip_above(loc.pick("切换 Git 更改视图", "Toggle Git Changes"))
                         .child(pro_icon(ProIcon::GitBranch, 11., s.muted))
-                        .child(branch)
+                        .child(
+                            div()
+                                .max_w(px(120.))
+                                .truncate()
+                                .whitespace_nowrap()
+                                .child(branch),
+                        )
                         .on_press(cx, |this, _, cx| {
                             if this.ide_surface.show_changes {
                                 this.open_ide_file_view(cx);
@@ -5769,7 +6088,7 @@ impl KarWorkbench {
                                     if panel == IdeToolWindowId::ProjectProperties {
                                         this.refresh_project_properties(cx);
                                     } else if panel == IdeToolWindowId::Database {
-                                        this.refresh_database_explorer(cx);
+                                        this.refresh_database_explorer_async(cx);
                                     }
                                     this.save_prefs();
                                     cx.notify();
@@ -6147,6 +6466,23 @@ impl KarWorkbench {
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let ks = &ev.keystroke;
+                if ks.key == "escape"
+                    && (this.ide_surface.explorer_drag.is_some()
+                        || this.ide_surface.right_dock_drag.is_some()
+                        || this.ide_surface.dock_drag.is_some()
+                        || this.ide_surface.split_drag.is_some())
+                {
+                    this.ide_surface.explorer_drag = None;
+                    this.ide_surface.right_dock_drag = None;
+                    this.ide_surface.dock_drag = None;
+                    this.ide_surface.split_drag = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.any_ide_modal_open() || this.any_dialog_open(cx) {
+                    return;
+                }
                 let cmd = if cfg!(target_os = "macos") {
                     ks.modifiers.platform
                 } else {
@@ -6203,10 +6539,26 @@ impl KarWorkbench {
             }))
             .on_key_down(cx.listener(Self::handle_global_key))
             .when(resizing, |root| {
-                root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let end_drag = |this: &mut Self, cx: &mut Context<Self>| {
+                    let split_ended = this.ide_surface.split_drag.take().is_some();
+                    if this.ide_surface.explorer_drag.take().is_some()
+                        || this.ide_surface.right_dock_drag.take().is_some()
+                        || this.ide_surface.dock_drag.take().is_some()
+                    {
+                        this.save_prefs();
+                        cx.notify();
+                    } else if split_ended {
+                        cx.notify();
+                    }
+                };
+                root.on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        end_drag(this, cx);
+                        return;
+                    }
                     if let Some((start_x, start_w)) = this.ide_surface.explorer_drag {
                         let delta = f32::from(ev.position.x) - start_x;
-                        this.prefs.ide_explorer_w = (start_w + delta).clamp(190., 420.);
+                        this.prefs.ide_explorer_w = (start_w + delta).clamp(190., 400.);
                         cx.notify();
                     } else if let Some((start_x, start_w)) = this.ide_surface.right_dock_drag {
                         let delta = start_x - f32::from(ev.position.x);
@@ -6232,18 +6584,11 @@ impl KarWorkbench {
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        let split_ended = this.ide_surface.split_drag.take().is_some();
-                        if this.ide_surface.explorer_drag.take().is_some()
-                            || this.ide_surface.right_dock_drag.take().is_some()
-                            || this.ide_surface.dock_drag.take().is_some()
-                        {
-                            this.save_prefs();
-                            cx.notify();
-                        } else if split_ended {
-                            cx.notify();
-                        }
-                    }),
+                    cx.listener(move |this, _, _, cx| end_drag(this, cx)),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| end_drag(this, cx)),
                 )
             })
             .child(toolbar)
@@ -8968,6 +9313,11 @@ const B: i32 = 20;
 
                 // ── DIMENSION 4: Dockable SQLite Database Tool Window across Left / Right / Bottom ──
                 wb.focus_ide_tool_window(IdeToolWindowId::Database, window, cx);
+            });
+        });
+        window.run_until_parked();
+        window.update(|_window, cx| {
+            view.update(cx, |wb, cx| {
                 if db_created {
                     assert!(
                         wb.database.discovered_dbs.contains(&PathBuf::from("app.db")),
@@ -9584,6 +9934,191 @@ fn fs_main() -> @location(0) vec4<f32> {
                 assert!(wb.visual_designer.ui_doc.is_none());
                 assert!(wb.visual_designer.shader_info.is_none());
                 wb.reload_ide_plugins(cx);
+            });
+        });
+        window.run_until_parked();
+    }
+
+    #[::core::prelude::v1::test]
+    fn kde_bugfix_regression_suite_overlays_inputs_minimap_designer_and_docks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let ws = root.join("kde_regression_ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        let rs_src = r#####"
+pub const REAL_TOKEN: i32 = 1;
+pub struct AlphaWidget;
+pub fn beta_helper() -> i32 { REAL_TOKEN }
+const EMBEDDED_JS: &str = r#"const x2 = Math.min(vw, r.right);"#;
+"#####;
+        std::fs::write(ws.join("src/lib.rs"), rs_src).unwrap();
+        let svg_src = "<svg><line x1=\"0\" x2=\"10\" y1=\"0\" y2=\"10\"/></svg>\n";
+        std::fs::write(ws.join("icon.svg"), svg_src).unwrap();
+        let html_src = "<div class=\"card\"><h1>Hello KDE</h1></div>\n";
+        std::fs::write(ws.join("ui.html"), html_src).unwrap();
+        let mut long_src = String::with_capacity(5000 * 24);
+        for i in 0..5000 {
+            long_src.push_str(&format!("let line_{i} = {i};\n"));
+        }
+        std::fs::write(ws.join("src/long.rs"), &long_src).unwrap();
+
+        let config = WorkbenchConfig {
+            workspace_dir: ws.clone(),
+            chat_dir: root.join("chats"),
+            docs_dir: root.join("docs"),
+            resume_last_chat: false,
+            ..WorkbenchConfig::default()
+        };
+        let mut app = TestAppContext::single();
+        app.update(crate::init_runtime_ui);
+        let (view, window) =
+            app.add_window_view(|window, cx| KarWorkbench::new(config, window, cx));
+
+        // 1. Open SVG + Workspace Symbols modal (Cmd+T): verify modal state, combobox nav, and no raw-string leakage
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.prefs.ide_auto_start_lsp = false;
+                wb.set_desktop_mode(DesktopMode::Ide, window, cx);
+                wb.workspace_index =
+                    std::sync::Arc::new(crate::ide_index::WorkspaceIndex::build(&ws, 1));
+                let mut preview =
+                    workspace_preview(&ws, PathBuf::from("icon.svg"), svg_src.into(), false);
+                preview.editable = true;
+                wb.workspace_file_loaded(Path::new("icon.svg"), preview, wb.desktop_mode, window, cx);
+                wb.open_workspace_symbols_modal(window, cx);
+                assert!(wb.any_ide_modal_open());
+                assert!(wb.workspace_index.search_symbols("x2", 10).is_empty());
+            });
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("down up escape");
+        window.run_until_parked();
+        window.update(|_, cx| {
+            view.update(cx, |wb, _| {
+                assert!(
+                    !wb.workspace_symbol_modal_open,
+                    "Escape must dismiss Workspace Symbols modal"
+                );
+            });
+        });
+
+        // 2. Render 5,000-line file scrolled near EOF with Minimap enabled — must NOT panic in f32::clamp!
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.open_workspace_code_tab(PathBuf::from("src/long.rs"), cx);
+                let mut preview =
+                    workspace_preview(&ws, PathBuf::from("src/long.rs"), long_src.clone(), false);
+                preview.editable = true;
+                wb.workspace_file_loaded(
+                    Path::new("src/long.rs"),
+                    preview,
+                    wb.desktop_mode,
+                    window,
+                    cx,
+                );
+                wb.prefs.ide_minimap = true;
+                wb.open_source_at(
+                    SourceLocation {
+                        path: PathBuf::from("src/long.rs"),
+                        line: 4995,
+                        column: 0,
+                        utf16_column: false,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        window.run_until_parked();
+
+        // 3. Visual Designer edit must use replace_all -> marks source dirty = true (not silently clean!)
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.open_workspace_code_tab(PathBuf::from("ui.html"), cx);
+                let mut preview =
+                    workspace_preview(&ws, PathBuf::from("ui.html"), html_src.into(), false);
+                preview.editable = true;
+                wb.workspace_file_loaded(Path::new("ui.html"), preview, wb.desktop_mode, window, cx);
+                wb.focus_ide_tool_window(IdeToolWindowId::VisualDesigner, window, cx);
+                wb.sync_visual_designer_cache(cx);
+                let h1_id = wb
+                    .visual_designer
+                    .ui_doc
+                    .as_ref()
+                    .and_then(|d| d.flatten().into_iter().find(|(_, el)| el.tag == "h1").map(|(_, el)| el.id))
+                    .expect("h1 node present in Visual Designer");
+                assert!(wb.visual_designer_apply_property_direct(
+                    h1_id,
+                    "text",
+                    "Updated Title",
+                    window,
+                    cx
+                ));
+            });
+        });
+        window.run_until_parked();
+        window.update(|_window, cx| {
+            view.update(cx, |wb, cx| {
+                assert!(
+                    wb.source_is_dirty(Path::new("ui.html")),
+                    "Visual Designer property edit must mark the source file dirty"
+                );
+                assert!(
+                    wb.source_editor(Path::new("ui.html"))
+                        .unwrap()
+                        .read(cx)
+                        .value()
+                        .contains("Updated Title"),
+                    "Visual Designer property edit must write back to the editor buffer"
+                );
+            });
+        });
+
+        // 4. Status bar selection length counts Unicode scalar chars (not UTF-8 bytes)
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.open_workspace_code_tab(PathBuf::from("utf8.txt"), cx);
+                let mut preview =
+                    workspace_preview(&ws, PathBuf::from("utf8.txt"), "你好世界".into(), false);
+                preview.editable = true;
+                wb.workspace_file_loaded(
+                    Path::new("utf8.txt"),
+                    preview,
+                    wb.desktop_mode,
+                    window,
+                    cx,
+                );
+                let ed = wb.source_editor(Path::new("utf8.txt")).unwrap();
+                ed.update(cx, |state, cx| {
+                    state.set_selected_range(0.."你好".len(), cx);
+                });
+                assert_eq!(
+                    wb.active_source_selection_len(cx),
+                    2,
+                    "Selecting '你好' (6 UTF-8 bytes) must report 2 characters, not 6"
+                );
+            });
+        });
+
+        // 5. Switching Bottom Dock from Profiler to Problems / Tests / Debug / Output always clears bottom_extra_panel
+        window.update(|window, cx| {
+            view.update(cx, |wb, cx| {
+                wb.activate_bottom_tool_window(IdeToolWindowId::Profiler, cx);
+                assert_eq!(wb.ide_surface.bottom_extra_panel, Some(IdeToolWindowId::Profiler));
+                wb.open_ide_problems(cx);
+                assert_eq!(wb.ide_surface.bottom_extra_panel, None);
+
+                wb.activate_bottom_tool_window(IdeToolWindowId::Profiler, cx);
+                wb.open_test_explorer(window, cx);
+                assert_eq!(wb.ide_surface.bottom_extra_panel, None);
+
+                wb.activate_bottom_tool_window(IdeToolWindowId::Profiler, cx);
+                wb.show_ide_debugger(cx);
+                assert_eq!(wb.ide_surface.bottom_extra_panel, None);
+
+                wb.activate_bottom_tool_window(IdeToolWindowId::Profiler, cx);
+                wb.show_build_terminal(cx);
+                assert_eq!(wb.ide_surface.bottom_extra_panel, None);
             });
         });
         window.run_until_parked();

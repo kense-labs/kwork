@@ -380,7 +380,7 @@ impl<S: SurfaceStyle> Render for Surface<S> {
                 .snap_to_window_with_margin(px(10.))
                 .child(panel)
         };
-        root = root.child(deferred(layer).with_priority(4));
+        root = root.child(deferred(layer).with_priority(120));
         root
     }
 }

@@ -208,12 +208,12 @@ struct ReplEntry {
 
 #[derive(Default)]
 pub(super) struct DebugWorkbench {
-    visible_in: Option<DesktopMode>,
+    pub(super) visible_in: Option<DesktopMode>,
     inventory: Option<ProjectKey>,
     loading: BTreeSet<ProjectKey>,
     targets: Vec<LaunchTarget>,
     dotnet: Option<DotnetInventory>,
-    dotnet_settings: BTreeMap<PathBuf, DotnetSettings>,
+    pub(super) dotnet_settings: BTreeMap<PathBuf, DotnetSettings>,
     show_dotnet_projects: bool,
     selected: BTreeMap<ProjectKey, LaunchTarget>,
     next: Option<Launch>,
@@ -1091,7 +1091,7 @@ impl KarWorkbench {
             });
             cx.subscribe_in(&input, window, |this, _, ev: &EditEvent, _, cx| {
                 if matches!(ev, EditEvent::Submitted) {
-                    this.request_memory_from_input(cx);
+                    this.request_memory_from_input(true, cx);
                 }
             })
             .detach();
@@ -1184,46 +1184,37 @@ impl KarWorkbench {
                 .paused
                 .as_ref()
                 .and_then(|p| {
-                    p.lazy_scopes
-                        .first()
+                    p.scope_refs
+                        .iter()
+                        .find(|(label, _)| label.to_ascii_lowercase().contains("local"))
+                        .or_else(|| p.scope_refs.first())
                         .map(|(_, r)| *r)
-                        .or_else(|| {
-                            p.scopes
-                                .first()
-                                .and_then(|(_, vars)| vars.first())
-                                .map(|v| v.variables_reference)
-                        })
                 })
                 .filter(|&r| r > 0);
-            if !name.is_empty()
-                && !value.is_empty()
-                && let Some(container_ref) = container_ref
-                && self.try_send_debug_action(
-                    DebugAction::SetVariable {
-                        container_ref,
-                        name: name.clone(),
-                        value: value.clone(),
-                    },
-                    cx,
-                )
-            {
-                let request = Uuid::new_v4();
-                self.debugger.repl_entries.push(ReplEntry {
-                    request,
-                    input: expr,
-                    result: Some(Ok(DebugVariable {
-                        name,
-                        value,
-                        variables_reference: 0,
-                        type_name: None,
-                        evaluate_name: None,
-                        memory_reference: None,
-                        named_variables: None,
-                        indexed_variables: None,
-                    })),
-                });
-                cx.notify();
-                return;
+            if !name.is_empty() && !value.is_empty() {
+                if let Some(container_ref) = container_ref {
+                    let request = Uuid::new_v4();
+                    if self.try_send_debug_action(
+                        DebugAction::SetVariable {
+                            request,
+                            container_ref,
+                            name,
+                            value,
+                        },
+                        cx,
+                    ) {
+                        self.debugger.repl_entries.push(ReplEntry {
+                            request,
+                            input: expr,
+                            result: None,
+                        });
+                        if self.debugger.repl_entries.len() > 80 {
+                            self.debugger.repl_entries.remove(0);
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
             }
         }
         let request = Uuid::new_v4();
@@ -1289,13 +1280,16 @@ impl KarWorkbench {
         cx.notify();
     }
 
-    fn request_memory_from_input(&mut self, cx: &mut Context<Self>) {
+    fn request_memory_from_input(&mut self, reset_offset: bool, cx: &mut Context<Self>) {
         let Some(input) = self.debugger.memory_addr_input.clone() else {
             return;
         };
         let addr = input.read(cx).value().trim().to_string();
         if addr.is_empty() {
             return;
+        }
+        if reset_offset {
+            self.debugger.memory_offset = 0;
         }
         let offset = self.debugger.memory_offset;
         self.send_debug_action(
@@ -1368,6 +1362,18 @@ impl KarWorkbench {
             e.font_size = FS_META;
             e
         });
+        for ed in [&cond_ed, &hit_ed, &log_ed] {
+            cx.subscribe_in(ed, window, |this, _, ev: &EditEvent, _, cx| match *ev {
+                EditEvent::Submitted => this.save_editing_breakpoint(cx),
+                EditEvent::Escape => {
+                    this.debugger.editing_bp = None;
+                    cx.notify();
+                }
+                _ => {}
+            })
+            .detach();
+        }
+        cond_ed.update(cx, |e, cx| e.focus(window, cx));
         self.debugger.editing_bp = Some((key, line));
         self.debugger.bp_cond_input = Some(cond_ed);
         self.debugger.bp_hit_input = Some(hit_ed);
@@ -1425,7 +1431,7 @@ impl KarWorkbench {
         let Some(path) = self.active_source_path() else {
             return;
         };
-        let Some(editor) = self.source_editor(&path) else {
+        let Some(editor) = self.active_focused_source_editor() else {
             return;
         };
         let line = editor.read(cx).cursor_position().line + 1;
@@ -1462,27 +1468,28 @@ impl KarWorkbench {
         let Some(path) = self.active_source_path() else {
             return;
         };
-        let Some(editor) = self.source_editor(&path) else {
+        let Some(editor) = self.active_focused_source_editor() else {
             return;
         };
         let line = editor.read(cx).cursor_position().line + 1;
         let abs_path = self.effective_workspace_dir().join(&path);
-        self.send_debug_action(
+        if self.try_send_debug_action(
             DebugAction::GotoLine {
                 path: abs_path,
                 line,
             },
             cx,
-        );
-        self.notify_toast(
-            format!(
-                "{} {}:{}",
-                self.ui_locale.pick("已设置下一语句 →", "Set Next Statement →"),
-                path.display(),
-                line
-            ),
-            cx,
-        );
+        ) {
+            self.notify_toast(
+                format!(
+                    "{} {}:{}",
+                    self.ui_locale.pick("已设置下一语句 →", "Set Next Statement →"),
+                    path.display(),
+                    line
+                ),
+                cx,
+            );
+        }
     }
 
     pub(crate) fn hot_reload_enabled(&self) -> bool {
@@ -1547,21 +1554,22 @@ impl KarWorkbench {
             );
             return;
         };
-        self.send_debug_action(
+        if self.try_send_debug_action(
             DebugAction::PatchState {
                 frame,
                 expression: trimmed.clone(),
             },
             cx,
-        );
-        self.notify_toast(
-            format!(
-                "{}: `{trimmed}`",
-                self.ui_locale
-                    .pick("已应用进程内热修补 (Edit & Continue)", "Applied in-process patch")
-            ),
-            cx,
-        );
+        ) {
+            self.notify_toast(
+                format!(
+                    "{}: `{trimmed}`",
+                    self.ui_locale
+                        .pick("已应用进程内热修补 (Edit & Continue)", "Applied in-process patch")
+                ),
+                cx,
+            );
+        }
     }
 
     fn ensure_patch_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1578,19 +1586,24 @@ impl KarWorkbench {
             e.font_size = FS_META;
             e
         });
-        cx.subscribe_in(&ed, window, |this, ed, ev: &EditEvent, window, cx| {
-            if matches!(ev, EditEvent::Submitted) {
+        cx.subscribe_in(&ed, window, |this, ed, ev: &EditEvent, window, cx| match *ev {
+            EditEvent::Changed => cx.notify(),
+            EditEvent::Submitted => {
                 let expr = ed.read(cx).value().to_string();
                 ed.update(cx, |e, cx| e.set_value("", window, cx));
                 this.debug_apply_inprocess_patch(expr, cx);
             }
+            _ => {}
         })
         .detach();
         self.debugger.patch_input = Some(ed);
     }
 
     pub(crate) fn maybe_hot_reload_on_save(&mut self, cx: &mut Context<Self>) {
-        if self.debugger.hot_reload_enabled && self.debugger_is_running_here() {
+        if self.debugger.hot_reload_enabled
+            && !self.debugger.dotnet_watch_active
+            && self.debugger_is_running_here()
+        {
             self.restart_ide_debug(cx);
         }
     }
@@ -1643,6 +1656,12 @@ impl KarWorkbench {
                 e.font_size = FS_META;
                 e
             });
+            cx.subscribe_in(&exe, window, |this, _, ev: &EditEvent, _, cx| {
+                if matches!(ev, EditEvent::Submitted) {
+                    this.submit_core_dump_inputs(cx);
+                }
+            })
+            .detach();
             self.debugger.core_exe_input = Some(exe);
         }
         if self.debugger.core_dump_input.is_none() {
@@ -1652,7 +1671,31 @@ impl KarWorkbench {
                 e.font_size = FS_META;
                 e
             });
+            cx.subscribe_in(&core, window, |this, _, ev: &EditEvent, _, cx| {
+                if matches!(ev, EditEvent::Submitted) {
+                    this.submit_core_dump_inputs(cx);
+                }
+            })
+            .detach();
             self.debugger.core_dump_input = Some(core);
+        }
+    }
+
+    fn submit_core_dump_inputs(&mut self, cx: &mut Context<Self>) {
+        let exe = self
+            .debugger
+            .core_exe_input
+            .as_ref()
+            .map(|e| PathBuf::from(e.read(cx).value().trim()))
+            .unwrap_or_default();
+        let core = self
+            .debugger
+            .core_dump_input
+            .as_ref()
+            .map(|e| PathBuf::from(e.read(cx).value().trim()))
+            .unwrap_or_default();
+        if !exe.as_os_str().is_empty() && !core.as_os_str().is_empty() {
+            self.launch_core_dump_session(exe, core, cx);
         }
     }
 
@@ -1669,6 +1712,20 @@ impl KarWorkbench {
         .detach();
     }
 
+    fn reset_transient_debug_state(&mut self) {
+        self.debugger.paused = None;
+        self.debugger.children.clear();
+        self.debugger.disassembly.clear();
+        self.debugger.memory = None;
+        self.debugger.verified.clear();
+        self.debugger.parallel_stacks.clear();
+        self.debugger.evaluation = None;
+        self.debugger.output.clear();
+        for item in &mut self.debugger.watch_items {
+            item.pending_request = None;
+        }
+    }
+
     pub(crate) fn attach_debugger_to_pid(
         &mut self,
         pid: u32,
@@ -1676,6 +1733,16 @@ impl KarWorkbench {
         adapter: DebugAdapter,
         cx: &mut Context<Self>,
     ) {
+        if self.debugger.execution.is_some() {
+            self.notify_warning(
+                self.ui_locale.pick(
+                    "请先停止当前调试会话再附加新进程。",
+                    "Stop the current debug session before attaching to a process.",
+                ),
+                cx,
+            );
+            return;
+        }
         let workspace = self.effective_workspace_dir();
         let target = DebugTarget::attach(pid, adapter);
         let id = Uuid::new_v4();
@@ -1688,6 +1755,7 @@ impl KarWorkbench {
                 (workspace.join(path), specs.values().cloned().collect())
             })
             .collect();
+        self.reset_transient_debug_state();
         self.debugger.execution = Some(Execution::Adapter {
             id,
             workspace: workspace.clone(),
@@ -1697,8 +1765,6 @@ impl KarWorkbench {
             stopping: false,
         });
         self.debugger.process_pid = Some(pid);
-        self.debugger.paused = None;
-        self.debugger.output.clear();
         self.debugger.active_subtab = DebugSubTab::Inspect;
         self.debugger.message = Some(format!(
             "{} {process_name} (PID {pid})…",
@@ -1719,6 +1785,16 @@ impl KarWorkbench {
         core_file: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        if self.debugger.execution.is_some() {
+            self.notify_warning(
+                self.ui_locale.pick(
+                    "请先停止当前调试会话再分析 Core Dump。",
+                    "Stop the current debug session before opening a core dump.",
+                ),
+                cx,
+            );
+            return;
+        }
         let workspace = self.effective_workspace_dir();
         let prog_abs = if program.is_absolute() {
             program
@@ -1732,6 +1808,8 @@ impl KarWorkbench {
         };
         let target = DebugTarget::core_dump(prog_abs, core_abs.clone());
         let id = Uuid::new_v4();
+        self.reset_transient_debug_state();
+        self.debugger.process_pid = None;
         self.debugger.execution = Some(Execution::Adapter {
             id,
             workspace: workspace.clone(),
@@ -1740,7 +1818,6 @@ impl KarWorkbench {
             running: false,
             stopping: false,
         });
-        self.debugger.paused = None;
         self.debugger.active_subtab = DebugSubTab::Inspect;
         self.debugger.message = Some(format!(
             "{} {}…",
@@ -1813,6 +1890,11 @@ impl KarWorkbench {
                 self.debugger.children.clear();
                 self.debugger.evaluation = None;
                 self.debugger.disassembly.clear();
+                self.debugger.parallel_stacks.clear();
+                self.debugger.memory = None;
+                for item in &mut self.debugger.watch_items {
+                    item.pending_request = None;
+                }
                 self.sync_execution_line_markers(cx);
             }
             DebugUpdate::Paused(paused) => {
@@ -1889,6 +1971,25 @@ impl KarWorkbench {
                     repl.result = Some(result);
                 }
             }
+            DebugUpdate::VariableUpdated {
+                request,
+                result,
+                paused,
+            } => {
+                if let Some(repl) = self
+                    .debugger
+                    .repl_entries
+                    .iter_mut()
+                    .find(|r| r.request == request)
+                {
+                    repl.result = Some(result);
+                }
+                if let Some(updated_pause) = paused {
+                    self.debugger.paused = Some(updated_pause);
+                    self.debugger.children.clear();
+                    self.refresh_all_watches(cx);
+                }
+            }
             DebugUpdate::Disassembly(lines) => {
                 self.debugger.disassembly = lines;
             }
@@ -1939,6 +2040,18 @@ impl KarWorkbench {
                 self.debugger.children.clear();
                 self.debugger.evaluation = None;
                 self.debugger.disassembly.clear();
+                self.debugger.parallel_stacks.clear();
+                self.debugger.memory = None;
+                for item in &mut self.debugger.watch_items {
+                    item.pending_request = None;
+                }
+                if let Some((temp_key, temp_line)) = self.debugger.temp_run_to_cursor.take() {
+                    if let Some(map) = self.debugger.breakpoints.get_mut(&temp_key) {
+                        map.remove(&temp_line);
+                    }
+                    self.paint_breakpoints(&temp_key, cx);
+                    self.sync_overview_ruler(&temp_key, cx);
+                }
                 self.sync_execution_line_markers(cx);
                 self.debugger.message = Some(match result {
                     Ok(Some(exit)) => format!("{} {exit}", loc.pick("进程退出", "Process exited")),
@@ -1958,7 +2071,7 @@ impl KarWorkbench {
         let Some(path) = self.active_source_path() else {
             return;
         };
-        let Some(editor) = self.source_editor(&path) else {
+        let Some(editor) = self.active_focused_source_editor() else {
             return;
         };
         let line = editor.read(cx).cursor_position().line + 1;
@@ -2045,7 +2158,7 @@ impl KarWorkbench {
         let Some(existing) = self.debugger.breakpoints.get_mut(key) else {
             return;
         };
-        let old_specs: Vec<BreakpointSpec> = existing.values().cloned().collect();
+        let mut remaining_old: Vec<BreakpointSpec> = existing.values().cloned().collect();
         let editor = document.editor.read(cx);
         let new_lines: Vec<u32> = document
             .breakpoint_markers
@@ -2054,11 +2167,16 @@ impl KarWorkbench {
             .map(|range| editor.text().offset_to_position(range.start).line + 1)
             .collect();
         let mut rebuilt = BTreeMap::new();
-        for (idx, line) in new_lines.into_iter().enumerate() {
-            let mut spec = old_specs
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| BreakpointSpec::simple(line));
+        for line in new_lines {
+            let best_idx = remaining_old
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, spec)| spec.line.abs_diff(line))
+                .map(|(i, _)| i);
+            let mut spec = match best_idx {
+                Some(i) => remaining_old.remove(i),
+                None => BreakpointSpec::simple(line),
+            };
             spec.line = line;
             rebuilt.insert(line, spec);
         }
@@ -2112,6 +2230,7 @@ impl KarWorkbench {
     }
 
     pub(super) fn show_ide_debugger(&mut self, cx: &mut Context<Self>) {
+        self.ide_surface.bottom_extra_panel = None;
         self.ide_surface.problems.visible = false;
         self.ide_surface.output_visible = false;
         self.hide_test_explorer();
@@ -2745,7 +2864,7 @@ impl KarWorkbench {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .min_h(px(24.))
+                                        .h(px(26.))
                                         .px(px(7.))
                                         .flex()
                                         .items_center()
@@ -2753,7 +2872,7 @@ impl KarWorkbench {
                                         .border_1()
                                         .border_color(s.line_soft)
                                         .rounded(px(5.))
-                                        .child(patch_input.clone()),
+                                        .child(div().flex_1().min_w_0().h_full().child(patch_input.clone())),
                                 )
                                 .child(
                                     soft_button_sm(
@@ -2981,11 +3100,14 @@ impl KarWorkbench {
         }
         let mut grid = div()
             .id("parallel-stacks-columns")
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_row()
             .items_start()
             .gap(px(8.))
             .overflow_x_scroll();
+        let ws_root = self.effective_workspace_dir();
         for (col_idx, col) in columns.into_iter().enumerate() {
             let contains_active = active_tid.is_some_and(|t| col.thread_ids.contains(&t));
             let first_tid = col.thread_ids.first().copied().unwrap_or(1);
@@ -3012,6 +3134,9 @@ impl KarWorkbench {
                         .gap(px(6.))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if contains_active { s.primary } else { s.ink })
@@ -3024,7 +3149,8 @@ impl KarWorkbench {
                         )
                         .child(
                             div()
-                                .min_w_0()
+                                .flex_none()
+                                .max_w(px(90.))
                                 .truncate()
                                 .text_size(px(10.5))
                                 .text_color(s.muted)
@@ -3034,6 +3160,7 @@ impl KarWorkbench {
             for (f_idx, frame) in col.frames.iter().take(12).enumerate() {
                 let fid = frame.id;
                 let fname = frame.name.clone();
+                let jump_loc = debugger_location(&ws_root, frame);
                 let loc_lbl = frame
                     .path()
                     .and_then(Path::file_name)
@@ -3064,9 +3191,12 @@ impl KarWorkbench {
                                 .text_color(s.muted)
                                 .child(loc_lbl),
                         )
-                        .on_press(cx, move |this, _, cx| {
+                        .on_press(cx, move |this, window, cx| {
                             this.send_debug_action(DebugAction::Thread(first_tid), cx);
                             this.send_debug_action(DebugAction::Frame(fid), cx);
+                            if let Some(loc) = jump_loc.clone() {
+                                this.open_source_at(loc, window, cx);
+                            }
                             this.debugger.active_subtab = DebugSubTab::Inspect;
                             cx.notify();
                         }),
@@ -3096,12 +3226,12 @@ impl KarWorkbench {
 
         let mut col = div().flex().flex_col().gap(px(8.)).pt(px(4.));
         // Header: search + adapter toggle + refresh
-        let mut bar = div().flex().items_center().gap(px(6.));
+        let mut bar = div().flex().items_center().flex_wrap().gap(px(6.));
         if let Some(ed) = self.debugger.attach_filter_input.clone() {
             bar = bar.child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(140.))
                     .h(px(26.))
                     .px(px(7.))
                     .rounded(px(5.))
@@ -3110,7 +3240,7 @@ impl KarWorkbench {
                     .bg(s.card)
                     .flex()
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(ed)),
+                    .child(div().flex_1().min_w_0().h_full().child(ed)),
             );
         }
         bar = bar
@@ -3190,6 +3320,7 @@ impl KarWorkbench {
                     )
                     .child(
                         soft_button_sm(("attach-pid-btn", idx), loc.pick("附加", "Attach"), s)
+                            .disabled(self.debugger.execution.is_some())
                             .on_press(cx, move |this, _, cx| {
                                 this.attach_debugger_to_pid(pid, pname.clone(), adapter, cx);
                             }),
@@ -3230,11 +3361,13 @@ impl KarWorkbench {
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap(px(6.))
                             .child(
                                 div()
                                     .flex_1()
-                                    .h(px(24.))
+                                    .min_w(px(120.))
+                                    .h(px(26.))
                                     .px(px(6.))
                                     .rounded(px(4.))
                                     .border_1()
@@ -3242,12 +3375,13 @@ impl KarWorkbench {
                                     .bg(s.surface)
                                     .flex()
                                     .items_center()
-                                    .child(div().flex_1().min_w_0().child(exe_ed)),
+                                    .child(div().flex_1().min_w_0().h_full().child(exe_ed)),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .h(px(24.))
+                                    .min_w(px(120.))
+                                    .h(px(26.))
                                     .px(px(6.))
                                     .rounded(px(4.))
                                     .border_1()
@@ -3255,7 +3389,7 @@ impl KarWorkbench {
                                     .bg(s.surface)
                                     .flex()
                                     .items_center()
-                                    .child(div().flex_1().min_w_0().child(core_ed)),
+                                    .child(div().flex_1().min_w_0().h_full().child(core_ed)),
                             )
                             .child(
                                 soft_button_sm(
@@ -3263,6 +3397,7 @@ impl KarWorkbench {
                                     loc.pick("分析 Dump", "Open Dump"),
                                     s,
                                 )
+                                .disabled(self.debugger.execution.is_some())
                                 .on_press(cx, move |this, _, cx| {
                                     let exe = PathBuf::from(exe_ref.read(cx).value().trim());
                                     let core = PathBuf::from(core_ref.read(cx).value().trim());
@@ -3290,7 +3425,7 @@ impl KarWorkbench {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .min_h(px(26.))
+                            .h(px(26.))
                             .px(px(7.))
                             .flex()
                             .items_center()
@@ -3298,7 +3433,7 @@ impl KarWorkbench {
                             .border_1()
                             .border_color(s.line_soft)
                             .rounded(px(5.))
-                            .child(input.clone()),
+                            .child(div().flex_1().min_w_0().h_full().child(input.clone())),
                     )
                     .child(
                         soft_button_sm("debug-watch-add", loc.pick("+ 添加监视", "+ Add Watch"), s)
@@ -3588,6 +3723,11 @@ impl KarWorkbench {
                                         if let Some(m) = this.debugger.breakpoints.get_mut(&k_del) {
                                             m.remove(&line);
                                         }
+                                        if this.debugger.editing_bp.as_ref()
+                                            == Some(&(k_del.clone(), line))
+                                        {
+                                            this.debugger.editing_bp = None;
+                                        }
                                         this.sync_file_breakpoints_to_adapter(&k_del, cx);
                                         cx.notify();
                                     }),
@@ -3611,8 +3751,8 @@ impl KarWorkbench {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
-                                            .child(div().w(px(72.)).text_size(px(11.)).text_color(s.muted).child(loc.pick("条件:", "Condition:")))
-                                            .child(div().flex_1().min_h(px(24.)).px(px(6.)).bg(s.surface).rounded(px(4.)).border_1().border_color(s.line_soft).child(ed)),
+                                            .child(div().flex_none().w(px(72.)).text_size(px(11.)).text_color(s.muted).child(loc.pick("条件:", "Condition:")))
+                                            .child(div().flex_1().min_w_0().h(px(26.)).px(px(6.)).flex().items_center().bg(s.surface).rounded(px(4.)).border_1().border_color(s.line_soft).child(div().flex_1().min_w_0().h_full().child(ed))),
                                     )
                                 })
                                 .when_some(hit_ed, |c, ed| {
@@ -3621,8 +3761,8 @@ impl KarWorkbench {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
-                                            .child(div().w(px(72.)).text_size(px(11.)).text_color(s.muted).child(loc.pick("命中次数:", "Hit Count:")))
-                                            .child(div().flex_1().min_h(px(24.)).px(px(6.)).bg(s.surface).rounded(px(4.)).border_1().border_color(s.line_soft).child(ed)),
+                                            .child(div().flex_none().w(px(72.)).text_size(px(11.)).text_color(s.muted).child(loc.pick("命中次数:", "Hit Count:")))
+                                            .child(div().flex_1().min_w_0().h(px(26.)).px(px(6.)).flex().items_center().bg(s.surface).rounded(px(4.)).border_1().border_color(s.line_soft).child(div().flex_1().min_w_0().h_full().child(ed))),
                                     )
                                 })
                                 .when_some(log_ed, |c, ed| {
@@ -3631,8 +3771,8 @@ impl KarWorkbench {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
-                                            .child(div().w(px(72.)).text_size(px(11.)).text_color(s.muted).child(loc.pick("日志点:", "Logpoint:")))
-                                            .child(div().flex_1().min_h(px(24.)).px(px(6.)).bg(s.surface).rounded(px(4.)).border_1().border_color(s.line_soft).child(ed)),
+                                            .child(div().flex_none().w(px(72.)).text_size(px(11.)).text_color(s.muted).child(loc.pick("日志点:", "Logpoint:")))
+                                            .child(div().flex_1().min_w_0().h(px(26.)).px(px(6.)).flex().items_center().bg(s.surface).rounded(px(4.)).border_1().border_color(s.line_soft).child(div().flex_1().min_w_0().h_full().child(ed))),
                                     )
                                 })
                                 .child(
@@ -3672,7 +3812,7 @@ impl KarWorkbench {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .min_h(px(26.))
+                            .h(px(26.))
                             .px(px(7.))
                             .flex()
                             .items_center()
@@ -3680,7 +3820,7 @@ impl KarWorkbench {
                             .border_1()
                             .border_color(s.line_soft)
                             .rounded(px(5.))
-                            .child(input.clone()),
+                            .child(div().flex_1().min_w_0().h_full().child(input.clone())),
                     )
                     .child(
                         soft_button_sm("debug-repl-run", loc.pick("执行", "Eval"), s)
@@ -3803,7 +3943,7 @@ impl KarWorkbench {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .min_h(px(26.))
+                            .h(px(26.))
                             .px(px(7.))
                             .flex()
                             .items_center()
@@ -3811,33 +3951,46 @@ impl KarWorkbench {
                             .border_1()
                             .border_color(s.line_soft)
                             .rounded(px(5.))
-                            .child(input.clone()),
+                            .child(div().flex_1().min_w_0().h_full().child(input.clone())),
                     )
                     .child(
                         soft_button_sm("debug-mem-prev", "-64B", s)
                             .disabled(self.debugger.paused.is_none())
                             .on_press(cx, |this, _, cx| {
                                 this.debugger.memory_offset -= 64;
-                                this.request_memory_from_input(cx);
+                                this.request_memory_from_input(false, cx);
                             }),
                     )
                     .child(
                         soft_button_sm("debug-mem-read", loc.pick("读取内存", "Read"), s)
                             .disabled(self.debugger.paused.is_none())
-                            .on_press(cx, |this, _, cx| this.request_memory_from_input(cx)),
+                            .on_press(cx, |this, _, cx| this.request_memory_from_input(true, cx)),
                     )
                     .child(
                         soft_button_sm("debug-mem-next", "+64B", s)
                             .disabled(self.debugger.paused.is_none())
                             .on_press(cx, |this, _, cx| {
                                 this.debugger.memory_offset += 64;
-                                this.request_memory_from_input(cx);
+                                this.request_memory_from_input(false, cx);
                             }),
                     ),
             );
         }
         if let Some(slice) = &self.debugger.memory {
-            let base = u64::from_str_radix(slice.address.trim_start_matches("0x"), 16).unwrap_or(0);
+            let trimmed_addr = slice.address.trim();
+            let hex_digits = trimmed_addr
+                .strip_prefix("0x")
+                .or_else(|| trimmed_addr.strip_prefix("0X"))
+                .unwrap_or(trimmed_addr);
+            let base = u64::from_str_radix(hex_digits, 16).unwrap_or(0);
+            let mut rows = div()
+                .id("debug-memory-scroll")
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.));
             for (row_idx, chunk) in slice.bytes.chunks(16).enumerate() {
                 let addr = format!("0x{:016x}", base.wrapping_add((row_idx * 16) as u64));
                 let hex: String = chunk
@@ -3849,18 +4002,21 @@ impl KarWorkbench {
                     .iter()
                     .map(|&b| if (0x20..=0x7E).contains(&b) { b as char } else { '.' })
                     .collect();
-                col = col.child(
+                rows = rows.child(
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(12.))
                         .font_family(mono_font(cx))
                         .text_size(px(11.5))
-                        .child(div().text_color(s.muted).child(addr))
-                        .child(div().flex_1().text_color(s.ink).child(hex))
-                        .child(div().text_color(s.pro.accent_info).child(ascii)),
+                        .whitespace_nowrap()
+                        .child(div().flex_none().text_color(s.muted).child(addr))
+                        .child(div().flex_none().w(px(330.)).text_color(s.ink).child(hex))
+                        .child(div().flex_none().text_color(s.pro.accent_info).child(ascii)),
                 );
             }
+            col = col.child(rows);
         } else {
             col = col.child(
                 div()
@@ -3894,7 +4050,7 @@ impl KarWorkbench {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .min_h(px(28.))
+                        .h(px(28.))
                         .px(px(7.))
                         .flex()
                         .items_center()
@@ -3902,7 +4058,7 @@ impl KarWorkbench {
                         .border_1()
                         .border_color(s.line_soft)
                         .rounded(px(5.))
-                        .child(input.clone()),
+                        .child(div().flex_1().min_w_0().h_full().child(input.clone())),
                 )
                 .child(
                     soft_button_sm(

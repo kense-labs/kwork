@@ -103,6 +103,7 @@ pub(crate) struct ProfilerWorkbench {
     pub sampling_cpu: bool,
     pub cpu_hotspots: Vec<CpuHotspot>,
     pub capturing_snapshot: bool,
+    pub next_snapshot_id: usize,
     pub memory_snapshots: Vec<MemorySnapshot>,
     pub scanning_leaks: bool,
     pub leaks: Vec<LeakFinding>,
@@ -158,6 +159,7 @@ impl KarWorkbench {
                             true
                         } else {
                             wb.profiler.monitoring = false;
+                            wb.profiler.target_pid = None;
                             wb.profiler.status_message = Some(
                                 wb.ui_locale
                                     .pick("目标进程已退出，采样停止。", "Target process exited.")
@@ -679,11 +681,13 @@ impl KarWorkbench {
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .text_color(s.muted)
                                             .child(format!("{:.1} → {:.1} MB", d.base_mb, d.current_mb)),
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
                                             .w(px(74.))
                                             .text_right()
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -736,11 +740,13 @@ impl KarWorkbench {
                                         )
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .text_color(s.muted)
                                                 .child(format!("{} → {}", od.base_count, od.current_count)),
                                         )
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .w(px(138.))
                                                 .text_right()
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -771,8 +777,8 @@ impl KarWorkbench {
                                     .font_family(mono_font(cx))
                                     .text_size(px(11.))
                                     .child(div().flex_1().min_w_0().truncate().text_color(s.ink).child(reg.region.clone()))
-                                    .child(div().text_color(s.muted).child(format!("{} regions", reg.region_count)))
-                                    .child(div().text_color(s.primary).child(format!("{:.1} MB (dirty {:.1} MB)", reg.resident_mb, reg.dirty_mb))),
+                                    .child(div().flex_none().text_color(s.muted).child(format!("{} regions", reg.region_count)))
+                                    .child(div().flex_none().text_color(s.primary).child(format!("{:.1} MB (dirty {:.1} MB)", reg.resident_mb, reg.dirty_mb))),
                             );
                         }
                         if !latest.objects.is_empty() {
@@ -801,8 +807,8 @@ impl KarWorkbench {
                                         .font_family(mono_font(cx))
                                         .text_size(px(11.))
                                         .child(div().flex_1().min_w_0().truncate().text_color(s.ink).child(obj.class_name.clone()))
-                                        .child(div().text_color(s.muted).child(format!("{} objs", obj.count)))
-                                        .child(div().text_color(s.pro.accent_info).child(format!("{:.1} KB (avg {:.0}B)", obj.bytes as f32 / 1024.0, obj.avg_bytes))),
+                                        .child(div().flex_none().text_color(s.muted).child(format!("{} objs", obj.count)))
+                                        .child(div().flex_none().text_color(s.pro.accent_info).child(format!("{:.1} KB (avg {:.0}B)", obj.bytes as f32 / 1024.0, obj.avg_bytes))),
                                 );
                             }
                         }
@@ -854,29 +860,33 @@ impl KarWorkbench {
                                         .items_center()
                                         .justify_between()
                                         .gap(px(6.))
-                                        .child(div().text_color(s.pro.red_ink).font_weight(FontWeight::SEMIBOLD).child(format!("Leak {} · {} bytes", leak.address, leak.bytes)))
+                                        .child(div().flex_none().text_color(s.pro.red_ink).font_weight(FontWeight::SEMIBOLD).child(format!("Leak {} · {} bytes", leak.address, leak.bytes)))
                                         .child(div().flex_1().min_w_0().truncate().text_color(s.ink).child(leak.kind.clone())),
                                 )
                                 .when(!leak.stack_hint.is_empty(), |row| {
-                                    row.child(div().truncate().text_color(s.muted).child(leak.stack_hint.clone()))
+                                    row.child(div().w_full().min_w_0().truncate().text_color(s.muted).child(leak.stack_hint.clone()))
                                 }),
                         );
                     }
                 }
             }
             ProfilerTab::BuildTimings => {
-                let mut runs: Vec<(String, u64, bool)> = self
+                // Use real recorded wall-clock durations, scoped cleanly to the active workspace.
+                let mut runs: Vec<(String, u64, bool, bool)> = self
                     .terminal_runs
                     .iter()
-                    .filter(|r| r.cwd.starts_with(&self.panel_workspace) || self.panel_workspace.starts_with(&r.cwd))
+                    .filter(|r| r.cwd.starts_with(&self.panel_workspace))
                     .map(|r| {
-                        let lines = r.output.lines().count().max(1) as u64;
-                        let approx_ms = lines.saturating_mul(25);
-                        let ok = !r.running && r.exit_code.unwrap_or(0) == 0;
+                        let elapsed_ms = r
+                            .duration_ms
+                            .unwrap_or_else(|| r.started_instant.elapsed().as_millis() as u64)
+                            .max(1);
+                        let ok = r.running || r.exit_code.unwrap_or(0) == 0;
                         (
                             format!("{} ({})", r.command, r.started_at),
-                            approx_ms,
+                            elapsed_ms,
                             ok,
+                            r.running,
                         )
                     })
                     .collect();
@@ -894,9 +904,21 @@ impl KarWorkbench {
                             )),
                     );
                 } else {
-                    for (cmd, ms, ok) in runs.into_iter().take(20) {
+                    for (cmd, ms, ok, running) in runs.into_iter().take(20) {
                         let secs = ms as f32 / 1000.0;
                         let ratio = (ms as f32 / max_ms).clamp(0.05, 1.0);
+                        let status_color = if running {
+                            s.pro.accent_info
+                        } else if ok {
+                            s.pro.green_ink
+                        } else {
+                            s.pro.red_ink
+                        };
+                        let dur_label = if running {
+                            format!("{secs:.2}s…")
+                        } else {
+                            format!("{secs:.2}s")
+                        };
                         body = body.child(
                             div()
                                 .flex()
@@ -927,8 +949,8 @@ impl KarWorkbench {
                                                 .flex_none()
                                                 .font_family(mono_font(cx))
                                                 .text_size(px(11.))
-                                                .text_color(if ok { s.pro.green_ink } else { s.pro.red_ink })
-                                                .child(format!("{secs:.2}s")),
+                                                .text_color(status_color)
+                                                .child(dur_label),
                                         ),
                                 )
                                 .child(
@@ -969,7 +991,8 @@ impl KarWorkbench {
             Some(pid) => (pid, format!("PID {pid}")),
             None => (std::process::id(), format!("Kwork PID {}", std::process::id())),
         };
-        let next_id = self.profiler.memory_snapshots.len() + 1;
+        self.profiler.next_snapshot_id = self.profiler.next_snapshot_id.saturating_add(1);
+        let next_id = self.profiler.next_snapshot_id;
         self.profiler.capturing_snapshot = true;
         self.profiler.active_tab = ProfilerTab::MemorySnapshots;
         cx.notify();
@@ -1211,11 +1234,17 @@ fn run_native_leaks_scan(pid: u32) -> Result<(String, Vec<LeakFinding>), String>
             .args(["--list", &pid.to_string()])
             .output()
             .map_err(|e| format!("Failed to run macOS leaks: {e}"))?;
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        // On macOS, `leaks` exits 0 = no leaks, 1 = leaks found, >1 = attach/SIP/permission error.
+        let code = out.status.code().unwrap_or(2);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if code > 1 {
+            return Err(if stderr.is_empty() {
+                format!("macOS leaks failed to inspect PID {pid} (exit {code}; check SIP/entitlements).")
+            } else {
+                format!("macOS leaks error (exit {code}): {stderr}")
+            });
+        }
+        let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), stderr);
         Ok(parse_macos_leaks_output(&text))
     }
     #[cfg(not(target_os = "macos"))]
@@ -1332,16 +1361,20 @@ pub(crate) fn parse_vmmap_summary(raw: &str) -> Vec<MemoryRegionStat> {
 
 fn parse_size_mb(token: &str) -> Option<f32> {
     let t = token.trim();
-    if t.len() < 2 {
+    let unit = t.chars().next_back()?;
+    if !unit.is_ascii() {
         return None;
     }
-    let (num_str, unit) = t.split_at(t.len() - 1);
+    let num_str = t.strip_suffix(unit)?;
+    if num_str.is_empty() {
+        return None;
+    }
     let val: f32 = num_str.parse().ok()?;
     match unit {
-        "B" => Some(val / (1024.0 * 1024.0)),
-        "K" => Some(val / 1024.0),
-        "M" => Some(val),
-        "G" => Some(val * 1024.0),
+        'B' => Some(val / (1024.0 * 1024.0)),
+        'K' => Some(val / 1024.0),
+        'M' => Some(val),
+        'G' => Some(val * 1024.0),
         _ => None,
     }
 }
@@ -1357,6 +1390,7 @@ fn kpi_card(
     div()
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .px(px(8.))
         .py(px(6.))
         .rounded(px(6.))
@@ -1366,16 +1400,32 @@ fn kpi_card(
         .flex()
         .flex_col()
         .gap(px(2.))
-        .child(div().text_size(px(10.5)).text_color(s.muted).child(title.to_string()))
         .child(
             div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(10.5))
+                .text_color(s.muted)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
                 .font_family(mono_font(cx))
                 .text_size(px(FS_UI))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(accent)
                 .child(value),
         )
-        .child(div().text_size(px(10.)).text_color(s.muted).child(sub))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(10.))
+                .text_color(s.muted)
+                .child(sub),
+        )
 }
 
 fn probe_process_metrics(pid: u32) -> Option<TelemetryPoint> {
@@ -1608,5 +1658,18 @@ Leak: 0x600001234600  size=64  zone: DefaultMallocZone_0x104   malloc in render_
         assert!(leaks[0].kind.contains("__NSCFString"));
         assert!(leaks[0].stack_hint.contains("allocate_cache"));
         assert_eq!(leaks[1].bytes, 64);
+    }
+
+    #[::core::prelude::v1::test]
+    fn parse_size_mb_handles_multibyte_utf8_without_panicking() {
+        assert!(parse_size_mb("").is_none());
+        assert!(parse_size_mb("你好").is_none());
+        assert!(parse_size_mb("12.5兆").is_none());
+        assert!((parse_size_mb("512K").unwrap() - 0.5).abs() < 0.001);
+        assert!((parse_size_mb("2.5G").unwrap() - 2560.0).abs() < 0.01);
+        assert!((parse_size_mb("10.0M").unwrap() - 10.0).abs() < 0.01);
+        // Should also survive vmmap output with non-ASCII noise lines safely.
+        let regions = parse_vmmap_summary("REGION TYPE  VSIZE\n中文区域  12.5兆  1.0M\nTOTAL 10.0M 5.0M\n");
+        assert!(regions.is_empty());
     }
 }

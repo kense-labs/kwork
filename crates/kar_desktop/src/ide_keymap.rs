@@ -791,6 +791,7 @@ pub fn toggle_line_comment_at(
 
     let (new_row, col_delta): (String, isize) = if prefix == "<!--" {
         if let Some(inner) = body
+            .trim_end()
             .strip_prefix("<!--")
             .and_then(|s| s.strip_suffix("-->"))
         {

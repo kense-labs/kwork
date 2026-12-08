@@ -410,7 +410,14 @@ impl KarWorkbench {
         let recoil = window.use_keyed_state((id, 1usize), cx, |_, _| Slide::new(0.));
         let resistance = recoil.update(cx, |slide, cx| {
             if let Some(drag) = self.pane_drag.filter(|drag| drag.divider == divider) {
-                let x = drag.raw - drag.raw.clamp(drag.span.min, drag.span.max);
+                let lo = if divider == Divider::Sidebar
+                    && drag.original_sidebar_mode == SidebarMode::Rail
+                {
+                    SIDEBAR_RAIL_W
+                } else {
+                    drag.span.min
+                };
+                let x = drag.raw - drag.raw.clamp(lo, drag.span.max);
                 slide.reset(x.signum() * (3. * (1. - (-x.abs() / 20.).exp())));
             } else {
                 slide.duration(0., 0.20, cx);
@@ -561,17 +568,25 @@ impl KarWorkbench {
                         if wb.pane_drag.is_some() {
                             wb.finish_divider(true, cx);
                         }
-                        let current = match divider {
-                            Divider::Sidebar => wb.sidebar_width.clamp(span.min, span.max),
-                            Divider::Document => (span.extent * wb.split_target(wb.layout_mode))
-                                .clamp(span.min, span.max),
-                        };
-                        Some(match ev.keystroke.key.as_str() {
-                            "left" => current - step,
-                            "right" => current + step,
-                            "home" => span.min,
-                            _ => span.max,
-                        })
+                        if divider == Divider::Sidebar && wb.sidebar_mode == SidebarMode::Rail {
+                            match ev.keystroke.key.as_str() {
+                                "right" => Some(span.min),
+                                "end" => Some(span.max),
+                                _ => None, // Left / Home while already collapsed to Rail stays in Rail
+                            }
+                        } else {
+                            let current = match divider {
+                                Divider::Sidebar => wb.sidebar_width.clamp(span.min, span.max),
+                                Divider::Document => (span.extent * wb.split_target(wb.layout_mode))
+                                    .clamp(span.min, span.max),
+                            };
+                            Some(match ev.keystroke.key.as_str() {
+                                "left" => current - step,
+                                "right" => current + step,
+                                "home" => span.min,
+                                _ => span.max,
+                            })
+                        }
                     }
                     _ => return,
                 };

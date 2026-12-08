@@ -142,16 +142,20 @@ impl CodeMinimap {
         if h <= 1.0 {
             return;
         }
-        let rel_y = ((f32::from(position.y - self.last_bounds.origin.y)) / h).clamp(0.0, 1.0);
+        let local_y = f32::from(position.y - self.last_bounds.origin.y);
         self.editor.update(cx, |ed, cx| {
             use gpui_kit::component::input::RopeExt as _;
             let total_lines = ed.text().lines_len().max(1) as f32;
+            let row_pitch = (h / total_lines).clamp(1.2, 3.0);
+            let map_h = (total_lines * row_pitch).min(h).max(1.0);
+            let rel_y = (local_y / map_h).clamp(0.0, 1.0);
             let lh = f32::from(ed.line_height().unwrap_or(px(20.))).max(12.0);
             let visible_rows = ed
                 .visible_row_range()
-                .map(|r| r.end.saturating_sub(r.start) as f32)
+                .map(|r| r.end.saturating_sub(r.start).max(1) as f32)
                 .unwrap_or(30.0);
-            let max_scroll = ((total_lines - visible_rows * 0.5).max(0.0)) * lh;
+            // Never overscroll short files into blank void; map 0..1 cleanly across scrollable range.
+            let max_scroll = ((total_lines - visible_rows).max(0.0)) * lh;
             let target_y = -(rel_y * max_scroll);
             let cur = ed.scroll_offset();
             ed.set_scroll_offset(Point::new(cur.x, px(target_y)), cx);
@@ -244,14 +248,25 @@ impl Render for CodeMinimap {
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                     this.dragging = true;
                     this.scroll_to_mouse(ev.position, cx);
+                    cx.stop_propagation();
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.dragging {
-                    this.scroll_to_mouse(ev.position, cx);
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.scroll_to_mouse(ev.position, cx);
+                    } else {
+                        this.dragging = false;
+                    }
                 }
             }))
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.dragging = false;
+                }),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, _| {
                     this.dragging = false;
@@ -276,20 +291,23 @@ impl Render for CodeMinimap {
                         let map_h = (total_f * row_pitch).min(h);
                         let scale_y = map_h / total_f;
 
-                        // Viewport highlight box
-                        let vis_top = (vis_range.start as f32 * scale_y).clamp(0.0, h);
-                        let vis_bot = (vis_range.end as f32 * scale_y).clamp(vis_top + 12.0, h);
+                        // Viewport highlight box — safely clamp so `min <= max` even at EOF of huge files!
+                        let min_box_h = 12.0_f32.min(h);
+                        let raw_top = (vis_range.start as f32 * scale_y).clamp(0.0, h);
+                        let raw_bot = (vis_range.end as f32 * scale_y).clamp(raw_top, h);
+                        let box_h = (raw_bot - raw_top).max(min_box_h).min(h);
+                        let vis_top = raw_top.min((h - box_h).max(0.0));
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(bounds.origin.x, bounds.origin.y + px(vis_top)),
-                                size(bounds.size.width, px((vis_bot - vis_top).max(12.0))),
+                                size(bounds.size.width, px(box_h)),
                             ),
                             accent.opacity(0.14),
                         ));
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(bounds.origin.x, bounds.origin.y + px(vis_top)),
-                                size(px(2.), px((vis_bot - vis_top).max(12.0))),
+                                size(px(2.), px(box_h)),
                             ),
                             accent.opacity(0.65),
                         ));
@@ -1977,16 +1995,20 @@ impl KarWorkbench {
                         .child(seg),
                 );
             }
-            for (sym_ix, sym) in enclosing_symbols.into_iter().take(2).enumerate() {
+            let sym_list: Vec<_> = enclosing_symbols.into_iter().take(2).collect();
+            let sym_last = sym_list.len().saturating_sub(1);
+            for (sym_ix, sym) in sym_list.into_iter().enumerate() {
                 let sym_path = sym.rel_path.clone();
                 let sym_line = sym.line;
                 let sym_col = sym.column;
+                let is_last_sym = sym_ix == sym_last;
                 row = row
                     .child(pro_icon(ProIcon::ChevronRight, 10., s.faint))
                     .child(
                         div()
                             .id(("kde-crumb-sym", pane_slot * 16 + sym_ix))
-                            .flex_none()
+                            .when(is_last_sym, |d| d.min_w_0())
+                            .when(!is_last_sym, |d| d.flex_none())
                             .cursor_pointer()
                             .px(px(4.))
                             .rounded(px(3.))
@@ -1997,6 +2019,7 @@ impl KarWorkbench {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |wb, _, window, cx| {
+                                    wb.focus_ide_split_slot(pane_slot, cx);
                                     wb.open_source_at(
                                         crate::workbench::SourceLocation {
                                             path: sym_path.clone(),
@@ -2011,12 +2034,15 @@ impl KarWorkbench {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_size(px(10.))
                                     .text_color(s.pro.accent_info)
                                     .child(sym.kind.short_badge()),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(FS_META))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(s.ink)
@@ -2376,11 +2402,16 @@ impl KarWorkbench {
                         None
                     };
 
-                    // Caret-anchored Signature Help floating popover.
+                    // Signature Help floating popover (only in the active pane, clamped inside pane bounds).
+                    let active_slot = if self.is_secondary_split_active() {
+                        1
+                    } else {
+                        0
+                    };
                     let sig_overlay = self
                         .signature_help
                         .as_ref()
-                        .filter(|sh| sh.key == source_key)
+                        .filter(|sh| sh.key == source_key && pane_slot == active_slot)
                         .and_then(|sh| {
                             let sig = sh.current()?;
                             let active_idx = sig
@@ -2396,20 +2427,25 @@ impl KarWorkbench {
                             let active_param_label = active_idx.and_then(|idx| {
                                 sig.parameters.as_ref()?.get(idx).map(|p| match &p.label {
                                     lsp_types::ParameterLabel::Simple(s) => s.clone(),
-                                    lsp_types::ParameterLabel::LabelOffsets([a, b]) => sig
-                                        .label
-                                        .get((*a as usize)..(*b as usize))
-                                        .unwrap_or("")
-                                        .to_string(),
+                                    lsp_types::ParameterLabel::LabelOffsets([a, b]) => {
+                                        slice_utf16_offsets(&sig.label, *a as usize, *b as usize)
+                                    }
                                 })
                             });
                             Some(
                                 div()
                                     .id(("kde-signature-help", pane_slot))
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                                    .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                                    .on_scroll(|_, _, cx| cx.stop_propagation())
                                     .absolute()
                                     .top(px(8.))
-                                    .left(px(48.))
+                                    .left(px(16.))
+                                    .right(px(16.))
                                     .max_w(px(520.))
+                                    .overflow_hidden()
                                     .px(px(10.))
                                     .py(px(7.))
                                     .rounded(px(7.))
@@ -2430,6 +2466,7 @@ impl KarWorkbench {
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
+                                                    .truncate()
                                                     .font_family(mono_font(cx))
                                                     .text_size(px(12.))
                                                     .text_color(s.ink)
@@ -2481,6 +2518,7 @@ impl KarWorkbench {
                                                 .text_size(px(11.))
                                                 .child(
                                                     div()
+                                                        .flex_none()
                                                         .px(px(5.))
                                                         .py(px(1.))
                                                         .rounded(px(3.))
@@ -2491,6 +2529,9 @@ impl KarWorkbench {
                                                 )
                                                 .child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
                                                         .font_family(mono_font(cx))
                                                         .text_color(s.ink)
                                                         .child(param),
@@ -2511,7 +2552,96 @@ impl KarWorkbench {
                     // 3-Way Git Merge Conflict Resolver (zero-allocation cached hunks from SourceDocument).
                     let merge_conflicts_panel = {
                         let hunks = self.source_conflict_hunks(rel_path).to_vec();
-                        if hunks.is_empty() {
+                        if hunks.is_empty() && self.resolved_conflict_files.contains(rel_path) {
+                            let p_stage = rel_path.clone();
+                            let p_dismiss = rel_path.clone();
+                            let ws_stage = self.effective_workspace_dir();
+                            Some(
+                                div()
+                                    .w_full()
+                                    .flex_none()
+                                    .border_b_1()
+                                    .border_color(s.pro.green_ink.opacity(0.45))
+                                    .bg(s.pro.green_soft.opacity(0.35))
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(pro_icon(ProIcon::Check, 13., s.pro.green_ink))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(FS_META))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(s.pro.green_ink)
+                                                    .child(loc.pick(
+                                                        "所有合并冲突已解决 — 请保存并暂存",
+                                                        "All merge conflicts resolved — Save & Stage",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                crate::ui_motion::primary_button_sm(
+                                                    ("merge-resolved-save-stage", pane_slot),
+                                                    loc.pick("保存并暂存", "Save & Stage"),
+                                                    s,
+                                                )
+                                                .on_press(cx, move |wb, _, cx| {
+                                                    if wb.source_is_dirty(&p_stage) {
+                                                        wb.pending_stage_after_save.insert((
+                                                            ws_stage.clone(),
+                                                            p_stage.clone(),
+                                                        ));
+                                                        wb.save_workspace_source(&p_stage, cx);
+                                                    } else {
+                                                        wb.resolved_conflict_files.remove(&p_stage);
+                                                        wb.bridge.send(KarCommand::GitStagePaths {
+                                                            workspace: ws_stage.clone(),
+                                                            paths: vec![p_stage.clone()],
+                                                        });
+                                                        wb.notify_toast(
+                                                            wb.ui_locale.pick(
+                                                                "已暂存合并解决结果",
+                                                                "Staged resolved merge file",
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }),
+                                            )
+                                            .child(
+                                                Tactile::ghost(
+                                                    ("merge-resolved-dismiss", pane_slot),
+                                                    s,
+                                                )
+                                                .size(px(20.))
+                                                .justify_center()
+                                                .child(pro_icon(ProIcon::Close, 11., s.muted))
+                                                .on_press(cx, move |wb, _, cx| {
+                                                    wb.resolved_conflict_files.remove(&p_dismiss);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
+                            )
+                        } else if hunks.is_empty() {
                             None
                         } else {
                             let collapsed = self.source_conflict_banner_collapsed(rel_path);
@@ -2534,7 +2664,7 @@ impl KarWorkbench {
                                     .gap(px(6.));
                                 for hunk in hunks {
                                     let h_idx = hunk.index;
-                                    let jump_line = hunk.start_line + 1;
+                                    let jump_line = hunk.start_line;
                                     let p_jump = rel_path.clone();
                                     let p_c = rel_path.clone();
                                     let p_i = rel_path.clone();
@@ -2561,18 +2691,22 @@ impl KarWorkbench {
                                             .border_color(s.pro.amber_ink.opacity(0.45))
                                             .bg(s.stage)
                                             .p(px(6.))
+                                            .overflow_hidden()
                                             .flex()
                                             .flex_col()
                                             .gap(px(5.))
                                             .child(
                                                 div()
                                                     .flex()
+                                                    .flex_wrap()
                                                     .items_center()
                                                     .justify_between()
                                                     .gap(px(6.))
                                                     .child(
                                                         div()
                                                             .id(("merge-hunk-jump", pane_slot * 256 + h_idx))
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .cursor_pointer()
                                                             .px(px(4.))
                                                             .py(px(1.))
@@ -2588,7 +2722,7 @@ impl KarWorkbench {
                                                                         crate::workbench::SourceLocation {
                                                                             path: p_jump.clone(),
                                                                             line: jump_line,
-                                                                            column: 1,
+                                                                            column: 0,
                                                                             utf16_column: false,
                                                                         },
                                                                         win,
@@ -2607,7 +2741,9 @@ impl KarWorkbench {
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex_none()
                                                             .flex()
+                                                            .flex_wrap()
                                                             .items_center()
                                                             .gap(px(4.))
                                                             .child(
@@ -2668,6 +2804,7 @@ impl KarWorkbench {
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
+                                                            .overflow_hidden()
                                                             .rounded(px(4.))
                                                             .border_1()
                                                             .border_color(s.pro.green_ink.opacity(0.35))
@@ -2678,6 +2815,8 @@ impl KarWorkbench {
                                                             .gap(px(2.))
                                                             .child(
                                                                 div()
+                                                                    .min_w_0()
+                                                                    .truncate()
                                                                     .text_size(px(10.))
                                                                     .font_weight(FontWeight::SEMIBOLD)
                                                                     .text_color(s.pro.green_ink)
@@ -2685,6 +2824,8 @@ impl KarWorkbench {
                                                             )
                                                             .child(
                                                                 div()
+                                                                    .min_w_0()
+                                                                    .whitespace_normal()
                                                                     .font_family(mono_font(cx))
                                                                     .text_size(px(11.))
                                                                     .text_color(s.ink)
@@ -2700,6 +2841,7 @@ impl KarWorkbench {
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
+                                                                .overflow_hidden()
                                                                 .rounded(px(4.))
                                                                 .border_1()
                                                                 .border_color(s.line_soft)
@@ -2710,6 +2852,8 @@ impl KarWorkbench {
                                                                 .gap(px(2.))
                                                                 .child(
                                                                     div()
+                                                                        .min_w_0()
+                                                                        .truncate()
                                                                         .text_size(px(10.))
                                                                         .font_weight(FontWeight::SEMIBOLD)
                                                                         .text_color(s.muted)
@@ -2717,6 +2861,8 @@ impl KarWorkbench {
                                                                 )
                                                                 .child(
                                                                     div()
+                                                                        .min_w_0()
+                                                                        .whitespace_normal()
                                                                         .font_family(mono_font(cx))
                                                                         .text_size(px(11.))
                                                                         .text_color(s.muted)
@@ -2728,6 +2874,7 @@ impl KarWorkbench {
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
+                                                            .overflow_hidden()
                                                             .rounded(px(4.))
                                                             .border_1()
                                                             .border_color(s.pro.accent_info.opacity(0.35))
@@ -2738,6 +2885,8 @@ impl KarWorkbench {
                                                             .gap(px(2.))
                                                             .child(
                                                                 div()
+                                                                    .min_w_0()
+                                                                    .truncate()
                                                                     .text_size(px(10.))
                                                                     .font_weight(FontWeight::SEMIBOLD)
                                                                     .text_color(s.pro.accent_info)
@@ -2745,6 +2894,8 @@ impl KarWorkbench {
                                                             )
                                                             .child(
                                                                 div()
+                                                                    .min_w_0()
+                                                                    .whitespace_normal()
                                                                     .font_family(mono_font(cx))
                                                                     .text_size(px(11.))
                                                                     .text_color(s.ink)
@@ -2777,11 +2928,13 @@ impl KarWorkbench {
                                                 d.border_b_1().border_color(s.line_soft)
                                             })
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .justify_between()
                                             .gap(px(8.))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(6.))
@@ -2805,6 +2958,8 @@ impl KarWorkbench {
                                                     .child(pro_icon(ProIcon::AlertTriangle, 13., s.pro.amber_ink))
                                                     .child(
                                                         div()
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .text_size(px(FS_META))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(s.pro.amber_ink)
@@ -2819,7 +2974,9 @@ impl KarWorkbench {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_none()
                                                     .flex()
+                                                    .flex_wrap()
                                                     .items_center()
                                                     .gap(px(4.))
                                                     .child(
@@ -2877,18 +3034,29 @@ impl KarWorkbench {
                                                             s,
                                                         )
                                                         .on_press(cx, move |wb, _, cx| {
-                                                            wb.save_workspace_source(&p_stage, cx);
-                                                            wb.bridge.send(KarCommand::GitStagePaths {
-                                                                workspace: ws_stage.clone(),
-                                                                paths: vec![p_stage.clone()],
-                                                            });
-                                                            wb.notify_toast(
-                                                                wb.ui_locale.pick(
-                                                                    "已保存并暂存合并解决结果",
-                                                                    "Saved & staged resolved merge file",
-                                                                ),
-                                                                cx,
-                                                            );
+                                                            if wb.source_is_dirty(&p_stage) {
+                                                                wb.pending_stage_after_save.insert((
+                                                                    ws_stage.clone(),
+                                                                    p_stage.clone(),
+                                                                ));
+                                                                wb.save_workspace_source(&p_stage, cx);
+                                                            } else {
+                                                                wb.resolved_conflict_files
+                                                                    .remove(&p_stage);
+                                                                wb.bridge.send(
+                                                                    KarCommand::GitStagePaths {
+                                                                        workspace: ws_stage.clone(),
+                                                                        paths: vec![p_stage.clone()],
+                                                                    },
+                                                                );
+                                                                wb.notify_toast(
+                                                                    wb.ui_locale.pick(
+                                                                        "已暂存合并解决结果",
+                                                                        "Staged resolved merge file",
+                                                                    ),
+                                                                    cx,
+                                                                );
+                                                            }
                                                         }),
                                                     ),
                                             ),
@@ -2947,7 +3115,19 @@ impl KarWorkbench {
                     .when(patch_entity.is_none() && show_diff, |col| {
                         col.child(loc.pick("这个文件没有 Git 差异。", "This file has no Git diff."))
                     })
-                    .when_some(patch_entity, |col, patch| col.child(patch))
+                    .when(
+                        show_diff
+                            && self.prefs.diff_layout == crate::prefs::DiffLayoutMode::Split
+                            && !preview.diff_hunks.is_empty(),
+                        |col| col.child(render_split_diff_hunks(&preview.diff_hunks, s, cx)),
+                    )
+                    .when_some(
+                        patch_entity.filter(|_| {
+                            !(show_diff
+                                && self.prefs.diff_layout == crate::prefs::DiffLayoutMode::Split)
+                        }),
+                        |col, patch| col.child(patch),
+                    )
                     .when_some(code_entity.filter(|_| editor.is_none()), |col, code| col.child(code))
                     .into_any_element(),
             })
@@ -3599,6 +3779,7 @@ pub(crate) fn render_split_diff_hunks(
     s: &StudioPalette,
     cx: &App,
 ) -> Div {
+    const MAX_SPLIT_DIFF_ROWS: usize = 400;
     let mono = mono_font(cx);
     let mut box_col = div()
         .mt(px(6.))
@@ -3614,7 +3795,14 @@ pub(crate) fn render_split_diff_hunks(
         .flex()
         .flex_col();
 
+    let mut rendered_rows = 0usize;
+    let mut omitted_rows = 0usize;
     for (hix, hunk) in hunks.iter().enumerate() {
+        let max_rows = hunk.before.len().max(hunk.after.len());
+        if rendered_rows >= MAX_SPLIT_DIFF_ROWS {
+            omitted_rows += max_rows;
+            continue;
+        }
         if hix > 0 {
             box_col = box_col.child(div().h(px(1.)).w_full().bg(s.line_soft));
         }
@@ -3628,10 +3816,13 @@ pub(crate) fn render_split_diff_hunks(
                 .text_color(s.muted)
                 .child(format!("@@ +{} @@", hunk.start_line)),
         );
-        let max_rows = hunk.before.len().max(hunk.after.len());
-        for r in 0..max_rows {
+        let take_rows = max_rows.min(MAX_SPLIT_DIFF_ROWS - rendered_rows);
+        omitted_rows += max_rows.saturating_sub(take_rows);
+        for r in 0..take_rows {
+            rendered_rows += 1;
             let left = hunk.before.get(r);
             let right = hunk.after.get(r);
+            let line_no = hunk.start_line.saturating_add(r);
             box_col = box_col.child(
                 div()
                     .w_full()
@@ -3641,24 +3832,28 @@ pub(crate) fn render_split_diff_hunks(
                     .border_color(s.line_soft.opacity(0.45))
                     .child(
                         div()
+                            .id(("split-diff-l", hix * 1000 + r))
                             .px(px(8.))
                             .py(px(2.))
                             .min_w_0()
-                            .truncate()
+                            .overflow_x_scroll()
+                            .whitespace_nowrap()
                             .bg(if left.is_some() {
                                 s.pro.red_soft.opacity(0.55)
                             } else {
                                 gpui::transparent_black()
                             })
                             .text_color(s.pro.red_ink)
-                            .child(left.map_or_else(String::new, |l| format!("− {l}"))),
+                            .child(left.map_or_else(String::new, |l| format!("{line_no:>4} − {l}"))),
                     )
                     .child(
                         div()
+                            .id(("split-diff-r", hix * 1000 + r))
                             .px(px(8.))
                             .py(px(2.))
                             .min_w_0()
-                            .truncate()
+                            .overflow_x_scroll()
+                            .whitespace_nowrap()
                             .border_l_1()
                             .border_color(s.line_soft)
                             .bg(if right.is_some() {
@@ -3667,10 +3862,48 @@ pub(crate) fn render_split_diff_hunks(
                                 gpui::transparent_black()
                             })
                             .text_color(s.pro.green_ink)
-                            .child(right.map_or_else(String::new, |l| format!("+ {l}"))),
+                            .child(right.map_or_else(String::new, |l| format!("{line_no:>4} + {l}"))),
                     ),
             );
         }
     }
+    if omitted_rows > 0 {
+        box_col = box_col.child(
+            div()
+                .px(px(10.))
+                .py(px(6.))
+                .border_t_1()
+                .border_color(s.line_soft)
+                .bg(s.tray)
+                .text_size(px(FS_TAG))
+                .text_color(s.muted)
+                .child(format!(
+                    "… {omitted_rows} additional diff rows omitted for 120fps responsiveness"
+                )),
+        );
+    }
     box_col
+}
+
+fn slice_utf16_offsets(text: &str, start_u16: usize, end_u16: usize) -> String {
+    if start_u16 >= end_u16 {
+        return String::new();
+    }
+    let mut u16_pos = 0usize;
+    let mut byte_start = None;
+    let mut byte_end = text.len();
+    for (byte_idx, ch) in text.char_indices() {
+        if byte_start.is_none() && u16_pos >= start_u16 {
+            byte_start = Some(byte_idx);
+        }
+        if u16_pos >= end_u16 {
+            byte_end = byte_idx;
+            break;
+        }
+        u16_pos += ch.len_utf16();
+    }
+    let Some(s) = byte_start else {
+        return String::new();
+    };
+    text.get(s..byte_end.max(s)).unwrap_or("").to_string()
 }

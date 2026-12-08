@@ -2699,6 +2699,9 @@ impl KarWorkbench {
             .capture_key_down(cx.listener(move |wb, ev: &KeyDownEvent, win, cx| {
                 let focus = key_search.focus_handle(cx);
                 let mods = ev.keystroke.modifiers;
+                if key_search.read(cx).is_composing() {
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
                     if ev.is_held {
                         cx.stop_propagation();
@@ -2800,6 +2803,10 @@ impl KarWorkbench {
                                     });
                                 }
                             })
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
                                     .opacity(phase)
@@ -2809,7 +2816,7 @@ impl KarWorkbench {
                                     .child(card),
                             ),
                     )
-                    .with_priority(4),
+                    .with_priority(120),
                 )
                 .into_any_element()
         })

@@ -291,14 +291,14 @@ impl StudioPalette {
     pub fn get(cx: &App) -> Self {
         let pro = ProPalette::get(cx);
         let text_delta = cx.try_global::<ActiveTypography>().map_or(0., |t| t.ui_delta_px);
-        if let Some(named) = cx
+        let base = if let Some(named) = cx
             .try_global::<ActiveNamedTheme>()
             .and_then(|g| g.0.as_ref())
         {
             let kt = kantor_ui::tokens::Tokens::from_palette(named);
             let dark = named.dark;
             let ink = kt.fg;
-            return Self {
+            Self {
                 pro,
                 text_delta,
                 dark,
@@ -324,45 +324,52 @@ impl StudioPalette {
                 on_primary: kt.accent_fg,
                 brand_action: kt.accent,
                 on_brand_action: kt.accent_fg,
-            };
+            }
+        } else {
+            let dark = pro.dark;
+            let tone = |light, night| Hsla::from(rgb(if dark { night } else { light }));
+            // Grok Build (`pfo` light / `ffo` dark) neutral surface ladder:
+            // Light: sidebar #f5f5f5 -> chrome #fcfcfc -> elevated #ffffff, ink #1c1c1c
+            // Dark:  sidebar #101010 -> chrome #141414 -> pane #191919 -> elevated #1f1f1f, ink #f5f5f5
+            let ink = tone(0x1c1c1c, 0xf5f5f5);
+            let card = tone(0xffffff, 0x1f1f1f);
+            let muted = tone(0x5f5f68, 0xa3a3a8);
+            let line = tone(0xe5e5e7, 0x262629);
+            let primary = tone(0x1447e6, 0x4779e9);
+            Self {
+                pro,
+                text_delta,
+                dark,
+                stage: tone(0xf5f5f5, 0x101010),
+                surface: tone(0xfcfcfc, 0x141414),
+                tray: tone(0xf4f4f5, 0x191919),
+                card,
+                message_surface: tone(0xebebed, 0x242428),
+                sidebar_selected: tone(0xffffff, 0x26262a),
+                sidebar_hover: tone(0xfafafb, 0x1c1c1f),
+                soft: tone(0xf1f1f3, 0x1d1d20),
+                soft_hover: ink.opacity(0.09),
+                hover: ink.opacity(0.055),
+                active: ink.opacity(0.10),
+                line,
+                line_soft: tone(0xededef, 0x1f1f22),
+                line_strong: tone(0xd4d4d8, 0x38383d),
+                ink,
+                text: tone(0x3f3f46, 0xd4d4d8),
+                muted,
+                faint: tone(0x666670, 0x8e8e96),
+                primary,
+                on_primary: white(),
+                brand_action: primary,
+                on_brand_action: white(),
+            }
+        };
+        if cx.try_global::<crate::IdeModeActive>().is_some_and(|g| g.0)
+            && let Some(ide_theme) = cx.try_global::<crate::ActiveIdeTheme>()
+        {
+            return ide_theme.0.studio_palette(&base);
         }
-        let dark = pro.dark;
-        let tone = |light, night| Hsla::from(rgb(if dark { night } else { light }));
-        // Grok Build (`pfo` light / `ffo` dark) neutral surface ladder:
-        // Light: sidebar #f5f5f5 -> chrome #fcfcfc -> elevated #ffffff, ink #1c1c1c
-        // Dark:  sidebar #101010 -> chrome #141414 -> pane #191919 -> elevated #1f1f1f, ink #f5f5f5
-        let ink = tone(0x1c1c1c, 0xf5f5f5);
-        let card = tone(0xffffff, 0x1f1f1f);
-        let muted = tone(0x5f5f68, 0xa3a3a8);
-        let line = tone(0xe5e5e7, 0x262629);
-        let primary = tone(0x1447e6, 0x4779e9);
-        Self {
-            pro,
-            text_delta,
-            dark,
-            stage: tone(0xf5f5f5, 0x101010),
-            surface: tone(0xfcfcfc, 0x141414),
-            tray: tone(0xf4f4f5, 0x191919),
-            card,
-            message_surface: tone(0xebebed, 0x242428),
-            sidebar_selected: tone(0xffffff, 0x26262a),
-            sidebar_hover: tone(0xfafafb, 0x1c1c1f),
-            soft: tone(0xf1f1f3, 0x1d1d20),
-            soft_hover: ink.opacity(0.09),
-            hover: ink.opacity(0.055),
-            active: ink.opacity(0.10),
-            line,
-            line_soft: tone(0xededef, 0x1f1f22),
-            line_strong: tone(0xd4d4d8, 0x38383d),
-            ink,
-            text: tone(0x3f3f46, 0xd4d4d8),
-            muted,
-            faint: tone(0x666670, 0x8e8e96),
-            primary,
-            on_primary: white(),
-            brand_action: primary,
-            on_brand_action: white(),
-        }
+        base
     }
 
     pub fn font_size(&self, base: f32) -> Pixels {

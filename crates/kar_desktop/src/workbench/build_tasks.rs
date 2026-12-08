@@ -112,6 +112,9 @@ impl ProjectSystem {
         use crate::ide_language::Language;
         let cargo = root.join("Cargo.toml").is_file();
         let cmake = root.join("CMakeLists.txt").is_file();
+        if active.is_some_and(|file| Language::for_path(file) == Some(Language::K)) {
+            return Some(Self::K);
+        }
         if active.is_some_and(|file| {
             Language::for_path(file) == Some(Language::Csharp)
                 || crate::dotnet_project::is_solution(file)
@@ -123,6 +126,11 @@ impl ProjectSystem {
             (_, true, Some(Language::Cpp)) | (false, true, _) => Some(Self::Cmake),
             (true, _, _) => Some(Self::Cargo),
             _ if crate::dotnet_project::has_manifest(root) => Some(Self::Dotnet),
+            _ if root.join("k.toml").is_file()
+                || crate::ide_project::default_k_entry(root).is_some() =>
+            {
+                Some(Self::K)
+            }
             _ => None,
         }
     }
@@ -284,12 +292,18 @@ impl KarWorkbench {
     pub(crate) fn set_unified_build_release(&mut self, release: bool, cx: &mut Context<Self>) {
         self.prefs.ide_build_release = release;
         let ws = self.effective_workspace_dir();
-        let entry = self.prefs.launch_profiles.entry(ws).or_default();
-        entry.dotnet_configuration = if release {
+        let cfg = if release {
             crate::dotnet_project::Configuration::Release
         } else {
             crate::dotnet_project::Configuration::Debug
         };
+        self.debugger
+            .dotnet_settings
+            .entry(ws.clone())
+            .or_default()
+            .configuration = cfg;
+        let entry = self.prefs.launch_profiles.entry(ws).or_default();
+        entry.dotnet_configuration = cfg;
         self.save_prefs();
         cx.notify();
     }
@@ -391,6 +405,7 @@ impl KarWorkbench {
     pub(super) fn show_build_terminal(&mut self, cx: &mut Context<Self>) {
         self.hide_test_explorer();
         if self.ide_active() {
+            self.ide_surface.bottom_extra_panel = None;
             self.ide_surface.problems.visible = false;
             self.ide_surface.output_visible = true;
         } else {
@@ -400,6 +415,13 @@ impl KarWorkbench {
         self.main_stage_view = MainStageView::Conversation;
         self.set_bottom_terminal_open(true, cx);
         cx.notify();
+    }
+
+    pub(super) fn is_workspace_build_busy(&self, root: &Path) -> bool {
+        self.test_explorer_busy(root)
+            || self.terminal_runs.iter().any(|run| {
+                run.cwd == root && run.running && self.build_task_diagnostics.contains_key(&run.id)
+            })
     }
 
     pub(super) fn can_start_build_task(
@@ -579,5 +601,17 @@ mod tests {
             diagnostic.message,
             "C2065: 'missing': undeclared identifier"
         );
+    }
+
+    #[test]
+    fn project_system_detects_k_language_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("main.k"), "fn main() {}\n").unwrap();
+        assert_eq!(
+            ProjectSystem::detect(root, Some(Path::new("main.k"))),
+            Some(ProjectSystem::K)
+        );
+        assert_eq!(ProjectSystem::detect(root, None), Some(ProjectSystem::K));
     }
 }

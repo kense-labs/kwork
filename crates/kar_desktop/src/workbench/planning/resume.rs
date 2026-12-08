@@ -53,7 +53,14 @@ impl KarWorkbench {
         if let Err(error) =
             WorkspaceSelection::remember(&self.config.chat_dir, self.workspace_plan_id())
         {
-            self.notify_warning(format!("无法保存规划的启动位置：{error}"), cx);
+            self.notify_warning(
+                format!(
+                    "{}{error}",
+                    self.ui_locale
+                        .pick("无法保存规划的启动位置：", "Could not save plan startup state: ")
+                ),
+                cx,
+            );
         }
     }
 
@@ -61,7 +68,14 @@ impl KarWorkbench {
         if let Err(error) =
             WorkspaceSelection::forget(&self.config.chat_dir, self.workspace_plan_id())
         {
-            self.notify_warning(format!("无法更新规划的启动位置：{error}"), cx);
+            self.notify_warning(
+                format!(
+                    "{}{error}",
+                    self.ui_locale
+                        .pick("无法更新规划的启动位置：", "Could not update plan startup state: ")
+                ),
+                cx,
+            );
         }
     }
 

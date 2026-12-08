@@ -18,9 +18,9 @@ use crate::{
 };
 
 #[derive(Clone, Default)]
-pub(super) struct DotnetSettings {
+pub(in crate::workbench) struct DotnetSettings {
     pub(super) scope: Option<PathBuf>,
-    pub(super) configuration: Configuration,
+    pub(in crate::workbench) configuration: Configuration,
 }
 
 impl KarWorkbench {
@@ -256,6 +256,7 @@ impl KarWorkbench {
                             .entry(root.clone())
                             .or_default()
                             .configuration = choice;
+                        this.prefs.ide_build_release = choice == Configuration::Release;
                         this.prefs
                             .launch_profiles
                             .entry(root.clone())
@@ -317,6 +318,7 @@ impl KarWorkbench {
             rows.push(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .child(
@@ -345,6 +347,8 @@ impl KarWorkbench {
                     rows.push(
                         div()
                             .pl(px(14.))
+                            .min_w_0()
+                            .truncate()
                             .text_color(s.muted)
                             .child(path.display().to_string())
                             .into_any_element(),

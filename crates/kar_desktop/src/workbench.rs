@@ -738,6 +738,7 @@ pub struct KarWorkbench {
     pub provider_sheet_open: bool,
     pub agents_show_uninstalled: Option<bool>,
     pub(crate) toast: Option<ToastState>,
+    toast_timer: Option<Task<()>>,
     pub(crate) notice: Option<Notice>,
     pub(crate) notice_open: bool,
 
@@ -937,7 +938,14 @@ pub struct KarWorkbench {
     pub(crate) workspace_symbol_editor: Option<Entity<Editor>>,
     pub(crate) workspace_symbol_selected: usize,
     pub(crate) workspace_symbol_lsp_results: Vec<crate::ide_index::WorkspaceSymbol>,
+    pub(crate) workspace_symbol_scroll: ScrollHandle,
+    pub(crate) workspace_symbol_cached: Vec<(crate::ide_index::WorkspaceSymbol, bool)>,
+    pub(crate) workspace_symbol_cache_key: (String, u64, usize),
+    pub(crate) workspace_symbol_reveal: bool,
     workspace_symbol_task: Option<Task<()>>,
+    pub(crate) resolved_conflict_files: BTreeSet<PathBuf>,
+    pub(crate) pending_stage_after_save: BTreeSet<(PathBuf, PathBuf)>,
+    pub(crate) pending_quick_fix_path: Option<PathBuf>,
     pub(crate) code_block_cache: BTreeMap<String, Entity<CodeBlock>>,
     pub(crate) patch_review_cache: RefCell<BTreeMap<String, Entity<PatchReview>>>,
     pub(crate) tool_json_viewers: RefCell<BTreeMap<String, Entity<JsonViewer>>>,
@@ -2050,6 +2058,7 @@ impl KarWorkbench {
             provider_sheet_open: false,
             agents_show_uninstalled: None,
             toast: None,
+            toast_timer: None,
             notice: None,
             notice_open: false,
             sidebar_search,
@@ -2217,7 +2226,14 @@ impl KarWorkbench {
             workspace_symbol_editor: None,
             workspace_symbol_selected: 0,
             workspace_symbol_lsp_results: Vec::new(),
+            workspace_symbol_scroll: ScrollHandle::new(),
+            workspace_symbol_cached: Vec::new(),
+            workspace_symbol_cache_key: (String::new(), u64::MAX, usize::MAX),
+            workspace_symbol_reveal: false,
             workspace_symbol_task: None,
+            resolved_conflict_files: BTreeSet::new(),
+            pending_stage_after_save: BTreeSet::new(),
+            pending_quick_fix_path: None,
             code_block_cache: BTreeMap::new(),
             patch_review_cache: RefCell::default(),
             tool_json_viewers: RefCell::default(),
@@ -3121,6 +3137,9 @@ impl KarWorkbench {
         self.folder_section_submenu_open = false;
         self.folder_context_menu_target = None;
         self.open_menu = (self.open_menu != Some(menu)).then_some(menu);
+        if self.open_menu.is_some() {
+            self.dismiss_active_editor_popovers(cx);
+        }
         if self.open_menu != self.browser.popup_active_menu {
             self.dismiss_browser_floating_popup();
         }
@@ -3142,6 +3161,7 @@ impl KarWorkbench {
             self.open_menu = None;
             self.dismiss_browser_floating_popup();
         } else {
+            self.dismiss_active_editor_popovers(cx);
             self.open_menu = Some(menu);
             if self.menu_uses_browser_floating_popup(menu) {
                 self.present_browser_floating_popup(menu, window, cx);
@@ -3160,6 +3180,7 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_active_editor_popovers(cx);
         self.menu_cursor_anchor = Some(pos);
         self.folder_section_submenu_open = false;
         if !matches!(menu, Menu::ProjectFolderActions(_)) {
@@ -3782,14 +3803,12 @@ impl KarWorkbench {
 
     /// Briefly confirm something that worked.
     pub fn notify_toast(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.toast = Some(ToastState::new(msg, false));
-        cx.notify();
+        self.show_toast(msg, false, cx);
     }
 
     /// Briefly say that something did not work.
     pub fn notify_warning(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.toast = Some(ToastState::new(msg, true));
-        cx.notify();
+        self.show_toast(msg, true, cx);
     }
 
     pub fn show_toast(
@@ -3798,7 +3817,25 @@ impl KarWorkbench {
         warning: bool,
         cx: &mut Context<Self>,
     ) {
-        self.toast = Some(ToastState::new(msg, warning));
+        let state = ToastState::new(msg, warning);
+        let life = state.life();
+        self.toast = Some(state);
+        // Schedule a lightweight wake-up right before fade-out and on expiry instead of
+        // spinning 120 FPS animation frames across the entire static toast plateau.
+        let fade_wait = life.saturating_sub(Duration::from_millis(280));
+        self.toast_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(fade_wait).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+            cx.background_executor()
+                .timer(Duration::from_millis(320))
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                if wb.toast.as_ref().is_some_and(ToastState::expired) {
+                    wb.toast = None;
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 
@@ -3839,6 +3876,9 @@ impl KarWorkbench {
             self.close_all_overlays(cx);
             self.palette_return_focus = origin;
             self.command_palette_open = true;
+            if self.ide_active() && self.workspace_index.files.is_empty() {
+                self.refresh_workspace_index(cx);
+            }
             self.cmd_query.clear();
             self.global_search_hits.clear();
             self.cmd_selected_ix = 0;
@@ -5273,9 +5313,17 @@ impl KarWorkbench {
                 }
             }
             KarBridgeEvent::TerminalCommandFinished { id, exit_code } => {
+                let mut was_dotnet_watch = false;
                 if let Some(run) = self.terminal_runs.iter_mut().find(|r| r.id == id) {
                     run.running = false;
                     run.exit_code = Some(exit_code);
+                    run.duration_ms = Some(run.started_instant.elapsed().as_millis() as u64);
+                    if run.command.contains("dotnet watch") {
+                        was_dotnet_watch = true;
+                    }
+                }
+                if was_dotnet_watch {
+                    self.debugger.dotnet_watch_active = false;
                 }
                 self.debug_build_finished(id, exit_code, cx);
                 self.bridge.send(KarCommand::RefreshGitWorkspace {
@@ -8128,23 +8176,55 @@ impl KarWorkbench {
         if self.any_dialog_open(cx) {
             return;
         }
+        let is_modal_input_composing = |ed: &Option<Entity<kui::primitives::editor::Editor>>, cx: &App| {
+            ed.as_ref().is_some_and(|e| e.read(cx).is_composing())
+        };
         if self.ide_surface.goto_line_open {
-            if ev.keystroke.key == "escape" {
+            if ev.keystroke.key == "escape"
+                && !is_modal_input_composing(&self.ide_surface.goto_line_input, cx)
+            {
                 self.close_ide_goto_line(window, cx);
                 cx.stop_propagation();
             }
             return;
         }
         if self.ide_surface.explorer.form.is_some() {
-            if ev.keystroke.key == "escape" {
+            if ev.keystroke.key == "escape"
+                && !is_modal_input_composing(&self.ide_surface.explorer.input, cx)
+            {
                 self.close_ide_create_entry(window, cx);
                 cx.stop_propagation();
             }
             return;
         }
         if self.ide_surface.rename.is_open() {
-            if ev.keystroke.key == "escape" {
+            if ev.keystroke.key == "escape" && !self.ide_surface.rename.is_composing(cx) {
                 self.close_symbol_rename(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.workspace_symbol_modal_open {
+            if ev.keystroke.key == "escape"
+                && !is_modal_input_composing(&self.workspace_symbol_editor, cx)
+            {
+                self.close_workspace_symbols_modal(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.macro_expansion_modal.is_some() {
+            if ev.keystroke.key == "escape" {
+                self.close_macro_expansion_modal(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.change_sig_open {
+            let composing = is_modal_input_composing(&self.change_sig_name_input, cx)
+                || is_modal_input_composing(&self.change_sig_params_input, cx);
+            if ev.keystroke.key == "escape" && !composing {
+                self.close_change_signature_modal(window, cx);
                 cx.stop_propagation();
             }
             return;
@@ -8188,33 +8268,14 @@ impl KarWorkbench {
             return;
         }
 
-        if self.command_palette_open && !cmd && key == "escape" {
-            self.close_command_palette(window, cx);
-            cx.stop_propagation();
+        if self.command_palette_open {
+            if !cmd && key == "escape" && !self.cmd_query_editor.read(cx).is_composing() {
+                self.close_command_palette(window, cx);
+                cx.stop_propagation();
+            }
             return;
         }
-        if self.workspace_symbol_modal_open && !cmd && key == "escape" {
-            self.close_workspace_symbols_modal(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if self.macro_expansion_modal.is_some() && !cmd && key == "escape" {
-            self.macro_expansion_modal = None;
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if self.change_sig_open && !cmd && key == "escape" {
-            self.close_change_signature_modal(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if self.ide_surface.goto_line_open && !cmd && key == "escape" {
-            self.close_ide_goto_line(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if self.signature_help.is_some() && !cmd && key == "escape" {
+        if self.ide_active() && self.signature_help.is_some() && !cmd && key == "escape" {
             self.dismiss_signature_help(cx);
             cx.stop_propagation();
             return;
@@ -8741,31 +8802,55 @@ impl KarWorkbench {
                             .px(px(20.))
                             .when(open, |d| {
                                 let weak = weak.clone();
-                                d.occlude().on_mouse_down(
-                                    MouseButton::Left,
-                                    move |_, window, cx| {
-                                        if let Some(entity) = weak.upgrade() {
-                                            entity.update(cx, |this, cx| {
-                                                on_close(this, window, cx);
-                                                cx.notify();
-                                            });
-                                        }
-                                    },
-                                )
+                                d.occlude()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |_, window, cx| {
+                                            if let Some(entity) = weak.upgrade() {
+                                                entity.update(cx, |this, cx| {
+                                                    on_close(this, window, cx);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                                    .on_scroll(|_, _, cx| cx.stop_propagation())
                             })
                             .child(
                                 div()
                                     .max_w_full()
                                     .opacity(amount)
                                     .when(open, |d| {
-                                        d.on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
+                                        d.occlude()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_key_down(|ev: &KeyDownEvent, _, cx| {
+                                                if ev.keystroke.key == "tab"
+                                                    && !ev.keystroke.modifiers.platform
+                                                    && !ev.keystroke.modifiers.control
+                                                {
+                                                    cx.stop_propagation();
+                                                }
+                                            })
                                     })
                                     .child(card),
                             ),
                     )
-                    .with_priority(4),
+                    .with_priority(120),
                 )
                 .into_any_element()
         })
@@ -8882,7 +8967,8 @@ impl KarWorkbench {
                         .text_color(s.muted)
                         .child(match item.section {
                             "对话" => loc.pick("对话", "Threads"),
-                            "工作区侧栏" => loc.pick("工作区", "Workspace"),
+                            "工作区侧栏" | "工作区" => loc.pick("工作区", "Workspace"),
+                            "代码" => loc.pick("代码", "Code"),
                             "视图" => loc.pick("视图", "View"),
                             "系统与设置" => loc.pick("设置", "Settings"),
                             "文档" => loc.pick("文档", "Documents"),
@@ -8927,6 +9013,7 @@ impl KarWorkbench {
             list = list.child(
                 div()
                     .px(px(10.))
+                    .flex_none()
                     .pt(px(if items.is_empty() { 2. } else { 10. }))
                     .pb(px(4.))
                     .text_size(s.font_size(FS_META))
@@ -8961,6 +9048,9 @@ impl KarWorkbench {
                         )
                         .child(
                             div()
+                                .flex_none()
+                                .max_w(px(140.))
+                                .truncate()
                                 .text_size(s.font_size(FS_TAG))
                                 .text_color(s.muted)
                                 .child(plugin_name.clone()),
@@ -8981,6 +9071,7 @@ impl KarWorkbench {
             list = list.child(
                 div()
                     .px(px(10.))
+                    .flex_none()
                     .pt(px(if hits_base == 0 { 2. } else { 10. }))
                     .pb(px(4.))
                     .text_size(s.font_size(FS_META))
@@ -9014,6 +9105,7 @@ impl KarWorkbench {
                                 )
                                 .child(
                                     div()
+                                        .flex_none()
                                         .text_size(s.font_size(FS_TAG))
                                         .text_color(s.muted)
                                         .child(loc.pick("打开文件", "Open file")),
@@ -9092,6 +9184,7 @@ impl KarWorkbench {
                 .child(
                     div()
                         .px(px(10.))
+                        .flex_none()
                         .pt(px(if items.is_empty() { 2. } else { 10. }))
                         .pb(px(4.))
                         .text_size(s.font_size(FS_META))
@@ -9146,10 +9239,14 @@ impl KarWorkbench {
         let card = crate::ui_primitives::frosted_panel(&s)
             .key_context(PALETTE_KEY_CONTEXT)
             .on_action(cx.listener(move |this, _: &NextPaletteOption, _, cx| {
-                this.move_palette_selection(true, total, cx);
+                if !this.cmd_query_editor.read(cx).is_composing() {
+                    this.move_palette_selection(true, total, cx);
+                }
             }))
             .on_action(cx.listener(move |this, _: &PreviousPaletteOption, _, cx| {
-                this.move_palette_selection(false, total, cx);
+                if !this.cmd_query_editor.read(cx).is_composing() {
+                    this.move_palette_selection(false, total, cx);
+                }
             }))
             .w(px((f32::from(viewport.width) - 24.).min(576.)))
             .h(px((f32::from(viewport.height) * 0.85).min(420.)))
@@ -9888,6 +9985,33 @@ impl KarWorkbench {
         rail_space + span.value + SHEET_GUTTER * 0.5
     }
 
+    pub(crate) fn any_ide_modal_open(&self) -> bool {
+        self.command_palette_open
+            || self.settings_open
+            || self.handoff_sheet_open
+            || self.side_question_open
+            || self.github_issue_sheet.open
+            || self.workspace_symbol_modal_open
+            || self.ide_surface.goto_line_open
+            || self.change_sig_open
+            || self.macro_expansion_modal.is_some()
+            || self.ide_surface.rename.is_open()
+            || self.ide_surface.explorer.form.is_some()
+    }
+
+    /// Dismiss any floating editor LSP popovers (Hover, Diagnostic, Completion, Code Action) and
+    /// Signature Help so opening a modal or menu never lets editor overlays bleed over it.
+    pub(crate) fn dismiss_active_editor_popovers(&mut self, cx: &mut Context<Self>) {
+        self.signature_help = None;
+        self.signature_help_task = None;
+        for doc in self.source_documents.values() {
+            doc.editor.update(cx, |ed, cx| ed.dismiss_lsp_overlays(cx));
+        }
+        if let Some(mirror) = self.ide_surface.split_mirror.as_ref() {
+            mirror.editor.update(cx, |ed, cx| ed.dismiss_lsp_overlays(cx));
+        }
+    }
+
     pub fn close_all_overlays(&mut self, cx: &mut Context<Self>) {
         self.command_palette_open = false;
         self.settings_open = false;
@@ -9900,8 +10024,16 @@ impl KarWorkbench {
         self.side_question_open = false;
         self.github_issue_sheet.open = false;
         self.logs_sheet_open = false;
+        self.workspace_symbol_modal_open = false;
+        self.workspace_symbol_task = None;
+        self.ide_surface.goto_line_open = false;
+        self.change_sig_open = false;
+        self.macro_expansion_modal = None;
+        self.ide_surface.rename.reset();
+        self.ide_surface.explorer.form = None;
         self.open_menu = None;
         self.menu_cursor_anchor = None;
+        self.dismiss_active_editor_popovers(cx);
         self.dismiss_browser_floating_popup();
         cx.notify();
     }
@@ -10099,9 +10231,20 @@ impl KarWorkbench {
             }
         }
         if self.ide_active() && self.ide_surface.active_file.as_deref() == Some(rel_path) {
-            self.ide_surface.active_file = match &self.right_surface {
-                RightPaneSurface::CodeFile(path) => Some(path.clone()),
-                _ => None,
+            self.ide_surface.active_file = if self.ide_surface.is_secondary_split_active() {
+                self.ide_surface
+                    .split
+                    .as_ref()
+                    .and_then(|s| s.secondary_file.clone())
+                    .or_else(|| match &self.right_surface {
+                        RightPaneSurface::CodeFile(path) => Some(path.clone()),
+                        _ => None,
+                    })
+            } else {
+                match &self.right_surface {
+                    RightPaneSurface::CodeFile(path) => Some(path.clone()),
+                    _ => None,
+                }
             };
             self.refresh_code_outline(cx);
         }

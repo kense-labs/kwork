@@ -47,6 +47,10 @@ impl SymbolRename {
         self.origin.is_some()
     }
 
+    pub(super) fn is_composing(&self, cx: &App) -> bool {
+        self.editor.as_ref().is_some_and(|e| e.read(cx).is_composing())
+    }
+
     pub(super) fn reset(&mut self) {
         self.origin = None;
         self.clear_preview();
@@ -202,9 +206,10 @@ impl KarWorkbench {
             );
             return;
         }
-        let Some(source_entity) = self.source_editor(&path) else {
+        let Some(source_entity) = self.active_focused_source_editor() else {
             return;
         };
+        self.close_all_overlays(cx);
         let (pos, raw_text, offset) = source_entity.read_with(cx, |s, _| {
             (s.cursor_position(), s.text().to_string(), s.cursor())
         });
@@ -376,6 +381,18 @@ impl KarWorkbench {
         if !matches!(rename.phase, Phase::Ready(_)) {
             return;
         }
+        let has_selected = matches!(
+            &rename.phase,
+            Phase::Ready(all_files) if all_files.iter().any(|f| !rename.excluded_files.contains(&f.path))
+        );
+        if !has_selected {
+            self.notify_warning(
+                self.ui_locale
+                    .pick("请至少勾选一个要修改的文件。", "Select at least one file to apply."),
+                cx,
+            );
+            return;
+        }
         let Phase::Ready(all_files) = std::mem::replace(&mut rename.phase, Phase::Applying) else {
             return;
         };
@@ -383,15 +400,6 @@ impl KarWorkbench {
             .into_iter()
             .filter(|f| !rename.excluded_files.contains(&f.path))
             .collect();
-        if files.is_empty() {
-            rename.phase = Phase::Error(
-                self.ui_locale
-                    .pick("请至少勾选一个要修改的文件。", "Select at least one file to apply.")
-                    .to_string(),
-            );
-            cx.notify();
-            return;
-        }
         let workspace = origin.workspace.clone();
         let checked_workspace = workspace.clone();
         let verified = cx.background_spawn(async move {
@@ -447,7 +455,10 @@ impl KarWorkbench {
             .editor
             .as_ref()
             .is_some_and(|editor| !editor.read(cx).value().trim().is_empty());
-        let preview_ready = matches!(rename.phase, Phase::Ready(_));
+        let preview_ready = matches!(
+            &rename.phase,
+            Phase::Ready(files) if files.iter().any(|f| !rename.excluded_files.contains(&f.path))
+        );
         let mut content = div()
             .flex()
             .flex_col()
@@ -478,10 +489,10 @@ impl KarWorkbench {
                         .border_color(s.line_strong)
                         .rounded(px(6.))
                         .px(px(8.))
-                        .min_h(px(31.))
+                        .h(px(31.))
                         .flex()
                         .items_center()
-                        .child(editor.clone()),
+                        .child(div().flex_1().min_w_0().h_full().child(editor.clone())),
                 )
             });
         match &rename.phase {
@@ -508,6 +519,7 @@ impl KarWorkbench {
                     let toggle_path = file.path.clone();
                     list = list.child(
                         div()
+                            .flex_none()
                             .pt(px(5.))
                             .flex()
                             .items_center()
@@ -553,6 +565,7 @@ impl KarWorkbench {
                         };
                         list = list.child(
                             div()
+                                .flex_none()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
@@ -621,6 +634,8 @@ impl KarWorkbench {
         }
         let card = div()
             .w(px((width - 40.).clamp(266., 560.)))
+            .max_w(relative(0.95))
+            .overflow_hidden()
             .p(px(15.))
             .bg(s.card)
             .border_1()

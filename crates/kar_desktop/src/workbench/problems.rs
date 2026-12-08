@@ -55,6 +55,7 @@ pub(super) struct Problems {
 impl KarWorkbench {
     pub(super) fn open_ide_problems(&mut self, cx: &mut Context<Self>) {
         if self.ide_active() {
+            self.ide_surface.bottom_extra_panel = None;
             self.ide_surface.problems.visible = true;
             self.ide_surface.output_visible = false;
             self.pty_needs_focus = false;
@@ -460,6 +461,8 @@ impl KarWorkbench {
                             .when_some(row.code.clone(), |row, code| {
                                 row.child(
                                     div()
+                                        .flex_none()
+                                        .min_w_0()
                                         .max_w(px(80.))
                                         .truncate()
                                         .text_color(s.muted)
@@ -468,6 +471,8 @@ impl KarWorkbench {
                             })
                             .child(
                                 div()
+                                    .flex_none()
+                                    .min_w_0()
                                     .max_w(px(214.))
                                     .truncate()
                                     .text_color(s.muted)
@@ -485,8 +490,14 @@ impl KarWorkbench {
                             .tip(loc.pick("跳转并快速修复", "Jump & Quick Fix"))
                             .child(pro_icon(ProIcon::Sparkles, 11., s.pro.amber_ink))
                             .on_press(cx, move |this, window, cx| {
+                                let already_loaded =
+                                    this.source_editor(&fix_place.path).is_some();
                                 this.open_source_at(fix_place.clone(), window, cx);
-                                this.trigger_code_actions_active_source(window, cx);
+                                if already_loaded {
+                                    this.trigger_code_actions_active_source(window, cx);
+                                } else {
+                                    this.pending_quick_fix_path = Some(fix_place.path.clone());
+                                }
                             }),
                     ),
             );
@@ -512,8 +523,15 @@ impl KarWorkbench {
             .text_size(px(10.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(s.faint)
-            .child(div().flex_1().child(loc.pick("说明", "Description")))
-            .child(div().w(px(214.)).text_right().child(loc.pick("文件与行号", "File & Line")));
+            .child(div().flex_1().min_w_0().truncate().child(loc.pick("说明", "Description")))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(214.))
+                    .pr(px(24.))
+                    .text_right()
+                    .child(loc.pick("文件与行号", "File & Line")),
+            );
         div()
             .size_full()
             .bg(s.stage)

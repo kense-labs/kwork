@@ -274,6 +274,7 @@ pub enum DebugAction {
         reply: oneshot::Sender<Option<InlineEvalResult>>,
     },
     SetVariable {
+        request: Uuid,
         container_ref: i64,
         name: String,
         value: String,
@@ -363,6 +364,8 @@ pub struct DebugPause {
     pub(crate) frames: Vec<DebugFrame>,
     pub(crate) frame: Option<i64>,
     pub(crate) scopes: Vec<(String, Vec<DebugVariable>)>,
+    /// Eager scope `variablesReference` handles (e.g. Locals) used by `setVariable`.
+    pub(crate) scope_refs: Vec<(String, i64)>,
     /// Expensive scopes (e.g. Registers / Globals) kept collapsed and lazy-loaded on click.
     pub(crate) lazy_scopes: Vec<(String, i64)>,
 }
@@ -381,6 +384,11 @@ pub enum DebugUpdate {
     Evaluated {
         request: Uuid,
         result: Result<DebugVariable, String>,
+    },
+    VariableUpdated {
+        request: Uuid,
+        result: Result<DebugVariable, String>,
+        paused: Option<DebugPause>,
     },
     Disassembly(Vec<DebugDisassemblyLine>),
     Memory(DebugMemorySlice),
@@ -859,6 +867,7 @@ impl Connection {
     async fn frame(&mut self, paused: &mut DebugPause, id: i64) -> Result<()> {
         let reply = self.request("scopes", json!({"frameId":id})).await?;
         let mut scopes = Vec::new();
+        let mut scope_refs = Vec::new();
         let mut lazy_scopes = Vec::new();
         if let Some(list) = reply["scopes"].as_array() {
             for scope in list.iter().take(8) {
@@ -872,12 +881,16 @@ impl Connection {
                         lazy_scopes.push((name.to_owned(), reference));
                     }
                 } else {
+                    if reference > 0 {
+                        scope_refs.push((name.to_owned(), reference));
+                    }
                     scopes.push((name.to_owned(), self.variables(reference, 0, 100).await?));
                 }
             }
         }
         paused.frame = Some(id);
         paused.scopes = scopes;
+        paused.scope_refs = scope_refs;
         paused.lazy_scopes = lazy_scopes;
         Ok(())
     }
@@ -1292,11 +1305,12 @@ async fn control(
             return Ok(None);
         }
         DebugAction::SetVariable {
+            request,
             container_ref,
             name,
             value,
         } if paused.is_some() => {
-            connection
+            match connection
                 .request(
                     "setVariable",
                     json!({
@@ -1305,11 +1319,35 @@ async fn control(
                         "value": value,
                     }),
                 )
-                .await?;
-            DebugUpdate::Children {
-                reference: container_ref,
-                start: 0,
-                variables: connection.variables(container_ref, 0, 100).await?,
+                .await
+            {
+                Ok(reply) => {
+                    let var = DebugVariable {
+                        name,
+                        value: reply["value"].as_str().unwrap_or(&value).to_owned(),
+                        variables_reference: reply["variablesReference"].as_i64().unwrap_or(0),
+                        type_name: reply["type"].as_str().map(str::to_owned),
+                        evaluate_name: None,
+                        memory_reference: None,
+                        named_variables: reply["namedVariables"].as_u64(),
+                        indexed_variables: reply["indexedVariables"].as_u64(),
+                    };
+                    if let Some(state) = paused.as_mut()
+                        && let Some(fid) = state.frame
+                    {
+                        let _ = connection.frame(state, fid).await;
+                    }
+                    DebugUpdate::VariableUpdated {
+                        request,
+                        result: Ok(var),
+                        paused: paused.clone(),
+                    }
+                }
+                Err(error) => DebugUpdate::VariableUpdated {
+                    request,
+                    result: Err(format!("{error:#}")),
+                    paused: None,
+                },
             }
         }
         DebugAction::PatchState { frame, expression } if paused.is_some() => {

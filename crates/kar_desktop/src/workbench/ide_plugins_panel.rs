@@ -12,7 +12,7 @@ use crate::{
         extensions_dir, install_manifest, is_extension_enabled, load_installed_manifests,
         uninstall_manifest,
     },
-    ide_theme::{IdeThemeSource, all_ide_themes, ensure_custom_theme_template, user_theme_plugins_dir},
+    ide_theme::{IdeThemeSource, all_ide_themes, ensure_custom_theme_template},
     ui_motion::{Tactile, icon_button_sm, soft_button_sm},
     ui_primitives::{FS_META, FS_TAG, R_CTRL, R_SM, StudioPalette, mono_font},
 };
@@ -116,8 +116,28 @@ impl KarWorkbench {
         }
     }
 
+    fn next_unique_plugin_id(&self, prefix: &str) -> String {
+        let ext_root = extensions_dir(&self.config.chat_dir);
+        let mut n = 1usize;
+        loop {
+            let candidate = if n == 1 && prefix == "user.custom_plugin" {
+                prefix.to_string()
+            } else {
+                format!("{prefix}.{n}")
+            };
+            let dir_name = candidate.replace(['/', '\\', ' '], "_");
+            let in_mem = self.ide_plugin_manifests.iter().any(|m| m.id == candidate);
+            let on_disk = ext_root.join(&dir_name).exists();
+            if !in_mem && !on_disk {
+                return candidate;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+
     pub(super) fn create_and_open_ide_plugin_scaffold(&mut self, cx: &mut Context<Self>) {
-        match create_plugin_scaffold(&self.config.chat_dir, "user.custom_plugin") {
+        let id = self.next_unique_plugin_id("user.custom_plugin");
+        match create_plugin_scaffold(&self.config.chat_dir, &id) {
             Ok(_path) => {
                 self.ide_plugin_manifests = load_installed_manifests(&self.config.chat_dir);
                 #[cfg(not(test))]
@@ -185,7 +205,7 @@ impl KarWorkbench {
     }
 
     pub(super) fn open_ide_plugins_folder(&mut self, cx: &mut Context<Self>) {
-        let dir = user_theme_plugins_dir(&self.config.chat_dir);
+        let dir = extensions_dir(&self.config.chat_dir);
         let _ = std::fs::create_dir_all(&dir);
         #[cfg(not(test))]
         cx.reveal_path(&dir);
@@ -210,10 +230,7 @@ impl KarWorkbench {
     }
 
     pub(crate) fn create_persistent_plugin_and_reload(&mut self, cx: &mut Context<Self>) {
-        let id = format!(
-            "user.host.{}",
-            self.ide_plugin_manifests.len().saturating_add(1)
-        );
+        let id = self.next_unique_plugin_id("user.host");
         match crate::ide_plugin_runtime::create_persistent_plugin_scaffold(
             &self.config.chat_dir,
             &id,
@@ -291,10 +308,7 @@ impl KarWorkbench {
     }
 
     pub(crate) fn create_programmable_plugin_and_reload(&mut self, cx: &mut Context<Self>) {
-        let id = format!(
-            "user.script.{}",
-            self.ide_plugin_manifests.len().saturating_add(1)
-        );
+        let id = self.next_unique_plugin_id("user.script");
         match crate::ide_plugin_runtime::create_programmable_plugin_scaffold(
             &self.config.chat_dir,
             &id,
@@ -559,7 +573,7 @@ impl KarWorkbench {
                     }),
             );
         }
-        let mut size_chips = div().flex().items_center().gap(px(4.)).px(px(8.)).pt(px(4.));
+        let mut size_chips = div().flex().flex_wrap().items_center().gap(px(4.)).px(px(8.)).pt(px(4.));
         for (ix, size) in [12.0f32, 13.0, 14.0, 15.0, 16.0].into_iter().enumerate() {
             let selected = (self.prefs.code_font_size - size).abs() < 0.1;
             size_chips = size_chips.child(
@@ -847,6 +861,8 @@ impl KarWorkbench {
             for entry in self.plugin_runtime_logs.iter().rev().take(8) {
                 log_col = log_col.child(
                     div()
+                        .min_w_0()
+                        .whitespace_normal()
                         .px(px(6.))
                         .py(px(3.))
                         .rounded(px(4.))
@@ -870,28 +886,51 @@ impl KarWorkbench {
             .flex_col()
             .gap(px(4.))
             .child(
-                soft_button_sm(
-                    "ide-create-persistent-plugin",
-                    loc.pick("+ 新建常驻插件 (Persistent JSON-RPC Host)", "+ New Persistent Plugin (JSON-RPC Host)"),
-                    s,
-                )
-                .w_full()
-                .on_press(cx, |wb, _, cx| wb.create_persistent_plugin_and_reload(cx)),
+                Tactile::soft("ide-create-persistent-plugin", s)
+                    .w_full()
+                    .h(px(26.))
+                    .px(px(8.))
+                    .radius(R_SM)
+                    .outlined(s.line_soft, s.line_strong)
+                    .text_size(px(FS_TAG))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(loc.pick(
+                                "+ 新建常驻插件 (Persistent JSON-RPC Host)",
+                                "+ New Persistent Plugin (JSON-RPC Host)",
+                            )),
+                    )
+                    .on_press(cx, |wb, _, cx| wb.create_persistent_plugin_and_reload(cx)),
             )
             .child(
-                soft_button_sm(
-                    "ide-create-script-plugin",
-                    loc.pick("+ 新建单次脚本插件 (Python/JS Runtime)", "+ New Oneshot Script Plugin"),
-                    s,
-                )
-                .w_full()
-                .on_press(cx, |wb, _, cx| wb.create_programmable_plugin_and_reload(cx)),
+                Tactile::soft("ide-create-script-plugin", s)
+                    .w_full()
+                    .h(px(26.))
+                    .px(px(8.))
+                    .radius(R_SM)
+                    .outlined(s.line_soft, s.line_strong)
+                    .text_size(px(FS_TAG))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(loc.pick(
+                                "+ 新建单次脚本插件 (Python/JS Runtime)",
+                                "+ New Oneshot Script Plugin",
+                            )),
+                    )
+                    .on_press(cx, |wb, _, cx| wb.create_programmable_plugin_and_reload(cx)),
             );
 
         div()
             .w(px(wide))
             .h_full()
             .flex_none()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(s.stage)

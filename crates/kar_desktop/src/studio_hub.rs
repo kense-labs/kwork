@@ -2738,6 +2738,10 @@ pub struct TerminalRunRecord {
     pub running: bool,
     pub exit_code: Option<i32>,
     pub started_at: String,
+    #[serde(skip, default = "std::time::Instant::now")]
+    pub started_instant: std::time::Instant,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {

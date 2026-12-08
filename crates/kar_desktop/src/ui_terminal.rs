@@ -1461,6 +1461,8 @@ impl KarWorkbench {
             running: true,
             exit_code: None,
             started_at,
+            started_instant: std::time::Instant::now(),
+            duration_ms: None,
         });
         if self.terminal_runs.len() > 24
             && let Some(oldest) = self.terminal_runs.iter().position(|run| !run.running)

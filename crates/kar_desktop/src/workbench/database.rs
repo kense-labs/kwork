@@ -39,28 +39,6 @@ pub(crate) struct DatabaseWorkbench {
 }
 
 impl KarWorkbench {
-    pub(crate) fn refresh_database_explorer(&mut self, cx: &mut Context<Self>) {
-        let ws = self.effective_workspace_dir();
-        let dbs = discover_sqlite_files(&ws);
-        let next_selected = self
-            .database
-            .selected_db
-            .clone()
-            .filter(|p| dbs.contains(p))
-            .or_else(|| dbs.first().cloned());
-        self.database.workspace = Some(ws.clone());
-        self.database.discovered_dbs = dbs;
-        self.database.selected_db = next_selected.clone();
-        self.database.scanning = false;
-        if let Some(rel) = next_selected {
-            self.load_database_schema(ws.join(rel), cx);
-        } else {
-            self.database.tables.clear();
-            self.database.schema_error = None;
-        }
-        cx.notify();
-    }
-
     pub(crate) fn refresh_database_explorer_async(&mut self, cx: &mut Context<Self>) {
         let ws = self.effective_workspace_dir();
         self.database.workspace = Some(ws.clone());
@@ -105,9 +83,19 @@ impl KarWorkbench {
     }
 
     pub(crate) fn connect_database_url(&mut self, url: String, cx: &mut Context<Self>) {
+        self.database.task = None;
+        self.database.running = false;
         let trimmed = url.trim().to_string();
         if trimmed.is_empty() {
             self.database.active_conn_url = None;
+            self.database.last_result = None;
+            if let Some(rel) = self.database.selected_db.clone() {
+                let abs = self.effective_workspace_dir().join(rel);
+                self.load_database_schema(abs, cx);
+            } else {
+                self.database.tables.clear();
+                self.database.schema_error = None;
+            }
             cx.notify();
             return;
         }
@@ -252,12 +240,17 @@ impl KarWorkbench {
             .bg(s.tray)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .child(pro_icon(ProIcon::Database, 13., s.primary))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(FS_META))
                             .text_color(s.ink)
@@ -277,6 +270,7 @@ impl KarWorkbench {
                     },
                     s,
                 )
+                .flex_none()
                 .disabled(self.database.scanning)
                 .on_press(cx, |wb, _, cx| wb.refresh_database_explorer_async(cx)),
             );
@@ -315,7 +309,7 @@ impl KarWorkbench {
                             .bg(s.card)
                             .flex()
                             .items_center()
-                            .child(div().flex_1().min_w_0().child(conn_ed)),
+                            .child(div().flex_1().min_w_0().h_full().child(conn_ed)),
                     )
                     .child(
                         soft_button_sm("db-connect-url", loc.pick("连接", "Connect"), s)
@@ -471,7 +465,7 @@ impl KarWorkbench {
                                 .bg(s.card)
                                 .flex()
                                 .items_center()
-                                .child(div().flex_1().min_w_0().child(ed)),
+                                .child(div().flex_1().min_w_0().h_full().child(ed)),
                         )
                         .child(
                             soft_button_sm("db-run-sql", loc.pick("执行 SQL", "Run SQL"), s)
@@ -581,6 +575,10 @@ impl KarWorkbench {
                             ),
                     );
                     let mut tbl = div()
+                        .id("db-result-table-scroll")
+                        .w_full()
+                        .min_w_0()
+                        .overflow_x_scroll()
                         .rounded(px(6.))
                         .border_1()
                         .border_color(s.line_soft)
@@ -600,7 +598,7 @@ impl KarWorkbench {
                         hdr = hdr.child(
                             div()
                                 .flex_1()
-                                .min_w(px(72.))
+                                .min_w(px(88.))
                                 .truncate()
                                 .font_family(mono_font(cx))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -616,7 +614,7 @@ impl KarWorkbench {
                             rdiv = rdiv.child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(72.))
+                                    .min_w(px(88.))
                                     .truncate()
                                     .font_family(mono_font(cx))
                                     .text_size(px(11.))
@@ -625,6 +623,24 @@ impl KarWorkbench {
                             );
                         }
                         tbl = tbl.child(rdiv);
+                    }
+                    if res.rows.len() > 60 {
+                        tbl = tbl.child(
+                            div()
+                                .pt(px(4.))
+                                .text_size(px(10.5))
+                                .text_color(s.muted)
+                                .child(match loc {
+                                    crate::ui_primitives::UiLocale::Zh => format!(
+                                        "仅显示前 60 行（共 {} 行；可使用「复制 CSV / JSON」导出全部）",
+                                        res.rows.len()
+                                    ),
+                                    crate::ui_primitives::UiLocale::En => format!(
+                                        "Showing first 60 of {} rows (use Copy CSV / JSON for all rows)",
+                                        res.rows.len()
+                                    ),
+                                }),
+                        );
                     }
                     body = body.child(tbl);
                 }

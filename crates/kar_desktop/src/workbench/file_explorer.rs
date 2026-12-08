@@ -49,7 +49,7 @@ pub(super) struct IdeFileExplorer {
     filter_query: String,
     filter_input: Option<Entity<Editor>>,
     pub(super) form: Option<NewEntry>,
-    input: Option<Entity<Editor>>,
+    pub(super) input: Option<Entity<Editor>>,
 }
 
 struct Listing {
@@ -154,7 +154,12 @@ fn directory_nodes(
         return Vec::new();
     };
     let mut nodes = Vec::new();
-    for item in listing.entries.iter().take(listing.shown) {
+    let entry_limit = if filter_lower.is_empty() {
+        listing.shown
+    } else {
+        listing.entries.len()
+    };
+    for item in listing.entries.iter().take(entry_limit) {
         let key = id(&item.path, "file");
         let is_dir = item.kind == EntryKind::Directory;
         let is_open = is_dir && expanded.contains(&item.path);
@@ -514,7 +519,7 @@ impl KarWorkbench {
                     ed.font_size = FS_META;
                     ed
                 });
-                cx.subscribe_in(&input, window, |wb, ed, event: &EditEvent, _, cx| match event {
+                cx.subscribe_in(&input, window, |wb, ed, event: &EditEvent, window, cx| match event {
                     EditEvent::Changed => {
                         wb.ide_surface.explorer.filter_query = ed.read(cx).value().to_owned();
                         wb.update_ide_explorer_tree(cx);
@@ -523,7 +528,11 @@ impl KarWorkbench {
                     EditEvent::Escape => {
                         wb.ide_surface.explorer.filter_open = false;
                         wb.ide_surface.explorer.filter_query.clear();
+                        ed.update(cx, |e, cx| e.set_value("", window, cx));
                         wb.update_ide_explorer_tree(cx);
+                        if let Some(tree) = &wb.ide_surface.explorer.tree {
+                            tree.read(cx).focus_handle().focus(window, cx);
+                        }
                         cx.notify();
                     }
                     _ => {}
@@ -632,6 +641,7 @@ impl KarWorkbench {
         if !self.ide_active() || self.ide_surface.explorer.form.is_some() {
             return;
         }
+        self.close_all_overlays(cx);
         let workspace = self.effective_workspace_dir();
         if !workspace.is_dir() {
             self.notify_toast(
@@ -906,8 +916,9 @@ impl KarWorkbench {
         let header = div()
             .h(px(34.))
             .flex_none()
-            .pl(px(12.))
-            .pr(px(6.))
+            .overflow_hidden()
+            .pl(px(10.))
+            .pr(px(4.))
             .border_b_1()
             .border_color(s.line_soft)
             .flex()
@@ -930,6 +941,7 @@ impl KarWorkbench {
                     loc.pick("筛选文件", "Filter files"),
                     s,
                 )
+                .size(px(23.))
                 .lit(explorer.filter_open)
                 .disabled(!valid)
                 .on_press(cx, |wb, window, cx| {
@@ -938,12 +950,12 @@ impl KarWorkbench {
             )
             .child(
                 Tactile::ghost("ide-new-file", s)
-                    .size(px(26.))
+                    .size(px(23.))
                     .justify_center()
                     .disabled(!valid)
                     .tip(loc.pick("新建文件 · ⌘N", "New file · ⌘N"))
                     .aria(loc.pick("新建文件", "New file"))
-                    .child(render_vs_new_file_icon(14., s.muted))
+                    .child(render_vs_new_file_icon(13., s.muted))
                     .on_press(cx, |wb, window, cx| {
                         wb.open_ide_create_entry(EntryKind::File, window, cx)
                     }),
@@ -955,12 +967,13 @@ impl KarWorkbench {
                     loc.pick("新建文件夹", "New folder"),
                     s,
                 )
+                .size(px(23.))
                 .disabled(!valid)
                 .on_press(cx, |wb, window, cx| {
                     wb.open_ide_create_entry(EntryKind::Directory, window, cx)
                 }),
             )
-            .when_some(active_file, |row, active_path| {
+            .when_some(active_file.filter(|_| wide >= 230.), |row, active_path| {
                 row.child(
                     icon_button_sm(
                         "ide-reveal-active",
@@ -968,43 +981,48 @@ impl KarWorkbench {
                         loc.pick("同步活动文档", "Sync with Active Document"),
                         s,
                     )
+                    .size(px(23.))
                     .disabled(!valid)
                     .on_press(cx, move |wb, window, cx| {
                         wb.reveal_restored_ide_file(&active_path, window, cx)
                     }),
                 )
             })
-            .child(
-                Tactile::ghost("ide-toggle-hidden-files", s)
-                    .h(px(26.))
-                    .px(px(5.))
-                    .justify_center()
-                    .lit(self.tree_show_hidden)
-                    .disabled(!valid)
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .ink(if self.tree_show_hidden { s.primary } else { s.muted }, s.ink)
-                    .tip(loc.pick("显示/隐藏点文件", "Show / Hide hidden files"))
-                    .aria(loc.pick("显示/隐藏点文件", "Show / Hide hidden files"))
-                    .child(".*")
-                    .on_press(cx, |wb, _, cx| {
-                        wb.tree_show_hidden = !wb.tree_show_hidden;
-                        wb.prefs.tree_show_hidden = wb.tree_show_hidden;
-                        wb.save_prefs();
-                        wb.refresh_ide_files(cx);
-                        cx.notify();
-                    }),
-            )
-            .child(
-                Tactile::ghost("ide-collapse-all", s)
-                    .size(px(26.))
-                    .justify_center()
-                    .disabled(!valid || explorer.expanded.is_empty())
-                    .tip(loc.pick("全部折叠", "Collapse All"))
-                    .aria(loc.pick("全部折叠", "Collapse All"))
-                    .child(render_vs_collapse_all_icon(14., s.muted))
-                    .on_press(cx, |wb, _, cx| wb.collapse_all_ide_explorer(cx)),
-            )
+            .when(wide >= 210., |row| {
+                row.child(
+                    Tactile::ghost("ide-toggle-hidden-files", s)
+                        .h(px(23.))
+                        .px(px(4.))
+                        .justify_center()
+                        .lit(self.tree_show_hidden)
+                        .disabled(!valid)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .ink(if self.tree_show_hidden { s.primary } else { s.muted }, s.ink)
+                        .tip(loc.pick("显示/隐藏点文件", "Show / Hide hidden files"))
+                        .aria(loc.pick("显示/隐藏点文件", "Show / Hide hidden files"))
+                        .child(".*")
+                        .on_press(cx, |wb, _, cx| {
+                            wb.tree_show_hidden = !wb.tree_show_hidden;
+                            wb.prefs.tree_show_hidden = wb.tree_show_hidden;
+                            wb.save_prefs();
+                            wb.refresh_ide_files(cx);
+                            cx.notify();
+                        }),
+                )
+            })
+            .when(wide >= 248., |row| {
+                row.child(
+                    Tactile::ghost("ide-collapse-all", s)
+                        .size(px(23.))
+                        .justify_center()
+                        .disabled(!valid || explorer.expanded.is_empty())
+                        .tip(loc.pick("全部折叠", "Collapse All"))
+                        .aria(loc.pick("全部折叠", "Collapse All"))
+                        .child(render_vs_collapse_all_icon(13., s.muted))
+                        .on_press(cx, |wb, _, cx| wb.collapse_all_ide_explorer(cx)),
+                )
+            })
             .child(
                 icon_button_sm(
                     "ide-refresh-tree",
@@ -1012,6 +1030,7 @@ impl KarWorkbench {
                     loc.pick("刷新文件", "Refresh files"),
                     s,
                 )
+                .size(px(23.))
                 .disabled(!valid)
                 .on_press(cx, |wb, _, cx| wb.refresh_ide_files(cx)),
             );
@@ -1019,6 +1038,7 @@ impl KarWorkbench {
             .w(px(wide))
             .h_full()
             .flex_none()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(s.stage)
@@ -1047,7 +1067,7 @@ impl KarWorkbench {
                                 .items_center()
                                 .gap(px(5.))
                                 .child(pro_icon(ProIcon::Search, 12., s.muted))
-                                .child(div().flex_1().min_w_0().child(filter_input.clone())),
+                                .child(div().flex_1().min_w_0().h_full().child(filter_input.clone())),
                         ),
                 );
             }
@@ -1219,17 +1239,29 @@ impl KarWorkbench {
                 );
                 let target_abs = delete_abs.clone();
                 let target_rel = delete_rel.clone();
+                let delete_ws = wb.effective_workspace_dir();
                 cx.spawn_in(window, async move |weak, cx| {
                     if answer.await == Ok(1) {
-                        let res = if target_abs.is_dir() {
-                            std::fs::remove_dir_all(&target_abs)
-                        } else {
-                            std::fs::remove_file(&target_abs)
-                        };
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let meta = std::fs::symlink_metadata(&target_abs)?;
+                                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                                    std::fs::remove_dir_all(&target_abs)
+                                } else {
+                                    std::fs::remove_file(&target_abs)
+                                }
+                            })
+                            .await;
                         let _ = weak.update_in(cx, |wb, _, cx| match res {
                             Ok(()) => {
                                 wb.close_deleted_workspace_paths(&target_rel, cx);
                                 wb.refresh_ide_files(cx);
+                                wb.bridge.send(
+                                    crate::kar_bridge::KarCommand::RefreshGitWorkspace {
+                                        workspace: delete_ws,
+                                    },
+                                );
                                 cx.notify();
                             }
                             Err(err) => {
@@ -1297,7 +1329,7 @@ impl KarWorkbench {
             )
             .child(
                 div()
-                    .min_h(px(31.))
+                    .h(px(31.))
                     .px(px(8.))
                     .flex()
                     .items_center()
@@ -1305,7 +1337,7 @@ impl KarWorkbench {
                     .border_1()
                     .border_color(s.line_strong)
                     .rounded(px(6.))
-                    .child(input.clone()),
+                    .child(div().flex_1().min_w_0().h_full().child(input.clone())),
             )
             .when_some(form.error.as_ref(), |card, error| {
                 card.child(

@@ -365,6 +365,7 @@ impl KarWorkbench {
             let mut body = div()
                 .id("plan-questions")
                 .w_full()
+                .min_w_0()
                 .max_h(px(question_h))
                 .overflow_y_scroll()
                 .flex()
@@ -529,6 +530,8 @@ impl KarWorkbench {
                 .child(
                     div()
                         .id("planning-error")
+                        .w_full()
+                        .min_w_0()
                         .max_h(px(question_h))
                         .overflow_y_scroll()
                         .text_size(s.font_size(FS_META))
@@ -545,6 +548,7 @@ impl KarWorkbench {
                                 .ink(amber, amber)
                                 .on_press(cx, move |wb, _, cx| {
                                     wb.generate_plan(chat, &topic, cx);
+                                    wb.sync_plan_placeholder(cx);
                                 }),
                         ),
                 );
@@ -620,10 +624,13 @@ impl KarWorkbench {
             panel = panel.child(
                 div()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .pt(px(8.))
                     .border_t_1()
                     .border_color(s.line_soft)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(6.))

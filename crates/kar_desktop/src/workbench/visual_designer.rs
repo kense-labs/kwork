@@ -33,6 +33,7 @@ pub(crate) struct VisualDesignerWorkbench {
     pub(crate) selected_node_id: Option<usize>,
     pub(crate) prop_name_input: Option<Entity<Editor>>,
     pub(crate) prop_value_input: Option<Entity<Editor>>,
+    pub(crate) inputs_synced_for: Option<(SourceKey, Option<usize>)>,
     pub(crate) show_tree: bool,
 }
 
@@ -43,6 +44,7 @@ impl VisualDesignerWorkbench {
         self.ui_doc = None;
         self.shader_info = None;
         self.selected_node_id = None;
+        self.inputs_synced_for = None;
     }
 }
 
@@ -60,6 +62,12 @@ impl KarWorkbench {
                 e.font_size = FS_META;
                 e
             });
+            cx.subscribe_in(&ed, window, |this, _, ev: &EditEvent, window, cx| {
+                if matches!(ev, EditEvent::Submitted) {
+                    this.visual_designer_apply_property(window, cx);
+                }
+            })
+            .detach();
             self.visual_designer.prop_name_input = Some(ed);
         }
         if self.visual_designer.prop_value_input.is_none() {
@@ -205,7 +213,7 @@ impl KarWorkbench {
         if updated == source {
             return false;
         }
-        editor.update(cx, |ed, cx| ed.set_value(updated, window, cx));
+        editor.update(cx, |ed, cx| ed.replace_all(&updated, window, cx));
         // Force immediate re-parse on next frame
         self.visual_designer.cache_key = None;
         self.sync_visual_designer_cache(cx);
@@ -244,7 +252,58 @@ impl KarWorkbench {
             .as_ref()
             .map(|e| e.read(cx).value().to_string())
             .unwrap_or_default();
-        self.visual_designer_apply_property_direct(node_id, &prop, &val, window, cx);
+        if !self.visual_designer_apply_property_direct(node_id, &prop, &val, window, cx) {
+            self.notify_warning(
+                self.ui_locale.pick(
+                    "无法应用该属性修改（值未变化或当前属性不受支持）",
+                    "Could not apply property edit (unchanged or unsupported property)",
+                ),
+                cx,
+            );
+        }
+    }
+
+    fn sync_visual_designer_inputs_for_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((key, _)) = self.visual_designer.cache_key.clone() else {
+            return;
+        };
+        let target = (key, self.visual_designer.selected_node_id);
+        if self.visual_designer.inputs_synced_for.as_ref() == Some(&target) {
+            return;
+        }
+        self.visual_designer.inputs_synced_for = Some(target);
+        let default_prop = self
+            .visual_designer
+            .selected_node_id
+            .and_then(|id| {
+                self.visual_designer
+                    .ui_doc
+                    .as_ref()
+                    .and_then(|d| d.find_by_id(id))
+            })
+            .map(|el| {
+                if !el.text.is_empty() {
+                    ("text".to_string(), el.text.clone())
+                } else if let Some(bg) = el.effective_bg() {
+                    ("background".to_string(), bg)
+                } else if !el.classes.is_empty() {
+                    ("class".to_string(), el.classes.join(" "))
+                } else {
+                    ("text".to_string(), String::new())
+                }
+            });
+        if let Some((pk, pv)) = default_prop {
+            if let Some(pname) = &self.visual_designer.prop_name_input {
+                pname.update(cx, |e, cx| e.set_value(pk, window, cx));
+            }
+            if let Some(pval) = &self.visual_designer.prop_value_input {
+                pval.update(cx, |e, cx| e.set_value(pv, window, cx));
+            }
+        }
     }
 
     pub(crate) fn render_visual_designer_panel(
@@ -255,6 +314,7 @@ impl KarWorkbench {
     ) -> AnyElement {
         self.ensure_visual_designer_inputs(window, cx);
         self.sync_visual_designer_cache(cx);
+        self.sync_visual_designer_inputs_for_selection(window, cx);
         let loc = self.ui_locale;
         let active_name = self
             .active_source_path()
@@ -355,7 +415,9 @@ impl KarWorkbench {
                                 if let Some(rel) = wb.active_source_path() {
                                     let abs = wb.panel_workspace.join(rel);
                                     #[cfg(not(test))]
-                                    cx.open_url(&format!("file://{}", abs.display()));
+                                    if let Ok(file_url) = url::Url::from_file_path(&abs) {
+                                        cx.open_url(file_url.as_str());
+                                    }
                                     #[cfg(test)]
                                     let _ = abs;
                                     wb.notify_toast(
@@ -486,8 +548,12 @@ impl KarWorkbench {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .min_w_0()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(mono_font(cx))
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -544,11 +610,13 @@ impl KarWorkbench {
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap(px(6.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .w(px(96.))
-                                    .h(px(24.))
+                                    .h(px(26.))
                                     .px(px(6.))
                                     .rounded(px(4.))
                                     .border_1()
@@ -556,13 +624,13 @@ impl KarWorkbench {
                                     .bg(s.surface)
                                     .flex()
                                     .items_center()
-                                    .child(div().flex_1().min_w_0().child(pn)),
+                                    .child(div().flex_1().min_w_0().h_full().child(pn)),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
-                                    .h(px(24.))
+                                    .min_w(px(110.))
+                                    .h(px(26.))
                                     .px(px(6.))
                                     .rounded(px(4.))
                                     .border_1()
@@ -570,7 +638,7 @@ impl KarWorkbench {
                                     .bg(s.surface)
                                     .flex()
                                     .items_center()
-                                    .child(div().flex_1().min_w_0().child(pv)),
+                                    .child(div().flex_1().min_w_0().h_full().child(pv)),
                             )
                             .child(
                                 soft_button_sm(
@@ -694,6 +762,7 @@ impl KarWorkbench {
                             .text_size(px(11.))
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_color(s.pro.amber_ink)
                                     .child(format!(
                                         "g{} b{}",
@@ -702,7 +771,7 @@ impl KarWorkbench {
                                     )),
                             )
                             .child(div().flex_1().min_w_0().truncate().text_color(s.ink).child(b.name.clone()))
-                            .child(div().text_color(s.pro.accent_info).child(b.ty.clone())),
+                            .child(div().flex_none().max_w(px(120.)).truncate().text_color(s.pro.accent_info).child(b.ty.clone())),
                     );
                 }
             }
@@ -723,16 +792,21 @@ impl KarWorkbench {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(6.))
                             .font_family(mono_font(cx))
                             .text_size(px(11.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(s.ink)
                                     .child(format!("struct {}", st.name)),
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .text_color(s.primary)
                                     .child(format!("{}B (align {})", st.total_size, st.alignment)),
                             ),
@@ -746,9 +820,9 @@ impl KarWorkbench {
                             .gap(px(6.))
                             .font_family(mono_font(cx))
                             .text_size(px(10.5))
-                            .child(div().w(px(52.)).text_color(s.muted).child(format!("+{}B", f.offset)))
+                            .child(div().flex_none().w(px(52.)).text_color(s.muted).child(format!("+{}B", f.offset)))
                             .child(div().flex_1().min_w_0().truncate().text_color(s.ink).child(f.name.clone()))
-                            .child(div().text_color(s.pro.accent_info).child(format!("{} ({}B)", f.ty, f.size))),
+                            .child(div().flex_none().max_w(px(120.)).truncate().text_color(s.pro.accent_info).child(format!("{} ({}B)", f.ty, f.size))),
                     );
                 }
                 body = body.child(card);

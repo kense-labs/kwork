@@ -312,6 +312,26 @@ impl KarWorkbench {
             )
             .with_placeholder("APP_MODE=development", cx)
         });
+        for field in [&name, &args, &cwd] {
+            cx.subscribe_in(
+                &field.read(cx).editor(),
+                window,
+                |this, _, ev: &kui::primitives::editor::EditEvent, window, cx| match *ev {
+                    kui::primitives::editor::EditEvent::Submitted => {
+                        this.save_launch_profile(window, cx);
+                    }
+                    kui::primitives::editor::EditEvent::Escape => {
+                        this.close_launch_profiles();
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            )
+            .detach();
+        }
+        name.read(cx)
+            .editor()
+            .update(cx, |ed, cx| ed.focus(window, cx));
         self.debugger.profile_editor = Some(ProfileEditor {
             workspace,
             target,

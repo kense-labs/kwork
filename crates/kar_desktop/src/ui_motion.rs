@@ -479,7 +479,7 @@ impl RenderOnce for Tactile {
         let selection_control = self.selection.is_some();
 
         let tip_above = self.tip_above;
-        let show_above_tip = tip_above && !disabled && !self.lit && hov > 0.88 && down < 0.08;
+        let show_above_tip = tip_above && !disabled && hov > 0.88 && down < 0.08;
         let tip_text = self.tip;
 
         root.role(self.role)
@@ -514,6 +514,7 @@ impl RenderOnce for Tactile {
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         gpui_kit::component::GlobalState::suppress_text_selection(cx);
                         window.prevent_default();
+                        cx.stop_propagation();
                         press_down(window, cx)
                     })
                     .on_mouse_up(MouseButton::Left, move |_, window, cx| press_up(window, cx))
@@ -565,7 +566,7 @@ impl RenderOnce for Tactile {
                                     .snap_to_window_with_margin(Edges::all(px(8.)))
                                     .child(pill),
                             )
-                            .with_priority(5),
+                            .with_priority(130),
                         ),
                     )
                 })
@@ -931,7 +932,7 @@ pub(crate) fn menu_popup(
             .when(open, |d| {
                 d.child(
                     deferred(div().absolute().size_0().child(kantor_ui::overlay::shield()))
-                        .with_priority(3),
+                        .with_priority(110),
                 )
             })
             .child(
@@ -942,7 +943,7 @@ pub(crate) fn menu_popup(
                         .snap_to_window_with_margin(Edges::all(px(10.)))
                         .child(surface),
                 )
-                .with_priority(3),
+                .with_priority(110),
             )
             .into_any_element()
     })
@@ -1029,7 +1030,7 @@ pub(crate) fn menu_popup_with_submenu_at_point(
             .when(open, |d| {
                 d.child(
                     deferred(div().absolute().size_0().child(kantor_ui::overlay::shield()))
-                        .with_priority(3),
+                        .with_priority(110),
                 )
             })
             .child(
@@ -1040,7 +1041,7 @@ pub(crate) fn menu_popup_with_submenu_at_point(
                         .snap_to_window_with_margin(Edges::all(px(10.)))
                         .child(container),
                 )
-                .with_priority(3),
+                .with_priority(110),
             )
             .into_any_element()
     })
@@ -1440,7 +1441,7 @@ impl ToastState {
         }
     }
 
-    fn life(&self) -> Duration {
+    pub(crate) fn life(&self) -> Duration {
         if self.warning {
             TOAST_LIFE_WARNING
         } else {
@@ -1468,13 +1469,14 @@ pub fn render_toast(
     let presence = if disabled_motion(cx) {
         1.
     } else if age < 0.2 {
+        window.request_animation_frame();
         pro_ease(age / 0.2)
     } else if age > life - 0.26 {
+        window.request_animation_frame();
         1. - pro_ease((age - (life - 0.26)) / 0.26)
     } else {
         1.
     };
-    window.request_animation_frame();
 
     let (icon, tint) = if toast.warning {
         (ProIcon::AlertTriangle, s.pro.amber)
@@ -1515,6 +1517,6 @@ pub fn render_toast(
             .px(px(16.))
             .child(capsule),
     )
-    .with_priority(5)
+    .with_priority(140)
     .into_any_element()
 }

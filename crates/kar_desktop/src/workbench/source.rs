@@ -69,6 +69,7 @@ pub(super) struct SourceDocument {
     pub(super) conflict_banner_collapsed: bool,
     pub(super) edit_generation: u64,
     pub(super) language_sync: Option<Task<()>>,
+    last_observed_cursor: (u32, u32, usize, i32),
     disk_text: String,
     disk_crlf: bool,
     saved_text: String,
@@ -82,6 +83,7 @@ pub(super) struct SourceDocument {
     crlf_override: Option<bool>,
     error: Option<String>,
     _changes: Subscription,
+    _cursor_obs: Subscription,
 }
 
 #[derive(Default)]
@@ -287,8 +289,13 @@ impl KarWorkbench {
         self.patch_review_cache
             .get_mut()
             .remove(&format!("tab-patch-{key}"));
-        let secondary_target = mode == DesktopMode::Ide && self.ide_surface.is_secondary_split_active();
-        if secondary_target {
+        let in_secondary_split = mode == DesktopMode::Ide
+            && self.ide_surface.split.as_ref().is_some_and(|sp| {
+                sp.secondary_tabs.contains(&rel) || sp.secondary_file.as_ref() == Some(&rel)
+            });
+        let secondary_target =
+            mode == DesktopMode::Ide && self.ide_surface.is_secondary_split_active();
+        if secondary_target || (in_secondary_split && !self.ide_surface.restoring_tabs.contains(&rel)) {
             if let Some(split) = self.ide_surface.split.as_mut() {
                 if !split.secondary_tabs.contains(&rel) {
                     split.secondary_tabs.push(rel.clone());
@@ -317,6 +324,11 @@ impl KarWorkbench {
         if !activate {
             cx.notify();
             return;
+        }
+        if self.pending_quick_fix_path.as_deref() == Some(rel.as_path()) {
+            self.pending_quick_fix_path = None;
+            self.place_source_cursor(&rel, window, cx);
+            self.trigger_code_actions_active_source(window, cx);
         }
         if let Some(location) = self.pending_source_navigation.as_mut()
             && location.path == requested
@@ -553,7 +565,11 @@ impl KarWorkbench {
         };
         let ed = editor.read(cx);
         let range = ed.selected_range();
-        range.end.saturating_sub(range.start)
+        if range.start >= range.end {
+            return 0;
+        }
+        // Count Unicode scalar values (characters), not UTF-8 byte length.
+        ed.text().slice(range).chars().count()
     }
 
     pub(crate) fn dispatch_active_editor_action<A: gpui::Action>(
@@ -891,6 +907,9 @@ impl KarWorkbench {
         let Some(path) = self.active_source_path() else {
             return false;
         };
+        let Some(editor) = self.active_focused_source_editor() else {
+            return false;
+        };
         let key = self.source_key(&path);
         let Some(doc) = self.source_documents.get_mut(&key) else {
             return false;
@@ -898,15 +917,10 @@ impl KarWorkbench {
         if doc.multi_cursor_ranges.len() <= 1 {
             return false;
         }
-        let primary = doc
-            .multi_cursor_ranges
-            .first()
-            .cloned()
-            .unwrap_or(0..0);
         doc.multi_cursor_ranges.clear();
-        let editor = doc.editor.clone();
         editor.update(cx, |ed, cx| {
-            ed.set_selected_range(primary.end..primary.end, cx);
+            let caret = ed.cursor();
+            ed.set_selected_range(caret..caret, cx);
         });
         cx.notify();
         true
@@ -1356,6 +1370,9 @@ impl KarWorkbench {
     }
 
     pub(super) fn active_source_path(&self) -> Option<PathBuf> {
+        if self.ide_active() && self.ide_surface.show_changes {
+            return None;
+        }
         if self.ide_active()
             && self.ide_surface.is_secondary_split_active()
             && let Some(path) = self
@@ -1433,11 +1450,17 @@ impl KarWorkbench {
         let (text, line, col) = {
             let state = editor.read(cx);
             let pos = state.cursor_position();
-            (
-                state.value().to_string(),
-                pos.line as usize,
-                pos.character as usize,
-            )
+            let row_str = state.text().slice_line(pos.line as usize).to_string();
+            let mut u16_acc = 0u32;
+            let mut char_col = 0usize;
+            for ch in row_str.chars().take_while(|c| !matches!(c, '\r' | '\n')) {
+                if u16_acc >= pos.character {
+                    break;
+                }
+                u16_acc += ch.len_utf16() as u32;
+                char_col += 1;
+            }
+            (state.value().to_string(), pos.line as usize, char_col)
         };
         let Some(next) = transform(&text, line, col, &language) else {
             return false;
@@ -1822,6 +1845,30 @@ impl KarWorkbench {
             input
         });
         let changes = Self::subscribe_source_changes(&editor, key.clone(), cx);
+        let obs_key = key.clone();
+        let cursor_obs = cx.observe(&editor, move |this, ed, cx| {
+            let (pos, sel_len, scroll_y) = ed.read_with(cx, |e, _| {
+                let p = e.cursor_position();
+                let r = e.selected_range();
+                (p, r.end.saturating_sub(r.start), f32::from(e.scroll_offset().y) as i32)
+            });
+            let sig = (pos.line, pos.character, sel_len, scroll_y);
+            if let Some(doc) = this.source_documents.get_mut(&obs_key) {
+                if doc.last_observed_cursor == sig {
+                    return;
+                }
+                let prev_scroll = doc.last_observed_cursor.3;
+                doc.last_observed_cursor = sig;
+                // Only notify workbench for live Status Bar / Breadcrumbs / Inlay Hints updates
+                // when this document is actually visible in IDE mode.
+                if this.ide_active() && this.active_source_path().as_deref() == Some(obs_key.1.as_path()) {
+                    if prev_scroll != scroll_y && this.inlay_hints.contains_key(&obs_key) {
+                        this.refresh_inlay_hints(&obs_key, cx);
+                    }
+                    cx.notify();
+                }
+            }
+        });
         let (
             breakpoint_markers,
             overview_markers,
@@ -1860,6 +1907,7 @@ impl KarWorkbench {
                 conflict_banner_collapsed: false,
                 edit_generation: 0,
                 language_sync: None,
+                last_observed_cursor: (0, 0, 0, 0),
                 disk_text: preview.content.clone(),
                 disk_crlf,
                 saved_text: text,
@@ -1873,6 +1921,7 @@ impl KarWorkbench {
                 crlf_override: None,
                 error: None,
                 _changes: changes,
+                _cursor_obs: cursor_obs,
             },
         );
         self.paint_breakpoints(&key, cx);
@@ -2038,23 +2087,29 @@ impl KarWorkbench {
             }
             if let Some(doc) = this.source_documents.get_mut(&change_key) {
                 doc.edit_generation = doc.edit_generation.wrapping_add(1);
-                doc.multi_cursor_ranges.clear();
                 doc.ast_selection_stack.clear();
                 let rope_text = editor.read(cx).text().clone();
-                // Fast check for merge conflict markers (re-parses hunks ONLY on actual edits, never on render!).
-                let may_have_conflict = !doc.conflict_hunks.is_empty()
-                    || rope_text.len() <= 512 * 1024 && rope_text.to_string().contains("<<<<<<<");
+                // Zero-allocation fast scan across Rope chunks for conflict markers up to 1 MB;
+                // only materializes a single String when markers exist or hunks were previously present.
+                let had_conflicts = !doc.conflict_hunks.is_empty();
+                let may_have_conflict = had_conflicts
+                    || (rope_text.len() <= 1024 * 1024
+                        && rope_text.chunks().any(|c| c.contains("<<<<<<<")));
                 if may_have_conflict {
                     let buf = rope_text.to_string();
                     doc.conflict_hunks = crate::ide_git_merge::parse_conflict_hunks(&buf);
+                    if had_conflicts && doc.conflict_hunks.is_empty() {
+                        this.resolved_conflict_files.insert(change_key.1.clone());
+                    }
                 }
                 let text_differs = !rope_text.bytes().eq(doc.saved_text.bytes());
                 let eol_differs = doc
                     .crlf_override
                     .is_some_and(|want| want != doc.disk_crlf);
                 let dirty = text_differs || eol_differs;
-                if dirty != doc.dirty {
-                    doc.dirty = dirty;
+                let dirty_changed = dirty != doc.dirty;
+                doc.dirty = dirty;
+                if dirty_changed || (this.ide_active() && change_key.0 == this.panel_workspace) {
                     cx.notify();
                 }
             }
@@ -2160,12 +2215,18 @@ impl KarWorkbench {
                 doc.disk_crlf = uses_crlf(&text);
                 doc.disk_text = text;
                 doc.crlf_override = None;
-                if let Some(preview) = preview {
+                if let Some(mut preview) = preview {
                     if preview.content == doc.disk_text {
                         doc.revision = preview.revision;
                         doc.retargeted = false;
                     }
                     if workspace == self.panel_workspace {
+                        // Preserve any manual language override set via the status bar Language Picker.
+                        if let Some(prev) = self.open_code_tabs.get(&path)
+                            && !prev.language.is_empty()
+                        {
+                            preview.language = prev.language.clone();
+                        }
                         self.open_code_tabs.insert(path.clone(), preview);
                         self.code_block_cache
                             .remove(path.to_string_lossy().as_ref());
@@ -2173,12 +2234,36 @@ impl KarWorkbench {
                             .get_mut()
                             .remove(&format!("tab-patch-{}", path.to_string_lossy()));
                     } else if let Some(tabs) = self.other_code_workspaces.get_mut(&workspace) {
+                        if let Some(prev) = tabs.previews.get(&path)
+                            && !prev.language.is_empty()
+                        {
+                            preview.language = prev.language.clone();
+                        }
                         tabs.previews.insert(path.clone(), preview);
                     }
                 }
                 let in_current = workspace == self.panel_workspace;
                 let saved_copy = doc.saved_text.clone();
                 let saved_rel = path.clone();
+                // If this save was triggered by Merge Conflict "Save & Stage", stage sequentially
+                // AFTER disk write succeeds so `git add` never races the save!
+                if self
+                    .pending_stage_after_save
+                    .remove(&(workspace.clone(), path.clone()))
+                {
+                    self.resolved_conflict_files.remove(&path);
+                    self.bridge.send(KarCommand::GitStagePaths {
+                        workspace: workspace.clone(),
+                        paths: vec![path.clone()],
+                    });
+                    self.notify_toast(
+                        self.ui_locale.pick(
+                            "已保存并暂存合并解决结果",
+                            "Saved & staged resolved merge file",
+                        ),
+                        cx,
+                    );
+                }
                 self.bridge
                     .send(KarCommand::RefreshGitWorkspace { workspace });
                 self.language_source_did_save(&key);
@@ -2303,9 +2388,17 @@ impl KarWorkbench {
         }
         self.pending_source_reads
             .retain(|p, _| p != target_rel && !p.starts_with(target_rel));
-        self.ide_surface
-            .nav_history
-            .retain(|p| p != target_rel && !p.starts_with(target_rel));
+        // Filter `nav_history` and parallel `nav_positions` in lockstep so Back/Forward jumps stay aligned.
+        let mut next_history = Vec::with_capacity(self.ide_surface.nav_history.len());
+        let mut next_positions = Vec::with_capacity(self.ide_surface.nav_positions.len());
+        for (i, p) in self.ide_surface.nav_history.iter().enumerate() {
+            if p != target_rel && !p.starts_with(target_rel) {
+                next_history.push(p.clone());
+                next_positions.push(self.ide_surface.nav_positions.get(i).copied().flatten());
+            }
+        }
+        self.ide_surface.nav_history = next_history;
+        self.ide_surface.nav_positions = next_positions;
         if self.ide_surface.nav_history.is_empty() {
             self.ide_surface.nav_index = 0;
         } else {

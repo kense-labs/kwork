@@ -513,14 +513,22 @@ pub(crate) fn find_syntect_syntax(language: &str) -> Option<&'static SyntaxRefer
 
 // ── Tier 1 Adapter (used if a Syntect editor is renamed to a Tree-Sitter file) ──
 
+const TS_SYNC_MAX_BYTES: usize = 256 * 1024;
+const TS_SYNC_TIMEOUT: Duration = Duration::from_millis(2);
+const TS_PARSE_DEBOUNCE: Duration = Duration::from_millis(120);
+
 struct TreeSitterFallbackAdapter {
-    inner: RefCell<SyntaxHighlighter>,
+    inner: Rc<RefCell<SyntaxHighlighter>>,
+    generation: Rc<Cell<u64>>,
+    parse_task: Option<Task<()>>,
 }
 
 impl TreeSitterFallbackAdapter {
     fn new(language: &str) -> Self {
         Self {
-            inner: RefCell::new(SyntaxHighlighter::new(language)),
+            inner: Rc::new(RefCell::new(SyntaxHighlighter::new(language))),
+            generation: Rc::new(Cell::new(0)),
+            parse_task: None,
         }
     }
 }
@@ -534,10 +542,13 @@ impl InputHighlighter for TreeSitterFallbackAdapter {
         &mut self,
         edit: Option<InputEdit>,
         text: &Rope,
-        _folding: bool,
-        _window: &mut Window,
-        _cx: &mut Context<EditorState>,
+        folding: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
     ) {
+        let next_gen = self.generation.get().wrapping_add(1);
+        self.generation.set(next_gen);
+
         let ts_edit = edit.map(|e| tree_sitter::InputEdit {
             start_byte: e.start_byte,
             old_end_byte: e.old_end_byte,
@@ -552,7 +563,51 @@ impl InputHighlighter for TreeSitterFallbackAdapter {
                 e.new_end_position.column,
             ),
         });
-        let _ = self.inner.borrow_mut().update(ts_edit, text, None);
+
+        let completed = if text.len() <= TS_SYNC_MAX_BYTES {
+            self.inner
+                .borrow_mut()
+                .update(ts_edit, text, Some(TS_SYNC_TIMEOUT))
+        } else {
+            self.inner.borrow_mut().edit_tree(ts_edit, text);
+            false
+        };
+
+        if completed {
+            self.parse_task = None;
+            return;
+        }
+
+        let language = self.inner.borrow().language().clone();
+        let inner = self.inner.clone();
+        let generation = self.generation.clone();
+        let text = text.clone();
+        self.parse_task = Some(cx.spawn_in(window, async move |entity, cx| {
+            cx.background_executor().timer(TS_PARSE_DEBOUNCE).await;
+            if generation.get() != next_gen {
+                return;
+            }
+            let (parsed, folds) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut hl = SyntaxHighlighter::new(&language);
+                    let _ = hl.update(None, &text, None);
+                    let folds = if folding {
+                        hl.tree().map(extract_tree_sitter_folds).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    (hl, folds)
+                })
+                .await;
+            if generation.get() != next_gen {
+                return;
+            }
+            *inner.borrow_mut() = parsed;
+            let _ = entity.update(cx, |state, cx| {
+                state.apply_highlighter_fold_candidates(folds, cx);
+            });
+        }));
     }
 
     fn styles(

@@ -45,6 +45,7 @@ struct Session {
     pending: BTreeSet<TestKey>,
     discovered: bool,
     cancelled: bool,
+    run_all_after_discover: bool,
 }
 
 impl Session {
@@ -64,11 +65,11 @@ enum Run {
 }
 
 impl KarWorkbench {
-    pub(super) fn open_test_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ide_active() {
-            self.ide_surface.problems.visible = false;
-            self.ide_surface.output_visible = false;
-        }
+    pub(super) fn ensure_test_explorer_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let workspace = self.effective_workspace_dir();
         if !self.test_explorer_visible() {
             let search = cx.new(|cx| {
@@ -107,6 +108,15 @@ impl KarWorkbench {
                 scroll: UniformListScrollHandle::new(),
             });
         }
+    }
+
+    pub(super) fn open_test_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ide_active() {
+            self.ide_surface.bottom_extra_panel = None;
+            self.ide_surface.problems.visible = false;
+            self.ide_surface.output_visible = false;
+        }
+        self.ensure_test_explorer_view(window, cx);
         if !self.ide_active() {
             self.windows_build_form = None;
         }
@@ -149,7 +159,19 @@ impl KarWorkbench {
 
     pub(super) fn run_all_ide_tests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_test_explorer(window, cx);
-        self.run_tests(Run::All, cx);
+        let ws = self.effective_workspace_dir();
+        let needs_discover = self
+            .test_explorer
+            .sessions
+            .get(&ws)
+            .is_none_or(|s| s.catalog.cases.is_empty());
+        if needs_discover {
+            let session = self.test_explorer.sessions.entry(ws).or_default();
+            session.run_all_after_discover = true;
+            self.discover_tests(cx);
+        } else {
+            self.run_tests(Run::All, cx);
+        }
     }
 
     pub(super) fn rerun_failed_ide_tests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -180,8 +202,20 @@ impl KarWorkbench {
     }
 
     fn run_tests(&mut self, selection: Run, cx: &mut Context<Self>) {
+        self.run_tests_inner(selection, false, cx);
+    }
+
+    fn run_tests_inner(&mut self, selection: Run, background_live: bool, cx: &mut Context<Self>) {
         let workspace = self.effective_workspace_dir();
-        if !self.test_explorer_visible() || !self.can_start_build_task(&workspace, None, cx) {
+        if !background_live
+            && (!self.test_explorer_visible() || !self.can_start_build_task(&workspace, None, cx))
+        {
+            return;
+        }
+        if background_live
+            && (self.is_workspace_build_busy(&workspace)
+                || self.source_workspace_has_unsaved_files(&workspace))
+        {
             return;
         }
         let Some(session) = self.test_explorer.sessions.get_mut(&workspace) else {
@@ -233,6 +267,7 @@ impl KarWorkbench {
         else {
             return;
         };
+        let mut trigger_run_all = false;
         match update {
             Update::Catalog(catalog) => {
                 let keys = catalog
@@ -280,7 +315,16 @@ impl KarWorkbench {
                 }
                 session.job = None;
                 session.cancelled = cancelled;
+                if session.run_all_after_discover {
+                    session.run_all_after_discover = false;
+                    if !cancelled && !session.catalog.cases.is_empty() {
+                        trigger_run_all = true;
+                    }
+                }
             }
+        }
+        if trigger_run_all && workspace == self.effective_workspace_dir() {
+            self.run_tests_inner(Run::All, false, cx);
         }
         cx.notify();
     }
@@ -307,13 +351,13 @@ impl KarWorkbench {
             return;
         }
         let ws = self.effective_workspace_dir();
-        let busy = self
+        let has_cases = self
             .test_explorer
             .sessions
             .get(&ws)
-            .is_some_and(|s| s.job.is_some());
-        if !busy {
-            self.run_tests(Run::All, cx);
+            .is_some_and(|s| s.job.is_none() && !s.catalog.cases.is_empty());
+        if has_cases {
+            self.run_tests_inner(Run::All, true, cx);
         }
     }
 
@@ -728,6 +772,8 @@ impl KarWorkbench {
             pane = pane
                 .child(
                     div()
+                        .min_w_0()
+                        .whitespace_normal()
                         .text_size(px(FS_UI))
                         .font_weight(FontWeight::MEDIUM)
                         .child(case.label.clone()),
@@ -835,7 +881,7 @@ fn render_row(
             .text_size(px(FS_META))
             .text_color(s.muted)
             .font_weight(FontWeight::MEDIUM)
-            .child(div().truncate().child(label.clone()))
+            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
             .into_any_element(),
         TestRow::Case {
             label,

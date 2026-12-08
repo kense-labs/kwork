@@ -210,10 +210,26 @@ impl CompletionProvider for DocumentFeatures {
                 let mut merged = Vec::with_capacity(lsp_items.len() + 16);
                 let mut seen = std::collections::HashSet::new();
                 for mut item in lsp_items {
-                    if let Some(insert) = item.insert_text.as_deref()
-                        && insert.contains('$')
-                    {
-                        item.insert_text = Some(ide_index::strip_snippet_placeholders(insert));
+                    if item.insert_text_format == Some(lsp_types::InsertTextFormat::SNIPPET) {
+                        if let Some(insert) = item.insert_text.as_deref()
+                            && insert.contains('$')
+                        {
+                            item.insert_text = Some(ide_index::strip_snippet_placeholders(insert));
+                        }
+                        if let Some(text_edit) = item.text_edit.as_mut() {
+                            match text_edit {
+                                lsp_types::CompletionTextEdit::Edit(te) if te.new_text.contains('$') => {
+                                    te.new_text = ide_index::strip_snippet_placeholders(&te.new_text);
+                                }
+                                lsp_types::CompletionTextEdit::InsertAndReplace(ir)
+                                    if ir.new_text.contains('$') =>
+                                {
+                                    ir.new_text = ide_index::strip_snippet_placeholders(&ir.new_text);
+                                }
+                                _ => {}
+                            }
+                        }
+                        item.insert_text_format = Some(lsp_types::InsertTextFormat::PLAIN_TEXT);
                     }
                     seen.insert(item.label.clone());
                     merged.push(item);
@@ -257,6 +273,16 @@ impl HoverProvider for DocumentFeatures {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Option<Hover>>> {
+        // Never spawn editor hover popovers while any modal, dialog, or menu is open.
+        let overlay_open = self
+            .workbench
+            .read_with(cx, |wb, cx| {
+                wb.any_ide_modal_open() || wb.open_menu.is_some() || wb.any_dialog_open(cx)
+            })
+            .unwrap_or(false);
+        if overlay_open {
+            return Task::ready(Ok(None));
+        }
         let source_str = text.to_string();
         // 1. Visual Studio DataTips: when debugging and paused, evaluate the hovered expression!
         let debug_probe = self
@@ -722,20 +748,34 @@ fn apply_code_action_workspace_edit(
             }
         }
     }
-    if let Some(lsp_types::DocumentChanges::Edits(doc_edits)) = &edit.document_changes {
-        for doc in doc_edits {
-            if let Ok(parsed) = Url::parse(doc.text_document.uri.as_str()) {
-                let edits: Vec<lsp_types::TextEdit> = doc
-                    .edits
-                    .iter()
-                    .map(|e| match e {
-                        lsp_types::OneOf::Left(te) => te.clone(),
-                        lsp_types::OneOf::Right(ate) => ate.text_edit.clone(),
-                    })
-                    .collect();
-                per_uri.push((parsed, edits));
+    let collect_doc_edit = |doc: &lsp_types::TextDocumentEdit,
+                            out: &mut Vec<(Url, Vec<lsp_types::TextEdit>)>| {
+        if let Ok(parsed) = Url::parse(doc.text_document.uri.as_str()) {
+            let edits: Vec<lsp_types::TextEdit> = doc
+                .edits
+                .iter()
+                .map(|e| match e {
+                    lsp_types::OneOf::Left(te) => te.clone(),
+                    lsp_types::OneOf::Right(ate) => ate.text_edit.clone(),
+                })
+                .collect();
+            out.push((parsed, edits));
+        }
+    };
+    match &edit.document_changes {
+        Some(lsp_types::DocumentChanges::Edits(doc_edits)) => {
+            for doc in doc_edits {
+                collect_doc_edit(doc, &mut per_uri);
             }
         }
+        Some(lsp_types::DocumentChanges::Operations(ops)) => {
+            for op in ops {
+                if let lsp_types::DocumentChangeOperation::Edit(doc) = op {
+                    collect_doc_edit(doc, &mut per_uri);
+                }
+            }
+        }
+        None => {}
     }
 
     for (uri, mut edits) in per_uri {
@@ -749,13 +789,75 @@ fn apply_code_action_workspace_edit(
             && let Ok(rel) = abs.strip_prefix(workspace_root)
         {
             let rel_path = rel.to_path_buf();
+            let mut applied_open = false;
             let _ = workbench.update(cx, |wb, cx| {
                 if let Some(ed) = wb.source_editor(&rel_path) {
                     ed.update(cx, |editor, cx| editor.apply_lsp_edits(&edits, window, cx));
+                    applied_open = true;
                 }
             });
+            if !applied_open
+                && let Ok(content) = std::fs::read_to_string(&abs)
+                && let Some(updated) = apply_lsp_text_edits_to_string(&content, &edits)
+            {
+                let _ = std::fs::write(&abs, updated);
+            }
         }
     }
+}
+
+/// Apply LSP `TextEdit`s (UTF-16 line/character coordinates) to a plain UTF-8 string.
+pub(crate) fn apply_lsp_text_edits_to_string(
+    content: &str,
+    edits: &[lsp_types::TextEdit],
+) -> Option<String> {
+    if edits.is_empty() {
+        return Some(content.to_owned());
+    }
+    let mut line_starts = vec![0usize];
+    for (idx, b) in content.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+    let pos_to_byte = |pos: lsp_types::Position| -> usize {
+        let line_idx = (pos.line as usize).min(line_starts.len().saturating_sub(1));
+        let start = line_starts[line_idx];
+        let end = line_starts
+            .get(line_idx + 1)
+            .copied()
+            .unwrap_or(content.len());
+        let line_slice = content[start..end].trim_end_matches(['\r', '\n']);
+        let mut utf16_col = 0u32;
+        for (byte_rel, ch) in line_slice.char_indices() {
+            if utf16_col >= pos.character {
+                return start + byte_rel;
+            }
+            utf16_col += ch.len_utf16() as u32;
+        }
+        start + line_slice.len()
+    };
+
+    let mut sorted: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            let s = pos_to_byte(e.range.start);
+            let t = pos_to_byte(e.range.end).max(s);
+            (s, t, e.new_text.as_str())
+        })
+        .collect();
+    sorted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = content.to_owned();
+    let mut last_start = out.len();
+    for (s, t, replacement) in sorted {
+        if t > last_start || !out.is_char_boundary(s) || !out.is_char_boundary(t) {
+            return None;
+        }
+        out.replace_range(s..t, replacement);
+        last_start = s;
+    }
+    Some(out)
 }
 
 impl DocumentColorProvider for DocumentFeatures {
@@ -1233,10 +1335,13 @@ impl KarWorkbench {
         explicit: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(doc) = self.source_documents.get(key) else {
+        let Some(editor) = self
+            .active_focused_source_editor()
+            .or_else(|| self.source_documents.get(key).map(|d| d.editor.clone()))
+        else {
             return;
         };
-        let (text_str, offset, pos) = doc.editor.read_with(cx, |ed, _| {
+        let (text_str, offset, pos) = editor.read_with(cx, |ed, _| {
             let offset = ed.cursor();
             let pos = ed.text().offset_to_position(offset);
             (ed.value().to_string(), offset, pos)
@@ -1447,14 +1552,9 @@ impl KarWorkbench {
 
     /// Keyboard-triggered Hover (`Ctrl+Q`): shows DataTip / LSP Hover / Local Symbol Hover right at caret.
     pub(crate) fn trigger_keyboard_hover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.active_source_path() else {
+        let Some(editor) = self.active_focused_source_editor() else {
             return;
         };
-        let key = (self.panel_workspace.clone(), path);
-        let Some(doc) = self.source_documents.get(&key) else {
-            return;
-        };
-        let editor = doc.editor.clone();
         let (text_rope, offset) = editor.read_with(cx, |ed, _| (ed.text().clone(), ed.cursor()));
         let provider = editor.read(cx).lsp().hover_provider.clone();
         let Some(provider) = provider else {
@@ -1485,10 +1585,10 @@ impl KarWorkbench {
             return;
         };
         let key = (self.panel_workspace.clone(), path);
-        let Some(doc) = self.source_documents.get(&key) else {
+        let Some(editor) = self.active_focused_source_editor() else {
             return;
         };
-        let (source_str, offset, pos) = doc.editor.read_with(cx, |ed, _| {
+        let (source_str, offset, pos) = editor.read_with(cx, |ed, _| {
             let offset = ed.cursor();
             let pos = ed.text().offset_to_position(offset);
             (ed.value().to_string(), offset, pos)
@@ -1624,6 +1724,13 @@ impl KarWorkbench {
                     .collect();
                 for (key, editor) in open {
                     self.connect_language_document(&key, &editor, cx);
+                    if let Some(mirror) = self.ide_surface.split_mirror.as_ref()
+                        && mirror.workspace == key.0
+                        && mirror.path == key.1
+                    {
+                        let mirror_ed = mirror.editor.clone();
+                        self.connect_language_document(&key, &mirror_ed, cx);
+                    }
                 }
                 self.code_navigation_server_changed(&workspace, language, cx);
                 cx.notify();
@@ -1637,6 +1744,13 @@ impl KarWorkbench {
                 let key = (workspace, path);
                 if let Some(document) = self.source_documents.get(&key) {
                     let editor = document.editor.clone();
+                    let mirror_ed = self
+                        .ide_surface
+                        .split_mirror
+                        .as_ref()
+                        .filter(|m| m.workspace == key.0 && m.path == key.1)
+                        .map(|m| m.editor.clone());
+                    let items_for_mirror = mirror_ed.as_ref().map(|_| items.clone());
                     editor.update(cx, |editor, cx| {
                         let rope = editor.text();
                         if !rope.bytes().eq(text.bytes()) {
@@ -1649,6 +1763,20 @@ impl KarWorkbench {
                         }
                         cx.notify();
                     });
+                    if let (Some(med), Some(m_items)) = (mirror_ed, items_for_mirror) {
+                        med.update(cx, |editor, cx| {
+                            let rope = editor.text();
+                            if !rope.bytes().eq(text.bytes()) {
+                                return;
+                            }
+                            let rope = rope.clone();
+                            if let Some(diagnostics) = editor.diagnostics_mut() {
+                                diagnostics.reset(&rope);
+                                diagnostics.extend(m_items);
+                            }
+                            cx.notify();
+                        });
+                    }
                     self.sync_overview_ruler(&key, cx);
                     cx.notify();
                 }
@@ -1683,6 +1811,19 @@ impl KarWorkbench {
                     });
                     // Reconnect hybrid local-index fallback providers so IntelliSense never goes dark!
                     self.connect_language_document(&key, &editor, cx);
+                    if let Some(mirror) = self.ide_surface.split_mirror.as_ref()
+                        && mirror.workspace == key.0
+                        && mirror.path == key.1
+                    {
+                        let mirror_ed = mirror.editor.clone();
+                        mirror_ed.update(cx, |ed, cx| {
+                            if let Some(diagnostics) = ed.diagnostics_mut() {
+                                diagnostics.clear();
+                            }
+                            cx.notify();
+                        });
+                        self.connect_language_document(&key, &mirror_ed, cx);
+                    }
                     self.sync_overview_ruler(&key, cx);
                 }
                 if let Some(error) = error {
@@ -1770,7 +1911,10 @@ impl KarWorkbench {
         let ws = self.panel_workspace.clone();
         let state = self.language_servers.get(&(ws, lang));
         let is_ready = matches!(state, Some(LanguageState::Ready(_)));
-        let is_starting = matches!(state, Some(LanguageState::Starting));
+        let is_starting = matches!(
+            state,
+            Some(LanguageState::Starting | LanguageState::Stopping)
+        );
         Some((lang, lang.display_name(), is_ready, is_starting))
     }
 
@@ -1959,7 +2103,7 @@ impl KarWorkbench {
                             .await
                     })
                     .await;
-                let _ = this.update_in(cx, |wb, _, cx| {
+                let _ = this.update_in(cx, |wb, win, cx| {
                     match res {
                         Ok(val) if !val.is_null() => {
                             if is_rust {
@@ -1972,10 +2116,12 @@ impl KarWorkbench {
                                     .unwrap_or("")
                                     .to_string();
                                 if !expansion.trim().is_empty() {
+                                    wb.close_all_overlays(cx);
                                     wb.macro_expansion_modal = Some((
                                         format!("Expand Macro · {name}!"),
                                         expansion,
                                     ));
+                                    wb.focus_handle.focus(win, cx);
                                     cx.notify();
                                     return;
                                 }
@@ -1998,11 +2144,13 @@ impl KarWorkbench {
                                         .join("\n\n"),
                                 };
                                 if !body.trim().is_empty() {
+                                    wb.close_all_overlays(cx);
                                     wb.macro_expansion_modal = Some((
                                         loc.pick("编译器语义 / 宏展开检查器", "Compiler Semantic / Macro Inspector")
                                             .to_string(),
                                         body,
                                     ));
+                                    wb.focus_handle.focus(win, cx);
                                     cx.notify();
                                     return;
                                 }
@@ -2042,11 +2190,13 @@ impl KarWorkbench {
         let msg = format!(
             "// 当前未连接编译器 LSP（{lang_hint}），点击状态栏 LSP 按钮启动即可获取完整编译器级宏展开。\n// 当前光标 AST 节点预览：\n\n{ast_snippet}"
         );
+        self.close_all_overlays(cx);
         self.macro_expansion_modal = Some((
             loc.pick("宏展开 / AST 节点检查器", "Macro & AST Inspector")
                 .to_string(),
             msg,
         ));
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 }
@@ -2158,4 +2308,32 @@ fn infer_simple_expr_type(rhs: &str) -> Option<String> {
         return Some(ty.to_string());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn apply_lsp_text_edits_to_string_handles_utf16_and_multiple_edits() {
+        let src = "let a = \"😀\";\nlet b = old_name;\n";
+        let edits = vec![
+            lsp_types::TextEdit {
+                range: lsp_types::Range::new(
+                    lsp_types::Position::new(0, 12), // after closing quote (😀 = 2 UTF-16 units)
+                    lsp_types::Position::new(0, 13),
+                ),
+                new_text: " /* ok */;".into(),
+            },
+            lsp_types::TextEdit {
+                range: lsp_types::Range::new(
+                    lsp_types::Position::new(1, 8),
+                    lsp_types::Position::new(1, 16),
+                ),
+                new_text: "new_name".into(),
+            },
+        ];
+        let out = apply_lsp_text_edits_to_string(src, &edits).expect("valid edits");
+        assert_eq!(out, "let a = \"😀\" /* ok */;\nlet b = new_name;\n");
+    }
 }
