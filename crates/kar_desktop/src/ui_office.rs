@@ -75,9 +75,13 @@ impl KarWorkbench {
         let left_pad = (self.workspace_titlebar_leading_edge(window) - doc_left_x).max(10.);
         let right_pad = TITLEBAR_EDGE_INSET + CTRL_SM_H + TITLEBAR_BUTTON_GAP;
 
+        let compact_full_btn = pane_w < 440.;
         let mut right_ctrl_w = 34.0; // `+` button & gap
+        if single_dock && !dock_full {
+            right_ctrl_w += 34.0; // thread_details_toggle
+        }
         if supports_full_stage && (!single_dock || dock_full) {
-            right_ctrl_w += 94.0;
+            right_ctrl_w += if compact_full_btn { 34.0 } else { 94.0 };
         } else if !supports_full_stage && !single_dock && !dock_full {
             right_ctrl_w += 34.0;
         }
@@ -93,7 +97,13 @@ impl KarWorkbench {
 
         let ordered_keys = self.dock_tab_order.clone();
         let tab_count = ordered_keys.len();
-        let avail_w = (pane_w - left_pad - right_pad - right_ctrl_w - 8.0).max(120.0);
+        let avail_w = (pane_w - left_pad - right_pad - right_ctrl_w - 8.0).max(40.0);
+        let last_avail_w =
+            window.use_keyed_state("office-dock-last-avail-w", cx, |_, _| avail_w);
+        let resizing_strip = (*last_avail_w.read(cx) - avail_w).abs() > 0.5;
+        if resizing_strip {
+            last_avail_w.update(cx, |v, _| *v = avail_w);
+        }
 
         let active_key = match &self.right_surface {
             RightPaneSurface::Browser => Some(DockTabKey::Browser),
@@ -116,7 +126,7 @@ impl KarWorkbench {
         let animated_track_w = pro_spring_f32(
             "office-dock-track-w",
             layout.total_w.max(1.0),
-            0.18,
+            if resizing_strip { 0.0 } else { 0.18 },
             window,
             cx,
         );
@@ -188,17 +198,22 @@ impl KarWorkbench {
                 None => layout.slot_x(idx, active_slot_idx),
             };
             let target_w = layout.slot_w(idx, active_slot_idx);
+            let slot_secs = if is_dragged || resizing_strip {
+                0.0
+            } else {
+                0.19
+            };
             let spring_x = pro_spring_f32(
                 ("dock-tab-slot-x", key_hash),
                 target_x,
-                if is_dragged { 0.001 } else { 0.19 },
+                slot_secs,
                 window,
                 cx,
             );
             let spring_w = pro_spring_f32(
                 ("dock-tab-slot-w", key_hash),
                 target_w,
-                if is_dragged { 0.001 } else { 0.19 },
+                slot_secs,
                 window,
                 cx,
             );
@@ -556,7 +571,7 @@ impl KarWorkbench {
                         div()
                             .absolute()
                             .right(px(if mini_close { 1. } else { 4. }))
-                            .top(px(if mini_close { 1. } else { 4. }))
+                            .top(px(if mini_close { 1. } else { 3. }))
                             .when(mini_close, |badge| {
                                 badge.rounded_full().bg(s.card.opacity(0.94))
                             })
@@ -699,6 +714,7 @@ impl KarWorkbench {
         let header = div()
             .id("office-header-bar")
             .h(px(header_h))
+            .overflow_hidden()
             .flex_none()
             .flex()
             .items_center()
@@ -751,14 +767,16 @@ impl KarWorkbench {
                         )
                     })
                     .child({
+                        let save_open = active_dirty && !active_is_demo;
                         let save_btn = primary_button_sm("office-save", "保存", &s)
+                            .disabled(!save_open)
                             .tip("保存修改  ⌘S")
                             .on_press(cx, |this, window, cx| {
                                 this.save_active_document(window, cx)
                             });
                         pro_presence(
                             "office-save-presence",
-                            active_dirty && !active_is_demo,
+                            save_open,
                             0.18,
                             0.14,
                             move |amt| {
@@ -834,7 +852,7 @@ impl KarWorkbench {
                                     &s,
                                 )
                                 .h(px(CTRL_SM_H))
-                                .px(px(8.5))
+                                .px(px(if compact_full_btn { 6. } else { 8.5 }))
                                 .justify_center()
                                 .radius(R_CTRL)
                                 .gap(px(5.))
@@ -857,17 +875,21 @@ impl KarWorkbench {
                                     12.5,
                                     ic,
                                 ))
-                                .child(
-                                    div()
-                                        .text_size(s.font_size(FS_META))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(fg)
-                                        .child(if dock_full {
-                                            loc.pick("恢复分栏", "Split view")
-                                        } else {
-                                            enter_label
-                                        }),
-                                )
+                                .when(!compact_full_btn, |b| {
+                                    b.child(
+                                        div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
+                                            .text_size(s.font_size(FS_META))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(fg)
+                                            .child(if dock_full {
+                                                loc.pick("恢复分栏", "Split view")
+                                            } else {
+                                                enter_label
+                                            }),
+                                    )
+                                })
                                 .on_press(cx, |this, _, cx| {
                                     this.toggle_browser_full_stage(cx);
                                 }),
@@ -1139,42 +1161,59 @@ impl KarWorkbench {
                         );
 
                     let has_fence = !live_conflicts.is_empty();
-                    let fence_banner =
-                        has_fence.then(|| self.render_live_fence_conflicts(&live_conflicts, &s, cx));
+                    let retained_conflicts = window.use_keyed_state(
+                        "kar-fence-conflict-last",
+                        cx,
+                        |_, _| Vec::new(),
+                    );
+                    if has_fence {
+                        let next = live_conflicts.clone();
+                        retained_conflicts.update(cx, |slot, _| *slot = next);
+                    }
+                    let fence_items = if has_fence {
+                        live_conflicts
+                    } else {
+                        retained_conflicts.read(cx).clone()
+                    };
+                    let fence_banner = (!fence_items.is_empty())
+                        .then(|| self.render_live_fence_conflicts(&fence_items, &s, cx));
                     let inspector = active_is_demo.then(|| self.render_coedit_inspector(&s, cx));
                     let inspector_open = self.coedit_panel_open && active_is_demo;
                     let tab_vtx_key = SharedString::from(format!("office-doc-{}", tab.id));
 
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(strip)
-                        .child(pro_fold(
-                            "kar-fence-conflict-fold",
-                            has_fence,
-                            76.,
-                            0.,
-                            move || fence_banner.unwrap_or_else(|| div().into_any_element()),
-                        ))
-                        .child(pro_fold(
-                            "kar-coedit-fold",
-                            inspector_open,
-                            236.,
-                            0.,
-                            move || inspector.unwrap_or_else(|| div().into_any_element()),
-                        ))
-                        .child(
-                            div().flex_1().min_h_0().overflow_hidden().child(
-                                pro_view_transition_fill(
-                                    "office-active-tab-vtx",
-                                    tab_vtx_key,
-                                    div().size_full().child(tab.any_view()),
+                    pro_view_transition_fill(
+                        "dock-surface-vtx",
+                        "surface-office-doc",
+                        div()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .child(strip)
+                            .child(pro_fold(
+                                "kar-fence-conflict-fold",
+                                has_fence,
+                                76.,
+                                0.,
+                                move || fence_banner.unwrap_or_else(|| div().into_any_element()),
+                            ))
+                            .child(pro_fold(
+                                "kar-coedit-fold",
+                                inspector_open,
+                                236.,
+                                0.,
+                                move || inspector.unwrap_or_else(|| div().into_any_element()),
+                            ))
+                            .child(
+                                div().flex_1().min_h_0().overflow_hidden().child(
+                                    pro_view_transition_fill(
+                                        "office-active-tab-vtx",
+                                        tab_vtx_key,
+                                        div().size_full().child(tab.any_view()),
+                                    ),
                                 ),
                             ),
-                        )
-                        .into_any_element()
+                    )
                 }
             },
         };
@@ -2307,7 +2346,7 @@ fn render_version_tile(
                 .text_size(px(FS_META))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(tone.text_color(s))
-                .child(div().size(px(6.)).rounded_full().bg(tone.dot_color(s)))
+                .child(div().flex_none().size(px(6.)).rounded_full().bg(tone.dot_color(s)))
                 .child(heading),
         )
         .child(

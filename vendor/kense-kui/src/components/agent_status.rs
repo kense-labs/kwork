@@ -64,7 +64,7 @@ impl Render for WorkBadge {
             self.ring.restart(cx);
         }
         self.working = working;
-        let turn = if working && !disabled_motion(cx) {
+        let turn = if working && !disabled_motion(cx) && w.is_visible() {
             w.request_animation_frame();
             self.ring.age(cx) / 1.2
         } else {

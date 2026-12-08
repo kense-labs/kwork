@@ -63,7 +63,7 @@ use crate::{
         MenuPlacement, Tactile, disclosure_body, disclosure_line, icon_button,
         icon_button_sm, menu_caption,
         menu_check, menu_divider, menu_hint, menu_host, menu_icon_item, menu_item,
-        pulse_beacon, soft_button, soft_button_sm, text_button, text_button_sm,
+        soft_button, soft_button_sm, text_button, text_button_sm,
     },
     ui_primitives::{
         CTRL_H, CTRL_SM_H, DotTone, FS_CHAT_TOOL, FS_CONTROL, FS_META, FS_READ, FS_TAG, FS_UI,
@@ -413,7 +413,7 @@ impl KarWorkbench {
         };
         let active_match = (!matches.is_empty()).then(|| self.chat_search_match_ix % matches.len());
         let find_bar = self.render_chat_find_bar(thread_w, &matches, &s, window, cx);
-        let share_bar = self.render_share_bar(thread_w, &s, cx);
+        let share_bar = self.render_share_bar(thread_w, &s, window, cx);
         let writing_width = (center_w - 2. * chat_lane_gutter(center_w, window)).min(thread_w);
         let composer_status = self.render_composer_status(activity, writing_width, &s, window, cx);
         let notice = self.render_notice(thread_w, &s, cx);
@@ -642,6 +642,38 @@ impl KarWorkbench {
                         });
                     }),
                 )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                        let Some(start) = this.chat_selection_drag_start.take() else {
+                            return;
+                        };
+                        let end = ev.position;
+                        let anchor = point(
+                            px((f32::from(start.x) + f32::from(end.x)) * 0.5),
+                            start.y.min(end.y),
+                        );
+                        let view = cx.entity().downgrade();
+                        window.defer(cx, move |window, cx| {
+                            let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
+                            let trimmed = selected.trim().to_owned();
+                            let _ = view.update(cx, |this, cx| {
+                                if trimmed.is_empty() {
+                                    if this.chat_selection_popover.take().is_some() {
+                                        cx.notify();
+                                    }
+                                } else {
+                                    this.chat_selection_popover =
+                                        Some(crate::workbench::ChatSelectionPopover {
+                                            text: trimmed,
+                                            anchor,
+                                        });
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }),
+                )
                 .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                     this.turn_navigation.cancel_jump();
                     if this.chat_selection_popover.take().is_some() {
@@ -809,16 +841,9 @@ impl KarWorkbench {
             }
         }
         let open = live.is_some();
-        let Some(popover) = retained.read(cx).clone() else {
-            return div().into_any_element();
-        };
-
+        let popover = retained.read(cx).clone();
         let loc = self.ui_locale;
         let s = *s;
-        let text_for_add = popover.text.clone();
-        let text_for_copy = popover.text;
-        let anchor = popover.anchor;
-        let flip_below = f32::from(anchor.y) < 88.;
         let half_w = match loc {
             UiLocale::Zh => 76.,
             UiLocale::En => 84.,
@@ -830,6 +855,13 @@ impl KarWorkbench {
         let weak_copy = cx.weak_entity();
 
         pro_presence("chat-selection-popover", open, 0.12, 0.09, move |amount| {
+            let Some(popover) = popover else {
+                return div().into_any_element();
+            };
+            let text_for_add = popover.text.clone();
+            let text_for_copy = popover.text;
+            let anchor = popover.anchor;
+            let flip_below = f32::from(anchor.y) < 88.;
             let travel = 4. * (1. - amount);
             let pos = if flip_below {
                 point(anchor.x - px(half_w), anchor.y + px(22. - travel))
@@ -909,45 +941,47 @@ impl KarWorkbench {
                         .h(px(26.))
                         .px(px(11.))
                         .rounded_full()
-                        .cursor_pointer()
                         .flex()
                         .items_center()
                         .text_size(s.font_size(FS_CONTROL))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(s.ink)
-                        .hover(move |h| h.bg(hover_fill))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            gpui_kit::component::GlobalState::suppress_text_selection(cx);
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_, window, cx| {
-                            let quoted = add_text
-                                .lines()
-                                .map(|line| format!("> {line}"))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            let block = format!("{quoted}\n\n");
-                            gpui_kit::base::TextSelection::clear(window, cx);
-                            if let Some(ent) = add_entity.upgrade() {
-                                ent.update(cx, |this, cx| {
-                                    this.chat_selection_popover = None;
-                                    this.composer_editor.update(cx, |ed, cx| {
-                                        let cur = ed.value().to_owned();
-                                        let next = if cur.trim().is_empty() {
-                                            block.clone()
-                                        } else if cur.ends_with("\n\n") {
-                                            format!("{cur}{block}")
-                                        } else if cur.ends_with('\n') {
-                                            format!("{cur}\n{block}")
-                                        } else {
-                                            format!("{cur}\n\n{block}")
-                                        };
-                                        ed.set_value(next, window, cx);
-                                        ed.focus(window, cx);
-                                    });
-                                    cx.notify();
-                                });
-                            }
+                        .when(open, |d| {
+                            d.cursor_pointer()
+                                .hover(move |h| h.bg(hover_fill))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |_, window, cx| {
+                                    let quoted = add_text
+                                        .lines()
+                                        .map(|line| format!("> {line}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let block = format!("{quoted}\n\n");
+                                    gpui_kit::base::TextSelection::clear(window, cx);
+                                    if let Some(ent) = add_entity.upgrade() {
+                                        ent.update(cx, |this, cx| {
+                                            this.chat_selection_popover = None;
+                                            this.composer_editor.update(cx, |ed, cx| {
+                                                let cur = ed.value().to_owned();
+                                                let next = if cur.trim().is_empty() {
+                                                    block.clone()
+                                                } else if cur.ends_with("\n\n") {
+                                                    format!("{cur}{block}")
+                                                } else if cur.ends_with('\n') {
+                                                    format!("{cur}\n{block}")
+                                                } else {
+                                                    format!("{cur}\n\n{block}")
+                                                };
+                                                ed.set_value(next, window, cx);
+                                                ed.focus(window, cx);
+                                            });
+                                            cx.notify();
+                                        });
+                                    }
+                                })
                         })
                         .child(add_label),
                 )
@@ -958,30 +992,35 @@ impl KarWorkbench {
                         .h(px(26.))
                         .px(px(11.))
                         .rounded_full()
-                        .cursor_pointer()
                         .flex()
                         .items_center()
                         .text_size(s.font_size(FS_CONTROL))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(s.ink)
-                        .hover(move |h| h.bg(hover_fill))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            gpui_kit::component::GlobalState::suppress_text_selection(cx);
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_, window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                            gpui_kit::base::TextSelection::clear(window, cx);
-                            if let Some(ent) = copy_entity.upgrade() {
-                                ent.update(cx, |this, cx| {
-                                    this.chat_selection_popover = None;
-                                    this.notify_toast(
-                                        this.ui_locale.pick("已复制选中内容", "Copied selection"),
-                                        cx,
-                                    );
-                                    cx.notify();
-                                });
-                            }
+                        .when(open, |d| {
+                            d.cursor_pointer()
+                                .hover(move |h| h.bg(hover_fill))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                                    cx.stop_propagation();
+                                })
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    gpui_kit::base::TextSelection::clear(window, cx);
+                                    if let Some(ent) = copy_entity.upgrade() {
+                                        ent.update(cx, |this, cx| {
+                                            this.chat_selection_popover = None;
+                                            this.notify_toast(
+                                                this.ui_locale
+                                                    .pick("已复制选中内容", "Copied selection"),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        });
+                                    }
+                                })
                         })
                         .child(copy_label),
                 );
@@ -997,7 +1036,7 @@ impl KarWorkbench {
                             .snap_to_window_with_margin(Edges::all(px(12.)))
                             .child(capsule),
                     )
-                    .with_priority(3),
+                    .with_priority(110),
                 )
                 .into_any_element()
         })
@@ -1122,7 +1161,11 @@ impl KarWorkbench {
         let compact_at = if on_start_screen { 232. } else { 272. };
         let project_room = (title_lane - compact_at).max(0.);
         let compact_crumb = project_room == 0.;
-        let crumb_gap = (4. + project_room).min(7.);
+        let crumb_gap = if compact_crumb {
+            6.
+        } else {
+            (4. + project_room).min(7.)
+        };
 
         let right_pad = TITLEBAR_EDGE_INSET + (CTRL_SM_H + TITLEBAR_BUTTON_GAP - revealed_dock_width).max(0.);
         let terminal = icon_button_sm("chat-toggle-bottom-terminal", ProIcon::PanelBottom,
@@ -1155,6 +1198,7 @@ impl KarWorkbench {
 
         let new_in_project = loc.pick("在此项目中新建对话", "New thread in this project");
         let project_crumb = Tactile::ghost("chat-project-crumb", s)
+            .flex_none()
             .h(px(CTRL_SM_H))
             .min_w(px(24.))
             .when(compact_crumb, |b| {
@@ -1178,19 +1222,20 @@ impl KarWorkbench {
                 this.select_project_and_new_chat(ws.clone(), win, cx)
             });
 
-        // Keep a short conversation name legible before giving width to the project
-        // label, including frames where both sidebars are moving.
-        let title_min = s.font_size(FS_UI) * title.chars().take(2).count() as f32;
+        // Keep a short conversation name legible without overlapping the folder crumb
+        // or right-side action pills at narrow split widths.
         let title_for_rename = title.clone();
         let title_el: AnyElement = if let Some(cid) = chat_id.filter(|_| has_own_chat) {
             Tactile::ghost("chat-header-rename", s)
+                .min_w_0()
+                .flex_shrink(1.0)
+                .overflow_hidden()
                 .h(px(CTRL_SM_H))
-                .px(px(5.))
-                .mx(px(-5.))
-                .min_w(title_min + px(10.))
+                .px(px(4.))
                 .tip(loc.pick("点击重命名对话", "Click to rename thread"))
                 .child(
                     div()
+                        .debug_selector(|| "chat-header-title".into())
                         .min_w_0()
                         .truncate()
                         .text_size(s.font_size(FS_UI))
@@ -1204,7 +1249,9 @@ impl KarWorkbench {
                 .into_any_element()
         } else {
             div()
-                .min_w(title_min)
+                .debug_selector(|| "chat-header-title".into())
+                .min_w_0()
+                .flex_shrink(1.0)
                 .truncate()
                 .text_size(s.font_size(FS_UI))
                 .font_weight(FontWeight::MEDIUM)
@@ -1212,6 +1259,8 @@ impl KarWorkbench {
                 .child(title)
                 .into_any_element()
         };
+
+        let compact_right_pills = pane_w < 520.;
 
         crate::ui_primitives::titlebar_row(window)
             .relative()
@@ -1221,18 +1270,21 @@ impl KarWorkbench {
             .pl(px(title_inset))
             .pr(px(right_pad))
             .justify_between()
-            .gap(px(12.))
+            .gap(px(if compact_right_pills { 6. } else { 12. }))
             .child(
                 div()
                     .group("chat-title-actions")
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap(px(crumb_gap))
                     .child(
                         div()
-                            .min_w_0()
+                            .debug_selector(|| "chat-project-crumb".into())
+                            .when(compact_crumb, |d| d.flex_none())
+                            .when(!compact_crumb, |d| d.min_w_0())
                             .flex()
                             .items_center()
                             .child(project_crumb)
@@ -1252,6 +1304,8 @@ impl KarWorkbench {
                     .when_some(assoc_badge, |d, assoc| {
                         d.child(
                             Tactile::soft("chat-assoc-pill", s)
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .h(px(21.))
                                 .px(px(7.))
                                 .radius(R_PILL)
@@ -1321,21 +1375,28 @@ impl KarWorkbench {
                         |d, port| {
                             d.child(
                                 Tactile::soft("chat-localhost-preview-pill", s)
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .fills(s.pro.accent_soft, s.pro.accent_soft)
                                     .radius(R_CTRL)
                                     .h(px(CTRL_SM_H))
-                                    .px(px(10.))
+                                    .px(px(if compact_right_pills { 7. } else { 10. }))
                                     .gap(px(5.))
                                     .font_features(tnum_features())
                                     .text_size(s.font_size(FS_META))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(s.pro.accent_info)
-                                    .tip(loc.pick(
-                                        "打开本地运行中的预览地址",
-                                        "Open live localhost preview",
+                                    .tip(format!(
+                                        "{} · localhost:{port}",
+                                        loc.pick(
+                                            "打开本地运行中的预览地址",
+                                            "Open live localhost preview",
+                                        )
                                     ))
                                     .child(pro_icon(ProIcon::Globe, 13., s.pro.accent_info))
-                                    .child(format!("localhost:{port}"))
+                                    .when(!compact_right_pills, |b| {
+                                        b.child(format!("localhost:{port}"))
+                                    })
                                     .on_press(cx, move |this, win, cx| {
                                         let url = format!("http://localhost:{port}");
                                         this.open_url_in_browser(&url, false, win, cx);
@@ -1346,16 +1407,26 @@ impl KarWorkbench {
                     .when(remote_active, |d| {
                         d.child(
                             Tactile::soft("chat-remote-live-pill", s)
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .fills(s.pro.green_soft, s.pro.green_soft)
                                 .radius(R_CTRL)
                                 .h(px(CTRL_SM_H))
-                                .px(px(9.))
+                                .px(px(if compact_right_pills { 6. } else { 9. }))
                                 .gap(px(5.))
                                 .text_size(s.font_size(FS_META))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(s.pro.green_ink)
-                                .child(pulse_beacon(s.pro.green, 5., true, window, cx))
-                                .child(loc.pick("已配对", "Paired"))
+                                .tip(loc.pick("远端设备已配对", "Remote device paired"))
+                                .child(crate::ui_motion::isolated_pulse_beacon(
+                                    "chat-remote-live-beacon",
+                                    s.pro.green,
+                                    5.,
+                                    true,
+                                ))
+                                .when(!compact_right_pills, |b| {
+                                    b.child(loc.pick("已配对", "Paired"))
+                                })
                                 .on_press(cx, |this, _, cx| {
                                     this.open_settings(SettingsTab::Remote, cx)
                                 }),
@@ -1385,6 +1456,7 @@ impl KarWorkbench {
     pub(crate) fn thread_details_toggle(&self, s: &StudioPalette, cx: &mut Context<Self>) -> Tactile {
         let label = self.ui_locale.pick("会话环境与 Git 详情卡", "Thread environment and Git details");
         Tactile::ghost("chat-toggle-details-card", s)
+            .flex_none()
             .size(px(CTRL_SM_H))
             .justify_center()
             .lit(self.thread_details_open)
@@ -1781,6 +1853,8 @@ impl KarWorkbench {
         });
         let cur_state = state.read(cx).clone();
         let editor = cur_state.editor;
+        self.chat_find_composing
+            .set(open && editor.read(cx).is_composing());
         if !cur_state.wired {
             state.update(cx, |st, _| st.wired = true);
             cx.subscribe_in(
@@ -1950,10 +2024,19 @@ impl KarWorkbench {
         &self,
         thread_w: f32,
         s: &StudioPalette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let url = self.active_http_server_url.clone();
-        let open = url.is_some();
+        let live_url = self.active_http_server_url.clone();
+        let open = live_url.is_some();
+        let retained = window.use_keyed_state("kar-share-bar-last-url", cx, |_, _| None::<String>);
+        if let Some(ref u) = live_url
+            && retained.read(cx).as_deref() != Some(u.as_str())
+        {
+            let next = u.clone();
+            retained.update(cx, |slot, _| *slot = Some(next));
+        }
+        let url = live_url.or_else(|| retained.read(cx).clone());
         let bar = url.map(|url| {
             let to_copy = url.clone();
             div()
@@ -2270,15 +2353,13 @@ impl KarWorkbench {
                 )
             })
             .child(div().mt(px(if short { 10. } else { 16. })).child(composer))
-            .when(self.start_dropzone_open, |col| {
-                col.child(pro_fold(
-                    "kar-start-dropzone-fold",
-                    true,
-                    184.,
-                    0.,
-                    move || div().w_full().pt(px(8.)).child(dropzone).into_any_element(),
-                ))
-            });
+            .child(pro_fold(
+                "kar-start-dropzone-fold",
+                self.start_dropzone_open,
+                184.,
+                0.,
+                move || div().w_full().pt(px(8.)).child(dropzone).into_any_element(),
+            ));
 
         div()
             .id("kar-start-scroll")
@@ -2547,13 +2628,23 @@ impl KarWorkbench {
         let start = MenuPlacement::AboveStart;
         let end = MenuPlacement::AboveEnd;
 
-        let pinned = self
-            .pinned_target
-            .clone()
+        let live_pinned = self.pinned_target.clone();
+        let pinned_open = live_pinned.is_some();
+        let retained_pinned = window.use_keyed_state(
+            "composer-pinned-last-target",
+            cx,
+            |_, _| None::<crate::types::SelectionTarget>,
+        );
+        if let Some(ref target) = live_pinned {
+            let next = target.clone();
+            retained_pinned.update(cx, |slot, _| *slot = Some(next));
+        }
+        let pinned = live_pinned
+            .or_else(|| retained_pinned.read(cx).clone())
             .map(|target| self.render_pinned_chip(target, s, cx));
         let pinned_fold = pro_fold(
             "composer-pinned-fold",
-            pinned.is_some(),
+            pinned_open,
             36.,
             0.,
             move || pinned.unwrap_or_else(|| div().into_any_element()),
@@ -2702,6 +2793,8 @@ impl KarWorkbench {
                     )
                     .child(
                         Tactile::ghost("copy-session-id", s)
+                            .flex_none()
+                            .whitespace_nowrap()
                             .h(px(22.))
                             .px(px(6.))
                             .radius(R_SM)
@@ -2742,6 +2835,7 @@ impl KarWorkbench {
             );
             let refresh_btn = supports_quota.then(|| {
                 Tactile::ghost("refresh-model-quota", s)
+                    .flex_none()
                     .size(px(20.))
                     .justify_center()
                     .radius(R_SM)
@@ -2785,16 +2879,21 @@ impl KarWorkbench {
         let show_ctx = usage.is_some()
             || self.projected.can_compact
             || self.open_menu == Some(Menu::ContextUsage);
+        let show_ctx_label = card_width >= 430. || ctx_ratio.is_none();
         let ctx_control = show_ctx.then(|| {
             menu_host(
                 Tactile::ghost("cmp-context-inspector-btn", s)
+                    .flex_none()
                     .h(px(CTRL_H))
-                    .px(px(7.))
+                    .px(px(if show_ctx_label { 7. } else { 6. }))
                     .gap(px(5.))
                     .lit(self.open_menu == Some(Menu::ContextUsage))
                     .aria(loc.pick("上下文与模型剩余用量", "Context & model quota"))
                     .when(self.open_menu != Some(Menu::ContextUsage), |button| {
-                        button.tip(loc.pick("上下文与模型剩余用量", "Context & model quota"))
+                        button.tip(format!(
+                            "{} · {ctx_label}",
+                            loc.pick("上下文与模型剩余用量", "Context & model quota")
+                        ))
                     })
                     .font_features(tnum_features())
                     .text_size(s.font_size(FS_CONTROL))
@@ -2802,7 +2901,7 @@ impl KarWorkbench {
                     .when_some(ctx_ratio, |row, r| {
                         row.child(pro_progress_ring(r, 13., 2., s.ink, s.line_strong))
                     })
-                    .child(ctx_label)
+                    .when(show_ctx_label, |row| row.child(ctx_label))
                     .on_press(cx, |this, _, cx| {
                         let opening = this.open_menu != Some(Menu::ContextUsage);
                         this.toggle_menu(Menu::ContextUsage, cx);
@@ -2895,12 +2994,15 @@ impl KarWorkbench {
                     }))
         } else {
             div()
-                .flex_none()
+                .min_w_0()
+                .flex_shrink(1.0)
+                .overflow_hidden()
                 .flex()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(if card_width < 400. { 2. } else { 4. }))
                 .child(
                     Tactile::ghost("cmp-add", s)
+                        .flex_none()
                         .size(px(CTRL_H))
                         .justify_center()
                         .tip(loc.pick("添加文件或图片附件", "Attach files or images"))
@@ -2914,6 +3016,7 @@ impl KarWorkbench {
                         loc.pick("语音听写  ⇧⌘V", "Dictate  ⇧⌘V"),
                         s,
                     )
+                    .flex_none()
                     .on_press(cx, |this, win, cx| {
                         this.toggle_voice_dictation(win, cx);
                         this.composer_editor.read(cx).focus.clone().focus(win, cx);
@@ -2962,22 +3065,22 @@ impl KarWorkbench {
             .min_w_0()
             .max_w_full()
             .h(px(CTRL_H))
-            .px(px(8.))
+            .px(px(if card_width < 380. { 6. } else { 8. }))
             .radius(R_CTRL)
-            .gap(px(6.))
+            .gap(px(if card_width < 380. { 4. } else { 6. }))
             .text_size(s.font_size(FS_CONTROL))
             .child(render_runtime_mark(&runtime_id, 16., s, cx))
             .aria(display_agent.clone())
-            .when(card_width >= 312., |b| b.child(
+            .when(card_width >= 360., |b| b.child(
                 div()
                     .min_w_0()
-                    .max_w(px(240.))
+                    .max_w(px(if card_width < 440. { 96. } else { 240. }))
                     .truncate()
                     .text_color(s.text)
                     .child(display_agent),
             ))
             .when_some(effort_word.filter(|_| !compact_bar), |b, level| {
-                b.child(div().text_color(s.muted).child(effort_label(level, loc).to_owned()))
+                b.child(div().flex_none().whitespace_nowrap().text_color(s.muted).child(effort_label(level, loc).to_owned()))
             });
 
         let agent_control = if chat_open || matches!(self.access_mode, ChatAccessMode::DemoShowcase)
@@ -3194,6 +3297,8 @@ impl KarWorkbench {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .mt(px(6.))
                     .px(px(6.))
                     .flex()
@@ -3459,9 +3564,10 @@ impl KarWorkbench {
             .track_focus(&nav.read(cx).focus)
             .track_scroll(&nav.read(cx).scroll)
             .max_h(px(
-                (f32::from(window.viewport_size().height) - 32.).clamp(36., 348.)
+                (f32::from(window.viewport_size().height) - 48.).clamp(36., 306.)
             ))
             .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .children(rows)
             .on_action(cx.listener(move |_, _: &NextHomeProject, _, cx| {
                 forward.update(cx, |state, _| state.advance(1, count));
@@ -4873,6 +4979,8 @@ impl KarWorkbench {
             .border_color(s.line_soft)
             .child(
                 Tactile::ghost("cmp-agent-all", s)
+                    .flex_none()
+                    .whitespace_nowrap()
                     .h(px(28.))
                     .px(px(7.))
                     .gap(px(6.))
@@ -4882,6 +4990,8 @@ impl KarWorkbench {
             )
             .child(
                 div()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .pr(px(5.))
                     .text_size(s.font_size(FS_META))
                     .text_color(s.muted)
@@ -4892,7 +5002,6 @@ impl KarWorkbench {
             let surface = crate::ui_primitives::frosted_panel(&s)
                 .id("composer-model-picker")
                 .role(Role::Dialog)
-                .occlude()
                 .w(px(width))
                 .h(px(height))
                 .overflow_hidden()
@@ -4905,28 +5014,32 @@ impl KarWorkbench {
                 .child(footer)
                 // The animated layer must mount the editor before transferring focus from its trigger.
                 .when(open, |d| {
-                    d.child(
-                        canvas(
-                            |_, _, _| (),
-                            move |_, _, win, cx| {
-                                if search.read(cx).focus_on_mount {
-                                    search.update(cx, |v, _| v.focus_on_mount = false);
-                                    win.defer(cx, move |win, cx| {
-                                        let search = search.read(cx);
-                                        if search.open {
-                                            search.editor.read(cx).focus.clone().focus(win, cx);
-                                        }
-                                    });
-                                }
-                            },
+                    let bench = bench.clone();
+                    d.occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down_out(move |_, _, cx| {
+                            let _ = bench.update(cx, |this, cx| {
+                                this.dismiss_menu(Menu::ComposerAgent, cx)
+                            });
+                        })
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |_, _, win, cx| {
+                                    if search.read(cx).focus_on_mount {
+                                        search.update(cx, |v, _| v.focus_on_mount = false);
+                                        win.defer(cx, move |win, cx| {
+                                            let search = search.read(cx);
+                                            if search.open {
+                                                search.editor.read(cx).focus.clone().focus(win, cx);
+                                            }
+                                        });
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .size_0(),
                         )
-                        .absolute()
-                        .size_0(),
-                    )
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(move |_, _, cx| {
-                    let _ = bench.update(cx, |this, cx| this.dismiss_menu(Menu::ComposerAgent, cx));
                 });
             div()
                 .absolute()
@@ -4941,7 +5054,7 @@ impl KarWorkbench {
                                 .size_0()
                                 .child(kantor_ui::overlay::shield()),
                         )
-                        .with_priority(3),
+                        .with_priority(110),
                     )
                 })
                 .child(
@@ -4955,7 +5068,7 @@ impl KarWorkbench {
                             })
                             .child(surface),
                     )
-                    .with_priority(3),
+                    .with_priority(110),
                 )
                 .into_any_element()
         })
@@ -5012,7 +5125,16 @@ impl KarWorkbench {
         if let Some(target) = queued.target.clone() {
             asked = asked.child(self.render_target_reference("queued", target, s, cx));
         }
-        asked.child(user_bubble("queued", &queued.text, None, self.ui_locale, s, window, cx))
+        asked.child(user_bubble(
+            "queued",
+            &queued.text,
+            None,
+            self.prefs.time_format_24h,
+            self.ui_locale,
+            s,
+            window,
+            cx,
+        ))
     }
 
     fn composer_mascot_view(
@@ -5119,6 +5241,7 @@ impl KarWorkbench {
             .id("composer-activity")
             .w_full()
             .min_w_0()
+            .overflow_hidden()
             .h(px(if has_goal { CTRL_SM_H } else { 24. }))
             .pl(px(6.))
             .pr(px(4.))
@@ -5126,7 +5249,7 @@ impl KarWorkbench {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.))
+            .gap(px(if width < 420. { 6. } else { 10. }))
             .text_size(s.font_size(FS_CONTROL))
             .text_color(s.muted);
 
@@ -5143,14 +5266,16 @@ impl KarWorkbench {
             let aster_planning_now = self.aster_in_plan();
             let left_activity = div()
                 .id("composer-activity-left")
-                .flex_none()
+                .min_w_0()
+                .flex_shrink(1.0)
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(7.))
                 .role(Role::Status)
                 .aria_label(label)
                 .child(div().flex_none().size(px(24.)).child(mascot))
-                .child(shimmer)
+                .child(div().min_w_0().overflow_hidden().child(shimmer))
                 .when(aster_planning_now, |row| {
                     row.child(
                         div()
@@ -5242,14 +5367,19 @@ impl KarWorkbench {
                 .filter(|line| !line.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-            right = right.child(goal_pill()).child(
-                div()
-                    .min_w_0()
-                    .flex_shrink(1.)
-                    .truncate()
-                    .text_size(s.font_size(FS_META))
-                    .text_color(s.text)
-                    .child(compact_objective),
+            right = right.child(goal_pill()).when(
+                activity.is_none() || width >= 440.,
+                |d| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .flex_shrink(1.)
+                            .truncate()
+                            .text_size(s.font_size(FS_META))
+                            .text_color(s.text)
+                            .child(compact_objective),
+                    )
+                },
             );
             if activity.is_none() || g.status != "active" {
                 let status = self.goal_status_label(&g.status);
@@ -5588,6 +5718,8 @@ impl KarWorkbench {
             for att in &turn.attachments {
                 att_row = att_row.child(
                     div()
+                        .max_w_full()
+                        .min_w_0()
                         .h(px(24.))
                         .px(px(8.))
                         .rounded(px(R_CTRL))
@@ -5597,7 +5729,7 @@ impl KarWorkbench {
                         .gap(px(5.))
                         .text_size(s.font_size(FS_META))
                         .text_color(s.text)
-                        .child(pro_icon(
+                        .child(div().flex_none().child(pro_icon(
                             if att.kind == AttachmentKind::Image {
                                 ProIcon::Sparkles
                             } else {
@@ -5605,8 +5737,8 @@ impl KarWorkbench {
                             },
                             ICON_XS,
                             s.muted,
-                        ))
-                        .child(att.name.clone()),
+                        )))
+                        .child(div().min_w_0().truncate().child(att.name.clone())),
                 );
             }
             asked = asked.child(att_row);
@@ -5661,6 +5793,7 @@ impl KarWorkbench {
                 &format!("{turn_id}-{}", input.index),
                 clean,
                 sent_at,
+                self.prefs.time_format_24h,
                 self.ui_locale,
                 s,
                 window,
@@ -5671,7 +5804,7 @@ impl KarWorkbench {
         // ── What the agent did (`Worked for Xs >` + Prose/Tables + Copy + Changed Files) ─
         let loc = self.ui_locale;
         let ended = turn.finished_ms.filter(|&end| !running && end >= turn.started_ms);
-        let finish_time = ended.and_then(message_time::local);
+        let finish_time = ended.and_then(|ms| message_time::local_fmt(ms, self.prefs.time_format_24h));
         let duration = ended.filter(|_| turn.started_ms > 0).map(|end| {
             worked_duration(end - turn.started_ms, loc)
         });
@@ -5706,9 +5839,8 @@ impl KarWorkbench {
             }
         }
         let work_grp_key = (turn_id, 900_000);
-        // Antigravity-style disclosure: ALWAYS default to a single collapsed line while thinking,
-        // running tools, and after completion. Only expand when the user explicitly toggles it.
-        let work_grp_open = self.part_is_open(work_grp_key, false);
+        // Honor user's `default_collapse_tools` setting while still letting individual turns toggle.
+        let work_grp_open = self.part_is_open(work_grp_key, !self.prefs.default_collapse_tools);
         let work_fold = Fold::get(
             SharedString::from(format!("turn-steps-body-{turn_id}")),
             work_grp_open,
@@ -6710,6 +6842,7 @@ impl KarWorkbench {
                 body = body.child(
                     div()
                         .w_full()
+                        .min_w_full()
                         .px(px(12.))
                         .bg(wash)
                         .flex()
@@ -6841,6 +6974,8 @@ impl KarWorkbench {
                 .when(office.is_some() && can_open_local, |btn| {
                     btn.child(
                         div()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .text_size(s.font_size(FS_META))
                             .text_color(s.pro.accent_info)
                             .child(loc.pick("打开阅读", "Open")),
@@ -6848,6 +6983,8 @@ impl KarWorkbench {
                 })
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(s.font_size(FS_META))
                         .text_color(s.muted)
                         .child(verb_localized),
@@ -7760,10 +7897,12 @@ fn original_user_text<'a>(
         .unwrap_or_else(|| strip_selection_envelope(text))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn user_bubble(
     key: &str,
     text: &str,
     sent_at: Option<u64>,
+    use_24h: bool,
     loc: UiLocale,
     s: &StudioPalette,
     window: &mut Window,
@@ -7813,7 +7952,7 @@ fn user_bubble(
         .items_center()
         .gap(px(6.))
         .when(!keyboard_focus && !window.last_input_was_touch() && !*hovered.read(cx), |d| d.opacity(0.))
-        .when_some(sent_at.and_then(message_time::local), |row, time| {
+        .when_some(sent_at.and_then(|ms| message_time::local_fmt(ms, use_24h)), |row, time| {
             row.child(message_time::label(
                 SharedString::from(format!("user-time-{key}")),
                 time,
@@ -8360,5 +8499,23 @@ mod streaming_tail_tests {
         assert_eq!(super::compact_dom_tag("h1.hero", ""), "<h1.hero>");
         assert_eq!(super::compact_dom_tag("Card · a.item-mid_vrw25", ""), "Card · <a>");
         assert_eq!(super::compact_dom_tag("console.error", ""), "Console 报错");
+    }
+
+    #[::core::prelude::v1::test]
+    fn v015_message_time_respects_24h_and_12h_preference() {
+        let sample_ms: u64 = 1_781_537_400_000;
+        let t24 = super::message_time::local_fmt(sample_ms, true).expect("24h time");
+        let t12 = super::message_time::local_fmt(sample_ms, false).expect("12h time");
+        assert!(
+            !t24.short.contains("AM") && !t24.short.contains("PM"),
+            "24h time should not contain AM/PM: {}",
+            t24.short
+        );
+        assert!(
+            t12.short.contains("AM") || t12.short.contains("PM"),
+            "12h time must contain AM/PM: {}",
+            t12.short
+        );
+        assert!(super::message_time::local_fmt(0, true).is_none());
     }
 }

@@ -234,6 +234,7 @@ impl FormReveal {
             .w(width.min((view.width - px(16.)).max(px(1.))))
             .relative()
             .opacity(self.alpha)
+            .when(open, |d| d.occlude())
             .child(child)
             .child(
                 canvas(move |b, _, _| bounds.set(b), |_, _, _, _| ())
@@ -251,7 +252,7 @@ impl FormReveal {
                     .snap_to_window_with_margin(px(8.))
                     .child(face),
             )
-            .with_priority(3),
+            .with_priority(125),
         )
     }
     /// Keep the backing surface alive independently of the faster exit of its contents.
@@ -342,7 +343,7 @@ impl FormReveal {
                     .snap_to_window_with_margin(px(8.))
                     .child(shell),
             )
-            .with_priority(3),
+            .with_priority(125),
         )
     }
     pub fn wrap(
@@ -490,5 +491,6 @@ pub fn check_stroke(amount: f32, mixed: f32, side: f32, ink: Hsla) -> impl IntoE
             }
         },
     )
+    .flex_none()
     .size(px(side))
 }

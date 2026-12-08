@@ -82,7 +82,7 @@ impl KarWorkbench {
             let card = self.render_single_brief(brief, s, window, cx);
             stack = stack.child(arrive(
                 card,
-                ElementId::Name(format!("brief-arrive-{}-{}", brief.id, brief.latest_revision).into()),
+                ElementId::Name(format!("brief-arrive-{}", brief.id).into()),
                 (idx.min(4) as u64) * 35,
                 8.,
                 cx,

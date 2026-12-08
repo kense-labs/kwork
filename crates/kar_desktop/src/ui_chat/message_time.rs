@@ -61,13 +61,23 @@ pub(super) struct MessageTime {
     pub(super) full: String,
 }
 
+#[cfg(test)]
 pub(super) fn local(ms: u64) -> Option<MessageTime> {
+    local_fmt(ms, true)
+}
+
+pub(super) fn local_fmt(ms: u64, use_24h: bool) -> Option<MessageTime> {
     if ms == 0 {
         return None;
     }
     let date = DateTime::from_timestamp_millis(i64::try_from(ms).ok()?)?.with_timezone(&Local);
+    let short = if use_24h {
+        date.format("%H:%M").to_string()
+    } else {
+        date.format("%-I:%M %p").to_string()
+    };
     Some(MessageTime {
-        short: date.format("%H:%M").to_string(),
+        short,
         full: date.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
     })
 }

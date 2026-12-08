@@ -16,7 +16,7 @@ use crate::{
     github_auth::GitHubAuthStatus,
     kar_bridge::{GitHubAccountAction, KarCommand},
     onboarding_audio::{IntroAudio, UiSfx},
-    ui_motion::{Tactile, spinner, text_button_sm},
+    ui_motion::{Tactile, isolated_spinner, text_button_sm},
     ui_onboarding_film::{FILM_DURATION, film},
     ui_primitives::{HEADER_H, StudioPalette, mono_font, titlebar_row, ui_font},
     workbench::{KarWorkbench, WorkbenchConfig},
@@ -124,7 +124,7 @@ impl KarWorkbench {
         if !self.settings_open || !matches!(self.onboarding, Onboarding::Hidden) {
             return;
         }
-        let reduced = cx.reduce_motion();
+        let reduced = kui::primitives::family::disabled_motion(cx);
         let start = Instant::now();
         self.onboarding = Onboarding::Film {
             start,
@@ -211,7 +211,7 @@ impl KarWorkbench {
                 .id("welcome-github-connecting")
                 .role(Role::Status)
                 .text_color(s.muted)
-                .child(spinner(14., s.muted, window, cx))
+                .child(isolated_spinner("welcome-gh-spin", 14., s.muted, window, cx))
                 .child(loc.pick("正在连接 GitHub…", "Connecting to GitHub…"))
                 .into_any_element(),
             GitHubAuthStatus::DeviceCodeReady(prompt) => {
@@ -336,7 +336,7 @@ impl KarWorkbench {
             Onboarding::Welcome => self.render_github_welcome(&s, window, cx).into_any_element(),
             Onboarding::Film { start, reduced, .. } => {
                 let elapsed = start.elapsed();
-                if !reduced {
+                if !reduced && window.is_visible() {
                     window.request_animation_frame();
                 }
                 let skip = loc.pick("跳过", "Skip");

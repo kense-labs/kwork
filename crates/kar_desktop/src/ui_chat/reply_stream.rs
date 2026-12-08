@@ -266,12 +266,24 @@ struct ReasoningStream {
     painted: usize,
     pacer: AdaptivePacer,
     timer: Option<Task<()>>,
+    blink_timer: Option<Task<()>>,
+    cursor_on: bool,
+    active: bool,
+    font_size: Pixels,
+    line_height: Pixels,
+    color: Hsla,
     finishing: bool,
-    started_at: Instant,
 }
 
 impl ReasoningStream {
-    fn new(source: &SharedString, animate: bool, cx: &mut Context<Self>) -> Self {
+    fn new(
+        source: &SharedString,
+        animate: bool,
+        font_size: Pixels,
+        line_height: Pixels,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let initial_painted = if animate && source.len() <= 160 {
             0
         } else {
@@ -282,18 +294,58 @@ impl ReasoningStream {
             painted: initial_painted,
             pacer: AdaptivePacer::default(),
             timer: None,
+            blink_timer: None,
+            cursor_on: true,
+            active: animate,
+            font_size,
+            line_height,
+            color,
             finishing: false,
-            started_at: Instant::now(),
         };
         if initial_painted < source.len() {
-            s.receive(source.clone(), true, cx);
+            s.receive(source.clone(), animate, cx);
         } else {
             s.source = source.clone();
+            s.sync_blink(animate, cx);
         }
         s
     }
 
+    fn sync_blink(&mut self, animate: bool, cx: &mut Context<Self>) {
+        self.active = animate;
+        if animate {
+            if self.blink_timer.is_none() {
+                self.cursor_on = true;
+                self.blink_timer = Some(cx.spawn(async |weak, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(460))
+                            .await;
+                        if !weak
+                            .update(cx, |stream, cx| {
+                                if !stream.active {
+                                    stream.blink_timer = None;
+                                    return false;
+                                }
+                                stream.cursor_on = !stream.cursor_on;
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else if self.blink_timer.take().is_some() {
+            self.cursor_on = false;
+            cx.notify();
+        }
+    }
+
     fn receive(&mut self, source: SharedString, animate: bool, cx: &mut Context<Self>) {
+        self.sync_blink(animate, cx);
         if !source.starts_with(self.source.as_ref()) {
             self.timer = None;
             self.finishing = false;
@@ -359,17 +411,26 @@ impl ReasoningStream {
 
     fn visible_text(&self, active: bool) -> String {
         let slice = &self.source[..self.painted.min(self.source.len())];
-        if active {
-            let phase = (self.started_at.elapsed().as_secs_f32() * 3.4).sin();
-            if phase >= -0.25 {
-                return format!("{slice}▍");
-            }
+        if active && self.cursor_on {
+            return format!("{slice}▍");
         }
         slice.to_owned()
     }
 }
 
-#[derive(IntoElement)]
+impl Render for ReasoningStream {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let animate = self.active && window.is_visible() && !disabled_motion(cx);
+        div()
+            .w_full()
+            .min_w_0()
+            .text_size(self.font_size)
+            .line_height(self.line_height)
+            .text_color(self.color)
+            .child(self.visible_text(animate))
+    }
+}
+
 pub(super) struct ReasoningText {
     pub turn_id: Uuid,
     pub step_ix: usize,
@@ -380,37 +441,105 @@ pub(super) struct ReasoningText {
     pub color: Hsla,
 }
 
-impl RenderOnce for ReasoningText {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self {
-            turn_id,
-            step_ix,
-            source,
-            active,
-            font_size,
-            line_height,
-            color,
-        } = self;
-        let animate = active && window.is_visible() && !disabled_motion(cx);
-        let state = window.use_keyed_state(
-            ElementId::Name(format!("reasoning-{turn_id}-{step_ix}").into()),
-            cx,
-            |_, cx| ReasoningStream::new(&source, animate, cx),
-        );
-        let shown = state.update(cx, |stream, cx| {
-            stream.receive(source, animate, cx);
-            stream.visible_text(animate)
-        });
-        if animate {
-            window.request_animation_frame();
+impl IntoElement for ReasoningText {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ReasoningText {
+    type RequestLayoutState = Option<AnyElement>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::Name(
+            format!("reasoning-{}-{}", self.turn_id, self.step_ix).into(),
+        ))
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let animate = self.active && window.is_visible() && !disabled_motion(cx);
+        let source = self.source.clone();
+        let font_size = self.font_size;
+        let line_height = self.line_height;
+        let color = self.color;
+        let mut child = if let Some(gid) = global_id {
+            let ent = window.with_element_state(
+                gid,
+                |state: Option<Entity<ReasoningStream>>, _window| {
+                    let s = state.unwrap_or_else(|| {
+                        cx.new(|cx| {
+                            ReasoningStream::new(&source, animate, font_size, line_height, color, cx)
+                        })
+                    });
+                    (s.clone(), s)
+                },
+            );
+            ent.update(cx, |stream, cx| {
+                let style_changed = stream.font_size != font_size
+                    || stream.line_height != line_height
+                    || stream.color != color;
+                stream.font_size = font_size;
+                stream.line_height = line_height;
+                stream.color = color;
+                stream.receive(source, animate, cx);
+                if style_changed {
+                    cx.notify();
+                }
+            });
+            ent.into_any_element()
+        } else {
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(font_size)
+                .line_height(line_height)
+                .text_color(color)
+                .child(source)
+                .into_any_element()
+        };
+        let layout_id = child.request_layout(window, cx);
+        (layout_id, Some(child))
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if let Some(child) = child.as_mut() {
+            child.prepaint(window, cx);
         }
-        div()
-            .w_full()
-            .min_w_0()
-            .text_size(font_size)
-            .line_height(line_height)
-            .text_color(color)
-            .child(shown)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(child) = child.as_mut() {
+            child.paint(window, cx);
+        }
     }
 }
 

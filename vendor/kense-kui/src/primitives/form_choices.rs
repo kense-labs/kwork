@@ -472,6 +472,9 @@ impl<L: ChoiceLayout> Render for FormChoices<L> {
                 Arrangement::Radio => {
                     e = e
                         .role(Role::RadioButton)
+                        .h_auto()
+                        .min_h(px(60.))
+                        .py(px(8.))
                         .border_1()
                         .border_color(p.line.opacity(1. - val))
                         .rounded(crate::foundation::surface_radius(cx))
@@ -481,6 +484,7 @@ impl<L: ChoiceLayout> Render for FormChoices<L> {
                         .hover(move |s| s.bg(p.hover.opacity(0.4)))
                         .child(
                             div()
+                                .flex_none()
                                 .size(px(18.))
                                 .rounded_full()
                                 .border_1()
@@ -497,12 +501,20 @@ impl<L: ChoiceLayout> Render for FormChoices<L> {
                         )
                         .child(
                             col()
+                                .flex_1()
+                                .min_w_0()
                                 .gap(px(1.))
-                                .child(o.label.clone())
-                                .child(hint(o.detail.clone(), cx)),
+                                .child(div().min_w_0().truncate().child(o.label.clone()))
+                                .child(hint(o.detail.clone(), cx).min_w_0()),
                         )
                 }
-                Arrangement::Segments => e = e.flex_1().min_w_0().child(o.label.clone()),
+                Arrangement::Segments => {
+                    e = e
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(6.))
+                        .child(div().min_w_0().truncate().child(o.label.clone()))
+                }
                 Arrangement::Chips => {
                     e = e
                         .px(px(12.))
@@ -523,10 +535,11 @@ impl<L: ChoiceLayout> Render for FormChoices<L> {
                     e = e
                         .role(Role::ListBoxOption)
                         .justify_between()
+                        .gap(px(8.))
                         .px(px(8.))
                         .bg(if i == self.active { p.hover } else { p.panel })
                         .hover(move |s| s.bg(p.hover.opacity(0.4)))
-                        .child(o.label.clone())
+                        .child(div().flex_1().min_w_0().truncate().child(o.label.clone()))
                         .child(check_stroke(val, 0., 16., p.ink.opacity(val)))
                 }
             };

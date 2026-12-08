@@ -443,6 +443,8 @@ impl Render for TreeView {
 
                         let inner = div()
                             .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .h(px(row_h - 1.))
                             .relative()
                             .rounded(px(5.))
@@ -701,6 +703,8 @@ impl Render for TreeView {
 
                 let inner = div()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h(px(row_h - 1.))
                     .relative()
                     .rounded(px(5.))
@@ -803,6 +807,8 @@ impl Render for TreeView {
                         .child(
                             button(id.clone(), entry.name.clone(), cx)
                                 .when(full_w, |b| b.w_full())
+                                .min_w_0()
+                                .overflow_hidden()
                                 .relative()
                                 .left(px(offset))
                                 .tab_index(-1)

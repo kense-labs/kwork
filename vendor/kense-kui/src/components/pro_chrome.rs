@@ -296,7 +296,7 @@ pub fn pro_agent_avatar(
     cx: &App,
 ) -> AnyElement {
     let p = ProPalette::get(cx);
-    let reduced = Theme::global(cx).reduced_motion;
+    let reduced = disabled_motion(cx);
     let cells = agent_pixel_cells(seed);
     let sq = if side <= 20. {
         3.
@@ -1108,7 +1108,7 @@ pub fn pro_badge(label: impl Into<SharedString>, tone: ProTone, dot: bool, cx: &
     let p = ProPalette::get(cx);
     let (bg, fg, dot_c) = match tone {
         ProTone::Neutral => (p.chip, p.muted, p.muted),
-        ProTone::Blue => (p.accent_soft, p.blue, p.blue),
+        ProTone::Blue => (p.accent_soft, p.accent_info, p.blue),
         ProTone::Green => (p.green_soft, p.green_ink, p.green),
         ProTone::Amber => (p.amber_soft, p.amber_ink, p.amber),
         ProTone::Red => (p.red_soft, p.red_ink, p.red),
@@ -1118,6 +1118,7 @@ pub fn pro_badge(label: impl Into<SharedString>, tone: ProTone, dot: bool, cx: &
         .h(px(20.))
         .px(px(7.))
         .flex_none()
+        .whitespace_nowrap()
         .rounded(px(6.))
         .bg(bg)
         .text_color(fg)
@@ -1127,7 +1128,7 @@ pub fn pro_badge(label: impl Into<SharedString>, tone: ProTone, dot: bool, cx: &
         .items_center()
         .gap(px(5.))
         .when(dot, |d| {
-            d.child(div().size(px(6.)).rounded_full().bg(dot_c))
+            d.child(div().flex_none().size(px(6.)).rounded_full().bg(dot_c))
         })
         .child(label.into())
 }
@@ -1423,7 +1424,7 @@ pub fn pro_trend_canvas(
 /// Skeleton placeholder bar with synchronized sweep opacity.
 pub fn pro_skeleton_bar(width: f32, height: f32, radius: f32, phase: f32, cx: &App) -> Div {
     let p = ProPalette::get(cx);
-    let pulse = if Theme::global(cx).reduced_motion {
+    let pulse = if disabled_motion(cx) {
         0.55
     } else {
         0.42 + 0.26 * (phase * std::f32::consts::TAU).sin().abs()
@@ -1520,6 +1521,11 @@ pub fn pro_spring_f32(
 ) -> f32 {
     let state = w.use_keyed_state(id.into(), cx, |_, _| (target, Slide::new(target)));
     state.update(cx, |s, cx| {
+        if seconds <= 0.001 {
+            s.0 = target;
+            s.1.reset(target);
+            return target;
+        }
         if (s.0 - target).abs() > 0.0005 {
             s.0 = target;
             s.1.duration(target, seconds, cx);
@@ -1643,8 +1649,7 @@ impl ProIndicatorState {
         let tw = f32::from(target.size.width);
         let th = f32::from(target.size.height);
         let local = Bounds::new(target.origin - surface.origin, target.size);
-        if self.target.is_none() || (&self.key == next_key && self.target != Some(local)) {
-            // A resize or reflow of the same item follows the layout immediately.
+        if self.target.is_none() {
             self.x.reset(tx);
             self.y.reset(ty);
             self.w.reset(tw);
@@ -1654,6 +1659,33 @@ impl ProIndicatorState {
             self.y.duration(ty, seconds, cx);
             self.w.duration(tw, seconds, cx);
             self.h.duration(th, seconds, cx);
+        } else if let Some(prev) = self.target
+            && prev != local
+        {
+            // Scroll or reflow of the same item: preserve an in-flight glide by translating
+            // its coordinate frame; snap immediately when already settled.
+            let now = cx.background_executor().now();
+            let dx = tx - f32::from(prev.origin.x);
+            let dy = ty - f32::from(prev.origin.y);
+            let moving = self.x.sample(now).2
+                || self.y.sample(now).2
+                || self.w.sample(now).2
+                || self.h.sample(now).2;
+            if moving {
+                self.x.translate(dx);
+                self.y.translate(dy);
+                if (tw - f32::from(prev.size.width)).abs() > 0.5 {
+                    self.w.duration(tw, seconds, cx);
+                }
+                if (th - f32::from(prev.size.height)).abs() > 0.5 {
+                    self.h.duration(th, seconds, cx);
+                }
+            } else {
+                self.x.reset(tx);
+                self.y.reset(ty);
+                self.w.reset(tw);
+                self.h.reset(th);
+            }
         }
         self.key = next_key.clone();
         self.target = Some(local);
@@ -2049,6 +2081,34 @@ impl RenderOnce for ProPresenceLayer {
     }
 }
 
+/// Check whether a [`pro_presence`] layer with `id` is open or currently animating out.
+/// Callers can use this to avoid eagerly constructing heavy closed modal subtrees while still
+/// keeping the live dialog visible throughout its exit fade.
+pub fn pro_presence_visible(
+    id: impl Into<ElementId>,
+    open: bool,
+    w: &mut Window,
+    cx: &mut App,
+) -> bool {
+    if open {
+        return true;
+    }
+    let id = id.into();
+    let st = w.use_keyed_state(pro_eid(&id, "pres"), cx, |_, _| ProPresenceState {
+        open: false,
+        phase: Slide::new(0.),
+    });
+    if disabled_motion(cx) {
+        st.update(cx, |s, _| {
+            s.open = false;
+            s.phase.reset(0.);
+        });
+        return false;
+    }
+    let s = st.read(cx);
+    s.open || s.phase.value(cx) > 0.003
+}
+
 /// Animated presence (`0.0..=1.0`) for boolean-gated modals, popovers, drawers, and dirty-state bars.
 ///
 /// Calls `render(amount)` while opening, open, or closing so both entrance and exit animate smoothly.
@@ -2095,6 +2155,7 @@ impl RenderOnce for ProModalAppear {
         });
         div()
             .size_full()
+            .occlude()
             .bg(hsla(0., 0., 0., self.scrim_alpha * t))
             .flex()
             .items_center()
@@ -2103,6 +2164,8 @@ impl RenderOnce for ProModalAppear {
             .child(
                 div()
                     .relative()
+                    .max_w_full()
+                    .max_h_full()
                     .top(px(8. * (1. - t)))
                     .opacity(t)
                     .child(self.dialog),
@@ -2138,19 +2201,51 @@ impl RenderOnce for ProToastBanner {
         };
         let elapsed = started.elapsed().as_secs_f32();
         let lifetime = 2.40;
+        let enter_dur = 0.20;
+        let exit_start = lifetime - 0.26;
         if elapsed >= lifetime {
             return div().into_any_element();
         }
         let reduced = disabled_motion(cx);
-        if !reduced {
-            w.request_animation_frame();
+        let wakeup = w.use_keyed_state("pro-toast-banner-wakeup", cx, |_, _| {
+            None::<(Instant, Task<()>)>
+        });
+        if reduced {
+            let wait = (lifetime - elapsed).max(0.01);
+            let needs_timer = wakeup.read(cx).as_ref().is_none_or(|(at, _)| *at != started);
+            if needs_timer {
+                let task = w.spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs_f32(wait))
+                        .await;
+                    let _ = cx.update(|w, _| w.refresh());
+                });
+                wakeup.update(cx, |slot, _| *slot = Some((started, task)));
+            }
+        } else if elapsed < enter_dur || elapsed >= exit_start {
+            if w.is_visible() {
+                w.request_animation_frame();
+            }
+        } else {
+            // Static plateau: sleep until exit fade instead of spinning at 120fps.
+            let wait = (exit_start - elapsed).max(0.01);
+            let needs_timer = wakeup.read(cx).as_ref().is_none_or(|(at, _)| *at != started);
+            if needs_timer {
+                let task = w.spawn(cx, async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs_f32(wait))
+                        .await;
+                    let _ = cx.update(|w, _| w.refresh());
+                });
+                wakeup.update(cx, |slot, _| *slot = Some((started, task)));
+            }
         }
         let t = if reduced {
             1.0
-        } else if elapsed < 0.20 {
-            pro_ease(elapsed / 0.20)
-        } else if elapsed > lifetime - 0.26 {
-            1. - pro_ease((elapsed - (lifetime - 0.26)) / 0.26)
+        } else if elapsed < enter_dur {
+            pro_ease(elapsed / enter_dur)
+        } else if elapsed > exit_start {
+            1. - pro_ease((elapsed - exit_start) / (lifetime - exit_start))
         } else {
             1.0
         };
@@ -2159,6 +2254,8 @@ impl RenderOnce for ProToastBanner {
             .absolute()
             .bottom(px(16. - 8. * (1. - t)))
             .right(px(16.))
+            .max_w(px(360.))
+            .overflow_hidden()
             .opacity(t)
             .h(px(34.))
             .px(px(12.))
@@ -2177,8 +2274,8 @@ impl RenderOnce for ProToastBanner {
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(0xffffff))
-            .child(pro_icon(ProIcon::Check, 13., p.green))
-            .child(msg)
+            .child(div().flex_none().child(pro_icon(ProIcon::Check, 13., p.green)))
+            .child(div().min_w_0().truncate().child(msg))
             .into_any_element()
     }
 }

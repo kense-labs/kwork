@@ -178,11 +178,12 @@ impl KarWorkbench {
                 0xc23b3b,
             ),
         ];
-        let compact = avail_w < 740.;
+        let compact = avail_w < 540.;
         let mut cards = div()
             .flex()
             .gap(px(12.))
-            .when(compact, |d| d.flex_col());
+            .when(compact, |d| d.flex_col())
+            .when(!compact, |d| d.flex_wrap());
         for (i, (kind, label, sublabel, preview, color)) in formats.into_iter().enumerate() {
             let is_pdf = kind == OfficeKind::Pdf;
             cards = cards.child(
@@ -190,8 +191,10 @@ impl KarWorkbench {
                     .fills(s.card, pro_mix_color(s.card, s.ink, 0.04))
                     .outlined(s.line_soft, s.line_strong)
                     .flex_1()
-                    .min_w_0()
-                    .h(px(if compact { 60. } else { 104. }))
+                    .when(!compact, |b| b.min_w(px(196.)))
+                    .when(compact, |b| b.min_w_0())
+                    .max_w_full()
+                    .h(px(if compact { 60. } else { 96. }))
                     .px(px(14.))
                     .gap(px(12.))
                     .radius(R_CARD)
@@ -304,7 +307,7 @@ impl KarWorkbench {
                         )
                     })
                     .child(
-                        document_row(("library-tab", idx), tab.kind, name, status.to_owned(), dirty, &s)
+                        document_row(("library-tab", idx), tab.kind, name, status.to_owned(), dirty, &s, cx)
                             .on_press(cx, move |this, win, cx| this.activate_office_tab(idx, win, cx)),
                     ),
             );
@@ -345,7 +348,7 @@ impl KarWorkbench {
                         }),
                     )
                     .child(
-                        document_row(("library-file", n), kind, item.name.clone(), directory, false, &s)
+                        document_row(("library-file", n), kind, item.name.clone(), directory, false, &s, cx)
                             .on_press(cx, move |this, win, cx| {
                                 this.open_workspace_any_file(path.clone(), win, cx)
                             }),
@@ -571,6 +574,7 @@ fn document_row(
     detail: String,
     dirty: bool,
     s: &StudioPalette,
+    cx: &App,
 ) -> Tactile {
     Tactile::ghost(id, s)
         .w_full()
@@ -592,11 +596,12 @@ fn document_row(
         .when(dirty, |r| {
             r.child(
                 div()
+                    .flex_none()
                     .px(px(6.))
                     .py(px(1.))
                     .rounded(px(R_PILL))
                     .bg(s.pro.amber_soft)
-                    .font_family(SharedString::from(".SystemUIFont"))
+                    .font_family(crate::ui_primitives::ui_font(cx))
                     .text_size(px(FS_TAG))
                     .text_color(s.pro.amber_ink)
                     .child("●"),
@@ -607,10 +612,10 @@ fn document_row(
                 .min_w_0()
                 .max_w(px(220.))
                 .truncate()
-                .font_family(SharedString::from(".SystemUIFont"))
+                .font_family(crate::ui_primitives::ui_font(cx))
                 .text_size(s.font_size(FS_META))
                 .text_color(s.muted)
                 .child(detail),
         )
-        .child(pro_icon(ProIcon::ChevronRight, 13., s.muted))
+        .child(div().flex_none().child(pro_icon(ProIcon::ChevronRight, 13., s.muted)))
 }

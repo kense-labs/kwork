@@ -142,6 +142,7 @@ pub fn initials(s: &str) -> String {
 pub fn avatar(name: &str, i: usize, cx: &App) -> Div {
     let hue = [0x8a65ac, 0x327982, 0xab6b49, 0x5f71a1, 0x997536][i % 5];
     row()
+        .flex_none()
         .size(px(28.))
         .justify_center()
         .rounded_full()

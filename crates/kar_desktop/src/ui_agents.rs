@@ -16,8 +16,8 @@ use crate::{
     prefs::{CustomAcpAgent, all_approval_modes},
     types::{ModelCatalogState, ProviderAvailability, ProviderReadiness, ProviderStatusInfo, runtime_display_name},
     ui_motion::{
-        Tactile, disclosure_line, icon_button_sm, overflow_label, primary_button_sm, soft_button,
-        soft_button_sm, spinner, text_button_sm,
+        Tactile, disclosure_line, icon_button_sm, isolated_spinner, overflow_label,
+        primary_button_sm, soft_button, soft_button_sm, text_button_sm,
     },
     ui_primitives::{
         CTRL_SM_H, FS_CONTROL, FS_META, FS_TITLE, FS_UI, ICON_SM, ICON_XS, LH_META, LH_UI,
@@ -278,7 +278,7 @@ impl KarWorkbench {
                     .text_size(s.font_size(FS_UI))
                     .line_height(s.line_height(LH_UI))
                     .text_color(s.muted)
-                    .child(spinner(ICON_SM, s.muted, window, cx))
+                    .child(isolated_spinner("agents-checking-spin", ICON_SM, s.muted, window, cx))
                     .child(loc.pick(
                         "正在检查智能体与账号…",
                         "Checking agents and accounts…",

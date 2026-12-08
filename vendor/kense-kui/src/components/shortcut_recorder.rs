@@ -542,7 +542,7 @@ impl Render for ShortcutRecorder {
         let elapsed = self.transition.time(0.43, w, cx);
         let mut keys = row().relative().gap(px(4.));
         if self.recording {
-            let alpha = if reduced {
+            let alpha = if reduced || !w.is_visible() {
                 1.
             } else {
                 w.request_animation_frame();

@@ -229,6 +229,8 @@ impl RenderOnce for SelectionStrip {
                 .role(if tabs { Role::Tab } else { Role::RadioButton })
                 .disabled(self.disabled)
                 .aria(item.label.clone())
+                .min_w_0()
+                .max_w_full()
                 .radius(R_SM)
                 .h(px(CTRL_SM_H))
                 .px(px(if dock || inline { 6. } else { 9. }))
@@ -239,10 +241,9 @@ impl RenderOnce for SelectionStrip {
                 .font_features(tnum_features())
                 .font_weight(FontWeight::MEDIUM)
                 .ink(if item.selected { s.ink } else { s.muted }, s.ink)
-                .child(
-                    item.content
-                        .unwrap_or_else(|| item.label.into_any_element()),
-                );
+                .child(item.content.unwrap_or_else(|| {
+                    div().min_w_0().truncate().child(item.label).into_any_element()
+                }));
             button.selection = Some(item.selected);
             button.tab_stop = active == i;
             if active == i && !self.disabled {
@@ -265,6 +266,8 @@ impl RenderOnce for SelectionStrip {
                 div()
                     .relative()
                     .flex_none()
+                    .max_w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .group(group.clone())

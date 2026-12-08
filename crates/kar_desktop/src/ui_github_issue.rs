@@ -579,8 +579,9 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_menu = None;
-        self.command_palette_open = false;
+        let prior_focus = window.focused(cx);
+        self.close_all_overlays(cx);
+        self.overlay_return_focus = Some(prior_focus.unwrap_or_else(|| self.focus_handle.clone()));
         let ws = self.effective_workspace_dir();
         let detected = detect_workspace_github_repo(&ws);
         self.github_issue_sheet.detected_workspace_repo = detected.clone();
@@ -812,8 +813,16 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let loc = self.ui_locale;
         let open = self.github_issue_sheet.open;
+        if !kui::components::pro_chrome::pro_presence_visible(
+            "kar-github-issue-sheet",
+            open,
+            window,
+            cx,
+        ) {
+            return div().into_any_element();
+        }
+        let loc = self.ui_locale;
         let mode = self.github_issue_sheet.target_mode;
         let cat = self.github_issue_sheet.category;
         let attach_ctx = self.github_issue_sheet.attach_context;
@@ -840,12 +849,16 @@ impl KarWorkbench {
             .border_color(s.line_soft)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(pro_icon(ProIcon::GitBranch, 15., s.ink))
+                    .child(div().flex_none().child(pro_icon(ProIcon::GitBranch, 15., s.ink)))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(FS_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(s.ink)
@@ -854,6 +867,9 @@ impl KarWorkbench {
                     .when(!target_repo.is_empty(), |row| {
                         row.child(
                             div()
+                                .flex_none()
+                                .max_w(px(180.))
+                                .truncate()
                                 .px(px(7.))
                                 .py(px(1.5))
                                 .rounded(px(R_PILL))
@@ -949,6 +965,7 @@ impl KarWorkbench {
                             .id("gh-issue-body-scroll")
                             .size_full()
                             .overflow_y_scroll()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(self.github_issue_sheet.body_editor.clone()),
                     ),
             );
@@ -992,11 +1009,14 @@ impl KarWorkbench {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(1.5))
@@ -1029,6 +1049,7 @@ impl KarWorkbench {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -1055,11 +1076,12 @@ impl KarWorkbench {
             )
             .child({
                 let show_ctx_fold = preview_open && attach_ctx && has_ctx_preview;
-                let ctx_preview_el = show_ctx_fold.then(|| {
+                let ctx_preview_el = has_ctx_preview.then(|| {
                     div()
                         .id("gh-issue-ctx-preview-scroll")
                         .max_h(px(110.))
                         .overflow_y_scroll()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .p(px(8.))
                         .rounded(px(R_SM))
                         .bg(s.tray)
@@ -1081,7 +1103,16 @@ impl KarWorkbench {
 
         let created_banner = self.github_issue_sheet.last_created.clone();
         let has_created = created_banner.is_some();
-        let created_el = created_banner.map(|(label, url)| {
+        let cached_created = window.use_keyed_state(
+            "gh-issue-last-created-cache",
+            cx,
+            |_, _| Option::<(String, String)>::None,
+        );
+        if let Some(ref b) = created_banner {
+            cached_created.update(cx, |c, _| *c = Some(b.clone()));
+        }
+        let render_created = created_banner.or_else(|| cached_created.read(cx).clone());
+        let created_el = render_created.map(|(label, url)| {
             let open_ext_url = url.clone();
             let copy_url = url;
             div()
@@ -1181,6 +1212,7 @@ impl KarWorkbench {
             .border_color(s.line_soft)
             .bg(s.tray.opacity(0.45))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(10.))
@@ -1198,6 +1230,7 @@ impl KarWorkbench {
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(8.))

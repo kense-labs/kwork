@@ -348,8 +348,11 @@ impl KarWorkbench {
         if self.ide_active() {
             self.record_ide_nav(&rel);
         }
-        if !self.ide_active() && self.layout_mode == WorkspaceLayoutMode::ChatFocus {
-            self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
+        if !self.ide_active() {
+            self.main_stage_view = super::MainStageView::Conversation;
+            if self.layout_mode == WorkspaceLayoutMode::ChatFocus {
+                self.set_layout_mode(WorkspaceLayoutMode::Split, cx);
+            }
         }
         self.focus_source_editor(&rel, window, cx);
         self.place_source_cursor(&rel, window, cx);

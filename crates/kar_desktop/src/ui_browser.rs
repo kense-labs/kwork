@@ -432,6 +432,7 @@ pub struct BrowserTab {
     pub wv_epoch: u64,
     pub custom_title_pinned: bool,
     pub opened_by_script: bool,
+    pub created_at: Instant,
     pub last_active_at: Instant,
     pub pull_refresh_started_at: Option<Instant>,
     pub last_corrupted_heal: Option<(String, Instant)>,
@@ -483,6 +484,7 @@ impl BrowserTab {
             wv_epoch: 0,
             custom_title_pinned: false,
             opened_by_script: false,
+            created_at: Instant::now(),
             last_active_at: Instant::now(),
             pull_refresh_started_at: None,
             last_corrupted_heal: None,
@@ -7083,12 +7085,18 @@ impl KarWorkbench {
         // ── 1. Safari-Grade Interactive Tab Strip (Crowded Favicon Tiles, Active Expansion, Live Drag & Spring Glide) ─
         let subtab_strip = {
             let avail_w = (pane_w - 12. - 34.).max(120.);
+            let last_avail_w =
+                window.use_keyed_state("browser-subtab-last-avail-w", cx, |_, _| avail_w);
+            let resizing_strip = (*last_avail_w.read(cx) - avail_w).abs() > 0.5;
+            if resizing_strip {
+                last_avail_w.update(cx, |v, _| *v = avail_w);
+            }
             let layout = SafariTabLayout::compute(avail_w, tab_count, 196.0, 96.0, 206.0, 204.0);
             let drag_stride = layout.inactive_w.max(38.0);
             let animated_track_w = pro_spring_f32(
                 "browser-subtab-track-w",
                 layout.total_w.max(1.0),
-                0.18,
+                if resizing_strip { 0.0 } else { 0.18 },
                 window,
                 cx,
             )
@@ -7183,17 +7191,22 @@ impl KarWorkbench {
                     None => layout.slot_x(idx, active_idx),
                 };
                 let target_w = layout.slot_w(idx, active_idx);
+                let slot_secs = if is_dragged || resizing_strip {
+                    0.0
+                } else {
+                    0.19
+                };
                 let spring_x = pro_spring_f32(
                     ("browser-tab-slot-x", tid as usize),
                     target_x,
-                    if is_dragged { 0.001 } else { 0.19 },
+                    slot_secs,
                     window,
                     cx,
                 );
                 let spring_w = pro_spring_f32(
                     ("browser-tab-slot-w", tid as usize),
                     target_w,
-                    if is_dragged { 0.001 } else { 0.19 },
+                    slot_secs,
                     window,
                     cx,
                 );
@@ -7203,15 +7216,19 @@ impl KarWorkbench {
                 };
                 let slot_w = if is_dragged { target_w } else { spring_w };
 
+                let already_settled =
+                    tid == 1 || t.created_at.elapsed() >= Duration::from_millis(350);
                 let seeded = window.use_keyed_state(
                     ("browser-tab-appear-seed", tid as usize),
                     cx,
-                    |_, _| tid == 1,
+                    |_, _| already_settled,
                 );
                 let was_seeded = *seeded.read(cx);
                 if !was_seeded {
                     seeded.update(cx, |v, _| *v = true);
-                    window.request_animation_frame();
+                    if window.is_visible() {
+                        window.request_animation_frame();
+                    }
                 }
                 let entry_t = pro_spring_f32(
                     ("browser-tab-appear", tid as usize),
@@ -7531,13 +7548,13 @@ impl KarWorkbench {
             if s.dark {
                 s.card.blend(white().opacity(0.05))
             } else {
-                rgb(0xffffff).into()
+                s.card
             },
             addr_focus_t,
         );
         let omnibox_border = pro_mix_color(
             transparent_black(),
-            Hsla::from(rgb(0x3a96dd)).opacity(0.68),
+            s.pro.accent_info.opacity(0.68),
             addr_focus_t,
         );
         let omnibox_suggestions = if self.browser.omnibox_editing
@@ -7626,7 +7643,7 @@ impl KarWorkbench {
             .id("browser-omnibox")
             .relative()
             .flex_1()
-            .min_w(px(if ultra_compact_toolbar { 72. } else { 116. }))
+            .min_w(px(if ultra_compact_toolbar { 48. } else { 96. }))
             .h(px(26.))
             .px(px(if addr_focused { 8. } else { 6. }))
             .rounded(px(R_CTRL))
@@ -7645,7 +7662,8 @@ impl KarWorkbench {
                 if no_mods
                     && let Some(ref suffix) = inline_ghost_for_tab
                 {
-                    let accept_tab = ev.keystroke.key == "tab";
+                    let accept_tab = ev.keystroke.key == "tab"
+                        && !wb.browser.address_editor.read(cx).is_composing();
                     let accept_right = ev.keystroke.key == "right" && {
                         let ed = wb.browser.address_editor.read(cx);
                         let sel = ed.selection();
@@ -7681,6 +7699,7 @@ impl KarWorkbench {
             .when(is_local_url && !addr_focused, |d| {
                 d.child(
                     div()
+                        .flex_none()
                         .size(px(6.))
                         .rounded_full()
                         .bg(s.pro.green),
@@ -7689,6 +7708,8 @@ impl KarWorkbench {
             .when(!is_local_url && is_file && !addr_focused, |d| {
                 d.child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .px(px(4.))
                         .py(px(0.5))
                         .rounded(px(3.))
@@ -7806,7 +7827,7 @@ impl KarWorkbench {
             )
             .child(omnibox_actions);
 
-        let annotate_blue = Hsla::from(rgb(0x3a96dd));
+        let annotate_blue = s.pro.accent_info;
         let ann_count = annotations.len();
         let inspect_active_or_has_pins = inspect_on || ann_count > 0;
         let inspect_color = if inspect_active_or_has_pins {
@@ -7814,8 +7835,10 @@ impl KarWorkbench {
         } else {
             s.text
         };
-        let show_annotate_label = pane_w >= 340.;
+        let show_annotate_label = pane_w >= 460.;
         let inspect_btn = Tactile::ghost("browser-inspect-btn", s)
+            .flex_none()
+            .whitespace_nowrap()
             .h(px(CTRL_SM_H))
             .px(px(if show_annotate_label { 8. } else { 6. }))
             .radius(R_CTRL)
@@ -7985,13 +8008,14 @@ impl KarWorkbench {
             .id("browser-toolbar-row")
             .relative()
             .h(px(36.))
-            .px(px(10.))
+            .px(px(if ultra_compact_toolbar { 6. } else { 10. }))
+            .overflow_hidden()
             .border_b_1()
             .border_color(s.line_soft)
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(3.))
+            .gap(px(if ultra_compact_toolbar { 2. } else { 3. }))
             .child(
                 icon_button_sm(
                     "browser-back",
@@ -8077,7 +8101,7 @@ impl KarWorkbench {
 
         // ── 2c. In-Page Find Bar (`⌘F`, smooth spring disclosure) ──────────────
         let show_find_bar = self.browser.find_open && has_live_page;
-        let find_bar = show_find_bar.then(|| {
+        let build_find_bar = || {
             let find_ent = self.browser.find_editor.clone();
             let q_str = find_ent.read(cx).value().to_owned();
             let cur = self.browser.find_current;
@@ -8100,10 +8124,11 @@ impl KarWorkbench {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(pro_icon(ProIcon::Search, 12.5, s.muted))
+                .child(div().flex_none().child(pro_icon(ProIcon::Search, 12.5, s.muted)))
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .max_w(px(280.))
                         .h(px(25.))
                         .px(px(8.))
@@ -8112,12 +8137,13 @@ impl KarWorkbench {
                         .flex()
                         .items_center()
                         .cursor_text()
-                        .on_mouse_down(MouseButton::Left, {
-                            let find_ent = find_ent.clone();
-                            move |_, win, cx| {
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |wb, _, win, cx| {
+                                wb.blur_active_browser_webview();
                                 find_ent.update(cx, |ed, cx| ed.focus(win, cx));
-                            }
-                        })
+                            }),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -8129,6 +8155,8 @@ impl KarWorkbench {
                 .when(!count_label.is_empty(), |row| {
                     row.child(
                         div()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .px(px(5.))
                             .py(px(1.))
                             .rounded(px(R_PILL))
@@ -8175,23 +8203,34 @@ impl KarWorkbench {
                     .on_press(cx, |wb, win, cx| wb.close_browser_find_bar(win, cx)),
                 )
                 .into_any_element()
-        });
+        };
         let find_bar_fold = if live_native_wv {
-            find_bar.unwrap_or_else(|| div().into_any_element())
+            if show_find_bar {
+                build_find_bar()
+            } else {
+                div().into_any_element()
+            }
         } else {
-            pro_fold(
-                "browser-find-bar-fold",
-                show_find_bar,
-                35.,
-                0.,
-                move || find_bar.unwrap_or_else(|| div().into_any_element()),
-            )
+            let find_bar_el = build_find_bar();
+            pro_fold("browser-find-bar-fold", show_find_bar, 35., 0., move || {
+                find_bar_el
+            })
             .into_any_element()
         };
 
         let show_err_strip = err_banner.is_some() && !active_failed;
-        let error_strip = show_err_strip.then(|| {
-            let msg = err_banner.clone().unwrap_or_default();
+        let retained_err =
+            window.use_keyed_state("browser-err-strip-last-msg", cx, |_, _| String::new());
+        if let Some(ref msg) = err_banner
+            && retained_err.read(cx).as_str() != msg.as_str()
+        {
+            let next = msg.clone();
+            retained_err.update(cx, |slot, _| *slot = next);
+        }
+        let err_msg_for_strip = err_banner
+            .clone()
+            .unwrap_or_else(|| retained_err.read(cx).clone());
+        let build_error_strip = || {
             div()
                 .px(px(12.))
                 .py(px(6.))
@@ -8210,7 +8249,7 @@ impl KarWorkbench {
                         .truncate()
                         .text_size(s.font_size(FS_META))
                         .text_color(s.pro.red_ink)
-                        .child(msg),
+                        .child(err_msg_for_strip.clone()),
                 )
                 .child(
                     text_button_sm("browser-dismiss-err", loc.pick("忽略", "Dismiss"), s).on_press(
@@ -8224,17 +8263,18 @@ impl KarWorkbench {
                     ),
                 )
                 .into_any_element()
-        });
+        };
         let error_strip_fold = if live_native_wv {
-            error_strip.unwrap_or_else(|| div().into_any_element())
+            if show_err_strip {
+                build_error_strip()
+            } else {
+                div().into_any_element()
+            }
         } else {
-            pro_fold(
-                "browser-error-strip-fold",
-                show_err_strip,
-                32.,
-                0.,
-                move || error_strip.unwrap_or_else(|| div().into_any_element()),
-            )
+            let err_el = build_error_strip();
+            pro_fold("browser-error-strip-fold", show_err_strip, 32., 0., move || {
+                err_el
+            })
             .into_any_element()
         };
 
@@ -8253,29 +8293,24 @@ impl KarWorkbench {
         } else {
             0.0
         };
-        let spring_dt_h = pro_spring_f32(
-            "browser-devtools-drawer-h",
-            desired_dt_h,
-            0.22,
-            window,
-            cx,
-        )
-        .max(0.0);
-        let dt_open_alpha = pro_spring_f32(
-            "browser-devtools-alpha",
-            f32::from(self.browser.console_open),
-            0.16,
-            window,
-            cx,
-        )
-        .clamp(0.35, 1.0);
-        // When a native AppKit WKWebView is mounted, commit drawer height atomically so
-        // WKWebView resizes once (`0` cross-process WebKit IPC stutter / seam flashes),
-        // while animating interior presence; on pure-GPUI pages, spring height smoothly.
+        // When dragging or hosting a live native WKWebView, snap the height spring directly so
+        // zero discarded 120fps frames run while WKWebView commits its atomic single-step resize.
         let live_dt_h = if self.browser.dragging_devtools || live_native_wv {
-            desired_dt_h
+            pro_spring_f32("browser-devtools-drawer-h", desired_dt_h, 0.0, window, cx).max(0.0)
         } else {
-            spring_dt_h
+            pro_spring_f32("browser-devtools-drawer-h", desired_dt_h, 0.22, window, cx).max(0.0)
+        };
+        let dt_open_alpha = if live_native_wv {
+            if self.browser.console_open { 1.0 } else { 0.35 }
+        } else {
+            pro_spring_f32(
+                "browser-devtools-alpha",
+                f32::from(self.browser.console_open),
+                0.16,
+                window,
+                cx,
+            )
+            .clamp(0.35, 1.0)
         };
 
         // ── 5. Main Stage: Start Page OR Error Card OR 100%-Fit Live WebView ──
@@ -8729,6 +8764,9 @@ impl KarWorkbench {
                     .gap(px(8.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .font_family(mono_font(cx))
                             .font_features(tnum_features())
                             .text_size(s.font_size(FS_TAG))
@@ -8746,6 +8784,7 @@ impl KarWorkbench {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(px(4.))
@@ -8840,7 +8879,9 @@ impl KarWorkbench {
 
         // ── 6. Spring-Animated & Drag-Resizable DevTools Inspector Drawer ─────
         let console_drawer = (self.browser.console_open || live_dt_h > 1.0)
-            .then(|| self.render_browser_devtools_drawer(live_dt_h, dt_open_alpha, s, cx));
+            .then(|| {
+                self.render_browser_devtools_drawer(pane_w, live_dt_h, dt_open_alpha, s, cx)
+            });
 
         div()
             .size_full()
@@ -8963,12 +9004,9 @@ impl KarWorkbench {
         } else {
             88.
         };
+        let pop_max_h = (win_h - pop_top - 12.).clamp(120., 320.);
 
-        let pop_bg: Hsla = if s.dark {
-            rgb(0x222226).into()
-        } else {
-            rgb(0xffffff).into()
-        };
+        let pop_bg: Hsla = s.card;
         let pop_border = if s.dark {
             white().opacity(0.11)
         } else {
@@ -9009,7 +9047,7 @@ impl KarWorkbench {
         let query_ref = addr_val.clone();
         let pop_bounds_cell = Rc::new(Cell::new(Bounds::new(
             point(px(pop_left), px(pop_top)),
-            size(px(pop_w), px(320.)),
+            size(px(pop_w), px(pop_max_h)),
         )));
         let pop_bounds_writer = pop_bounds_cell.clone();
         let pop_bounds_probe = canvas(
@@ -9048,7 +9086,7 @@ impl KarWorkbench {
             .left(px(pop_left))
             .top(px(pop_top))
             .w(px(pop_w))
-            .max_h(px(320.))
+            .max_h(px(pop_max_h))
             .p(px(4.))
             .rounded(px(10.))
             .bg(pop_bg)
@@ -9646,6 +9684,7 @@ impl KarWorkbench {
 
     fn render_browser_devtools_drawer(
         &self,
+        pane_w: f32,
         drawer_h: f32,
         open_alpha: f32,
         s: &StudioPalette,
@@ -9655,7 +9694,9 @@ impl KarWorkbench {
         let active_dt = self.browser.devtools_tab;
         let errors_only = self.browser.console_errors_only;
         let net_fails_only = self.browser.network_failures_only;
-        let tall = self.browser.console_tall;
+        let tall = self.browser.console_tall || self.browser.devtools_height >= 300.0;
+        let compact_dt = pane_w < 540.;
+        let narrow_dt = pane_w < 430.;
 
         let (err_cnt, warn_cnt, fail_net_cnt, total_net_cnt) = self
             .browser
@@ -9786,6 +9827,7 @@ impl KarWorkbench {
         let header = div()
             .h(px(32.))
             .px(px(8.))
+            .overflow_hidden()
             .border_b_1()
             .border_color(s.line_soft)
             .bg(s.tray)
@@ -9793,74 +9835,110 @@ impl KarWorkbench {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.))
+            .gap(px(if narrow_dt { 4. } else { 8. }))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(if narrow_dt { 4. } else { 6. }))
                     .child(dt_tabs)
-                    .child(if active_dt == BrowserDevToolsTab::Console {
-                        text_button_sm(
-                            "browser-console-filter",
-                            if errors_only {
-                                loc.pick("仅报错/警告", "Errors & warns")
-                            } else {
-                                loc.pick("全部日志", "All logs")
-                            },
-                            s,
-                        )
-                        .lit(errors_only)
-                        .on_press(cx, |wb, _, cx| {
-                            wb.browser.console_errors_only = !wb.browser.console_errors_only;
-                            cx.notify();
+                    .when(!narrow_dt, |left| {
+                        left.child(if active_dt == BrowserDevToolsTab::Console {
+                            text_button_sm(
+                                "browser-console-filter",
+                                if errors_only {
+                                    if compact_dt {
+                                        loc.pick("报错", "Errors")
+                                    } else {
+                                        loc.pick("仅报错/警告", "Errors & warns")
+                                    }
+                                } else if compact_dt {
+                                    loc.pick("全部", "All")
+                                } else {
+                                    loc.pick("全部日志", "All logs")
+                                },
+                                s,
+                            )
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .lit(errors_only)
+                            .on_press(cx, |wb, _, cx| {
+                                wb.browser.console_errors_only = !wb.browser.console_errors_only;
+                                cx.notify();
+                            })
+                            .into_any_element()
+                        } else {
+                            text_button_sm(
+                                "browser-network-filter",
+                                if net_fails_only {
+                                    if compact_dt {
+                                        loc.pick("失败", "Failed")
+                                    } else {
+                                        loc.pick("仅失败请求", "Failed only")
+                                    }
+                                } else if compact_dt {
+                                    loc.pick("全部", "All")
+                                } else {
+                                    loc.pick("全部请求", "All requests")
+                                },
+                                s,
+                            )
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .lit(net_fails_only)
+                            .on_press(cx, |wb, _, cx| {
+                                wb.browser.network_failures_only = !wb.browser.network_failures_only;
+                                cx.notify();
+                            })
+                            .into_any_element()
                         })
-                        .into_any_element()
-                    } else {
-                        text_button_sm(
-                            "browser-network-filter",
-                            if net_fails_only {
-                                loc.pick("仅失败请求", "Failed only")
-                            } else {
-                                loc.pick("全部请求", "All requests")
-                            },
-                            s,
-                        )
-                        .lit(net_fails_only)
-                        .on_press(cx, |wb, _, cx| {
-                            wb.browser.network_failures_only = !wb.browser.network_failures_only;
-                            cx.notify();
-                        })
-                        .into_any_element()
                     }),
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.))
                     .when(
-                        active_dt == BrowserDevToolsTab::Console && (err_cnt > 0 || warn_cnt > 0),
+                        active_dt == BrowserDevToolsTab::Console
+                            && (err_cnt > 0 || warn_cnt > 0)
+                            && !narrow_dt,
                         |row| {
                             row.child(
                                 primary_button_sm(
                                     "browser-send-errors-chat",
-                                    loc.pick("发送报错到对话", "Fix in chat"),
+                                    if compact_dt {
+                                        loc.pick("修复", "Fix")
+                                    } else {
+                                        loc.pick("发送报错到对话", "Fix in chat")
+                                    },
                                     s,
                                 )
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .on_press(cx, |wb, win, cx| wb.send_browser_errors_to_chat(win, cx)),
                             )
                         },
                     )
                     .when(
-                        active_dt == BrowserDevToolsTab::Network && fail_net_cnt > 0,
+                        active_dt == BrowserDevToolsTab::Network && fail_net_cnt > 0 && !narrow_dt,
                         |row| {
                             row.child(
                                 primary_button_sm(
                                     "browser-send-net-chat",
-                                    loc.pick("发送失败接口到对话", "Debug in chat"),
+                                    if compact_dt {
+                                        loc.pick("排查", "Debug")
+                                    } else {
+                                        loc.pick("发送失败接口到对话", "Debug in chat")
+                                    },
                                     s,
                                 )
+                                .flex_none()
+                                .whitespace_nowrap()
                                 .on_press(cx, |wb, win, cx| {
                                     wb.send_browser_network_failures_to_chat(win, cx);
                                 }),
@@ -9869,6 +9947,8 @@ impl KarWorkbench {
                     )
                     .child(
                         text_button_sm("browser-devtools-clear", loc.pick("清空", "Clear"), s)
+                            .flex_none()
+                            .whitespace_nowrap()
                             .on_press(cx, move |wb, _, cx| {
                                 if let Some(tab) = wb.browser.active_tab_mut() {
                                     if active_dt == BrowserDevToolsTab::Console {
@@ -9895,10 +9975,14 @@ impl KarWorkbench {
                             },
                             s,
                         )
-                        .on_press(cx, |wb, _, cx| {
-                            wb.browser.console_tall = !wb.browser.console_tall;
-                            if !wb.browser.console_tall && wb.browser.devtools_height > 260.0 {
+                        .flex_none()
+                        .on_press(cx, move |wb, _, cx| {
+                            if tall {
+                                wb.browser.console_tall = false;
                                 wb.browser.devtools_height = 204.0;
+                            } else {
+                                wb.browser.console_tall = true;
+                                wb.browser.devtools_height = wb.browser.devtools_height.max(316.0);
                             }
                             cx.notify();
                         }),
@@ -9910,6 +9994,7 @@ impl KarWorkbench {
                             loc.pick("收起面板", "Close drawer"),
                             s,
                         )
+                        .flex_none()
                         .on_press(cx, |wb, _, cx| {
                             wb.set_browser_console_open(false, cx);
                         }),
@@ -9995,6 +10080,8 @@ impl KarWorkbench {
                                     .min_w_0()
                                     .child(
                                         div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
                                             .px(px(4.5))
                                             .rounded(px(3.))
                                             .bg(st_bg)
@@ -10005,6 +10092,8 @@ impl KarWorkbench {
                                     )
                                     .child(
                                         div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(s.muted)
                                             .child(item.method),
@@ -10164,9 +10253,13 @@ impl KarWorkbench {
             .items_center()
             .gap(px(6.))
             .cursor_text()
-            .on_mouse_down(MouseButton::Left, move |_, win, cx| {
-                eval_ent.update(cx, |ed, cx| ed.focus(win, cx));
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |wb, _, win, cx| {
+                    wb.blur_active_browser_webview();
+                    eval_ent.update(cx, |ed, cx| ed.focus(win, cx));
+                }),
+            )
             .child(
                 div()
                     .font_family(mono_font(cx))

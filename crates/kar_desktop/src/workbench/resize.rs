@@ -473,7 +473,7 @@ impl KarWorkbench {
             .on_hover(cx.listener(move |_, hover: &bool, _, cx| {
                 motion.update(cx, |m, cx| {
                     let target = if *hover { 1. } else { 0. };
-                    if cx.reduce_motion() {
+                    if kui::primitives::family::disabled_motion(cx) {
                         m.reset(target);
                     } else {
                         m.duration(target, 0.16, cx);

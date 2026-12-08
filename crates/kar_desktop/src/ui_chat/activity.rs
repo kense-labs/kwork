@@ -893,17 +893,13 @@ impl KarWorkbench {
                     wb.tool_detail = (!open).then_some(address);
                     cx.notify();
                 });
-            list = list.child(if running {
-                arrive(
-                    div().child(row),
-                    SharedString::from(format!("tool-arrival-{turn_id}-{ix}")),
-                    0,
-                    4.,
-                    cx,
-                )
-            } else {
-                row.into_any_element()
-            });
+            list = list.child(arrive(
+                div().child(row),
+                SharedString::from(format!("tool-arrival-{turn_id}-{ix}")),
+                0,
+                if running { 4. } else { 0. },
+                cx,
+            ));
             let detail = Fold::get(
                 SharedString::from(format!("activity-detail-{turn_id}-{ix}")),
                 open,

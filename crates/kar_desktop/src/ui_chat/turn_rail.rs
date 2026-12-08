@@ -36,6 +36,7 @@ struct Inspection {
     over_track: bool,
     over_card: bool,
     close_at: Option<Instant>,
+    close_timer: Option<(Instant, Task<()>)>,
     wheel: f32,
     focus: FocusHandle,
     bookmark_focus: FocusHandle,
@@ -117,6 +118,7 @@ pub(crate) fn render(
             over_track: false,
             over_card: false,
             close_at: None,
+            close_timer: None,
             wheel: 0.,
             focus: cx.focus_handle().tab_stop(true),
             bookmark_focus: cx.focus_handle().tab_stop(true),
@@ -129,14 +131,23 @@ pub(crate) fn render(
         let keyboard = (st.focus.is_focused(window) || st.bookmark_focus.is_focused(window))
             && window.last_input_was_keyboard();
         if let Some(close_at) = st.close_at {
-            if Instant::now() >= close_at {
+            let now = Instant::now();
+            if now >= close_at {
                 st.close_at = None;
+                st.close_timer = None;
                 if !keyboard {
                     st.pointer = None;
                 }
-            } else {
-                window.request_animation_frame();
+            } else if st.close_timer.as_ref().is_none_or(|(at, _)| *at != close_at) {
+                let wait = close_at.saturating_duration_since(now) + Duration::from_millis(4);
+                let task = window.spawn(cx, async move |cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = cx.update(|w, _| w.refresh());
+                });
+                st.close_timer = Some((close_at, task));
             }
+        } else {
+            st.close_timer = None;
         }
         if !keyboard && !st.over_card && !st.over_track && st.close_at.is_none() {
             st.pointer = None;
@@ -307,6 +318,7 @@ pub(crate) fn render(
     }
     let mut overlay = div().absolute().top_0().left_0().size(px(0.)).child(track);
     if selected.is_some() || swell > 0.02 {
+        let interactive = selected.is_some();
         let i = selected.unwrap_or(previous);
         let entry = &entries[i];
         let card_x = inset + HIT_WIDTH + if width < 400. { 6. } else { 14. };
@@ -334,21 +346,23 @@ pub(crate) fn render(
             .justify_center()
             .role(Role::Button)
             .track_focus(&bookmark_focus)
-            .tab_stop(true)
+            .tab_stop(interactive)
             .aria_label(bookmark_label)
             .aria_toggled(entry.bookmarked.into())
             .focus_visible(|d| d.border_1().border_color(s.ink))
             .rounded(px(crate::ui_primitives::R_SM))
-            .hover(|d| d.bg(s.hover))
-            .active(|d| d.bg(s.active))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                gpui_kit::component::GlobalState::suppress_text_selection(cx);
+            .when(interactive, |d| {
+                d.hover(|d| d.bg(s.hover))
+                    .active(|d| d.bg(s.active))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                    })
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        wb.toggle_rail_bookmark(i, cx);
+                        cx.stop_propagation();
+                    }))
             })
-            .on_click(cx.listener(move |wb, _, _, cx| {
-                wb.toggle_rail_bookmark(i, cx);
-                cx.stop_propagation();
-            }))
             .child(bookmark(
                 entry.bookmarked,
                 if entry.bookmarked { s.ink } else { s.muted },
@@ -361,16 +375,18 @@ pub(crate) fn render(
             .flex()
             .flex_col()
             .gap(px(3.))
-            .hover(|d| d.border_color(s.line_strong))
-            .active(|d| d.border_color(s.muted))
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                gpui_kit::component::GlobalState::suppress_text_selection(cx);
+            .when(interactive, |d| {
+                d.hover(|d| d.border_color(s.line_strong))
+                    .active(|d| d.border_color(s.muted))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        gpui_kit::component::GlobalState::suppress_text_selection(cx);
+                    })
+                    .on_click(cx.listener(move |wb, _, win, cx| {
+                        wb.jump_to_rail_turn(i, win, cx);
+                        cx.stop_propagation();
+                    }))
             })
-            .on_click(cx.listener(move |wb, _, win, cx| {
-                wb.jump_to_rail_turn(i, win, cx);
-                cx.stop_propagation();
-            }))
             .child(
                 div()
                     .flex()
@@ -403,16 +419,17 @@ pub(crate) fn render(
         let hover = state.clone();
         let bridge = div()
             .id("turn-rail-card-bridge")
-            .occlude()
             .pl(px(card_x - inset - HIT_WIDTH))
-            .on_hover(move |inside, win, cx| {
-                hover.update(cx, |st, cx| {
-                    if *inside && st.pointer.is_none() {
-                        st.inspect(i as f32, cx);
-                    }
-                    st.hover(*inside, true);
-                });
-                win.refresh();
+            .when(interactive, |d| {
+                d.occlude().on_hover(move |inside, win, cx| {
+                    hover.update(cx, |st, cx| {
+                        if *inside && st.pointer.is_none() {
+                            st.inspect(i as f32, cx);
+                        }
+                        st.hover(*inside, true);
+                    });
+                    win.refresh();
+                })
             })
             .child(card);
         overlay = overlay.child(

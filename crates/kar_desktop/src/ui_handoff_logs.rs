@@ -26,6 +26,9 @@ fn sheet_header(title: &'static str, close: Tactile, s: &StudioPalette) -> Div {
         .border_color(s.line_soft)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
                 .text_size(px(FS_TITLE))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(s.ink)
@@ -48,6 +51,14 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if !kui::components::pro_chrome::pro_presence_visible(
+            "kar-handoff-sheet",
+            self.handoff_sheet_open,
+            window,
+            cx,
+        ) {
+            return div().into_any_element();
+        }
         let loc = self.ui_locale;
         let current = self.active_or_selected_runtime_id().to_owned();
         let candidates: Vec<_> = self
@@ -252,6 +263,15 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let open = self.side_question_open && self.supports_side_question();
+        if !kui::components::pro_chrome::pro_presence_visible(
+            "kar-side-question-sheet",
+            open,
+            window,
+            cx,
+        ) {
+            return div().into_any_element();
+        }
         let loc = self.ui_locale;
         let close = icon_button("side-q-close", ProIcon::Close, loc.pick("关闭", "Close"), s)
             .on_press(cx, |this, _, cx| {

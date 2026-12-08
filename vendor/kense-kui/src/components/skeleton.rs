@@ -42,7 +42,7 @@ impl Render for Skeleton {
             .saturating_duration_since(self.start)
             .as_secs_f32();
         let reduced = disabled_motion(cx);
-        if !reduced && age < 19.8 + self.lines.len() as f32 * 0.09 {
+        if !reduced && w.is_visible() && age < 19.8 + self.lines.len() as f32 * 0.09 {
             w.request_animation_frame();
         }
         let tint = |index: usize| {

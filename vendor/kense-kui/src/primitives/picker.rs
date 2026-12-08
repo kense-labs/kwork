@@ -411,6 +411,7 @@ impl<S: PickerStyle> Render for Picker<S> {
                         .aria_label(label)
                         .role(Role::Button)
                         .tab_index(0)
+                        .flex_none()
                         .size(px(22.))
                         .rounded(radius)
                         .flex()

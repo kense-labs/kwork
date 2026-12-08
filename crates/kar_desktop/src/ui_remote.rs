@@ -6,7 +6,7 @@ use kui::{
     components::{
         glass_segmented::{GlassSegmentChanged, GlassSegmentOption, GlassSegmented},
         input::Input,
-        pro_chrome::{ProTone, pro_badge, pro_person_avatar, pro_progress_ring},
+        pro_chrome::{ProTone, pro_badge, pro_person_avatar},
     },
     primitives::{
         glyph::Glyph,
@@ -22,8 +22,9 @@ use crate::{
     remote_link::{PeerRole, now_epoch_ms},
     types::ChatAccessMode,
     ui_motion::{
-        danger_button_sm, morph_glyph, outline_button, primary_button, primary_button_sm,
-        pulse_beacon, soft_button_sm, text_button,
+        danger_button_sm, isolated_countdown_ring, isolated_pulse_beacon, isolated_second_text,
+        morph_glyph, outline_button, primary_button, primary_button_sm, soft_button_sm,
+        text_button,
     },
     ui_primitives::{
         FS_CONTROL, FS_METRIC, FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_XS, LH_META, R_CTRL, R_PILL,
@@ -288,10 +289,6 @@ impl KarWorkbench {
                 .clone()
                 .filter(|t| now_ms < t.expires_ms);
 
-            if active_ticket.is_some() {
-                window.request_animation_frame();
-            }
-
             let mut code_card = card_box(s)
                 .w_full()
                 .p(px(18.))
@@ -323,7 +320,12 @@ impl KarWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(pulse_beacon(s.pro.green, 6., true, window, cx))
+                            .child(isolated_pulse_beacon(
+                                "remote-host-beacon",
+                                s.pro.green,
+                                6.,
+                                true,
+                            ))
                             .child(
                                 div()
                                     .font_family(mono_font(cx))
@@ -378,8 +380,34 @@ impl KarWorkbench {
             );
 
             if let Some(ticket) = active_ticket {
-                let frac = ticket.remaining_fraction(now_ms);
                 let secs = ticket.remaining_seconds(now_ms);
+                let ticket_issued_ms = ticket.issued_ms;
+                let ticket_expires_ms = ticket.expires_ms;
+                let total_secs =
+                    (ticket_expires_ms.saturating_sub(ticket_issued_ms).max(1) as f32) / 1000.0;
+                let ticket_started = *window
+                    .use_keyed_state(
+                        (
+                            "remote-ticket-start",
+                            ticket_issued_ms.wrapping_mul(31) ^ ticket_expires_ms,
+                        ),
+                        cx,
+                        |window, cx| {
+                            let rem_ms = ticket_expires_ms.saturating_sub(now_ms).max(100);
+                            cx.spawn_in(window, async move |_, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(rem_ms + 80))
+                                    .await;
+                                let _ = cx.update(|window, _| window.refresh());
+                            })
+                            .detach();
+                            let elapsed_ms = now_ms.saturating_sub(ticket_issued_ms);
+                            std::time::Instant::now()
+                                .checked_sub(std::time::Duration::from_millis(elapsed_ms))
+                                .unwrap_or_else(std::time::Instant::now)
+                        },
+                    )
+                    .read(cx);
                 let code_raw = ticket.code.clone();
                 let qr_payload = format!("{}/remote?code={code_raw}", url.trim_end_matches('/'));
                 let remote_web_url = format!("{}/remote", url.trim_end_matches('/'));
@@ -452,8 +480,10 @@ impl KarWorkbench {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(8.))
-                                                .child(pro_progress_ring(
-                                                    frac,
+                                                .child(isolated_countdown_ring(
+                                                    ("remote-ticket-ring", ticket_issued_ms),
+                                                    ticket_started,
+                                                    total_secs,
                                                     18.,
                                                     2.2,
                                                     if secs <= 12 {
@@ -463,17 +493,27 @@ impl KarWorkbench {
                                                     },
                                                     s.line_strong,
                                                 ))
-                                                .child(
-                                                    div()
-                                                        .font_features(tnum_features())
-                                                        .text_size(s.font_size(FS_META))
-                                                        .text_color(s.muted)
-                                                        .child(format!(
-                                                            "{} {secs} {}",
-                                                            loc.pick("扫码或输入配对码 · 剩余", "Expires in"),
-                                                            loc.pick("秒", "s")
-                                                        )),
-                                                ),
+                                                .child({
+                                                    let prefix = loc.pick(
+                                                        "扫码或输入配对码 · 剩余",
+                                                        "Expires in",
+                                                    );
+                                                    let suffix = loc.pick("秒", "s");
+                                                    isolated_second_text(
+                                                        ("remote-ticket-secs", ticket_issued_ms),
+                                                        std::rc::Rc::new(move || {
+                                                            let rem = ticket_expires_ms
+                                                                .saturating_sub(now_epoch_ms())
+                                                                .div_ceil(1000);
+                                                            format!("{prefix} {rem} {suffix}")
+                                                                .into()
+                                                        }),
+                                                        s.muted,
+                                                        f32::from(s.font_size(FS_META)),
+                                                        false,
+                                                        true,
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -917,7 +957,12 @@ impl KarWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(pulse_beacon(s.pro.green, 7., true, window, cx))
+                            .child(isolated_pulse_beacon(
+                                "remote-connected-beacon",
+                                s.pro.green,
+                                7.,
+                                true,
+                            ))
                             .child(
                                 div()
                                     .flex()

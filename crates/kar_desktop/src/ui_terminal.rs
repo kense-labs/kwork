@@ -4,7 +4,6 @@
 //! plus workspace command stream, shared between the bottom drawer and right panel.
 
 use std::ops::Range;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,20 +19,20 @@ use crate::{
     },
     studio_hub::TerminalRunRecord,
     ui_motion::{
-        MenuPlacement, Tactile, icon_button_sm, icon_button_xs, menu_divider, menu_hint, menu_host,
-        menu_icon_item, menu_popup, primary_button_sm,
+        MenuPlacement, Tactile, icon_button_sm, icon_button_xs, isolated_spinner, menu_divider,
+        menu_hint, menu_host, menu_icon_item, primary_button_sm,
         selection::{Group, SelectionStrip},
-        soft_button_sm, spinner,
+        soft_button_sm,
     },
     ui_primitives::{
         FS_META, FS_TAG, R_CTRL, R_PILL, R_SM, ROW_H, StudioPalette, UiLocale, mono_font,
         tnum_features,
     },
-    workbench::KarWorkbench,
+    workbench::{KarWorkbench, Menu},
 };
 
 fn status_dot(color: Hsla) -> Div {
-    div().size(px(6.)).rounded_full().bg(color)
+    div().flex_none().size(px(6.)).rounded_full().bg(color)
 }
 
 const QUICK_COMMANDS: [(&str, &str); 4] = [
@@ -53,6 +52,8 @@ pub enum TerminalSurfaceEvent {
     OpenUrl(String),
     AskAi(String),
     Toast(String),
+    FocusRequested,
+    ContextMenuRequested(Point<Pixels>),
 }
 
 fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> usize {
@@ -84,17 +85,7 @@ fn bytes_range_to_utf16(text: &str, range_bytes: Range<usize>) -> Range<usize> {
 }
 
 fn terminal_backdrop(s: &StudioPalette, drawer: bool) -> Hsla {
-    if s.dark {
-        if drawer {
-            rgb(0x111114).into()
-        } else {
-            rgb(0x131317).into()
-        }
-    } else if drawer {
-        rgb(0xfafafa).into()
-    } else {
-        rgb(0xfcfcfd).into()
-    }
+    if drawer { s.stage } else { s.surface }
 }
 
 /// Interactive GPUI terminal view implementing `EntityInputHandler` for native macOS IME
@@ -119,8 +110,6 @@ pub struct TerminalSurface {
     dark_theme: bool,
     drawer_style: bool,
     locale: UiLocale,
-    context_menu_open: bool,
-    context_menu_pos: Point<Pixels>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -137,6 +126,7 @@ impl TerminalSurface {
         let focus_handle = cx.focus_handle().tab_stop(true);
         let on_focus = cx.on_focus(&focus_handle, window, |this: &mut Self, _, cx| {
             this.start_cursor_blink(cx);
+            cx.emit(TerminalSurfaceEvent::FocusRequested);
             cx.notify();
         });
         let on_blur = cx.on_blur(&focus_handle, window, |this: &mut Self, _, cx| {
@@ -144,7 +134,6 @@ impl TerminalSurface {
             this.cursor_blink_on = true;
             this.selecting = false;
             this.dragging_scrollbar = false;
-            this.context_menu_open = false;
             // Clear abandoned preedit on focus loss without sending partial pinyin to shell.
             this.ime_marked_text.clear();
             this.ime_marked_selected = 0..0;
@@ -169,8 +158,6 @@ impl TerminalSurface {
             dark_theme: false,
             drawer_style: true,
             locale: UiLocale::Zh,
-            context_menu_open: false,
-            context_menu_pos: point(px(0.), px(0.)),
             _subscriptions: vec![on_focus, on_blur],
         }
     }
@@ -195,7 +182,6 @@ impl TerminalSurface {
             self.dragging_scrollbar = false;
             self.ime_marked_text.clear();
             self.ime_marked_selected = 0..0;
-            self.context_menu_open = false;
         }
         self.font_size = font_size.clamp(10., 24.);
         self.dark_theme = dark_theme;
@@ -348,16 +334,6 @@ impl TerminalSurface {
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
-        if self.context_menu_open {
-            self.context_menu_open = false;
-            if ks.key == "escape" {
-                window.prevent_default();
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            cx.notify();
-        }
 
         // While IME composition is active (e.g. Chinese Pinyin candidate selection), never
         // intercept Enter/Backspace/Arrows/Space so macOS NSTextInputClient owns the event.
@@ -446,7 +422,6 @@ impl TerminalSurface {
         let Some(ref pty) = self.session else {
             return;
         };
-        self.context_menu_open = false;
         let line_h = self.last_cell_size.1.max(px(16.));
         let dy = f32::from(ev.delta.pixel_delta(line_h).y);
         if dy.abs() < 0.01 {
@@ -1122,106 +1097,70 @@ impl EntityInputHandler for TerminalSurface {
 impl Render for TerminalSurface {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
-        let s = StudioPalette::get(cx);
-        let loc = self.locale;
-        let has_sel = self.selected_text().is_some();
-
-        let context_menu = self.context_menu_open.then(|| {
-            let bounds = self.last_bounds.unwrap_or_default();
-            let menu_w = 196.0_f32;
-            let menu_h = if has_sel { 164.0_f32 } else { 130.0_f32 };
-            let local_x = f32::from(self.context_menu_pos.x - bounds.left())
-                .clamp(6., (f32::from(bounds.size.width) - menu_w - 6.).max(6.));
-            let local_y = f32::from(self.context_menu_pos.y - bounds.top())
-                .clamp(6., (f32::from(bounds.size.height) - menu_h - 6.).max(6.));
-
-            let mut menu_col = div()
-                .id("pty-context-menu")
-                .absolute()
-                .left(px(local_x))
-                .top(px(local_y))
-                .w(px(menu_w))
-                .p(px(4.))
-                .rounded(px(10.))
-                .bg(s.card)
-                .border_1()
-                .border_color(s.line)
-                .shadow_md()
-                .flex()
-                .flex_col()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    menu_icon_item("pty-ctx-copy", ProIcon::Copy, loc.pick("复制", "Copy"), &s)
-                        .disabled(!has_sel)
-                        .child(menu_hint("⌘C", &s))
-                        .on_press(cx, |this, _, cx| {
-                            this.context_menu_open = false;
-                            this.copy_selection(cx);
-                            cx.notify();
-                        }),
-                )
-                .child(
-                    menu_icon_item(
-                        "pty-ctx-paste",
-                        ProIcon::ClipboardDoc,
-                        loc.pick("粘贴", "Paste"),
-                        &s,
-                    )
-                    .child(menu_hint("⌘V", &s))
-                    .on_press(cx, |this, _, cx| {
-                        this.context_menu_open = false;
-                        this.paste_clipboard(cx);
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    menu_icon_item(
-                        "pty-ctx-select-all",
-                        ProIcon::Check,
-                        loc.pick("全选当前屏", "Select screen"),
-                        &s,
-                    )
-                    .child(menu_hint("⌘A", &s))
-                    .on_press(cx, |this, _, cx| {
-                        this.context_menu_open = false;
-                        this.select_all(cx);
-                    }),
-                );
-
-            if has_sel {
-                menu_col = menu_col.child(menu_divider(&s)).child(
-                    menu_icon_item(
-                        "pty-ctx-ask-ai",
-                        ProIcon::Sparkles,
-                        loc.pick("选中内容追问 AI", "Ask AI about selection"),
-                        &s,
-                    )
-                    .on_press(cx, |this, _, cx| {
-                        this.context_menu_open = false;
-                        if let Some(sel) = this.selected_text() {
-                            cx.emit(TerminalSurfaceEvent::AskAi(sel));
+        let drag_active = self.selecting || self.dragging_scrollbar;
+        let drag_entity = cx.weak_entity();
+        let drag_capture = drag_active.then(|| {
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    let move_ent = drag_entity.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                        if !phase.capture() {
+                            return;
                         }
-                        cx.notify();
-                    }),
-                );
-            }
-
-            menu_col.child(menu_divider(&s)).child(
-                menu_icon_item(
-                    "pty-ctx-clear",
-                    ProIcon::Trash,
-                    loc.pick("清屏", "Clear"),
-                    &s,
-                )
-                .on_press(cx, |this, _, cx| {
-                    this.context_menu_open = false;
-                    this.selection = None;
-                    if let Some(ref pty) = this.session {
-                        let _ = pty.clear_screen();
-                    }
-                    cx.notify();
-                }),
+                        let Some(ent) = move_ent.upgrade() else {
+                            return;
+                        };
+                        ent.update(cx, |this, cx| {
+                            if ev.pressed_button != Some(MouseButton::Left) {
+                                if this.selecting || this.dragging_scrollbar {
+                                    this.selecting = false;
+                                    this.dragging_scrollbar = false;
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            if this.dragging_scrollbar {
+                                this.scroll_to_scrollbar_y(ev.position.y, cx);
+                                return;
+                            }
+                            if this.selecting
+                                && let Some(ref pty) = this.session
+                            {
+                                let snap = pty.snapshot(this.dark_theme);
+                                if let Some(head) = this.hit_cell(ev.position, &snap)
+                                    && let Some((anchor, _)) = this.selection
+                                {
+                                    this.selection = Some((anchor, head));
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    });
+                    let up_ent = drag_entity.clone();
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                        if !phase.capture() || ev.button != MouseButton::Left {
+                            return;
+                        }
+                        if let Some(ent) = up_ent.upgrade() {
+                            ent.update(cx, |this, cx| {
+                                this.dragging_scrollbar = false;
+                                if this.selecting {
+                                    this.selecting = false;
+                                    if let Some((a, b)) = this.selection
+                                        && a == b
+                                    {
+                                        this.selection = None;
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }
+                    });
+                },
             )
+            .absolute()
+            .size_0()
         });
 
         div()
@@ -1237,7 +1176,7 @@ impl Render for TerminalSurface {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    this.context_menu_open = false;
+                    cx.emit(TerminalSurfaceEvent::FocusRequested);
                     window.focus(&this.focus_handle, cx);
                     let Some(ref pty) = this.session else {
                         cx.stop_propagation();
@@ -1293,6 +1232,11 @@ impl Render for TerminalSurface {
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if ev.pressed_button != Some(MouseButton::Left) {
+                    if this.selecting || this.dragging_scrollbar {
+                        this.selecting = false;
+                        this.dragging_scrollbar = false;
+                        cx.notify();
+                    }
                     return;
                 }
                 if this.dragging_scrollbar {
@@ -1339,11 +1283,10 @@ impl Render for TerminalSurface {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    cx.emit(TerminalSurfaceEvent::FocusRequested);
                     window.focus(&this.focus_handle, cx);
-                    this.context_menu_open = true;
-                    this.context_menu_pos = ev.position;
+                    cx.emit(TerminalSurfaceEvent::ContextMenuRequested(ev.position));
                     cx.stop_propagation();
-                    cx.notify();
                 }),
             )
             .child(
@@ -1355,7 +1298,7 @@ impl Render for TerminalSurface {
                 )
                 .size_full(),
             )
-            .when_some(context_menu, |root, menu| root.child(menu))
+            .when_some(drag_capture, |root, cap| root.child(cap))
     }
 }
 
@@ -1554,14 +1497,14 @@ impl KarWorkbench {
             self.ensure_interactive_pty(cx);
         }
 
-        let menu_state = window.use_keyed_state((view_id, 0usize), cx, |_, _| false);
-        let is_open = *menu_state.read(cx);
+        let is_open = self.open_menu == Some(Menu::TerminalPresets);
         let terminal_editor = self.terminal_cmd_input.read(cx).editor();
         let stream_focus = terminal_editor.focus_handle(cx);
         let pty_focus = self.pty_focus.clone();
 
         if self.pty_needs_focus {
             self.pty_needs_focus = false;
+            self.blur_active_browser_webview();
             if in_pty {
                 window.focus(&pty_focus, cx);
             } else {
@@ -1593,15 +1536,12 @@ impl KarWorkbench {
             {
                 continue;
             }
-            let state = menu_state.clone();
             let pty_opt = self.active_pty.clone();
             quick_actions.push(
                 menu_icon_item(("terminal-preset", ix), ProIcon::Terminal, *command, s)
                     .on_press(cx, move |this, win, cx| {
-                        state.update(cx, |open, cx| {
-                            *open = false;
-                            cx.notify();
-                        });
+                        this.close_menu(cx);
+                        this.blur_active_browser_webview();
                         if in_pty
                             && let Some(ref pty) = pty_opt
                             && pty.is_alive()
@@ -1617,20 +1557,13 @@ impl KarWorkbench {
                     .into_any_element(),
             );
         }
-        let close_menu = menu_state.clone();
-        let quick_menu = menu_popup(
-            "terminal-preset-list",
-            is_open,
+        let quick_menu = self.render_menu(
+            Menu::TerminalPresets,
             MenuPlacement::BelowEnd,
             196.,
             quick_actions,
-            Rc::new(move |_, cx| {
-                close_menu.update(cx, |open, cx| {
-                    *open = false;
-                    cx.notify();
-                })
-            }),
             s,
+            cx,
         );
 
         let exp_for_strip = explicit_mode_state.clone();
@@ -1647,6 +1580,7 @@ impl KarWorkbench {
             cx,
             move |wb, next_pty, win, cx| {
                 exp_for_strip.update(cx, |v, _| *v = Some(next_pty));
+                wb.blur_active_browser_webview();
                 if next_pty {
                     wb.ensure_interactive_pty(cx);
                     win.focus(&wb.pty_focus, cx);
@@ -1691,6 +1625,8 @@ impl KarWorkbench {
         let clear_cwd = cwd.clone();
         let mut header = div()
             .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .h(px(if ide_dock { 28. } else { ROW_H }))
             .px(px(8.))
             .border_b_1()
@@ -1700,18 +1636,22 @@ impl KarWorkbench {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.))
+            .gap(px(6.))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .font_features(tnum_features())
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .when(!ide_dock, |row| row.child(mode_strip))
+                    .gap(px(6.))
+                    .when(!ide_dock, |row| row.child(div().flex_none().child(mode_strip)))
                     .when(ide_dock && !in_pty, |row| {
                         row.child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(FS_TAG))
                                 .text_color(s.muted)
                                 .child(loc.pick("生成与任务输出", "Build & task output")),
@@ -1721,6 +1661,8 @@ impl KarWorkbench {
                         row.child(
                             div()
                                 .min_w_0()
+                                .flex_shrink(1.0)
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .gap(px(5.))
@@ -1733,13 +1675,16 @@ impl KarWorkbench {
                                 }))
                                 .child(
                                     div()
-                                        .max_w(px(140.))
+                                        .min_w_0()
+                                        .max_w(px(120.))
                                         .truncate()
                                         .child(workspace_name.to_owned()),
                                 )
                                 .when_some(pty_dims.clone(), |d, dims| {
                                     d.child(
                                         div()
+                                            .flex_none()
+                                            .whitespace_nowrap()
                                             .font_family(mono_font(cx))
                                             .text_size(s.font_size(FS_TAG))
                                             .text_color(s.faint)
@@ -1748,13 +1693,15 @@ impl KarWorkbench {
                                 }),
                         )
                     })
-                    .children(self.detected_dev_ports.iter().take(2).copied().map(|port| {
+                    .children(self.detected_dev_ports.iter().take(1).copied().map(|port| {
                         let url = format!("http://localhost:{port}");
                         soft_button_sm(
                             ("term-port-pill", port as usize),
                             format!("localhost:{port} ↗"),
                             s,
                         )
+                        .flex_none()
+                        .whitespace_nowrap()
                         .on_press(cx, move |wb, win, cx| {
                             wb.open_url_in_browser(&url, false, win, cx);
                         })
@@ -1836,11 +1783,8 @@ impl KarWorkbench {
                             s,
                         )
                         .lit(is_open)
-                        .on_press(cx, move |_, _, cx| {
-                            menu_state.update(cx, |open, cx| {
-                                *open = !*open;
-                                cx.notify();
-                            })
+                        .on_press(cx, move |wb, _, cx| {
+                            wb.toggle_menu(Menu::TerminalPresets, cx);
                         }),
                         quick_menu,
                     ))
@@ -1912,6 +1856,7 @@ impl KarWorkbench {
             });
 
             let surface_el = self.terminal_surface.clone();
+            let has_exited_banner = !pty_alive && self.active_pty.is_some();
             let scroll_pill = (pty_scroll_off > 0).then(|| {
                 let label = if loc == UiLocale::Zh {
                     format!("↑ {pty_scroll_off} 行 · 回到最新")
@@ -1921,7 +1866,7 @@ impl KarWorkbench {
                 div()
                     .absolute()
                     .right(px(14.))
-                    .bottom(px(12.))
+                    .bottom(px(if has_exited_banner { 58. } else { 12. }))
                     .child(
                         Tactile::soft("pty-jump-bottom", s)
                             .h(px(26.))
@@ -1948,7 +1893,7 @@ impl KarWorkbench {
                     )
             });
 
-            let exited_banner = (!pty_alive && self.active_pty.is_some()).then(|| {
+            let exited_banner = has_exited_banner.then(|| {
                 let detail = pty_exit_detail
                     .unwrap_or_else(|| loc.pick("终端会话已结束", "Terminal session ended").into());
                 div()
@@ -1968,12 +1913,17 @@ impl KarWorkbench {
                     .gap(px(10.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(7.))
                             .child(status_dot(s.pro.red))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(s.font_size(FS_META))
                                     .text_color(s.muted)
                                     .child(detail),
@@ -1985,6 +1935,8 @@ impl KarWorkbench {
                             loc.pick("重新启动", "Restart"),
                             s,
                         )
+                        .flex_none()
+                        .whitespace_nowrap()
                         .on_press(cx, |wb, win, cx| {
                             if let Some(old) = wb.active_pty.take() {
                                 old.terminate();
@@ -1996,6 +1948,91 @@ impl KarWorkbench {
                     )
             });
 
+            let has_sel = self.terminal_surface.read(cx).selected_text().is_some();
+            let mut ctx_rows: Vec<AnyElement> = vec![
+                menu_icon_item("pty-ctx-copy", ProIcon::Copy, loc.pick("复制", "Copy"), s)
+                    .disabled(!has_sel)
+                    .child(menu_hint("⌘C", s))
+                    .on_press(cx, |wb, _, cx| {
+                        wb.close_menu(cx);
+                        wb.terminal_surface.update(cx, |surf, cx| {
+                            surf.copy_selection(cx);
+                        });
+                    })
+                    .into_any_element(),
+                menu_icon_item(
+                    "pty-ctx-paste",
+                    ProIcon::ClipboardDoc,
+                    loc.pick("粘贴", "Paste"),
+                    s,
+                )
+                .child(menu_hint("⌘V", s))
+                .on_press(cx, |wb, _, cx| {
+                    wb.close_menu(cx);
+                    wb.terminal_surface.update(cx, |surf, cx| {
+                        surf.paste_clipboard(cx);
+                    });
+                })
+                .into_any_element(),
+                menu_icon_item(
+                    "pty-ctx-select-all",
+                    ProIcon::Check,
+                    loc.pick("全选当前屏", "Select screen"),
+                    s,
+                )
+                .child(menu_hint("⌘A", s))
+                .on_press(cx, |wb, _, cx| {
+                    wb.close_menu(cx);
+                    wb.terminal_surface.update(cx, |surf, cx| {
+                        surf.select_all(cx);
+                    });
+                })
+                .into_any_element(),
+            ];
+            if has_sel {
+                ctx_rows.push(menu_divider(s).into_any_element());
+                ctx_rows.push(
+                    menu_icon_item(
+                        "pty-ctx-ask-ai",
+                        ProIcon::Sparkles,
+                        loc.pick("选中内容追问 AI", "Ask AI about selection"),
+                        s,
+                    )
+                    .on_press(cx, |wb, win, cx| {
+                        wb.close_menu(cx);
+                        if let Some(sel) = wb.terminal_surface.read(cx).selected_text() {
+                            let q = format!("请分析以下终端输出：\n```\n{sel}\n```");
+                            wb.fill_starter_prompt(&q, win, cx);
+                        }
+                    })
+                    .into_any_element(),
+                );
+            }
+            ctx_rows.push(menu_divider(s).into_any_element());
+            ctx_rows.push(
+                menu_icon_item("pty-ctx-clear", ProIcon::Trash, loc.pick("清屏", "Clear"), s)
+                    .on_press(cx, |wb, win, cx| {
+                        wb.close_menu(cx);
+                        wb.terminal_surface.update(cx, |surf, cx| {
+                            surf.selection = None;
+                            if let Some(ref pty) = surf.session {
+                                let _ = pty.clear_screen();
+                            }
+                            cx.notify();
+                        });
+                        win.focus(&wb.pty_focus, cx);
+                    })
+                    .into_any_element(),
+            );
+            let pty_ctx_menu = self.render_menu_at_cursor(
+                Menu::TerminalContext,
+                MenuPlacement::BelowStart,
+                196.,
+                ctx_rows,
+                s,
+                cx,
+            );
+
             div()
                 .relative()
                 .flex_1()
@@ -2005,6 +2042,7 @@ impl KarWorkbench {
                 .child(surface_el)
                 .when_some(scroll_pill, |box_el, pill| box_el.child(pill))
                 .when_some(exited_banner, |box_el, banner| box_el.child(banner))
+                .child(pty_ctx_menu)
                 .into_any_element()
         } else {
             let mut lines = div()
@@ -2039,7 +2077,13 @@ impl KarWorkbench {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(spinner(10., s.muted, window, cx))
+                        .child(isolated_spinner(
+                            ("terminal-run-spin", run_id.as_u128() as usize),
+                            10.,
+                            s.muted,
+                            window,
+                            cx,
+                        ))
                         .child(
                             icon_button_xs(
                                 SharedString::from(format!("terminal-stop-{run_id}")),
@@ -2190,6 +2234,7 @@ impl KarWorkbench {
                 .when(populated, |d| {
                     d.child(
                         Tactile::primary("terminal-submit", s)
+                            .flex_none()
                             .size(px(24.))
                             .radius(R_SM)
                             .justify_center()
@@ -2205,11 +2250,15 @@ impl KarWorkbench {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .on_mouse_down(MouseButton::Left, move |_, win, cx| {
-                    win.focus(&editor_for_focus.focus_handle(cx), cx);
-                    win.prevent_default();
-                    cx.stop_propagation();
-                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |wb, _, win, cx| {
+                        wb.blur_active_browser_webview();
+                        win.focus(&editor_for_focus.focus_handle(cx), cx);
+                        win.prevent_default();
+                        cx.stop_propagation();
+                    }),
+                )
                 .child(lines.child(prompt))
                 .into_any_element()
         };

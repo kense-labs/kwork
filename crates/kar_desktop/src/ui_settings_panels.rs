@@ -120,11 +120,14 @@ impl KarWorkbench {
                         .gap(px(4.))
                         .child(
                             div()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .gap(px(5.))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .truncate()
                                         .text_size(s.font_size(FS_META))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -132,7 +135,7 @@ impl KarWorkbench {
                                         .child(loc.pick("经典极简黑白（默认）", "Kwork Monochrome")),
                                 )
                                 .when(mono_selected, |d| {
-                                    d.child(pro_icon(ProIcon::Check, ICON_XS, s.pro.green_ink))
+                                    d.child(div().flex_none().child(pro_icon(ProIcon::Check, ICON_XS, s.pro.green_ink)))
                                 }),
                         )
                         .child(
@@ -265,6 +268,7 @@ impl KarWorkbench {
                                     .gap(px(5.))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .px(px(4.))
                                             .rounded(px(R_XS))
                                             .bg(rgb(bg_hex))
@@ -286,7 +290,7 @@ impl KarWorkbench {
                                             .child(display_name),
                                     )
                                     .when(chosen, |d| {
-                                        d.child(pro_icon(ProIcon::Check, ICON_XS, s.pro.green_ink))
+                                        d.child(div().flex_none().child(pro_icon(ProIcon::Check, ICON_XS, s.pro.green_ink)))
                                     }),
                             )
                             .child(
@@ -792,7 +796,6 @@ impl KarWorkbench {
             ed.font_size = FS_UI;
             ed
         });
-        let recording_cmd = window.use_keyed_state("kb-recording-cmd", cx, |_, _| None::<String>);
         let rec_focus = window
             .use_keyed_state("kb-recorder-focus", cx, |_, cx| cx.focus_handle())
             .read(cx)
@@ -800,7 +803,7 @@ impl KarWorkbench {
 
         let q = kb_search.read(cx).value().trim().to_lowercase();
         let search_focused = kb_search.focus_handle(cx).is_focused(window);
-        let active_rec = recording_cmd.read(cx).clone();
+        let active_rec = self.recording_keybinding_cmd;
         let platform = ShortcutPlatform::detected();
 
         let kb_json_path = DesktopPreferences::keybindings_json_path(&self.config.chat_dir);
@@ -893,12 +896,11 @@ impl KarWorkbench {
             }
             shown += 1;
 
-            let is_rec = active_rec.as_deref() == Some(def.id);
+            let is_rec = active_rec == Some(def.id);
             let is_modified = !chord.eq_ignore_ascii_case(def.default_chord);
             let conflict = self.prefs.find_conflict(def.id, &chord);
-            let cmd_id = def.id.to_owned();
+            let cmd_id_static = def.id;
             let cmd_for_reset = def.id.to_owned();
-            let rec_state_click = recording_cmd.clone();
             let rec_focus_click = rec_focus.clone();
 
             list_card = list_card.child(
@@ -919,6 +921,8 @@ impl KarWorkbench {
                             .gap(px(8.))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .flex_shrink(1.0)
                                     .truncate()
                                     .text_size(s.font_size(FS_UI))
                                     .text_color(s.ink)
@@ -927,6 +931,8 @@ impl KarWorkbench {
                             .when_some(conflict, |d, other| {
                                 d.child(
                                     div()
+                                        .flex_none()
+                                        .whitespace_nowrap()
                                         .px(px(6.))
                                         .py(px(1.))
                                         .rounded(px(R_PILL))
@@ -968,14 +974,9 @@ impl KarWorkbench {
                                     s,
                                 )
                                 .lit(true)
-                                .on_press(cx, {
-                                    let rec_cancel = recording_cmd.clone();
-                                    move |_, _, cx| {
-                                        rec_cancel.update(cx, |v, cx| {
-                                            *v = None;
-                                            cx.notify();
-                                        });
-                                    }
+                                .on_press(cx, |wb, _, cx| {
+                                    wb.recording_keybinding_cmd = None;
+                                    cx.notify();
                                 })
                                 .into_any_element()
                             } else {
@@ -986,12 +987,10 @@ impl KarWorkbench {
                                     .outlined(s.line_soft, s.line_strong)
                                     .tip(loc.pick("点击录制新快捷键", "Click to record shortcut"))
                                     .child(platform.keycaps(&chord, true, Modifiers::default(), cx))
-                                    .on_press(cx, move |_, win, cx| {
-                                        rec_state_click.update(cx, |v, cx| {
-                                            *v = Some(cmd_id.clone());
-                                            cx.notify();
-                                        });
+                                    .on_press(cx, move |wb, win, cx| {
+                                        wb.recording_keybinding_cmd = Some(cmd_id_static);
                                         win.focus(&rec_focus_click, cx);
+                                        cx.notify();
                                     })
                                     .into_any_element()
                             }),
@@ -1009,29 +1008,25 @@ impl KarWorkbench {
             );
         }
 
-        let rec_capture = recording_cmd.clone();
         div()
             .id("settings-keybindings-scroll")
             .track_focus(&rec_focus)
-            .capture_key_down(cx.listener(move |wb, ev: &KeyDownEvent, _, cx| {
-                let Some(target_cmd) = rec_capture.read(cx).clone() else {
+            .capture_key_down(cx.listener(|wb, ev: &KeyDownEvent, _, cx| {
+                let Some(target_cmd) = wb.recording_keybinding_cmd else {
                     return;
                 };
                 if ev.keystroke.key == "escape" {
-                    rec_capture.update(cx, |v, cx| {
-                        *v = None;
-                        cx.notify();
-                    });
+                    wb.recording_keybinding_cmd = None;
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }
                 if let Some(new_chord) = chord_from_keystroke(&ev.keystroke) {
-                    wb.prefs.custom_keybindings.insert(target_cmd, new_chord);
+                    wb.prefs
+                        .custom_keybindings
+                        .insert(target_cmd.to_owned(), new_chord);
                     wb.save_prefs();
-                    rec_capture.update(cx, |v, cx| {
-                        *v = None;
-                        cx.notify();
-                    });
+                    wb.recording_keybinding_cmd = None;
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -1240,6 +1235,7 @@ impl KarWorkbench {
                 .id("voice-models")
                 .max_h(px(132.))
                 .overflow_y_scroll()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .flex()
                 .flex_col()
                 .gap(px(3.))
@@ -1506,6 +1502,7 @@ impl KarWorkbench {
             let pid_up = proj.id.clone();
             let pid_down = proj.id.clone();
             let pid_rm = proj.id.clone();
+            let root_rm = proj.root_path.clone();
             let root_open = proj.root_path.clone();
             let root_switch = proj.root_path.clone();
             projects_card = projects_card.child(
@@ -1513,18 +1510,22 @@ impl KarWorkbench {
                     .px(px(16.))
                     .py(px(10.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .child(
                         div()
-                            .min_w_0()
+                            .min_w(px(180.))
+                            .max_w_full()
                             .flex_1()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(s.font_size(FS_UI))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(s.ink)
@@ -1532,6 +1533,7 @@ impl KarWorkbench {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .truncate()
                                     .font_family(mono_font(cx))
                                     .text_size(s.font_size(FS_META))
@@ -1543,6 +1545,7 @@ impl KarWorkbench {
                         div()
                             .flex_none()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(4.))
                             .child(
@@ -1580,11 +1583,8 @@ impl KarWorkbench {
                                 )
                                 .child(
                                     danger_button_sm(("proj-rm", ix), loc.pick("移除", "Remove"), s)
-                                        .on_press(cx, move |wb, _, cx| {
-                                            if wb.project_registry.remove_project(&pid_rm) {
-                                                let _ = wb.project_registry.save(&wb.config.chat_dir);
-                                                wb.notify_toast("已从项目列表移除（本地磁盘文件未删除）", cx);
-                                            }
+                                        .on_press(cx, move |wb, win, cx| {
+                                            wb.remove_project_folder(&pid_rm, &root_rm, win, cx);
                                         }),
                                 )
                             }),

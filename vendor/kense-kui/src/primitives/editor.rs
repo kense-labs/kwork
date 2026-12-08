@@ -1205,9 +1205,7 @@ impl Render for Editor {
             })
             .size_full()
             .min_w_0()
-            .when(!self.mode.multiline(), |d| {
-                d.min_h(px((self.font_size + 6.).max(18.)))
-            })
+            .min_h(px((self.font_size + 6.).max(18.)))
             .overflow_hidden()
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::key))

@@ -750,12 +750,7 @@ impl KarWorkbench {
             kui::primitives::ops_surface::arrive(
                 panel,
                 ElementId::Name(
-                    format!(
-                        "plan-panel-in-{}-{:?}",
-                        record.map(|p| p.id).unwrap_or_default(),
-                        question.is_some()
-                    )
-                    .into(),
+                    format!("plan-panel-in-{}", record.map(|p| p.id).unwrap_or_default()).into(),
                 ),
                 0,
                 6.,

@@ -337,6 +337,10 @@ impl RenderOnce for Tactile {
         });
         let (hov, down, lit, button_focus) = anim.update(cx, |a, cx| {
             a.lit.set(lit_target, cx);
+            if self.disabled {
+                a.hover.reset(0.);
+                a.press.reset(0.);
+            }
             let focus = (!self.disabled && self.selection.is_none()).then(|| {
                 let handle = a
                     .focus
@@ -365,7 +369,7 @@ impl RenderOnce for Tactile {
         let radius = self.radius;
         let face_inset = self.face_inset;
         let reduce_motion = disabled_motion(cx);
-        let down = if reduce_motion { 0. } else { down };
+        let down = if reduce_motion || disabled { 0. } else { down };
         let palette = StudioPalette::get(cx);
         let focus_ring = palette.pro.focus;
         let dark_mode = palette.dark;
@@ -870,16 +874,19 @@ impl From<f32> for MenuSize {
     }
 }
 
-/// A floating menu. Drawn at `deferred` priority 3 with an occluding full-window dismiss shield
-/// while open so outside clicks cleanly dismiss the menu without clicking through to underlying
-/// controls, and bounded in height so long lists scroll smoothly inside narrow windows.
-pub(crate) fn menu_popup(
+/// A floating menu. Drawn at the given `deferred` priority (110 on workbench, 125 above open
+/// modals) with an occluding full-window dismiss shield while open so outside clicks cleanly
+/// dismiss the menu without clicking through to underlying controls, and bounded in height so
+/// long lists scroll smoothly inside narrow windows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn menu_popup_with_priority(
     id: impl Into<ElementId>,
     open: bool,
     placement: MenuPlacement,
     dimensions: impl Into<MenuSize>,
     rows: Vec<AnyElement>,
     on_dismiss: DismissFn,
+    priority: usize,
     s: &StudioPalette,
 ) -> AnyElement {
     let MenuSize { width, max_height } = dimensions.into();
@@ -932,7 +939,7 @@ pub(crate) fn menu_popup(
             .when(open, |d| {
                 d.child(
                     deferred(div().absolute().size_0().child(kantor_ui::overlay::shield()))
-                        .with_priority(110),
+                        .with_priority(priority),
                 )
             })
             .child(
@@ -943,7 +950,7 @@ pub(crate) fn menu_popup(
                         .snap_to_window_with_margin(Edges::all(px(10.)))
                         .child(surface),
                 )
-                .with_priority(110),
+                .with_priority(priority),
             )
             .into_any_element()
     })
@@ -1186,7 +1193,7 @@ pub fn disclosure_body(
 /// A turning open ring for work in progress. Still when motion is reduced.
 pub fn spinner(side: f32, color: Hsla, window: &Window, cx: &App) -> AnyElement {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let turn = if disabled_motion(cx) {
+    let turn = if disabled_motion(cx) || !window.is_visible() {
         0.
     } else {
         window.request_animation_frame();
@@ -1202,19 +1209,27 @@ struct IsolatedSpinner {
 
 impl IsolatedSpinner {
     fn new(side: f32, color: Hsla, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        if !disabled_motion(cx) {
-            cx.spawn_in(window, async move |weak, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(28))
-                        .await;
-                    let Ok(()) = weak.update(cx, |_, cx| cx.notify()) else {
-                        break;
-                    };
-                }
-            })
-            .detach();
-        }
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                let active = cx
+                    .update(|window, cx| window.is_visible() && !disabled_motion(cx))
+                    .unwrap_or(false);
+                let delay = if active {
+                    Duration::from_millis(28)
+                } else {
+                    Duration::from_millis(400)
+                };
+                cx.background_executor().timer(delay).await;
+                let Ok(()) = weak.update_in(cx, |_, window, cx| {
+                    if window.is_visible() && !disabled_motion(cx) {
+                        cx.notify();
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
         Self { side, color }
     }
 }
@@ -1389,13 +1404,17 @@ pub fn morph_glyph(
 /// Breathing live indicator dot with subtle expanding halo ring when active.
 pub fn pulse_beacon(color: Hsla, side: f32, active: bool, window: &Window, cx: &App) -> AnyElement {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let wave = if active && !disabled_motion(cx) {
+    let wave = if active && !disabled_motion(cx) && window.is_visible() {
         window.request_animation_frame();
         let secs = EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32();
         0.5 + 0.5 * (secs * 3.2).sin()
     } else {
         0.0
     };
+    render_pulse_beacon_face(color, side, active, wave)
+}
+
+fn render_pulse_beacon_face(color: Hsla, side: f32, active: bool, wave: f32) -> AnyElement {
     let outer = side + 6.0;
     let halo_r = side + 5.0 * wave;
     div()
@@ -1416,6 +1435,783 @@ pub fn pulse_beacon(color: Hsla, side: f32, active: bool, window: &Window, cx: &
         })
         .child(div().size(px(side)).rounded_full().bg(color))
         .into_any_element()
+}
+
+struct IsolatedPulseBeacon {
+    color: Hsla,
+    side: f32,
+    active: bool,
+}
+
+impl IsolatedPulseBeacon {
+    fn new(
+        color: Hsla,
+        side: f32,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                let tick = weak
+                    .update_in(cx, |this, window, cx| {
+                        let running = this.active && window.is_visible() && !disabled_motion(cx);
+                        if running {
+                            cx.notify();
+                        }
+                        running
+                    })
+                    .ok();
+                let Some(running) = tick else {
+                    break;
+                };
+                let delay = if running {
+                    Duration::from_millis(33)
+                } else {
+                    Duration::from_millis(400)
+                };
+                cx.background_executor().timer(delay).await;
+            }
+        })
+        .detach();
+        Self { color, side, active }
+    }
+}
+
+impl Render for IsolatedPulseBeacon {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        let wave = if self.active && !disabled_motion(cx) && window.is_visible() {
+            let secs = EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32();
+            0.5 + 0.5 * (secs * 3.2).sin()
+        } else {
+            0.0
+        };
+        render_pulse_beacon_face(self.color, self.side, self.active, wave)
+    }
+}
+
+struct IsolatedPulseBeaconElement {
+    id: ElementId,
+    color: Hsla,
+    side: f32,
+    active: bool,
+}
+
+impl IntoElement for IsolatedPulseBeaconElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for IsolatedPulseBeaconElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let outer = self.side + 6.0;
+        let mut style = Style::default();
+        style.size.width = px(outer).into();
+        style.size.height = px(outer).into();
+        style.flex_shrink = 0.0;
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let color = self.color;
+        let side = self.side;
+        let active = self.active;
+        let outer = side + 6.0;
+        let mut child = if let Some(gid) = global_id {
+            let ent = window.with_element_state(
+                gid,
+                |state: Option<Entity<IsolatedPulseBeacon>>, window| {
+                    let s = state.unwrap_or_else(|| {
+                        cx.new(|cx| IsolatedPulseBeacon::new(color, side, active, window, cx))
+                    });
+                    (s.clone(), s)
+                },
+            );
+            let needs_sync = {
+                let cur = ent.read(cx);
+                cur.color != color || (cur.side - side).abs() > 0.01 || cur.active != active
+            };
+            if needs_sync {
+                ent.update(cx, |b, cx| {
+                    b.color = color;
+                    b.side = side;
+                    b.active = active;
+                    cx.notify();
+                });
+            }
+            ent.cached(StyleRefinement::default().size(px(outer)).flex_none())
+                .into_any_element()
+        } else {
+            render_pulse_beacon_face(color, side, active, 0.0)
+        };
+        let avail = size(
+            AvailableSpace::Definite(bounds.size.width),
+            AvailableSpace::Definite(bounds.size.height),
+        );
+        child.prepaint_as_root(bounds.origin, avail, window, cx);
+        Some(child)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(child) = prepaint.as_mut() {
+            child.paint(window, cx);
+        }
+    }
+}
+
+/// Zero-parent-redraw cached breathing beacon (`Entity<IsolatedPulseBeacon>`): ticks ONLY its own
+/// `(side + 6)²` view so `KarWorkbench::render` never re-runs while live/paired.
+pub fn isolated_pulse_beacon(
+    id: impl Into<ElementId>,
+    color: Hsla,
+    side: f32,
+    active: bool,
+) -> AnyElement {
+    IsolatedPulseBeaconElement {
+        id: id.into(),
+        color,
+        side,
+        active,
+    }
+    .into_any_element()
+}
+
+struct IsolatedCountdownRing {
+    started: Instant,
+    total_secs: f32,
+    side: f32,
+    stroke: f32,
+    color: Hsla,
+    track: Hsla,
+}
+
+impl IsolatedCountdownRing {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        started: Instant,
+        total_secs: f32,
+        side: f32,
+        stroke: f32,
+        color: Hsla,
+        track: Hsla,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                let Ok(keep) = weak.update_in(cx, |this, window, cx| {
+                    let active = this.started.elapsed().as_secs_f32() < this.total_secs;
+                    if active && window.is_visible() {
+                        cx.notify();
+                    }
+                    active
+                }) else {
+                    break;
+                };
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            started,
+            total_secs,
+            side,
+            stroke,
+            color,
+            track,
+        }
+    }
+}
+
+impl Render for IsolatedCountdownRing {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let pct = (1.0 - self.started.elapsed().as_secs_f32() / self.total_secs.max(0.01))
+            .clamp(0.0, 1.0);
+        let stroke = self.stroke;
+        let color = self.color;
+        let track = self.track;
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let center = bounds.center();
+                let r = (f32::from(bounds.size.width)
+                    .min(f32::from(bounds.size.height))
+                    - stroke)
+                    * 0.5;
+                if r <= 1. {
+                    return;
+                }
+                let steps = 28usize;
+                let mut bg = PathBuilder::stroke(px(stroke));
+                for i in 0..=steps {
+                    let a = (i as f32 / steps as f32) * std::f32::consts::TAU
+                        - std::f32::consts::FRAC_PI_2;
+                    let pt = center + point(px(r * a.cos()), px(r * a.sin()));
+                    if i == 0 {
+                        bg.move_to(pt);
+                    } else {
+                        bg.line_to(pt);
+                    }
+                }
+                if let Ok(path) = bg.build() {
+                    window.paint_path(path, track);
+                }
+                if pct > 0.005 {
+                    let arc_steps = ((steps as f32 * pct).ceil() as usize).max(2);
+                    let mut fg = PathBuilder::stroke(px(stroke));
+                    for i in 0..=arc_steps {
+                        let frac = (i as f32 / arc_steps as f32) * pct;
+                        let a = frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                        let pt = center + point(px(r * a.cos()), px(r * a.sin()));
+                        if i == 0 {
+                            fg.move_to(pt);
+                        } else {
+                            fg.line_to(pt);
+                        }
+                    }
+                    if let Ok(path) = fg.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            },
+        )
+        .size(px(self.side))
+        .flex_none()
+    }
+}
+
+struct IsolatedCountdownRingElement {
+    id: ElementId,
+    started: Instant,
+    total_secs: f32,
+    side: f32,
+    stroke: f32,
+    color: Hsla,
+    track: Hsla,
+}
+
+impl IntoElement for IsolatedCountdownRingElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for IsolatedCountdownRingElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(self.side).into();
+        style.size.height = px(self.side).into();
+        style.flex_shrink = 0.0;
+        (window.request_layout(style, [], cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (started, total_secs, side, stroke, color, track) = (
+            self.started,
+            self.total_secs,
+            self.side,
+            self.stroke,
+            self.color,
+            self.track,
+        );
+        let mut child = if let Some(gid) = global_id {
+            let ent = window.with_element_state(
+                gid,
+                |state: Option<Entity<IsolatedCountdownRing>>, window| {
+                    let s = match state {
+                        Some(existing) if existing.read(cx).started == started => existing,
+                        _ => cx.new(|cx| {
+                            IsolatedCountdownRing::new(
+                                started, total_secs, side, stroke, color, track, window, cx,
+                            )
+                        }),
+                    };
+                    (s.clone(), s)
+                },
+            );
+            ent.cached(StyleRefinement::default().size(px(side)).flex_none())
+                .into_any_element()
+        } else {
+            div().size(px(side)).flex_none().into_any_element()
+        };
+        let avail = size(
+            AvailableSpace::Definite(bounds.size.width),
+            AvailableSpace::Definite(bounds.size.height),
+        );
+        child.prepaint_as_root(bounds.origin, avail, window, cx);
+        Some(child)
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(child) = prepaint.as_mut() {
+            child.paint(window, cx);
+        }
+    }
+}
+
+/// Zero-parent-redraw linear countdown ring (exact remaining ratio, no 0.36s spring lag).
+#[allow(clippy::too_many_arguments)]
+pub fn isolated_countdown_ring(
+    id: impl Into<ElementId>,
+    started: Instant,
+    total_secs: f32,
+    side: f32,
+    stroke: f32,
+    color: Hsla,
+    track: Hsla,
+) -> AnyElement {
+    IsolatedCountdownRingElement {
+        id: id.into(),
+        started,
+        total_secs,
+        side,
+        stroke,
+        color,
+        track,
+    }
+    .into_any_element()
+}
+
+struct IsolatedAgentAvatar {
+    seed: SharedString,
+    color: Hsla,
+    side: f32,
+    working: bool,
+}
+
+impl IsolatedAgentAvatar {
+    fn new(
+        seed: SharedString,
+        color: Hsla,
+        side: f32,
+        working: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                let tick = weak
+                    .update_in(cx, |this, window, cx| {
+                        let running = this.working && window.is_visible() && !disabled_motion(cx);
+                        if running {
+                            cx.notify();
+                        }
+                        running
+                    })
+                    .ok();
+                let Some(running) = tick else {
+                    break;
+                };
+                let delay = if running {
+                    Duration::from_millis(33)
+                } else {
+                    Duration::from_millis(400)
+                };
+                cx.background_executor().timer(delay).await;
+            }
+        })
+        .detach();
+        Self {
+            seed,
+            color,
+            side,
+            working,
+        }
+    }
+}
+
+impl Render for IsolatedAgentAvatar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        let elapsed_ms = if self.working && window.is_visible() && !disabled_motion(cx) {
+            EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32() * 1000.0
+        } else {
+            0.0
+        };
+        kui::components::pro_chrome::pro_agent_avatar(
+            &self.seed,
+            self.color,
+            self.side,
+            self.working && window.is_visible() && !disabled_motion(cx),
+            elapsed_ms,
+            cx,
+        )
+    }
+}
+
+struct IsolatedAgentAvatarElement {
+    id: ElementId,
+    seed: SharedString,
+    color: Hsla,
+    side: f32,
+    working: bool,
+}
+
+impl IntoElement for IsolatedAgentAvatarElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for IsolatedAgentAvatarElement {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(self.side).into();
+        style.size.height = px(self.side).into();
+        style.flex_shrink = 0.0;
+        (window.request_layout(style, [], cx), ())
+    }
+    fn prepaint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (seed, color, side, working) = (self.seed.clone(), self.color, self.side, self.working);
+        let mut child = if let Some(gid) = global_id {
+            let ent = window.with_element_state(
+                gid,
+                |state: Option<Entity<IsolatedAgentAvatar>>, window| {
+                    let s = state.unwrap_or_else(|| {
+                        cx.new(|cx| {
+                            IsolatedAgentAvatar::new(seed.clone(), color, side, working, window, cx)
+                        })
+                    });
+                    (s.clone(), s)
+                },
+            );
+            let needs_sync = {
+                let cur = ent.read(cx);
+                cur.seed != seed
+                    || cur.color != color
+                    || (cur.side - side).abs() > 0.01
+                    || cur.working != working
+            };
+            if needs_sync {
+                ent.update(cx, |a, cx| {
+                    a.seed = seed;
+                    a.color = color;
+                    a.side = side;
+                    a.working = working;
+                    cx.notify();
+                });
+            }
+            ent.cached(StyleRefinement::default().size(px(side)).flex_none())
+                .into_any_element()
+        } else {
+            kui::components::pro_chrome::pro_agent_avatar(&seed, color, side, false, 0., cx)
+        };
+        let avail = size(
+            AvailableSpace::Definite(bounds.size.width),
+            AvailableSpace::Definite(bounds.size.height),
+        );
+        child.prepaint_as_root(bounds.origin, avail, window, cx);
+        Some(child)
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(child) = prepaint.as_mut() {
+            child.paint(window, cx);
+        }
+    }
+}
+
+/// Zero-parent-redraw cached agent avatar (`Entity<IsolatedAgentAvatar>`).
+pub fn isolated_agent_avatar(
+    id: impl Into<ElementId>,
+    seed: impl Into<SharedString>,
+    color: Hsla,
+    side: f32,
+    working: bool,
+) -> AnyElement {
+    IsolatedAgentAvatarElement {
+        id: id.into(),
+        seed: seed.into(),
+        color,
+        side,
+        working,
+    }
+    .into_any_element()
+}
+
+struct IsolatedSecondTicker {
+    format_label: Rc<dyn Fn() -> SharedString>,
+    color: Hsla,
+    font_size: f32,
+    mono: bool,
+    active: bool,
+}
+
+impl IsolatedSecondTicker {
+    fn new(
+        format_label: Rc<dyn Fn() -> SharedString>,
+        color: Hsla,
+        font_size: f32,
+        mono: bool,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let Ok(()) = weak.update_in(cx, |this, window, cx| {
+                    if this.active && window.is_visible() {
+                        cx.notify();
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+        Self {
+            format_label,
+            color,
+            font_size,
+            mono,
+            active,
+        }
+    }
+}
+
+impl Render for IsolatedSecondTicker {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut el = div()
+            .whitespace_nowrap()
+            .text_size(px(self.font_size))
+            .text_color(self.color)
+            .font_features(crate::ui_primitives::tnum_features());
+        if self.mono {
+            el = el.font_family(crate::ui_primitives::mono_font(cx));
+        }
+        el.child((self.format_label)())
+    }
+}
+
+struct IsolatedSecondTickerElement {
+    id: ElementId,
+    format_label: Rc<dyn Fn() -> SharedString>,
+    color: Hsla,
+    font_size: f32,
+    mono: bool,
+    active: bool,
+}
+
+impl IntoElement for IsolatedSecondTickerElement {
+    type Element = Self;
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for IsolatedSecondTickerElement {
+    type RequestLayoutState = Option<AnyElement>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let format_label = self.format_label.clone();
+        let color = self.color;
+        let font_size = self.font_size;
+        let mono = self.mono;
+        let active = self.active;
+        let mut child = if let Some(gid) = global_id {
+            // `with_element_state` directly (no `observe_keyed_state`) so 1 Hz `cx.notify()`
+            // invalidates ONLY this tiny ticker entity and never triggers `KarWorkbench::render`.
+            let ent = window.with_element_state(
+                gid,
+                |state: Option<Entity<IsolatedSecondTicker>>, window| {
+                    let s = state.unwrap_or_else(|| {
+                        cx.new(|cx| {
+                            IsolatedSecondTicker::new(
+                                format_label.clone(),
+                                color,
+                                font_size,
+                                mono,
+                                active,
+                                window,
+                                cx,
+                            )
+                        })
+                    });
+                    (s.clone(), s)
+                },
+            );
+            ent.update(cx, |t, _| {
+                t.format_label = format_label;
+                t.color = color;
+                t.font_size = font_size;
+                t.mono = mono;
+                t.active = active;
+            });
+            ent.into_any_element()
+        } else {
+            div().child((format_label)()).into_any_element()
+        };
+        let layout_id = child.request_layout(window, cx);
+        (layout_id, Some(child))
+    }
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        if let Some(child) = child.as_mut() {
+            child.prepaint(window, cx);
+        }
+    }
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        child: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(child) = child.as_mut() {
+            child.paint(window, cx);
+        }
+    }
+}
+
+/// Zero-parent-redraw 1 Hz countdown/elapsed text view (`Entity<IsolatedSecondTicker>`).
+#[allow(clippy::too_many_arguments)]
+pub fn isolated_second_text(
+    id: impl Into<ElementId>,
+    format_label: Rc<dyn Fn() -> SharedString>,
+    color: Hsla,
+    font_size: f32,
+    mono: bool,
+    active: bool,
+) -> AnyElement {
+    IsolatedSecondTickerElement {
+        id: id.into(),
+        format_label,
+        color,
+        font_size,
+        mono,
+        active,
+    }
+    .into_any_element()
 }
 
 // ── Toast ───────────────────────────────────────────────────────────────────

@@ -1057,11 +1057,7 @@ impl KarWorkbench {
             .or_else(|| (!issue.description.is_empty()).then_some(issue.description.as_str()))
             .map(|t| t.replace('\n', " "));
 
-        let card_bg: Hsla = if s.dark {
-            rgb(0x27272c).into()
-        } else {
-            rgb(0xffffff).into()
-        };
+        let card_bg: Hsla = s.card;
         let card_border = if target_label.is_some() {
             s.pro.accent_info.opacity(if s.dark { 0.78 } else { 0.68 })
         } else {
@@ -1349,7 +1345,7 @@ impl KarWorkbench {
         source_issue_id: Option<Uuid>,
         apply_to_all: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let clean_title = title.trim().to_owned();
         if clean_title.is_empty() {
             self.notify_warning(
@@ -1357,7 +1353,7 @@ impl KarWorkbench {
                     .pick("请填写规范名称", "Enter a standard name"),
                 cx,
             );
-            return;
+            return false;
         }
         let slug = sanitize_skill_slug(&clean_title);
         let summary = truncate_chars(
@@ -1394,6 +1390,7 @@ impl KarWorkbench {
             cx,
         );
         cx.notify();
+        true
     }
 
     pub(crate) fn dispatch_agent_space_issue(&mut self, issue_id: Uuid, cx: &mut Context<Self>) {
@@ -1510,7 +1507,17 @@ impl KarWorkbench {
                     .find(|a| a.id == *agent_id)
                     .map(|a| rgb(a.color_rgb).into())
                     .unwrap_or(s.pro.accent_info);
-                pro_agent_avatar(agent_id, color, side, working, elapsed_ms, cx)
+                if working {
+                    crate::ui_motion::isolated_agent_avatar(
+                        SharedString::from(format!("space-av-ag-{agent_id}-{}", side as u32)),
+                        agent_id.clone(),
+                        color,
+                        side,
+                        true,
+                    )
+                } else {
+                    pro_agent_avatar(agent_id, color, side, false, elapsed_ms, cx)
+                }
             }
             IssueAssignee::Squad { squad_id } => {
                 let color = self
@@ -1527,7 +1534,17 @@ impl KarWorkbench {
                     .find(|sq| sq.id == *squad_id)
                     .map(|sq| sq.leader_agent_id.as_str())
                     .unwrap_or("squad");
-                pro_agent_avatar(seed, color, side, working, elapsed_ms, cx)
+                if working {
+                    crate::ui_motion::isolated_agent_avatar(
+                        SharedString::from(format!("space-av-sq-{squad_id}-{}", side as u32)),
+                        seed.to_owned(),
+                        color,
+                        side,
+                        true,
+                    )
+                } else {
+                    pro_agent_avatar(seed, color, side, false, elapsed_ms, cx)
+                }
             }
             IssueAssignee::Unassigned => div()
                 .size(px(side))
@@ -1565,10 +1582,8 @@ impl KarWorkbench {
         let s = StudioPalette::get(cx);
         let compact = avail_w < 760.;
         let running_count = self.agent_space.running_count();
-        let elapsed_ms = self.agent_space_ui.boot_instant.elapsed().as_secs_f32() * 1000.;
-        if running_count > 0 && self.agent_space_ui.sub_view == AgentSpaceSubView::Board {
-            window.request_animation_frame();
-        }
+        let elapsed_ms = 0.0_f32;
+        let _ = running_count;
 
         let sharing_online = self.remote_telemetry.listen_url.is_some()
             || self.active_http_server_url.is_some();
@@ -1622,7 +1637,7 @@ impl KarWorkbench {
                 } else if s.dark {
                     hsla(0., 0., 1., 0.055)
                 } else {
-                    rgb(0xffffff).into()
+                    s.card
                 };
                 let pill_hover = if sharing_online {
                     s.pro.green_soft.blend(s.pro.green.opacity(0.10))
@@ -1945,7 +1960,14 @@ impl KarWorkbench {
             .cloned()
             .collect();
 
-        let quick_bar = self.render_quick_create_bar(compact, s, window, cx);
+        let insp_w = if has_selected {
+            (if avail_w < 1100. { 360.0_f32 } else { 420.0_f32 }).min((avail_w - 24.).max(220.))
+        } else {
+            0.
+        };
+        let board_avail_w = (avail_w - insp_w).max(0.);
+        let quick_compact = compact || (has_selected && board_avail_w < 540.);
+        let quick_bar = self.render_quick_create_bar(quick_compact, s, window, cx);
 
         let main_area = if self.agent_space.issues.is_empty() {
             self.render_board_empty_state(quick_bar, s, window, cx)
@@ -2436,6 +2458,8 @@ impl KarWorkbench {
                     .when(!compact, |row| {
                         row.child(
                             Tactile::ghost("space-route-btn", s)
+                                .min_w_0()
+                                .max_w(px(148.))
                                 .h(px(26.))
                                 .px(px(8.))
                                 .radius(R_CTRL)
@@ -2451,11 +2475,13 @@ impl KarWorkbench {
                                 ))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(s.font_size(FS_META))
                                         .text_color(s.muted)
                                         .child(route_text),
                                 )
-                                .child(pro_icon(ProIcon::ChevronDown, 11., s.faint))
+                                .child(div().flex_none().child(pro_icon(ProIcon::ChevronDown, 11., s.faint)))
                                 .on_press(cx, |wb, _, cx| {
                                     wb.agent_space_ui.composer_picker_open =
                                         !wb.agent_space_ui.composer_picker_open;
@@ -2697,7 +2723,7 @@ impl KarWorkbench {
         elapsed_ms: f32,
         s: &StudioPalette,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let loc = self.ui_locale;
         let zh = loc == UiLocale::Zh;
         let issue_id = issue.id;
@@ -2845,19 +2871,11 @@ impl KarWorkbench {
         .absolute()
         .inset_0();
 
-        // Top selectable body (click opens inspector; entire card surface starts drag!)
+        // Top selectable body (entire card surface including footer opens inspector or starts drag!)
         let clickable_body = div()
-            .id(SharedString::from(format!("space-focus-card-{issue_id}")))
             .flex()
             .flex_col()
             .gap(px(5.))
-            .on_click(cx.listener(move |wb, _, win, cx| {
-                if std::mem::take(&mut wb.agent_space_ui.suppress_next_card_click) {
-                    return;
-                }
-                wb.cancel_kanban_drag(cx);
-                wb.select_agent_space_issue(Some(issue_id), win, cx);
-            }))
             .child(
                 div()
                     .min_h(px(20.))
@@ -2962,6 +2980,7 @@ impl KarWorkbench {
             });
 
         div()
+            .id(SharedString::from(format!("space-focus-card-{issue_id}")))
             .relative()
             .pt(px(11.))
             .pb(px(9.))
@@ -2974,6 +2993,13 @@ impl KarWorkbench {
                     d.cursor_grab()
                 }
             })
+            .on_click(cx.listener(move |wb, _, win, cx| {
+                if std::mem::take(&mut wb.agent_space_ui.suppress_next_card_click) {
+                    return;
+                }
+                wb.cancel_kanban_drag(cx);
+                wb.select_agent_space_issue(Some(issue_id), win, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |wb, ev: &MouseDownEvent, _, cx| {
@@ -4068,7 +4094,8 @@ impl KarWorkbench {
             adv.into_any_element()
         };
 
-        let insp_w = if avail_w < 1100. { 360. } else { 420. };
+        let insp_w =
+            (if avail_w < 1100. { 360.0_f32 } else { 420.0_f32 }).min((avail_w - 24.).max(220.));
         div()
             .w(px(insp_w))
             .flex_none()
@@ -4657,6 +4684,7 @@ impl KarWorkbench {
                 div()
                     .flex_1()
                     .min_w(px(300.))
+                    .max_w_full()
                     .p(px(15.))
                     .rounded(px(R_CARD))
                     .bg(s.card)
@@ -4673,29 +4701,39 @@ impl KarWorkbench {
                             .gap(px(10.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
-                                    .child(pro_agent_avatar(
-                                        &ag.id,
-                                        accent,
-                                        30.,
-                                        is_busy,
-                                        elapsed_ms,
-                                        cx,
-                                    ))
+                                    .child(if is_busy {
+                                        crate::ui_motion::isolated_agent_avatar(
+                                            SharedString::from(format!("space-team-av-{}", ag.id)),
+                                            ag.id.clone(),
+                                            accent,
+                                            30.,
+                                            true,
+                                        )
+                                    } else {
+                                        pro_agent_avatar(&ag.id, accent, 30., false, elapsed_ms, cx)
+                                    })
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(1.))
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(6.))
                                                     .child(
                                                         div()
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .text_size(s.font_size(FS_UI))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(s.ink)
@@ -4703,6 +4741,7 @@ impl KarWorkbench {
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex_none()
                                                             .text_size(s.font_size(FS_TAG))
                                                             .text_color(s.faint)
                                                             .child(ag.display_name.clone()),
@@ -4710,6 +4749,8 @@ impl KarWorkbench {
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(s.font_size(FS_META))
                                                     .text_color(s.muted)
                                                     .child(tagline),
@@ -4718,11 +4759,13 @@ impl KarWorkbench {
                             )
                             .child(
                                 div()
+                                    .flex_none()
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
                                     .child(
                                         div()
+                                            .flex_none()
                                             .size(px(6.5))
                                             .rounded_full()
                                             .bg(if is_busy {
@@ -5052,19 +5095,21 @@ impl KarWorkbench {
                                     .read(cx)
                                     .value(cx)
                                     .to_string();
-                                let src = wb.agent_space_ui.skill_source_issue_id.take();
-                                wb.save_team_playbook(title, when, body, src, true, cx);
-                                wb.agent_space_ui
-                                    .skill_name_input
-                                    .update(cx, |f, cx| f.set_value("", win, cx));
-                                wb.agent_space_ui
-                                    .skill_desc_input
-                                    .update(cx, |f, cx| f.set_value("", win, cx));
-                                wb.agent_space_ui
-                                    .skill_body_input
-                                    .update(cx, |f, cx| f.set_value("", win, cx));
-                                wb.agent_space_ui.skill_drawer_open = false;
-                                cx.notify();
+                                let src = wb.agent_space_ui.skill_source_issue_id;
+                                if wb.save_team_playbook(title, when, body, src, true, cx) {
+                                    wb.agent_space_ui.skill_source_issue_id = None;
+                                    wb.agent_space_ui
+                                        .skill_name_input
+                                        .update(cx, |f, cx| f.set_value("", win, cx));
+                                    wb.agent_space_ui
+                                        .skill_desc_input
+                                        .update(cx, |f, cx| f.set_value("", win, cx));
+                                    wb.agent_space_ui
+                                        .skill_body_input
+                                        .update(cx, |f, cx| f.set_value("", win, cx));
+                                    wb.agent_space_ui.skill_drawer_open = false;
+                                    cx.notify();
+                                }
                             }),
                     ),
             )
@@ -5092,7 +5137,8 @@ impl KarWorkbench {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(240.))
+                                .min_w(px(220.))
+                                .max_w_full()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.))
@@ -5103,6 +5149,7 @@ impl KarWorkbench {
                                         .gap(px(7.))
                                         .child(
                                             div()
+                                                .flex_none()
                                                 .size(px(6.5))
                                                 .rounded_full()
                                                 .bg(if is_rev { s.pro.amber } else { s.pro.green }),
@@ -5190,6 +5237,7 @@ impl KarWorkbench {
                 div()
                     .flex_1()
                     .min_w(px(280.))
+                    .max_w_full()
                     .p(px(14.))
                     .rounded(px(10.))
                     .bg(s.card)
@@ -5404,7 +5452,7 @@ impl KarWorkbench {
         &self,
         avail_w: f32,
         s: &StudioPalette,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let loc = self.ui_locale;
@@ -5422,9 +5470,6 @@ impl KarWorkbench {
             .active_ticket
             .clone()
             .filter(|t| now_ms < t.expires_ms);
-        if active_ticket.is_some() {
-            window.request_animation_frame();
-        }
 
         let total_members = self.agent_space.members.len();
         let active_members = self
@@ -5592,12 +5637,14 @@ impl KarWorkbench {
                 let remote_url = format!("{}/remote", url.trim_end_matches('/'));
                 let remote_copy = remote_url.clone();
                 if let Some(ref ticket) = active_ticket {
-                    let secs = ticket.remaining_seconds(now_ms);
+                    let ticket_for_label = ticket.clone();
+                    let suffix = loc.pick("有效", "left");
                     let spaced = format!(
                         "{} {}",
                         &ticket.code[..3.min(ticket.code.len())],
                         &ticket.code[3.min(ticket.code.len())..]
                     );
+                    let meta_sz = f32::from(s.font_size(FS_META));
                     left = left.child(
                         div()
                             .flex()
@@ -5618,13 +5665,18 @@ impl KarWorkbench {
                                     .text_color(s.ink)
                                     .child(spaced),
                             )
-                            .child(
-                                div()
-                                    .font_features(tnum_features())
-                                    .text_size(s.font_size(FS_META))
-                                    .text_color(s.muted)
-                                    .child(format!("{secs}s {}", loc.pick("有效", "left"))),
-                            ),
+                            .child(crate::ui_motion::isolated_second_text(
+                                "space-ticket-countdown",
+                                Rc::new(move || {
+                                    let secs = ticket_for_label
+                                        .remaining_seconds(crate::remote_link::now_epoch_ms());
+                                    format!("{secs}s {suffix}").into()
+                                }),
+                                s.muted,
+                                meta_sz,
+                                false,
+                                true,
+                            )),
                     );
                 }
                 left = left.child(
@@ -6160,7 +6212,7 @@ impl KarWorkbench {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(div().size(px(8.)).rounded_full().bg(rgb(ch.kind.accent_rgb())))
+                            .child(div().flex_none().size(px(8.)).rounded_full().bg(rgb(ch.kind.accent_rgb())))
                             .child(
                                 div()
                                     .flex()

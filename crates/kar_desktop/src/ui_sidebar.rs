@@ -11,7 +11,7 @@ use gpui::{prelude::*, *};
 use gpui_kit::component::tooltip::Tooltip;
 use kui::{
     components::pro_chrome::{
-        pro_mark_selected, pro_pill_indicator, pro_progress_ring, pro_selection_sensor,
+        pro_mark_selected, pro_pill_indicator, pro_selection_sensor,
     },
     primitives::pro_icons::{ProIcon, pro_icon},
 };
@@ -246,9 +246,8 @@ impl KarWorkbench {
         self
             .deferred_delete_chat
             .as_ref()
-            .map(|(_, del_title, started)| {
-                let elapsed = started.elapsed().as_secs_f32();
-                let remain = (1.0 - elapsed / 5.0).clamp(0.0, 1.0);
+            .map(|(del_id, del_title, started)| {
+                let ring_id: SharedString = format!("undo-del-ring-{del_id}").into();
                 div().px(px(10.)).pb(px(6.)).flex_none().child(
                     div()
                         .px(px(9.))
@@ -260,8 +259,10 @@ impl KarWorkbench {
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(pro_progress_ring(
-                            remain,
+                        .child(crate::ui_motion::isolated_countdown_ring(
+                            ring_id,
+                            *started,
+                            5.0,
                             14.,
                             2.,
                             s.pro.amber,
@@ -1058,6 +1059,7 @@ impl KarWorkbench {
                 let row_focus = window.use_keyed_state(grp.clone(), cx, |_, cx| cx.focus_handle());
                 let row_focus = row_focus.read(cx).clone();
                 let show_doc_acts = doc_menu_open
+                    || window.last_input_was_touch()
                     || (window.last_input_was_keyboard() && row_focus.contains_focused(window, cx));
                 let mut doc_row = div()
                     .relative()
@@ -1249,9 +1251,21 @@ impl KarWorkbench {
                     )
                     .on_press(cx, |this, _, cx| this.open_tasks_inbox_stage(cx)),
                 )
-                .when(!self.projected.pending_requests.is_empty(), |slot| {
-                    slot.child(div().absolute().top(px(3.)).right(px(3.)).child(status_dot(s.pro.amber)))
-                }),
+                .when(
+                    !self.projected.pending_requests.is_empty()
+                        || self.chat_list.iter().any(|e| {
+                            e.pending_attention.needs_user() || e.pending_request_count > 0
+                        }),
+                    |slot| {
+                        slot.child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(3.))
+                                .child(status_dot(s.pro.amber)),
+                        )
+                    },
+                ),
             )
             .child(
                 button(
@@ -1766,11 +1780,11 @@ impl KarWorkbench {
         .child(thread_title(
             SharedString::from(format!("thread-title-{prefix}-{chat_id}")), display_title.clone(), s,
         ))
-        .when(snoozed, |row| row.child(pro_icon(ProIcon::Clock, ICON_SM, s.muted)))
-        .when(pinned, |row| row.child(pro_icon(ProIcon::Pin, ICON_SM, s.muted)))
-        .when(has_assoc, |row| row.child(render_schedule_repeat_icon(ICON_SM, s.muted)))
+        .when(snoozed, |row| row.child(div().flex_none().child(pro_icon(ProIcon::Clock, ICON_SM, s.muted))))
+        .when(pinned, |row| row.child(div().flex_none().child(pro_icon(ProIcon::Pin, ICON_SM, s.muted))))
+        .when(has_assoc, |row| row.child(div().flex_none().child(render_schedule_repeat_icon(ICON_SM, s.muted))))
         .child({
-            let trailing = div().flex_none().h(px(ICON)).min_w(px(ICON))
+            let trailing = div().flex_none().whitespace_nowrap().h(px(ICON)).min_w(px(ICON))
                 .flex().items_center().justify_center()
                 .text_size(s.font_size(FS_META)).font_features(tnum_features()).text_color(s.muted);
             if needs_approval {
@@ -1778,7 +1792,15 @@ impl KarWorkbench {
                     ChatPendingAttention::Question => loc.pick("待答复 ?", "Question ?"),
                     _ => loc.pick("待确认 ?", "Approval ?"),
                 };
-                trailing.text_color(s.pro.amber_ink).child(badge_label)
+                // Hide the trailing approval badge when the `...` hover/menu trigger occupies the right edge
+                // (or shift it left while running is false) so the two controls never paint on top of each other.
+                trailing
+                    .when(!running && show_actions, |d| d.invisible())
+                    .when(!running && !show_actions, |d| {
+                        d.group_hover(row_id.clone(), |st| st.invisible())
+                    })
+                    .text_color(s.pro.amber_ink)
+                    .child(badge_label)
             } else if running {
                 let spin_id: SharedString = format!("sidebar-spin-{prefix}-{chat_id}").into();
                 trailing.child(crate::ui_motion::isolated_spinner(spin_id, ICON, s.muted, window, cx))
@@ -2510,9 +2532,10 @@ impl KarWorkbench {
         let mut rows = div()
             .id("side-project-options-list")
             .max_h(px(
-                (f32::from(window.viewport_size().height) - 32.).clamp(36., 348.)
+                (f32::from(window.viewport_size().height) - 48.).clamp(36., 306.)
             ))
             .overflow_y_scroll()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .track_scroll(&scroll)
             .child(all)
             .child(menu_divider(s));

@@ -22,7 +22,7 @@ use crate::{
     prefs::{DesktopPreferences, NotificationLevel, ProjectSortOrder, QuitShortcutMode},
     ui_motion::{
         Tactile, icon_button, outline_button, overflow_label, primary_button, soft_button,
-        spinner, text_button,
+        text_button,
     },
     ui_primitives::{
         FS_META, FS_TAG, FS_TITLE, FS_UI, ICON_SM, ICON_XS, R_CARD, R_CTRL, R_MODAL, R_PILL, R_SM,
@@ -348,6 +348,7 @@ impl KarWorkbench {
 
     pub fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.active_settings_tab = tab;
+        self.recording_keybinding_cmd = None;
         match tab {
             SettingsTab::Schedules => {
                 self.refresh_schedules(crate::remote_link::now_epoch_ms(), true, cx)
@@ -461,17 +462,29 @@ impl KarWorkbench {
                         )
                     }),
             )
-            .on_key_down(move |ev, window, cx| {
-                if ev.keystroke.key == "tab" {
-                    if ev.keystroke.modifiers.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
+            .on_key_down(cx.listener(move |wb, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "tab" => {
+                        if ev.keystroke.modifiers.shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
                     }
-                    window.prevent_default();
-                    cx.stop_propagation();
+                    "space" | "enter"
+                        if !ev.keystroke.modifiers.platform
+                            && !ev.keystroke.modifiers.control
+                            && !ev.keystroke.modifiers.alt =>
+                    {
+                        change(wb, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                    _ => {}
                 }
-            })
+            }))
             .on_click(cx.listener(move |wb, _, _, cx| change(wb, cx)));
         interaction.update(cx, |_, cx| {
             press(control, cx, |state| &mut state.stretch)
@@ -1293,7 +1306,13 @@ impl KarWorkbench {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(spinner(14., s.ink, window, cx))
+                        .child(crate::ui_motion::isolated_spinner(
+                            "settings-gh-rail-spin",
+                            14.,
+                            s.ink,
+                            window,
+                            cx,
+                        ))
                         .into_any_element(),
                     loc.pick("正在连接 GitHub", "Connecting GitHub").to_owned(),
                     loc.pick("点击查看授权状态", "View verification status").to_owned(),
@@ -1871,7 +1890,13 @@ impl KarWorkbench {
                                         .gap(px(6.))
                                         .text_size(s.font_size(FS_META))
                                         .text_color(s.muted)
-                                        .child(spinner(13., s.muted, window, cx))
+                                        .child(crate::ui_motion::isolated_spinner(
+                                            "settings-gh-wait-spin",
+                                            13.,
+                                            s.muted,
+                                            window,
+                                            cx,
+                                        ))
                                         .child(loc.pick("等待授权确认…", "Waiting for approval…")),
                                 ),
                         ),
@@ -1892,7 +1917,13 @@ impl KarWorkbench {
                                 .flex()
                                 .items_center()
                                 .gap(px(10.))
-                                .child(spinner(16., s.ink, window, cx))
+                                .child(crate::ui_motion::isolated_spinner(
+                                    "settings-gh-auth-spin",
+                                    16.,
+                                    s.ink,
+                                    window,
+                                    cx,
+                                ))
                                 .child(
                                     div()
                                         .text_size(s.font_size(FS_UI))
@@ -2241,15 +2272,13 @@ impl KarWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.settings_open {
-            return self.render_modal(
-                "kar-unified-settings-modal",
-                false,
-                44.,
-                div().into_any_element(),
-                |this, _, cx| this.close_all_overlays(cx),
-                cx,
-            );
+        if !kui::components::pro_chrome::pro_presence_visible(
+            "kar-unified-settings-modal",
+            self.settings_open,
+            window,
+            cx,
+        ) {
+            return div().into_any_element();
         }
 
         let active_tab = self.active_settings_tab;
@@ -2318,7 +2347,7 @@ impl KarWorkbench {
             .gap(px(2.))
             .child(pro_pill_indicator(
                 "kar-settings-rail-pill",
-                rail_active.key(),
+                if searching { active_tab.key() } else { rail_active.key() },
                 nav_sensor.clone(),
                 R_SM,
                 s.sidebar_selected,
@@ -2501,11 +2530,7 @@ impl KarWorkbench {
             .h(px(32.))
             .w_full()
             .rounded(px(R_SM))
-            .bg(if s.dark {
-                s.card
-            } else {
-                rgb(0xffffff).into()
-            })
+            .bg(s.card)
             .border_1()
             .border_color(if search_input_focus.is_focused(window) {
                 s.line_strong
@@ -2516,11 +2541,12 @@ impl KarWorkbench {
             .items_center()
             .px(px(8.))
             .gap(px(7.))
-            .child(pro_icon(ProIcon::Search, 14., s.muted))
+            .child(div().flex_none().child(pro_icon(ProIcon::Search, 14., s.muted)))
             .child(div().flex_1().min_w_0().h(px(20.)).child(search.clone()))
             .when(searching, |d| {
                 d.child(
                     Tactile::ghost("settings-search-clear", s)
+                        .flex_none()
                         .size(px(18.))
                         .justify_center()
                         .radius(999.)
@@ -2561,8 +2587,9 @@ impl KarWorkbench {
                 d.rounded_l(radius)
                     .when(small_screen && !compact, |d| d.rounded_r(radius))
             })
-            .border_r_1()
-            .border_color(s.line_soft)
+            .when(!(small_screen && !compact), |d| {
+                d.border_r_1().border_color(s.line_soft)
+            })
             .p(px(10.))
             .pt(px(rail_top_padding))
             .flex()
@@ -2696,7 +2723,7 @@ impl KarWorkbench {
         let card = div()
             .id("settings-panel")
             .track_focus(&modal_focus)
-            .capture_key_down(cx.listener(move |wb, ev: &KeyDownEvent, win, cx| {
+            .on_key_down(cx.listener(move |wb, ev: &KeyDownEvent, win, cx| {
                 let focus = key_search.focus_handle(cx);
                 let mods = ev.keystroke.modifiers;
                 if key_search.read(cx).is_composing() {
@@ -2704,6 +2731,11 @@ impl KarWorkbench {
                 }
                 if ev.keystroke.key == "escape" {
                     if ev.is_held {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if wb.recording_keybinding_cmd.take().is_some() {
+                        cx.notify();
                         cx.stop_propagation();
                         return;
                     }
@@ -2780,8 +2812,9 @@ impl KarWorkbench {
             .into_any_element();
 
         let scrim_alpha = if s.dark { 0.48 } else { 0.18 };
+        let open = self.settings_open;
         let weak = cx.weak_entity();
-        pro_presence("kar-unified-settings-modal", true, 0.15, 0.12, move |phase| {
+        pro_presence("kar-unified-settings-modal", open, 0.15, 0.12, move |phase| {
             div()
                 .absolute()
                 .inset_0()
@@ -2790,28 +2823,37 @@ impl KarWorkbench {
                         div()
                             .id("settings-backdrop")
                             .size_full()
-                            .occlude()
                             .bg(hsla(0., 0., 0., scrim_alpha * phase))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                if let Some(wb) = weak.upgrade() {
-                                    wb.update(cx, |wb, cx| {
-                                        wb.close_all_overlays(cx);
-                                        window.focus(&wb.focus_handle, cx);
-                                    });
-                                }
+                            .when(open, |d| {
+                                let weak = weak.clone();
+                                d.occlude()
+                                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                        if let Some(wb) = weak.upgrade() {
+                                            wb.update(cx, |wb, cx| {
+                                                wb.close_all_overlays(cx);
+                                                window.focus(&wb.focus_handle, cx);
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                                    .on_scroll(|_, _, cx| cx.stop_propagation())
                             })
-                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_move(|_, _, cx| cx.stop_propagation())
-                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(
                                 div()
                                     .opacity(phase)
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
+                                    .when(open, |d| {
+                                        d.on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
                                     })
                                     .child(card),
                             ),

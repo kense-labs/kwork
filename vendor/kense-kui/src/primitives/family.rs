@@ -241,7 +241,13 @@ impl Slide {
         let e = (-self.omega * t).exp();
         let offset = (d + k * t) * e;
         let vel = (self.velocity - self.omega * k * t) * e;
-        if offset.abs() < 0.0008 && vel.abs() < 0.012 || t > 1.6 {
+        let scale = (self.from - self.to)
+            .abs()
+            .max(self.velocity.abs() / self.omega.max(1.0))
+            .max(1.0);
+        let pos_eps = (0.0008 * scale).min(0.35);
+        let vel_eps = (0.012 * scale).min(4.0);
+        if offset.abs() < pos_eps && vel.abs() < vel_eps || t > 1.6 {
             (self.to, 0., false)
         } else {
             (self.to + offset, vel, true)
@@ -269,7 +275,7 @@ impl Slide {
             return self.to;
         }
         let (v, _, m) = self.sample(cx.background_executor().now());
-        if m {
+        if m && w.is_visible() {
             w.request_animation_frame()
         }
         v

@@ -399,7 +399,7 @@ impl StudioPalette {
                     inset: false,
                 },
                 BoxShadow {
-                    color: hsla(220., 0.16, 0.92, 0.055),
+                    color: hsla(220. / 360., 0.16, 0.92, 0.055),
                     offset: point(px(0.), px(1.)),
                     blur_radius: px(0.),
                     spread_radius: px(0.),
@@ -1023,10 +1023,26 @@ pub fn render_file_ext_badge(ext_or_path: &str, s: &StudioPalette, cx: &App) -> 
         .unwrap_or(ext_or_path)
         .to_ascii_uppercase();
     let (short, fg, bg) = match ext.as_str() {
-        "RS" => ("RS", rgb(0xea580c).into(), hsla(21. / 360., 0.9, 0.48, 0.15)),
-        "TS" | "TSX" => ("TS", rgb(0x3b82f6).into(), hsla(217. / 360., 0.9, 0.60, 0.16)),
-        "JS" | "JSX" => ("JS", rgb(0xeab308).into(), hsla(48. / 360., 0.9, 0.47, 0.16)),
-        "PY" => ("PY", rgb(0x0ea5e9).into(), hsla(199. / 360., 0.9, 0.48, 0.16)),
+        "RS" => (
+            "RS",
+            if s.dark { rgb(0xfb923c).into() } else { rgb(0xc2410c).into() },
+            hsla(21. / 360., 0.9, 0.48, if s.dark { 0.18 } else { 0.13 }),
+        ),
+        "TS" | "TSX" => (
+            "TS",
+            if s.dark { rgb(0x60a5fa).into() } else { rgb(0x1d4ed8).into() },
+            hsla(217. / 360., 0.9, 0.55, if s.dark { 0.18 } else { 0.12 }),
+        ),
+        "JS" | "JSX" => (
+            "JS",
+            if s.dark { rgb(0xfacc15).into() } else { rgb(0xa16207).into() },
+            hsla(48. / 360., 0.9, 0.47, if s.dark { 0.18 } else { 0.14 }),
+        ),
+        "PY" => (
+            "PY",
+            if s.dark { rgb(0x38bdf8).into() } else { rgb(0x0369a1).into() },
+            hsla(199. / 360., 0.9, 0.48, if s.dark { 0.18 } else { 0.12 }),
+        ),
         "DOCX" | "DOC" => ("W", s.pro.accent_info, s.pro.accent_soft),
         "XLSX" | "XLS" => ("X", s.pro.green_ink, s.pro.green_soft),
         "PPTX" | "PPT" => ("P", s.pro.amber_ink, s.pro.amber_soft),
@@ -1038,6 +1054,8 @@ pub fn render_file_ext_badge(ext_or_path: &str, s: &StudioPalette, cx: &App) -> 
     div()
         .h(px(16.))
         .px(px(4.))
+        .flex_none()
+        .whitespace_nowrap()
         .rounded(px(R_XS))
         .bg(bg)
         .flex()
@@ -1294,7 +1312,7 @@ pub fn render_mini_doc_artwork(
         }
     }
 
-    div().relative().w(px(52.)).ml(px(8.)).child(page).child(
+    div().relative().flex_none().w(px(52.)).ml(px(8.)).child(page).child(
         div()
             .absolute()
             .left(px(-8.))

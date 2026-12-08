@@ -104,7 +104,9 @@ impl KarWorkbench {
         };
         let max_y = f32::from(self.chat_scroll.max_offset().y);
         let target = f32::from(self.chat_scroll.bounds().top() - anchor.top()).clamp(-max_y, 0.);
-        let progress = if cx.reduce_motion() || (target - jump.from).abs() < 1. {
+        let progress = if kui::primitives::family::disabled_motion(cx)
+            || (target - jump.from).abs() < 1.
+        {
             1.
         } else {
             (jump.start.elapsed().as_secs_f32() / 0.20).min(1.)

@@ -296,7 +296,7 @@ impl Render for TextShimmer {
             .resume_at
             .is_some_and(|at| now.saturating_duration_since(at).as_secs_f32() < 0.24)
             || label_age.is_some_and(|age| age < if reduced { 0.12 } else { 0.24 });
-        if running || settling {
+        if (running || settling) && self.window_visible {
             w.request_animation_frame();
         }
         let style = w.text_style();
@@ -313,10 +313,11 @@ impl Render for TextShimmer {
         } else if (self.width.value(cx) - target).abs() > 0.5 {
             self.width.duration(target, 0.42, cx);
         }
-        let width = if running || settling {
+        let width = if self.window_visible && self.visible && self.in_view && !reduced {
             self.width.get(w, cx)
         } else {
-            self.width.value(cx)
+            self.width.reset(target);
+            target
         }
         .max(target);
         let band = BAND_EM * size;

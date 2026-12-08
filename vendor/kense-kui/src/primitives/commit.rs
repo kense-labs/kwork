@@ -262,7 +262,7 @@ pub fn render_action<T: CommitControl>(
         )))
     }
     let glyph = if phase == Phase::Pending {
-        let turn = if disabled_motion(cx) {
+        let turn = if disabled_motion(cx) || !w.is_visible() {
             0.
         } else {
             w.request_animation_frame();

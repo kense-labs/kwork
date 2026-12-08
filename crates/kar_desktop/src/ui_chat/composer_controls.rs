@@ -20,7 +20,9 @@ impl Render for RecordingMeter {
             if let Some(levels) = recording.waveform() {
                 self.levels = levels;
             }
-            window.request_animation_frame();
+            if window.is_visible() {
+                window.request_animation_frame();
+            }
         }
         div()
             .h(px(20.))

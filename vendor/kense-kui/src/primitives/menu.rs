@@ -697,6 +697,7 @@ pub(crate) fn render_menu<T: MenuControl>(
         row = row.child(if item.detail.is_empty() {
             div()
                 .flex_1()
+                .min_w_0()
                 .truncate()
                 .child(item.label)
                 .into_any_element()
@@ -727,6 +728,8 @@ pub(crate) fn render_menu<T: MenuControl>(
         if !sheet && !item.shortcut.is_empty() {
             row = row.child(
                 div()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .text_size(px(if morph { 12. } else { 11. }))
                     .text_color(p.faint)
                     .child(item.shortcut),
