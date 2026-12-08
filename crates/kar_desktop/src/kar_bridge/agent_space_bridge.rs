@@ -994,13 +994,58 @@ mod tests {
         let project_id = proj["id"].as_str().expect("project id");
         assert!(!project_id.is_empty());
 
-        // 2. Create a chat with approvals: "allow" (matching our critical approval fix)
+        // 2. Register a self-contained local ACP stub profile so CI runners without `codex`
+        //    installed can exercise the real `POST /projects/{p}/chats` + `approvals=allow` +
+        //    `/snapshot` + `/queue` Engine routes deterministically.
+        let stub_script = root.join("stub_acp.py");
+        std::fs::write(
+            &stub_script,
+            r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {}, "agentInfo": {"name": "stub", "version": "1.0.0"}}
+    elif method == "session/new":
+        result = {"sessionId": "stub-session-1"}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        let reg = engine
+            .request(
+                Method::PUT,
+                "/acp-registry/profiles/test-space-runtime",
+                Some(json!({
+                    "source": "local",
+                    "name": "test-space-runtime",
+                    "command_path": "/usr/bin/python3",
+                    "command_args": [stub_script.to_string_lossy()],
+                })),
+            )
+            .await
+            .expect("PUT /acp-registry/profiles/test-space-runtime");
+        let stub_runtime = reg["runtime"]
+            .as_str()
+            .expect("registered stub runtime id")
+            .to_owned();
+
+        // Create a chat with approvals: "allow" (matching our critical approval fix)
         let created = engine
             .request(
                 Method::POST,
                 &format!("/projects/{project_id}/chats"),
                 Some(json!({
-                    "runtime": "codex",
+                    "runtime": stub_runtime,
                     "approvals": "allow",
                 })),
             )
@@ -1024,7 +1069,7 @@ mod tests {
             .expect("GET chat snapshot");
         assert_eq!(
             snap.pointer("/history/chat/runtime").and_then(Value::as_str),
-            Some("codex")
+            Some(stub_runtime.as_str())
         );
 
         // 4. Queue steering route accepts live human comment steering cleanly (matching steer_space_issue)
